@@ -133,8 +133,14 @@ const std::vector<Backend>& list() {
         // one-token bits that sse4's matvec and matvec_batch share.
         Backend avx2 = sse4;
         avx2.name = "avx2";
-        avx2.description = "x86-64 AVX2 CPU; the sse4 entry's kernels";
+        avx2.description =
+            "x86-64 AVX2 8-bit activation dots and batch "
+            "(Q8_0/Q4_0/IQ4_NL/Q5_0); the sse4 entry's kernels for the "
+            "rest";
         avx2.available = f.avx2;
+        avx2.ops.matvec_q8k = &matvec_avx2_q8k;
+        avx2.ops.matvec_q8k_batch = &matvec_batch_avx2_q8k;
+        avx2.ops.matvec_q8k_batch_pre = &matvec_q8k_batch_pre_avx2;
         b.push_back(avx2);
         b.push_back(sse4);
 #endif

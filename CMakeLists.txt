@@ -359,12 +359,12 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
         target_compile_definitions(locus PUBLIC
             LOCUS_HAS_SSE4_AVX_VARIANT=1)
     endif()
+    # The avx2 file gives only its own functions the AVX2 + FMA target (a
+    # pragma opened after its headers, as matvec_sse4_avx.cpp does), so
+    # the standard-library code it instantiates stays baseline.
     check_cxx_compiler_flag("-mavx2" LOCUS_CC_AVX2)
     if(LOCUS_CC_AVX2)
         list(APPEND LOCUS_SIMD_VARIANTS "avx2")
-        set_source_files_properties(
-            src/locus/backend/matvec_avx2.cpp
-            PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
     endif()
     check_cxx_compiler_flag("-mavx512f" LOCUS_CC_AVX512)
     if(LOCUS_CC_AVX512)

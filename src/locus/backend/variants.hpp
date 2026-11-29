@@ -241,10 +241,37 @@ bool matvec_q8k_llama_avx(const Mat& w, std::span<const float> x,
  * AVX2-vectorized matvec: F32 and Q8_0 rows use AVX2 inner
  * loops; other weight types delegate to the sse4 matvec (its AVX
  * build when there is one).
- * Compiled only on x86-64 hosts (per-source -mavx2).
+ * Compiled only on x86-64 hosts (an AVX2 + FMA target pragma).
  */
 void matvec_avx2(const Mat& w, std::span<const float> x,
                  std::span<float> out);
+
+/**
+ * The 8-bit activation dot (Ops::matvec_q8k) with AVX2: block-32
+ * weights (Q8_0, Q4_0, IQ4_NL, Q5_0) against a Q8_0 activation, one
+ * FMA per block into eight float sums per row (not the scalar float
+ * order); other types go to matvec_sse4_q8k (its AVX build when there
+ * is one).
+ */
+void matvec_avx2_q8k(const Mat& w, std::span<const float> x,
+                     std::span<float> out);
+
+/**
+ * matvec_avx2_q8k for a batch already quantized by
+ * q8k_batch_size_sse4 / q8k_batch_quantize_sse4 (the sse4 layout):
+ * block-32 types in two-row by four-token tiles, each (row, token)
+ * with matvec_avx2_q8k's bits; other types go to
+ * matvec_q8k_batch_pre_sse4. out_batch is row-major (row r, token t at
+ * r * n + t).
+ */
+void matvec_q8k_batch_pre_avx2(const Mat& w, const QuantBatch& b,
+                               std::span<float> out_batch,
+                               std::uint32_t n);
+
+/** Quantizes x_batch (n tokens) and runs matvec_q8k_batch_pre_avx2;
+ *  types it has no kernel for go to matvec_batch_sse4_q8k. */
+void matvec_batch_avx2_q8k(const Mat& w, std::span<const float> x_batch,
+                           std::span<float> out_batch, std::uint32_t n);
 #endif
 
 /**
