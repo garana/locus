@@ -241,7 +241,7 @@ UD-IQ1_S, 203 GB, streamed on a 32 GB machine) and Moonlight-16B-A3B
   use Accelerate; 110% of it at 1680 tokens).
 - Multi-server inference, pipeline and expert parallel (#409, #24).
 - 256-bit AVX2 kernels: the avx2 backend runs the sse4 kernels for
-  IQ1, IQ2 and IQ3 (#1276).
+  IQ1_S and IQ1_M (#1276).
 - Waiting on hardware: the multi-GPU weight pager needs several GPUs
   (#62).
 

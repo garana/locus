@@ -941,10 +941,180 @@ void row_tq_avx2(bool tq1, const std::byte* row, const ActK* a,
     }
 }
 
+/** One decoded 32-weight group of an IQ2 / IQ3 block: the unsigned grid
+ *  bytes (weight j in byte j), the byte mask of the negated weights, and
+ *  the scales of weights 0-15 and 16-31. */
+struct IqGroup {
+    __m256i g;
+    __m256i neg;
+    int ls0, ls1;
+};
+
+/**
+ * Decodes group ib32 of the IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S
+ * block at u, as the scalar and sse4 kernels read it: IQ2 has four
+ * 8-byte grid entries and one sign byte per 8 weights, IQ3 eight 4-byte
+ * entries and one sign byte per 8 weights. The 4 sign bytes become a
+ * 32-byte mask by one shuffle (byte j takes sign byte j / 8) and a
+ * per-byte bit test (bit j % 8).
+ */
+IqGroup iq23_decode(gguf::TensorType type, const std::uint8_t* u,
+                    int ib32) {
+    using T = gguf::TensorType;
+    IqGroup r;
+    std::uint32_t s[4];
+    if (type == T::kIQ3_XXS || type == T::kIQ3_S) {
+        std::uint32_t g[8];
+        if (type == T::kIQ3_XXS) {
+            const std::uint8_t* q3 = u + 2 + 8 * ib32;
+            std::uint32_t aux32;
+            std::memcpy(&aux32, u + 66 + 4 * ib32, 4);
+            for (int k = 0; k < 8; ++k) {
+                g[k] = iq3xxs_grid[q3[k]];
+            }
+            for (int l = 0; l < 4; ++l) {
+                s[l] = ksigns_iq2xs[(aux32 >> (7 * l)) & 127];
+            }
+            r.ls0 = r.ls1 = static_cast<int>(2 * (aux32 >> 28) + 1);
+        } else {
+            const std::uint8_t* qs = u + 2 + 8 * ib32;
+            const std::uint32_t qh = u[66 + ib32];
+            for (int l = 0; l < 4; ++l) {
+                g[2 * l] = iq3s_grid[qs[2 * l] | ((qh << (8 - 2 * l)) & 256)];
+                g[2 * l + 1] =
+                    iq3s_grid[qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256)];
+                s[l] = u[74 + 4 * ib32 + l];
+            }
+            const std::uint32_t sc = u[106 + ib32 / 2];
+            r.ls0 = r.ls1 = static_cast<int>(
+                2 * ((ib32 & 1) == 0 ? (sc & 0xf) : (sc >> 4)) + 1);
+        }
+        r.g = _mm256_setr_epi32(
+            static_cast<int>(g[0]), static_cast<int>(g[1]),
+            static_cast<int>(g[2]), static_cast<int>(g[3]),
+            static_cast<int>(g[4]), static_cast<int>(g[5]),
+            static_cast<int>(g[6]), static_cast<int>(g[7]));
+    } else {
+        std::uint64_t g[4];
+        if (type == T::kIQ2_XXS) {
+            const std::uint8_t* p = u + 2 + 8 * ib32;
+            std::uint32_t aux1;
+            std::memcpy(&aux1, p + 4, 4);
+            for (int l = 0; l < 4; ++l) {
+                g[l] = iq2xxs_grid[p[l]];
+                s[l] = ksigns_iq2xs[(aux1 >> (7 * l)) & 127];
+            }
+            r.ls0 = r.ls1 = static_cast<int>(2 * (aux1 >> 28) + 1);
+        } else if (type == T::kIQ2_XS) {
+            // Four 16-bit words: a 9-bit grid index and a 7-bit ksigns
+            // index; two 4-bit scales at 66 + ib32.
+            for (int l = 0; l < 4; ++l) {
+                std::uint16_t q;
+                std::memcpy(&q, u + 2 + 2 * (4 * ib32 + l), 2);
+                g[l] = iq2xs_grid[q & 511];
+                s[l] = ksigns_iq2xs[q >> 9];
+            }
+            r.ls0 = 2 * (u[66 + ib32] & 0xf) + 1;
+            r.ls1 = 2 * (u[66 + ib32] >> 4) + 1;
+        } else {
+            const std::uint8_t* qs = u + 2 + 4 * ib32;
+            const std::uint8_t* signs = u + 34 + 4 * ib32;
+            const std::uint32_t qh = u[66 + ib32];
+            for (int l = 0; l < 4; ++l) {
+                g[l] = iq2s_grid[qs[l] | ((qh << (8 - 2 * l)) & 0x300)];
+                s[l] = signs[l];
+            }
+            r.ls0 = 1 + 2 * (u[74 + ib32] & 0xf);
+            r.ls1 = 1 + 2 * (u[74 + ib32] >> 4);
+        }
+        r.g = _mm256_set_epi64x(
+            static_cast<long long>(g[3]), static_cast<long long>(g[2]),
+            static_cast<long long>(g[1]), static_cast<long long>(g[0]));
+    }
+    const std::uint32_t packed = (s[0] & 0xff) | ((s[1] & 0xff) << 8) |
+                                 ((s[2] & 0xff) << 16) | ((s[3] & 0xff) << 24);
+    const __m256i rep = _mm256_shuffle_epi8(
+        _mm256_set1_epi32(static_cast<int>(packed)),
+        _mm256_set_epi64x(0x0303030303030303, 0x0202020202020202,
+                          0x0101010101010101, 0));
+    const __m256i bit = _mm256_set1_epi64x(
+        static_cast<long long>(0x8040201008040201ull));
+    r.neg = _mm256_cmpeq_epi8(_mm256_and_si256(rep, bit), bit);
+    return r;
+}
+
+/** @returns The bytes of one IQ2 / IQ3 block. */
+constexpr std::size_t iq23_bytes(gguf::TensorType type) {
+    using T = gguf::TensorType;
+    return type == T::kIQ2_XXS  ? 66
+           : type == T::kIQ2_XS  ? 74
+           : type == T::kIQ2_S   ? 82
+           : type == T::kIQ3_XXS ? 98
+                                 : 110;  // kIQ3_S
+}
+
+/**
+ * One IQ2 / IQ3 row against kT tokens; out[t] per token. Each 32-weight
+ * group (decoded once for the kT tokens) against 32 activations in one
+ * register: maddubs(g, x) - 2 maddubs(g & neg, x), which never negates
+ * an activation (the sse4 kernel's form; each int16 lane's true value
+ * is at most 2 * 43 * 128 in size, so the wrapping subtract lands on
+ * it), then madd by the two 16-weight scales. One FMA per block by
+ * d * x_d, and the type's factor (1/8 for IQ2, 1/4 IQ3_XXS, 1 IQ3_S)
+ * at the end.
+ */
+template <int kT>
+void row_iq23_avx2(gguf::TensorType type, const std::byte* row,
+                   const ActK* a, std::size_t nb, float* out) {
+    using T = gguf::TensorType;
+    const std::size_t bytes = iq23_bytes(type);
+    const float f =
+        type == T::kIQ3_XXS ? 0.25f : (type == T::kIQ3_S ? 1.0f : 0.125f);
+    __m256 acc[kT];
+    for (int t = 0; t < kT; ++t) {
+        acc[t] = _mm256_setzero_ps();
+    }
+    for (std::size_t i = 0; i < nb; ++i) {
+        const std::byte* blk = row + i * bytes;
+        const float wd = f16_to_f32(load_u16(blk));
+        const auto* u = reinterpret_cast<const std::uint8_t*>(blk);
+        __m256i sumi[kT];
+        for (int t = 0; t < kT; ++t) {
+            sumi[t] = _mm256_setzero_si256();
+        }
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            const IqGroup grp = iq23_decode(type, u, ib32);
+            const __m256i gn = _mm256_and_si256(grp.g, grp.neg);
+            const __m256i scv = scale_pair(grp.ls0, grp.ls1);
+            for (int t = 0; t < kT; ++t) {
+                const __m256i x = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(a[t].qs + i * 256 +
+                                                     ib32 * 32));
+                const __m256i ng = _mm256_maddubs_epi16(gn, x);
+                const __m256i sv = _mm256_sub_epi16(
+                    _mm256_maddubs_epi16(grp.g, x), _mm256_add_epi16(ng, ng));
+                sumi[t] = _mm256_add_epi32(sumi[t],
+                                           _mm256_madd_epi16(sv, scv));
+            }
+        }
+        for (int t = 0; t < kT; ++t) {
+            acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sumi[t]),
+                                     _mm256_set1_ps(wd * a[t].d[i]), acc[t]);
+        }
+    }
+    for (int t = 0; t < kT; ++t) {
+        out[t] = f * hsum(acc[t]);
+    }
+}
+
 /** @returns The bytes of one 256-weight block of a type that takes the
  *  plain-order Q8_K activation here (plain_q8k). */
 constexpr std::size_t k_block_bytes(gguf::TensorType type) {
     using T = gguf::TensorType;
+    if (type == T::kIQ2_XXS || type == T::kIQ2_XS || type == T::kIQ2_S ||
+        type == T::kIQ3_XXS || type == T::kIQ3_S) {
+        return iq23_bytes(type);
+    }
     return type == T::kQ2_K    ? 84
            : type == T::kQ3_K  ? 110
            : type == T::kQ4_K  ? 144
@@ -955,15 +1125,23 @@ constexpr std::size_t k_block_bytes(gguf::TensorType type) {
                                : 210;
 }
 
+/** @returns Whether type is IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S. */
+constexpr bool iq23_type(gguf::TensorType type) {
+    using T = gguf::TensorType;
+    return type == T::kIQ2_XXS || type == T::kIQ2_XS || type == T::kIQ2_S ||
+           type == T::kIQ3_XXS || type == T::kIQ3_S;
+}
+
 /** @returns Whether w takes a plain-order Q8_K kernel here (Q2_K..Q6_K,
- *  IQ4_XS, TQ1_0, TQ2_0) with whole 256-blocks per row. */
+ *  IQ2 / IQ3, IQ4_XS, TQ1_0, TQ2_0) with whole 256-blocks per row. */
 bool k_type(const Mat& w) {
     using T = gguf::TensorType;
     return w.cols % 256 == 0 &&
            (w.type == T::kQ2_K || w.type == T::kQ3_K ||
             w.type == T::kQ4_K || w.type == T::kQ5_K ||
             w.type == T::kQ6_K || w.type == T::kIQ4_XS ||
-            w.type == T::kTQ1_0 || w.type == T::kTQ2_0);
+            w.type == T::kTQ1_0 || w.type == T::kTQ2_0 ||
+            iq23_type(w.type));
 }
 
 /** Row r of a plain-order Q8_K matrix against kT tokens, by its type. */
@@ -971,7 +1149,9 @@ template <int kT>
 void row_k_avx2(gguf::TensorType type, const std::byte* row,
                 const ActK* a, std::size_t nb, float* out) {
     using T = gguf::TensorType;
-    if (type == T::kTQ1_0 || type == T::kTQ2_0) {
+    if (iq23_type(type)) {
+        row_iq23_avx2<kT>(type, row, a, nb, out);
+    } else if (type == T::kTQ1_0 || type == T::kTQ2_0) {
         row_tq_avx2<kT>(type == T::kTQ1_0, row, a, nb, out);
     } else if (type == T::kIQ4_XS) {
         row_iq4_xs_avx2<kT>(row, a, nb, out);
