@@ -129,8 +129,9 @@ TEST_CASE("bench: k-quant matvec f32 vs Q8_K", "[.][bench]") {
 // batch against the sse4 entry's, for the K-quants, 4096 x 4096.
 TEST_CASE("bench: avx2 vs sse4 K-quant q8k matvec and batch",
           "[.][bench]") {
-    if (!locus::sys::detect().avx2) {
-        SKIP("CPU lacks AVX2");
+    if (const Backend* b = find_backend("avx2");
+        b == nullptr || !b->available) {
+        SKIP("CPU lacks AVX2 / FMA / F16C");
     }
     using TT = locus::gguf::TensorType;
     const Backend* a2 = find_backend("avx2");
@@ -157,7 +158,9 @@ TEST_CASE("bench: avx2 vs sse4 K-quant q8k matvec and batch",
                        Q{TT::kQ4_K, "Q4_K", 144, 0, 2},
                        Q{TT::kQ5_K, "Q5_K", 176, 0, 2},
                        Q{TT::kQ6_K, "Q6_K", 210, 208, -1},
-                       Q{TT::kIQ4_XS, "IQ4_XS", 136, 0, -1}}) {
+                       Q{TT::kIQ4_XS, "IQ4_XS", 136, 0, -1},
+                       Q{TT::kTQ1_0, "TQ1_0", 54, 52, -1},
+                       Q{TT::kTQ2_0, "TQ2_0", 66, 64, -1}}) {
         auto w = make_kquant(rows, cols, q.bytes, q.d_off, q.dmin_off, 9);
         const Mat m{q.type, w.data(), rows, cols};
         const auto batch_ns = [&](const Backend& b) {
@@ -190,8 +193,9 @@ TEST_CASE("bench: avx2 vs sse4 K-quant q8k matvec and batch",
 // weight.
 TEST_CASE("bench: avx2 vs sse4 F32 / BF16 / F16 matvec and batch",
           "[.][bench]") {
-    if (!locus::sys::detect().avx2) {
-        SKIP("CPU lacks AVX2");
+    if (const Backend* b = find_backend("avx2");
+        b == nullptr || !b->available) {
+        SKIP("CPU lacks AVX2 / FMA / F16C");
     }
     using TT = locus::gguf::TensorType;
     const Backend* a2 = find_backend("avx2");

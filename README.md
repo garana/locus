@@ -241,7 +241,7 @@ UD-IQ1_S, 203 GB, streamed on a 32 GB machine) and Moonlight-16B-A3B
   use Accelerate; 110% of it at 1680 tokens).
 - Multi-server inference, pipeline and expert parallel (#409, #24).
 - 256-bit AVX2 kernels: the avx2 backend runs the sse4 kernels for
-  IQ1, IQ2, IQ3 and the TQ types (#1276).
+  IQ1, IQ2 and IQ3 (#1276).
 - Waiting on hardware: the multi-GPU weight pager needs several GPUs
   (#62).
 
@@ -355,7 +355,7 @@ measurements behind each choice: [docs/HOSTS.md](docs/HOSTS.md).
 | Backend | Runs                                                                                     |
 |---------|------------------------------------------------------------------------------------------|
 | neon    | arm64; vectorized matvec and int8 dots, the rest scalar                                  |
-| avx2    | x86-64, AVX2; F32/BF16/F16, int8: Q8_0/Q4_0/IQ4_NL/Q5_0/Q2_K..Q6_K/IQ4_XS; else sse4     |
+| avx2    | x86-64, AVX2; F32/BF16/F16, int8: Q8_0/Q4_0/IQ4_NL/Q5_0/Q2_K..Q6_K/IQ4_XS/TQ; else sse4  |
 | sse4    | x86-64; vectorized matvec and int8 dots (built with AVX too), the rest scalar            |
 | scalar  | portable reference, every weight type                                                    |
 | vulkan  | the whole forward pass on the GPU: matmuls, norms, RoPE, paged attention, MoE routing    |

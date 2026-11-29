@@ -663,6 +663,15 @@ void check_matvec_variant_matches_scalar(
 }  // namespace
 
 #if defined(__x86_64__)
+namespace {
+/** @returns Whether this CPU runs the avx2 kernels: the registry's
+ *  check (AVX2, FMA and F16C, which matvec_avx2.cpp is built for). */
+bool avx2_usable() {
+    const Backend* b = find_backend("avx2");
+    return b != nullptr && b->available;
+}
+}  // namespace
+
 TEST_CASE("sse4 matvec matches scalar", "[backend]") {
     if (!locus::sys::detect().sse4) {
         SKIP("CPU lacks SSE4.1");
@@ -671,8 +680,8 @@ TEST_CASE("sse4 matvec matches scalar", "[backend]") {
 }
 
 TEST_CASE("avx2 matvec matches scalar", "[backend]") {
-    if (!locus::sys::detect().avx2) {
-        SKIP("CPU lacks AVX2 (running matvec_avx2 would fault)");
+    if (!avx2_usable()) {
+        SKIP("CPU lacks AVX2 / FMA / F16C (running matvec_avx2 would fault)");
     }
     check_matvec_variant_matches_scalar(&matvec_avx2);
 }
@@ -680,8 +689,8 @@ TEST_CASE("avx2 matvec matches scalar", "[backend]") {
 TEST_CASE("avx2 q8k block-32 dots match scalar q8k, and a batch the "
           "one-token bits",
           "[backend]") {
-    if (!locus::sys::detect().avx2) {
-        SKIP("CPU lacks AVX2 (running the avx2 kernels would fault)");
+    if (!avx2_usable()) {
+        SKIP("CPU lacks AVX2 / FMA / F16C (the avx2 kernels would fault)");
     }
     // Q8_0 / Q4_0 / Q5_0 / IQ4_NL weights x Q8_0 activations. 7 rows
     // and 7 tokens run the 2 x 4 tile and every edge tile.
@@ -748,8 +757,7 @@ TEST_CASE("avx2 q8k block-32 dots match scalar q8k, and a batch the "
 TEST_CASE("avx2 F32 / BF16 / F16 matvec matches scalar, and its batch the "
           "one-token bits",
           "[backend]") {
-    const auto feat = locus::sys::detect();
-    if (!feat.avx2 || !feat.fma || !feat.f16c) {
+    if (!avx2_usable()) {
         SKIP("CPU lacks AVX2 / FMA / F16C (the avx2 kernels would fault)");
     }
     // 7 rows, 6 tokens (a four-token group and a tail of 2), and 203
@@ -817,8 +825,8 @@ TEST_CASE("avx2 F32 / BF16 / F16 matvec matches scalar, and its batch the "
 TEST_CASE("avx2 q8k K-quant dots match scalar q8k, and a batch the "
           "one-token bits",
           "[backend]") {
-    if (!locus::sys::detect().avx2) {
-        SKIP("CPU lacks AVX2 (running the avx2 kernels would fault)");
+    if (!avx2_usable()) {
+        SKIP("CPU lacks AVX2 / FMA / F16C (the avx2 kernels would fault)");
     }
     // 3 rows of 3 blocks; 6 tokens run one four-token group and a
     // tail of two.
@@ -839,7 +847,8 @@ TEST_CASE("avx2 q8k K-quant dots match scalar q8k, and a batch the "
     for (const Q& q : {Q{TT::kQ2_K, 84, 80, 82}, Q{TT::kQ3_K, 110, 108, -1},
                        Q{TT::kQ4_K, 144, 0, 2}, Q{TT::kQ5_K, 176, 0, 2},
                        Q{TT::kQ6_K, 210, 208, -1},
-                       Q{TT::kIQ4_XS, 136, 0, -1}}) {
+                       Q{TT::kIQ4_XS, 136, 0, -1}, Q{TT::kTQ1_0, 54, 52, -1},
+                       Q{TT::kTQ2_0, 66, 64, -1}}) {
         std::vector<std::byte> w(static_cast<std::size_t>(rows) *
                                  (cols / 256) * q.bytes);
         for (auto& by : w) {

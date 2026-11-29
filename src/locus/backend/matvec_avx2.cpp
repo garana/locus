@@ -836,6 +836,111 @@ void row_iq4_xs_avx2(const std::byte* row, const ActK* a, std::size_t nb,
     }
 }
 
+/**
+ * One TQ1_0 (54 B: 48 bytes of five base-3 digits each, 4 bytes of four,
+ * d) or TQ2_0 (66 B: 64 bytes of four 2-bit digits each, d) row against
+ * kT tokens; out[t] per token. A weight is its digit less 1 and every
+ * activation of a block meets one weight, so the block's dot is
+ * sum(digit * x) - sum(x): the digits' int dot, less the 16-wide sums,
+ * exact, then one FMA by x_d * d. The layout is the sse4 kernel's.
+ * TQ2_0's 32-byte rows of digits go through maddubs; TQ1_0's digits come
+ * from 16-bit products ((b * 3^l) mod 256 * 3) >> 8, 16 at a time, so
+ * they stay in int16 lanes and meet the widened activations in madd.
+ */
+template <int kT>
+void row_tq_avx2(bool tq1, const std::byte* row, const ActK* a,
+                 std::size_t nb, float* out) {
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m256i lo8 = _mm256_set1_epi16(0xff);
+    const __m256i three = _mm256_set1_epi16(3);
+    // TQ1_0's 16 digits of bytes b at per-lane multipliers m (int16).
+    const auto digit16 = [&](__m128i b, __m256i m) {
+        const __m256i q = _mm256_and_si256(
+            _mm256_mullo_epi16(_mm256_cvtepu8_epi16(b), m), lo8);
+        return _mm256_srli_epi16(_mm256_mullo_epi16(q, three), 8);
+    };
+    static constexpr short kPow3[5] = {1, 3, 9, 27, 81};
+    __m256 acc[kT];
+    for (int t = 0; t < kT; ++t) {
+        acc[t] = _mm256_setzero_ps();
+    }
+    for (std::size_t i = 0; i < nb; ++i) {
+        const std::byte* blk = row + i * (tq1 ? 54 : 66);
+        const auto* u = reinterpret_cast<const std::uint8_t*>(blk);
+        const float wd = f16_to_f32(load_u16(blk + (tq1 ? 52 : 64)));
+        // The block's digits, decoded once for all kT tokens: TQ2_0 as
+        // 8 rows of 32 bytes (activation offset 32 j), TQ1_0 as 16 rows
+        // of 16 int16 at the offsets in d16_off.
+        __m256i d8[8];
+        __m256i d16[16];
+        int d16_off[16];
+        if (tq1) {
+            const auto ld = [&](int off) {
+                return _mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(u + off));
+            };
+            int k = 0;
+            for (int l = 0; l < 5; ++l) {
+                const __m256i m = _mm256_set1_epi16(kPow3[l]);
+                d16[k] = digit16(ld(0), m);
+                d16_off[k++] = l * 32;
+                d16[k] = digit16(ld(16), m);
+                d16_off[k++] = l * 32 + 16;
+                d16[k] = digit16(ld(32), m);
+                d16_off[k++] = 160 + l * 16;
+            }
+            // The 4 qh bytes, repeated 4 times, at multipliers 3^l for
+            // l = 0..3 land at activations 240 + 4 l + j.
+            std::uint32_t qh;
+            std::memcpy(&qh, u + 48, 4);
+            d16[k] = digit16(_mm_set1_epi32(static_cast<int>(qh)),
+                             _mm256_setr_epi16(1, 1, 1, 1, 3, 3, 3, 3, 9, 9,
+                                               9, 9, 27, 27, 27, 27));
+            d16_off[k] = 240;
+        } else {
+            const __m256i m3 = _mm256_set1_epi8(3);
+            for (int h = 0; h < 2; ++h) {
+                const __m256i b = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(u + 32 * h));
+                for (int l = 0; l < 4; ++l) {
+                    d8[4 * h + l] =
+                        _mm256_and_si256(_mm256_srli_epi16(b, 2 * l), m3);
+                }
+            }
+        }
+        for (int t = 0; t < kT; ++t) {
+            const std::int8_t* q8 = a[t].qs + i * 256;
+            __m256i s = _mm256_setzero_si256();
+            if (tq1) {
+                for (int k = 0; k < 16; ++k) {
+                    const __m256i x = _mm256_cvtepi8_epi16(_mm_loadu_si128(
+                        reinterpret_cast<const __m128i*>(q8 + d16_off[k])));
+                    s = _mm256_add_epi32(s, _mm256_madd_epi16(d16[k], x));
+                }
+            } else {
+                for (int j = 0; j < 8; ++j) {
+                    const __m256i x = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i*>(q8 + 32 * j));
+                    s = _mm256_add_epi32(
+                        s, _mm256_madd_epi16(_mm256_maddubs_epi16(d8[j], x),
+                                             ones16));
+                }
+            }
+            // Less sum(x): the 16 block sums, in eight lanes.
+            const __m256i bs = _mm256_madd_epi16(
+                _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(a[t].bsums + i * 16)),
+                ones16);
+            acc[t] = _mm256_fmadd_ps(
+                _mm256_cvtepi32_ps(_mm256_sub_epi32(s, bs)),
+                _mm256_set1_ps(a[t].d[i] * wd), acc[t]);
+        }
+    }
+    for (int t = 0; t < kT; ++t) {
+        out[t] = hsum(acc[t]);
+    }
+}
+
 /** @returns The bytes of one 256-weight block of a type that takes the
  *  plain-order Q8_K activation here (plain_q8k). */
 constexpr std::size_t k_block_bytes(gguf::TensorType type) {
@@ -845,17 +950,20 @@ constexpr std::size_t k_block_bytes(gguf::TensorType type) {
            : type == T::kQ4_K  ? 144
            : type == T::kQ5_K  ? 176
            : type == T::kIQ4_XS ? 136
+           : type == T::kTQ1_0  ? 54
+           : type == T::kTQ2_0  ? 66
                                : 210;
 }
 
 /** @returns Whether w takes a plain-order Q8_K kernel here (Q2_K..Q6_K,
- *  IQ4_XS) with whole 256-blocks per row. */
+ *  IQ4_XS, TQ1_0, TQ2_0) with whole 256-blocks per row. */
 bool k_type(const Mat& w) {
     using T = gguf::TensorType;
     return w.cols % 256 == 0 &&
            (w.type == T::kQ2_K || w.type == T::kQ3_K ||
             w.type == T::kQ4_K || w.type == T::kQ5_K ||
-            w.type == T::kQ6_K || w.type == T::kIQ4_XS);
+            w.type == T::kQ6_K || w.type == T::kIQ4_XS ||
+            w.type == T::kTQ1_0 || w.type == T::kTQ2_0);
 }
 
 /** Row r of a plain-order Q8_K matrix against kT tokens, by its type. */
@@ -863,7 +971,9 @@ template <int kT>
 void row_k_avx2(gguf::TensorType type, const std::byte* row,
                 const ActK* a, std::size_t nb, float* out) {
     using T = gguf::TensorType;
-    if (type == T::kIQ4_XS) {
+    if (type == T::kTQ1_0 || type == T::kTQ2_0) {
+        row_tq_avx2<kT>(type == T::kTQ1_0, row, a, nb, out);
+    } else if (type == T::kIQ4_XS) {
         row_iq4_xs_avx2<kT>(row, a, nb, out);
     } else if (type == T::kQ2_K) {
         row_q2_k_avx2<kT>(row, a, nb, out);
