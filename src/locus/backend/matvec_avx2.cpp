@@ -1057,9 +1057,11 @@ constexpr std::size_t iq23_bytes(gguf::TensorType type) {
  * One IQ2 / IQ3 row against kT tokens; out[t] per token. Each 32-weight
  * group (decoded once for the kT tokens) against 32 activations in one
  * register: maddubs(g, x) - 2 maddubs(g & neg, x), which never negates
- * an activation (the sse4 kernel's form; each int16 lane's true value
- * is at most 2 * 43 * 128 in size, so the wrapping subtract lands on
- * it), then madd by the two 16-weight scales. One FMA per block by
+ * an activation (the sse4 kernel's form; grid bytes reach 43 for IQ2
+ * and 62 for IQ3_XXS, so a lane's true value is at most 2 * 62 * 127 =
+ * 15748 in size and the doubled term 31496: both fit int16, and the
+ * wrapping subtract lands on it), then madd by the two 16-weight
+ * scales. One FMA per block by
  * d * x_d, and the type's factor (1/8 for IQ2, 1/4 IQ3_XXS, 1 IQ3_S)
  * at the end.
  */
@@ -1107,6 +1109,128 @@ void row_iq23_avx2(gguf::TensorType type, const std::byte* row,
     }
 }
 
+/** @returns The sum of the eight int32 lanes of v. */
+inline std::int32_t hsum_i32(__m256i v) {
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v),
+                              _mm256_extracti128_si256(v, 1));
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 8));
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 4));
+    return _mm_cvtsi128_si32(s);
+}
+
+/**
+ * One IQ1_S (50 B) or IQ1_M (56 B) row against kT tokens; out[t] per
+ * token, in the scalar kernels' float steps per block (each integer sum
+ * is exact). Each 32-weight group (decoded once for the kT tokens, as
+ * the sse4 kernel reads it) in one register: the grid values are -1, 0
+ * or 1, so sign(x, grid) is each product exactly (a Q8_K activation is
+ * never -128); maddubs by ones gives the pair sums and madd by the two
+ * 16-weight scales the scaled sums. The delta term: IQ1_S's from the
+ * 16-wide activation sums, IQ1_M's from the activation pair sums times
+ * delta * scale per 8 weights.
+ */
+template <int kT>
+void row_iq1_avx2(bool m_type, const std::byte* row, const ActK* a,
+                  std::size_t nb, float* out) {
+    constexpr float kDelta = 0.125f;  // IQ1S_DELTA / IQ1M_DELTA
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    float sumf[kT];
+    for (int t = 0; t < kT; ++t) {
+        sumf[t] = 0.0f;
+    }
+    for (std::size_t i = 0; i < nb; ++i) {
+        const std::byte* blk = row + i * (m_type ? 56 : 50);
+        const auto* u = reinterpret_cast<const std::uint8_t*>(blk);
+        __m256i acc1[kT], acc2[kT];
+        std::int32_t sumi1_s[kT];  // IQ1_S: the delta term, from bsums
+        for (int t = 0; t < kT; ++t) {
+            acc1[t] = _mm256_setzero_si256();
+            acc2[t] = _mm256_setzero_si256();
+            sumi1_s[t] = 0;
+        }
+        std::uint16_t sc[4] = {};
+        if (m_type) {
+            std::memcpy(sc, u + 48, 8);
+        }
+        for (int ib = 0; ib < 8; ++ib) {
+            std::uint64_t g[4];
+            int ls1, ls2, delta_s = 1;
+            __m256i dm = _mm256_setzero_si256();
+            if (!m_type) {
+                const std::uint8_t* qs = u + 2 + 4 * ib;
+                std::uint16_t qh;
+                std::memcpy(&qh, u + 34 + 2 * ib, 2);
+                for (int l = 0; l < 4; ++l) {
+                    g[l] = iq1s_grid[qs[l] | (((qh >> (3 * l)) & 7) << 8)];
+                }
+                ls1 = ls2 = 2 * ((qh >> 12) & 7) + 1;
+                delta_s = (qh & 0x8000) ? -1 : 1;
+            } else {
+                const std::uint8_t* qs = u + 4 * ib;
+                const std::uint8_t* qh = u + 32 + 2 * ib;
+                for (int l = 0; l < 4; ++l) {
+                    g[l] = iq1s_grid[qs[l] |
+                                     ((static_cast<std::uint32_t>(qh[l / 2])
+                                       << (8 - 4 * (l % 2))) &
+                                      0x700)];
+                }
+                ls1 = 2 * ((sc[ib / 2] >> (6 * (ib % 2) + 0)) & 0x7) + 1;
+                ls2 = 2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 0x7) + 1;
+                const auto d = [](std::uint8_t b, std::uint8_t bit, int ls) {
+                    return static_cast<short>(((b & bit) ? -1 : 1) * ls);
+                };
+                // Pair sums of weights 0-7 / 8-15 / 16-23 / 24-31 (int16
+                // lanes 0-3 / 4-7 / 8-11 / 12-15) times delta * scale.
+                const short m0 = d(qh[0], 0x08, ls1), m1 = d(qh[0], 0x80, ls1);
+                const short m2 = d(qh[1], 0x08, ls2), m3 = d(qh[1], 0x80, ls2);
+                dm = _mm256_setr_epi16(m0, m0, m0, m0, m1, m1, m1, m1, m2, m2,
+                                       m2, m2, m3, m3, m3, m3);
+            }
+            const __m256i gv = _mm256_set_epi64x(
+                static_cast<long long>(g[3]), static_cast<long long>(g[2]),
+                static_cast<long long>(g[1]), static_cast<long long>(g[0]));
+            const __m256i scv = scale_pair(ls1, ls2);
+            for (int t = 0; t < kT; ++t) {
+                const std::int8_t* q8 = a[t].qs + i * 256 + ib * 32;
+                const __m256i x =
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q8));
+                acc1[t] = _mm256_add_epi32(
+                    acc1[t],
+                    _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(ones8, _mm256_sign_epi8(x, gv)),
+                        scv));
+                if (!m_type) {
+                    sumi1_s[t] += ls1 * delta_s *
+                                  (a[t].bsums[i * 16 + 2 * ib] +
+                                   a[t].bsums[i * 16 + 2 * ib + 1]);
+                } else {
+                    acc2[t] = _mm256_add_epi32(
+                        acc2[t],
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x), dm));
+                }
+            }
+        }
+        for (int t = 0; t < kT; ++t) {
+            const std::int32_t sumi1 = hsum_i32(acc1[t]);
+            if (!m_type) {
+                const float d = f16_to_f32(load_u16(blk)) * a[t].d[i];
+                sumf[t] += d * (static_cast<float>(sumi1) +
+                                kDelta * static_cast<float>(sumi1_s[t]));
+            } else {
+                const std::uint16_t scale_u16 =
+                    (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) |
+                    ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+                sumf[t] += f16_to_f32(scale_u16) * a[t].d[i] *
+                           (static_cast<float>(sumi1) +
+                            kDelta * static_cast<float>(hsum_i32(acc2[t])));
+            }
+        }
+    }
+    for (int t = 0; t < kT; ++t) {
+        out[t] = sumf[t];
+    }
+}
+
 /** @returns The bytes of one 256-weight block of a type that takes the
  *  plain-order Q8_K activation here (plain_q8k). */
 constexpr std::size_t k_block_bytes(gguf::TensorType type) {
@@ -1122,6 +1246,8 @@ constexpr std::size_t k_block_bytes(gguf::TensorType type) {
            : type == T::kIQ4_XS ? 136
            : type == T::kTQ1_0  ? 54
            : type == T::kTQ2_0  ? 66
+           : type == T::kIQ1_S  ? 50
+           : type == T::kIQ1_M  ? 56
                                : 210;
 }
 
@@ -1133,7 +1259,8 @@ constexpr bool iq23_type(gguf::TensorType type) {
 }
 
 /** @returns Whether w takes a plain-order Q8_K kernel here (Q2_K..Q6_K,
- *  IQ2 / IQ3, IQ4_XS, TQ1_0, TQ2_0) with whole 256-blocks per row. */
+ *  IQ1 / IQ2 / IQ3, IQ4_XS, TQ1_0, TQ2_0) with whole 256-blocks per
+ *  row. */
 bool k_type(const Mat& w) {
     using T = gguf::TensorType;
     return w.cols % 256 == 0 &&
@@ -1141,6 +1268,7 @@ bool k_type(const Mat& w) {
             w.type == T::kQ4_K || w.type == T::kQ5_K ||
             w.type == T::kQ6_K || w.type == T::kIQ4_XS ||
             w.type == T::kTQ1_0 || w.type == T::kTQ2_0 ||
+            w.type == T::kIQ1_S || w.type == T::kIQ1_M ||
             iq23_type(w.type));
 }
 
@@ -1149,7 +1277,9 @@ template <int kT>
 void row_k_avx2(gguf::TensorType type, const std::byte* row,
                 const ActK* a, std::size_t nb, float* out) {
     using T = gguf::TensorType;
-    if (iq23_type(type)) {
+    if (type == T::kIQ1_S || type == T::kIQ1_M) {
+        row_iq1_avx2<kT>(type == T::kIQ1_M, row, a, nb, out);
+    } else if (iq23_type(type)) {
         row_iq23_avx2<kT>(type, row, a, nb, out);
     } else if (type == T::kTQ1_0 || type == T::kTQ2_0) {
         row_tq_avx2<kT>(type == T::kTQ1_0, row, a, nb, out);

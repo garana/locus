@@ -165,7 +165,8 @@ TEST_CASE("bench: avx2 vs sse4 K-quant q8k matvec and batch",
                        Q{TT::kIQ2_XS, "IQ2_XS", 74, 0, -1},
                        Q{TT::kIQ2_S, "IQ2_S", 82, 0, -1},
                        Q{TT::kIQ3_XXS, "IQ3_XXS", 98, 0, -1},
-                       Q{TT::kIQ3_S, "IQ3_S", 110, 0, -1}}) {
+                       Q{TT::kIQ3_S, "IQ3_S", 110, 0, -1},
+                       Q{TT::kIQ1_S, "IQ1_S", 50, 0, -1}}) {
         auto w = make_kquant(rows, cols, q.bytes, q.d_off, q.dmin_off, 9);
         const Mat m{q.type, w.data(), rows, cols};
         const auto batch_ns = [&](const Backend& b) {

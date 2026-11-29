@@ -851,7 +851,8 @@ TEST_CASE("avx2 q8k K-quant dots match scalar q8k, and a batch the "
                        Q{TT::kTQ2_0, 66, 64, -1}, Q{TT::kIQ2_XXS, 66, 0, -1},
                        Q{TT::kIQ2_XS, 74, 0, -1}, Q{TT::kIQ2_S, 82, 0, -1},
                        Q{TT::kIQ3_XXS, 98, 0, -1},
-                       Q{TT::kIQ3_S, 110, 0, -1}}) {
+                       Q{TT::kIQ3_S, 110, 0, -1}, Q{TT::kIQ1_S, 50, 0, -1},
+                       Q{TT::kIQ1_M, 56, 0, -1}}) {
         std::vector<std::byte> w(static_cast<std::size_t>(rows) *
                                  (cols / 256) * q.bytes);
         for (auto& by : w) {
@@ -861,6 +862,18 @@ TEST_CASE("avx2 q8k K-quant dots match scalar q8k, and a batch the "
             std::byte* blk = w.data() + bl * q.bytes;
             const std::uint16_t d = f32_to_f16(0.01f);
             const std::uint16_t dmin = f32_to_f16(0.005f);
+            if (q.type == TT::kIQ1_M) {
+                // IQ1_M's f16 scale is the top nibbles of the four 16-bit
+                // words at 48 (random ones could be inf / NaN).
+                std::uint16_t sc[4];
+                std::memcpy(sc, blk + 48, 8);
+                for (int k = 0; k < 4; ++k) {
+                    sc[k] = static_cast<std::uint16_t>(
+                        (sc[k] & 0x0fff) | (((d >> (4 * k)) & 0xf) << 12));
+                }
+                std::memcpy(blk + 48, sc, 8);
+                continue;
+            }
             std::memcpy(blk + q.d_off, &d, 2);
             if (q.dmin_off >= 0) {
                 std::memcpy(blk + q.dmin_off, &dmin, 2);
