@@ -3224,6 +3224,15 @@ class WeightPool {
         return {table_.size(), used_};
     }
 
+    /** Sets the byte budget; 0 takes it from free VRAM again (tests). */
+    void set_budget(std::size_t bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        budget_ = bytes;
+        if (budget_ == 0) {
+            init_budget();
+        }
+    }
+
     /** @returns The byte budget (Ops.pool_budget). */
     std::size_t budget() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -4411,6 +4420,8 @@ std::pair<std::size_t, std::size_t> cuda_pool_resident() {
     return pool().resident();
 }
 
+void cuda_pool_set_budget(std::size_t bytes) { pool().set_budget(bytes); }
+
 void matvec_cuda_q8k(const Mat& w, std::span<const float> x,
                      std::span<float> out) {
     ensure_device();
@@ -4648,6 +4659,28 @@ std::vector<const void*>& dev_pins() {
     return pins;
 }
 
+/**
+ * @returns w's device copy for one device-forward matvec: its pool page
+ *     (pinned until cuda_dev_finish), or, when the pool cannot hold it,
+ *     a copy uploaded into `demand` for this call alone (i#1291), so the
+ *     token stays on the device forward instead of leaving it for the
+ *     host per-op path, whose norms round differently. nullptr when
+ *     not even that fits. The caller's `demand` outlives the launch: its
+ *     cudaFree waits for the device.
+ */
+const void* dev_weight(const Mat& w, std::size_t bytes, DevBuf& demand) {
+    if (const void* dw = pool().acquire(w.data, bytes)) {
+        dev_pins().push_back(w.data);
+        return dw;
+    }
+    if (!demand.alloc(bytes) ||
+        !cuda_ok(cudaMemcpy(demand.p, w.data, bytes,
+                            cudaMemcpyHostToDevice))) {
+        return nullptr;
+    }
+    return demand.p;
+}
+
 /** rmsnorm per token: one block of 256 per token; each thread sums the
  *  squares of its stride, the warps reduce by a fixed xor tree, then
  *  warp 0 the 8 warp sums (i#1254: a sum by thread 0 alone took 18 us
@@ -4826,11 +4859,11 @@ bool cuda_dev_matvec(const Mat& w, const float* dx, float* dout) {
     if (bytes == 0 || !tables_for(w.type, t)) {
         return false;
     }
-    const void* dw = pool().acquire(w.data, bytes);
+    DevBuf demand;
+    const void* dw = dev_weight(w, bytes, demand);
     if (dw == nullptr) {
-        return false;  // too big for the pool: the caller uses the host
+        return false;  // no device room even for this call: the host
     }
-    dev_pins().push_back(w.data);
     launch_kernel(kind_for(w.type), dw, t, dx, dout, w.rows, w.cols);
     return cuda_ok(cudaGetLastError());
 }
@@ -4851,11 +4884,11 @@ bool cuda_dev_matvec_batch(const Mat& w, const float* dx, float* dout,
     }
     ensure_device();
     const std::size_t bytes = device_weight_bytes(w);
-    const void* dw = pool().acquire(w.data, bytes);
+    DevBuf demand;
+    const void* dw = dev_weight(w, bytes, demand);
     if (dw == nullptr) {
         return false;
     }
-    dev_pins().push_back(w.data);
     const auto* dwb = static_cast<const std::uint8_t*>(dw);
     // The prefill tiles (i#1195): all n tokens in one launch, the output
     // token-major as dout wants it.

@@ -618,6 +618,13 @@ void cuda_pool_reset();
 std::pair<std::size_t, std::size_t> cuda_pool_resident();
 
 /**
+ * Sets the CUDA weight pool's byte budget; 0 takes it from free VRAM
+ * again (as LOCUS_GPU_POOL_MB unset). For tests; no-op on non-CUDA
+ * builds.
+ */
+void cuda_pool_set_budget(std::size_t bytes);
+
+/**
  * Async weight prefetch (Ops.prefetch): begins a cudaMemcpyAsync of
  * w onto a dedicated stream into the CUDA weight pool, so a later
  * matvec_cuda(w) finds it resident. No-op for weight types the GPU
