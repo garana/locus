@@ -637,7 +637,8 @@ if(CUDAToolkit_FOUND)
     # backward compatible), so drop the CUDA host GCC's directory
     # (#1278). Only for an older major version: a newer host GCC's
     # objects may need what the older libstdc++ lacks, and one major
-    # version shares one directory with the C++ GCC.
+    # version shares one directory with the C++ GCC. CMake before 3.31
+    # sets no CMAKE_CUDA_HOST_COMPILER_ID / _VERSION, so it skips this.
     string(REGEX MATCH "^[0-9]+" locus_cuda_gcc
            "${CMAKE_CUDA_HOST_COMPILER_VERSION}")
     string(REGEX MATCH "^[0-9]+" locus_cxx_gcc
