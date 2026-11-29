@@ -18,7 +18,12 @@ layout(local_size_x = 128) in;
 layout(std430, binding = 0) readonly buffer Q { float q[]; };
 layout(std430, binding = 1) readonly buffer POOL { uint pool[]; };
 layout(std430, binding = 2) readonly buffer TABLE { uint table[]; };
-layout(std430, binding = 3) buffer ATT { float att[]; };
+// coherent (i#1283): the weighted sum reads scores other invocations of
+// the workgroup wrote. memoryBarrierBuffer() and barrier() order those
+// accesses, but without coherent a driver may serve the reads from a
+// non-coherent cache (NVIDIA's L1), and the sum then mixes stale
+// scores: the output changed from run to run on a GT 1030.
+layout(std430, binding = 3) coherent buffer ATT { float att[]; };
 layout(std430, binding = 4) writeonly buffer O { float o[]; };
 
 layout(push_constant) uniform PC {
