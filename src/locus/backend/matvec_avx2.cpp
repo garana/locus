@@ -81,7 +81,13 @@ void matvec_avx2(const Mat& w, std::span<const float> x,
         }
         return;
     }
-    matvec(w, x, out);  // other types: scalar reference
+    // Other types: the sse4 kernels (their AVX build when there is
+    // one; every AVX2 CPU has AVX), not the scalar reference (i#1276).
+#if defined(LOCUS_HAS_SSE4_AVX_VARIANT)
+    sse4_avx::matvec_sse4(w, x, out);
+#else
+    matvec_sse4(w, x, out);
+#endif
 }
 
 }  // namespace locus::backend
