@@ -628,6 +628,25 @@ if(CUDAToolkit_FOUND)
         set(CMAKE_CUDA_COMPILER "${CUDAToolkit_NVCC_EXECUTABLE}")
     endif()
     enable_language(CUDA)
+    # A distro nvcc may use an older GCC as its host compiler than the
+    # C++ one (Ubuntu 26.04: nvcc 12.4 takes GCC 13, the system g++ is
+    # 15). CMake then puts that GCC's own library directory on every
+    # link line, so the older libstdc++ meets objects built by the newer
+    # GCC (undefined __cxa_call_terminate). The C++ link already has its
+    # own libstdc++, which also serves the CUDA objects (libstdc++ is
+    # backward compatible), so drop the CUDA host GCC's directory (#1278).
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
+       CMAKE_CUDA_HOST_COMPILER_ID STREQUAL "GNU" AND
+       NOT CMAKE_CUDA_HOST_COMPILER_VERSION VERSION_EQUAL
+           CMAKE_CXX_COMPILER_VERSION)
+        string(REGEX MATCH "^[0-9]+" locus_cuda_gcc
+               "${CMAKE_CUDA_HOST_COMPILER_VERSION}")
+        list(FILTER CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES EXCLUDE
+             REGEX "/gcc/[^/]+/${locus_cuda_gcc}$")
+        message(STATUS "locus CUDA: host GCC ${locus_cuda_gcc} differs "
+            "from the C++ GCC ${CMAKE_CXX_COMPILER_VERSION}; its library "
+            "directory is left off the link")
+    endif()
     set(CMAKE_CUDA_STANDARD 20)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     target_sources(locus PRIVATE
