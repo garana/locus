@@ -1257,6 +1257,19 @@ TEST_CASE("cuda device matvec of a weight the pool cannot hold keeps "
     REQUIRE(dout != nullptr);
     REQUIRE(scratch != nullptr);
     REQUIRE(cuda_dev_upload(dx, x.data(), x.size()));
+    // Restores the free-VRAM budget and frees the buffers however the
+    // case ends, so a failure here does not leave a small budget for
+    // the CUDA cases after it.
+    struct Restore {
+        float* p[3];
+        ~Restore() {
+            cuda_pool_set_budget(0);
+            cuda_pool_reset();
+            for (float* q : p) {
+                cuda_dev_free(q);
+            }
+        }
+    } restore{{dx, dout, scratch}};
     // One token, and a batch of n, each pooled and then with a budget
     // half the weight.
     const auto run = [&](bool batch) {
@@ -1280,9 +1293,4 @@ TEST_CASE("cuda device matvec of a weight the pool cannot hold keeps "
         CHECK(cuda_pool_resident().first == 0);
         REQUIRE(streamed == pooled);
     }
-    cuda_pool_set_budget(0);
-    cuda_pool_reset();
-    cuda_dev_free(dx);
-    cuda_dev_free(dout);
-    cuda_dev_free(scratch);
 }
