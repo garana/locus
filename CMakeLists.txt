@@ -634,13 +634,20 @@ if(CUDAToolkit_FOUND)
         src/locus/backend/cuda/cuda_attend.cu
         src/locus/backend/cuda/cuda_conv.cu
         src/locus/backend/cuda/cuda_matvec.cu)
-    set_target_properties(locus PROPERTIES CUDA_ARCHITECTURES "50")
+    # The GPU targets: sm_50 by default (any card JITs its compute_50
+    # PTX); "61" or "50;61" builds Pascal code too, whose int8 dots take
+    # __dp4a (dot4_i8 in cuda_matvec.cu).
+    set(LOCUS_CUDA_ARCHITECTURES "50" CACHE STRING
+        "CUDA_ARCHITECTURES for the locus kernels")
+    set_target_properties(locus PROPERTIES
+        CUDA_ARCHITECTURES "${LOCUS_CUDA_ARCHITECTURES}")
     target_compile_definitions(locus PRIVATE LOCUS_HAS_CUDA=1)
     target_compile_options(locus PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:-Wno-deprecated-gpu-targets>)
     target_link_libraries(locus PRIVATE CUDA::cudart)
     message(STATUS
-        "locus CUDA: found (${CUDAToolkit_VERSION}), sm_50")
+        "locus CUDA: found (${CUDAToolkit_VERSION}), "
+        "architectures ${LOCUS_CUDA_ARCHITECTURES}")
     # cuBLAS, a CUDA toolkit library (nothing vendored): the prefill GEMM
     # of chunks of 32 tokens or more (i#1200). Without it, CUDA prefill
     # runs the tile kernels.
