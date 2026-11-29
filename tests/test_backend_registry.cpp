@@ -692,10 +692,11 @@ TEST_CASE("avx2 q8k block-32 dots match scalar q8k, and a batch the "
     if (!avx2_usable()) {
         SKIP("CPU lacks AVX2 / FMA / F16C (the avx2 kernels would fault)");
     }
-    // Q8_0 / Q4_0 / Q5_0 / IQ4_NL weights x Q8_0 activations. 7 rows
-    // and 7 tokens run the 2 x 4 tile and every edge tile.
+    // Q8_0 / Q4_0 / Q5_0 / IQ4_NL weights x Q8_0 activations. 19 rows
+    // are two eight-row groups and a short one; 7 tokens, two a pass
+    // and the last alone.
     using TT = locus::gguf::TensorType;
-    const std::uint32_t rows = 7, cols = 800, n = 7;
+    const std::uint32_t rows = 19, cols = 800, n = 7;
     std::mt19937 rng(53);
     std::uniform_int_distribution<int> byte_d(0, 255);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -749,6 +750,21 @@ TEST_CASE("avx2 q8k block-32 dots match scalar q8k, and a batch the "
                              << " row " << r);
                 REQUIRE(got[std::size_t{r} * n + t] == one[t][r]);
                 REQUIRE(pre[std::size_t{r} * n + t] == one[t][r]);
+            }
+        }
+        // A thread's row slice starts on a multiple of 4 (slice_row), so
+        // its groups are not the whole matrix's: rows 4 .. 18 alone give
+        // the same bits.
+        const std::uint32_t r0 = 4;
+        Mat sl{type, w.data() + std::size_t{r0} * (cols / 32) * bytes,
+               rows - r0, cols};
+        std::vector<float> part(std::size_t{rows - r0} * n);
+        matvec_q8k_batch_pre_avx2(sl, qb, part, n);
+        for (std::uint32_t r = r0; r < rows; ++r) {
+            for (std::uint32_t t = 0; t < n; ++t) {
+                INFO("slice: type " << static_cast<int>(type) << " token "
+                                    << t << " row " << r);
+                REQUIRE(part[std::size_t{r - r0} * n + t] == one[t][r]);
             }
         }
     }
