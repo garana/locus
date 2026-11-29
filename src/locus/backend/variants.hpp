@@ -239,7 +239,8 @@ bool matvec_q8k_llama_avx(const Mat& w, std::span<const float> x,
 
 /**
  * AVX2-vectorized matvec: F32 and Q8_0 rows use AVX2 inner
- * loops; other weight types delegate to the scalar reference.
+ * loops; other weight types delegate to the sse4 matvec (its AVX
+ * build when there is one).
  * Compiled only on x86-64 hosts (per-source -mavx2).
  */
 void matvec_avx2(const Mat& w, std::span<const float> x,

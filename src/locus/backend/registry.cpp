@@ -95,14 +95,7 @@ const std::vector<Backend>& list() {
 #endif
 #endif
 #if defined(__x86_64__)
-        b.push_back({"avx2",
-                     "x86-64 AVX2 vectorized matvec (F32/Q8_0)",
-                     f.avx2, true,
-                     {.matvec = &matvec_avx2,
-                      .matvec_q8k = &matvec_q8k,  // scalar (no AVX2 Q8K)
-                      .dequant_row = &dequant_row,
-                      .cpu = true}});
-        b.push_back({"sse4",
+        Backend sse4{"sse4",
                      "x86-64 SSE4.1 vectorized matvec (F32/BF16/Q8_0/"
                      "Q4_K/Q6_K), 8-bit activation dots (K-quants), "
                      "Q4_K/Q6_K/F32/BF16 register-blocked batch; built "
@@ -117,12 +110,12 @@ const std::vector<Backend>& list() {
                       .q8k_batch_quantize = &q8k_batch_quantize_sse4,
                       .matvec_q8k_batch_pre = &matvec_q8k_batch_pre_sse4,
                       .prefers_q8k = true,
-                      .cpu = true}});
+                      .cpu = true}};
 #if defined(LOCUS_HAS_SSE4_AVX_VARIANT)
         // The same kernels built with AVX, on a CPU that has it
         // (bit-identical results; VEX encoding and 256-bit float sums).
         if (f.avx) {
-            Ops& o = b.back().ops;
+            Ops& o = sse4.ops;
             o.matvec = &sse4_avx::matvec_sse4;
             o.matvec_q8k = &sse4_avx::matvec_sse4_q8k;
             o.matvec_batch = &sse4_avx::matvec_batch_sse4;
@@ -132,11 +125,24 @@ const std::vector<Backend>& list() {
             o.matvec_q8k_batch_pre = &sse4_avx::matvec_q8k_batch_pre_sse4;
         }
 #endif
+        // avx2 runs the sse4 entry's kernels (its AVX build: every AVX2
+        // CPU has AVX) for all it has no AVX2 kernel of its own, never
+        // the scalar ones (i#1276); listed first, so it is the default
+        // on an AVX2 CPU.
+        Backend avx2 = sse4;
+        avx2.name = "avx2";
+        avx2.description =
+            "x86-64 AVX2 matvec (F32/Q8_0); the sse4 entry's kernels "
+            "for the rest";
+        avx2.available = f.avx2;
+        avx2.ops.matvec = &matvec_avx2;
+        b.push_back(avx2);
+        b.push_back(sse4);
 #endif
-        // The scalar backend ships the R11 batched reference; neon and
-        // sse4 ship register-blocked f32 kernels (Q4_K/Q6_K + per-token
-        // fallback) and batched quantized-activation dots
-        // (matvec_q8k_batch); avx2 uses the per-token fallback.
+        // The scalar backend ships the R11 batched reference; neon,
+        // sse4 and avx2 ship register-blocked f32 kernels (Q4_K/Q6_K +
+        // per-token fallback) and batched quantized-activation dots
+        // (matvec_q8k_batch).
         b.push_back({"scalar", "portable reference (all types)",
                      true, true,
                      {.matvec = &matvec,

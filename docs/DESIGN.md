@@ -795,8 +795,9 @@ Llama-3.2-1B Q4_K, 8 concurrent streams, in RAM:
 | sse4, DDR3                | 4.5 tok/s | 4.9 tok/s | 1.09x  |
 
 The box with less bandwidth gains more. After the weight-traffic cut,
-the loop is compute-bound, so 128-bit sse4 caps the x86 ratio. An
-avx2 kernel waits on an AVX2 host (#61).
+the loop is compute-bound, so 128-bit sse4 caps the x86 ratio. The
+avx2 backend runs these sse4 kernels until it has 256-bit ones
+(#1276).
 
 ## 13. Serving features (R12 to R15)
 
@@ -1449,8 +1450,8 @@ close enough that this order noise tips tokens on some goldens.
 
 The mode is on when the architecture requires it
 (`Hparams::q8k_default`: muse-spark, deepseek41) or when the backend's
-8-bit dot is its fast path (`Ops::prefers_q8k`: neon, sse4, scalar).
-avx2, cuda and the Vulkan per-op fallback keep the f32 dot, but for
+8-bit dot is its fast path (`Ops::prefers_q8k`: neon, sse4, avx2,
+scalar). cuda and the Vulkan per-op fallback keep the f32 dot, but for
 CUDA's Q8_0 matvec and prefill tile: they quantize x on the device by
 the CPU's Q8_0 rule and sum each block's exact integer dot as
 `float(p) * (d_w * d_x)` in one order, so the tile and the matvec give

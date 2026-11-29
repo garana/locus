@@ -180,8 +180,8 @@ void check_outw(TransformerModel& model, float tol = 0.0f) {
 // model object, so they always use the section's backend. Vulkan is
 // skipped (no batched forward). Convention: test_model_e2e.cpp.
 // tol applies only where one token and a batch take different float
-// orders: the sse4 backend on an AVX CPU (i#1244) and the fallback copy
-// of it, and cuda, whose prefill chunk attends with the flash kernel and
+// orders: the sse4 backend on an AVX CPU (i#1244), avx2 (which runs
+// those kernels, i#1276) and the fallback copy of either, and cuda, whose prefill chunk attends with the flash kernel and
 // a decode step with the two-pass one (i#1254: within 1e-3 there, the
 // gap is about 1e-5); every other backend, metal's batch-invariant mode
 // among them, keeps bit for bit.
@@ -191,14 +191,12 @@ void sweep_backends(const std::string& path, float tol = 0.0f) {
         if (tol > 0.0f && name == "cuda") {
             return 1e-3f;
         }
-        return avx && name == "sse4" ? tol : 0.0f;
+        return avx && (name == "sse4" || name == "avx2") ? tol : 0.0f;
     };
     const float fb_tol = tol_for(locus::backend::best_backend().name);
     // The wrapper's op.matvec fallback branch is reached only on a
-    // backend that leaves Ops::matvec_batch null, which today is avx2
-    // alone. The sweep below therefore cannot reach it on any host
-    // without avx2 (every arm64 one, and any pre-Haswell x86), leaving
-    // the layout path a default modern x86-64 run takes uncovered.
+    // backend that leaves Ops::matvec_batch null, and no CPU backend
+    // does. The sweep below therefore cannot reach it on any host.
     // Copying a real backend and nulling that one pointer reaches the
     // fallback everywhere, so this stays a property of the test rather
     // than of whoever happens to run it. Declared BEFORE `model` so it
