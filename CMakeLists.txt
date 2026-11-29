@@ -634,18 +634,22 @@ if(CUDAToolkit_FOUND)
     # link line, so the older libstdc++ meets objects built by the newer
     # GCC (undefined __cxa_call_terminate). The C++ link already has its
     # own libstdc++, which also serves the CUDA objects (libstdc++ is
-    # backward compatible), so drop the CUDA host GCC's directory (#1278).
+    # backward compatible), so drop the CUDA host GCC's directory
+    # (#1278). Only for an older major version: a newer host GCC's
+    # objects may need what the older libstdc++ lacks, and one major
+    # version shares one directory with the C++ GCC.
+    string(REGEX MATCH "^[0-9]+" locus_cuda_gcc
+           "${CMAKE_CUDA_HOST_COMPILER_VERSION}")
+    string(REGEX MATCH "^[0-9]+" locus_cxx_gcc
+           "${CMAKE_CXX_COMPILER_VERSION}")
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
        CMAKE_CUDA_HOST_COMPILER_ID STREQUAL "GNU" AND
-       NOT CMAKE_CUDA_HOST_COMPILER_VERSION VERSION_EQUAL
-           CMAKE_CXX_COMPILER_VERSION)
-        string(REGEX MATCH "^[0-9]+" locus_cuda_gcc
-               "${CMAKE_CUDA_HOST_COMPILER_VERSION}")
+       locus_cuda_gcc LESS locus_cxx_gcc)
         list(FILTER CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES EXCLUDE
              REGEX "/gcc/[^/]+/${locus_cuda_gcc}$")
-        message(STATUS "locus CUDA: host GCC ${locus_cuda_gcc} differs "
-            "from the C++ GCC ${CMAKE_CXX_COMPILER_VERSION}; its library "
-            "directory is left off the link")
+        message(STATUS "locus CUDA: host GCC ${locus_cuda_gcc} is older "
+            "than the C++ GCC ${locus_cxx_gcc}; its library directory is "
+            "left off the link")
     endif()
     set(CMAKE_CUDA_STANDARD 20)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
