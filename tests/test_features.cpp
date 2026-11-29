@@ -12,6 +12,8 @@ TEST_CASE("feature detection runs and reports", "[sys]") {
 #elif defined(__x86_64__)
     REQUIRE_FALSE(f.neon);
     REQUIRE((!f.avx2 || f.avx));  // AVX2 implies AVX
+    REQUIRE((!f.fma || f.avx));   // FMA and F16C are read only with AVX
+    REQUIRE((!f.f16c || f.avx));
 #endif
 
     auto s = locus::sys::to_string(f);

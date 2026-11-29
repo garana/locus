@@ -135,9 +135,11 @@ const std::vector<Backend>& list() {
         avx2.name = "avx2";
         avx2.description =
             "x86-64 AVX2 8-bit activation dots and batch "
-            "(Q8_0/Q4_0/IQ4_NL/Q5_0/Q2_K..Q6_K/IQ4_XS), F32/BF16 matvec "
+            "(Q8_0/Q4_0/IQ4_NL/Q5_0/Q2_K..Q6_K/IQ4_XS), F32/BF16/F16 matvec "
             "and batch; the sse4 entry's kernels for the rest";
-        avx2.available = f.avx2;
+        // Its file is built for AVX2 + FMA + F16C; every AVX2 CPU has
+        // the other two, but a check costs nothing (i#1277).
+        avx2.available = f.avx2 && f.fma && f.f16c;
         avx2.ops.matvec = &matvec_avx2;
         avx2.ops.matvec_batch = &matvec_batch_avx2;
         avx2.ops.matvec_q8k = &matvec_avx2_q8k;

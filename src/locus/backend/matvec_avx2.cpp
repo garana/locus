@@ -24,11 +24,11 @@
 #include "iq_grids.h"
 
 #if defined(__clang__)
-#pragma clang attribute push(__attribute__((target("avx2,fma"))), \
+#pragma clang attribute push(__attribute__((target("avx2,fma,f16c"))), \
                              apply_to = function)
 #else
 #pragma GCC push_options
-#pragma GCC target("avx2,fma")
+#pragma GCC target("avx2,fma,f16c")
 #endif
 
 namespace locus::backend {
@@ -79,6 +79,18 @@ struct BF16Row {
         std::memcpy(&f, &u, sizeof f);
         return f;
     }
+};
+
+/** F16 weights w[i..i+7], widened by F16C (exact, as f16_to_f32 is for
+ *  the tail: every f16 is an f32, subnormals and inf / NaN included;
+ *  i#1277). */
+struct F16Row {
+    const std::uint16_t* w;
+    __m256 at(std::size_t i) const {
+        return _mm256_cvtph_ps(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i)));
+    }
+    float one(std::size_t i) const { return f16_to_f32(w[i]); }
 };
 
 /**
@@ -916,6 +928,12 @@ void matvec_avx2(const Mat& w, std::span<const float> x,
         }
         return;
     }
+    if (w.type == gguf::TensorType::kF16) {
+        for (std::uint32_t r = 0; r < w.rows; ++r) {
+            dot_rows<1>(row_at<F16Row>(w, r), xs, w.cols, &out[r]);
+        }
+        return;
+    }
     sse4k::matvec_sse4(w, x, out);
 }
 
@@ -927,6 +945,10 @@ void matvec_batch_avx2(const Mat& w, std::span<const float> x_batch,
     }
     if (w.type == gguf::TensorType::kBF16) {
         batch_rows<BF16Row>(w, x_batch.data(), out_batch.data(), n);
+        return;
+    }
+    if (w.type == gguf::TensorType::kF16) {
+        batch_rows<F16Row>(w, x_batch.data(), out_batch.data(), n);
         return;
     }
     sse4k::matvec_batch_sse4(w, x_batch, out_batch, n);

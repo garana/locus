@@ -15,6 +15,9 @@
 #include <asm/hwcap.h>
 #include <sys/auxv.h>
 #endif
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
 
 namespace locus::sys {
 
@@ -44,6 +47,14 @@ Features detect() {
     f.avx = __builtin_cpu_supports("avx") != 0;
     f.avx2 = __builtin_cpu_supports("avx2") != 0;
     f.avx512f = __builtin_cpu_supports("avx512f") != 0;
+    // FMA and F16C from CPUID leaf 1 (ECX bits 12 and 29), which every
+    // compiler's cpuid.h reads the same way; they use the YMM state the
+    // avx check above already found the OS saving.
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (f.avx && __get_cpuid(1, &eax, &ebx, &ecx, &edx) != 0) {
+        f.fma = (ecx & (1u << 12)) != 0;
+        f.f16c = (ecx & (1u << 29)) != 0;
+    }
 #endif
 #if defined(LOCUS_HAS_VULKAN)
     std::uint32_t version = 0;
@@ -123,7 +134,7 @@ std::string to_string(const Features& f) {
     return std::string("cpu[") + mark(f.neon) + "neon " + mark(f.dotprod) +
            "dotprod " + mark(f.i8mm) + "i8mm " + mark(f.sse4) +
            "sse4 " + mark(f.avx) + "avx " + mark(f.avx2) + "avx2 " +
-           mark(f.avx512f) +
+           mark(f.fma) + "fma " + mark(f.f16c) + "f16c " + mark(f.avx512f) +
            "avx512f] gpu[" + mark(f.vulkan) + "vulkan]";
 }
 

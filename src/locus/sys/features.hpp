@@ -24,6 +24,10 @@ struct Features {
     bool avx = false;
     /** x86-64 AVX2 detected on the running CPU. */
     bool avx2 = false;
+    /** x86-64 FMA3 (fused multiply-add on YMM) on the running CPU. */
+    bool fma = false;
+    /** x86-64 F16C (8 half floats to and from f32 in one instruction). */
+    bool f16c = false;
     /** x86-64 AVX-512F detected on the running CPU. */
     bool avx512f = false;
     /** Vulkan loader linked in and answering version queries. */

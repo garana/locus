@@ -184,10 +184,12 @@ TEST_CASE("bench: avx2 vs sse4 K-quant q8k matvec and batch",
     SUCCEED();
 }
 
-// i#1276: the avx2 entry's F32 / BF16 matvec and batch against the
-// sse4 entry's (its AVX build on an AVX CPU), one token and a batch of
-// 64, on a 2048 x 2048 weight.
-TEST_CASE("bench: avx2 vs sse4 F32 / BF16 matvec and batch", "[.][bench]") {
+// i#1276, i#1277: the avx2 entry's F32 / BF16 / F16 matvec and batch
+// against the sse4 entry's (its AVX build on an AVX CPU; F16 runs the
+// scalar kernel there), one token and a batch of 64, on a 2048 x 2048
+// weight.
+TEST_CASE("bench: avx2 vs sse4 F32 / BF16 / F16 matvec and batch",
+          "[.][bench]") {
     if (!locus::sys::detect().avx2) {
         SKIP("CPU lacks AVX2");
     }
@@ -212,6 +214,10 @@ TEST_CASE("bench: avx2 vs sse4 F32 / BF16 matvec and batch", "[.][bench]") {
         std::memcpy(&u, &wf[i], sizeof u);
         wb[i] = static_cast<std::uint16_t>(u >> 16);
     }
+    std::vector<std::uint16_t> wh(wf.size());
+    for (std::size_t i = 0; i < wf.size(); ++i) {
+        wh[i] = f32_to_f16(wf[i]);
+    }
     std::vector<float> out(rows), outb(std::size_t{rows} * n);
     const auto batch_ns = [&](const Backend& b, const Mat& m) {
         b.ops.matvec_batch(m, xb, outb, n);  // warm up
@@ -231,7 +237,10 @@ TEST_CASE("bench: avx2 vs sse4 F32 / BF16 matvec and batch", "[.][bench]") {
                     "F32"},
           std::pair{Mat{TT::kBF16, reinterpret_cast<const std::byte*>(
                                        wb.data()), rows, cols},
-                    "BF16"}}) {
+                    "BF16"},
+          std::pair{Mat{TT::kF16, reinterpret_cast<const std::byte*>(
+                                      wh.data()), rows, cols},
+                    "F16"}}) {
         const double one_s4 = time_matvec(s4->ops.matvec, m, x, out, 100);
         const double one_a2 = time_matvec(a2->ops.matvec, m, x, out, 100);
         const double b_s4 = batch_ns(*s4, m);

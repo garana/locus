@@ -238,7 +238,8 @@ bool matvec_q8k_llama_avx(const Mat& w, std::span<const float> x,
 #endif
 
 /**
- * AVX2-vectorized matvec: F32 and BF16 rows with eight-lane FMA sums;
+ * AVX2-vectorized matvec: F32, BF16 and F16 (by F16C) rows with
+ * eight-lane FMA sums;
  * other weight types delegate to the sse4 matvec (its AVX build when
  * there is one). matvec_batch_avx2 is its batch twin: the two give the
  * same bits per token, so the registry uses them as a pair.
@@ -248,7 +249,7 @@ void matvec_avx2(const Mat& w, std::span<const float> x,
                  std::span<float> out);
 
 /**
- * The batch of matvec_avx2 (Ops::matvec_batch): F32 and BF16 in row
+ * The batch of matvec_avx2 (Ops::matvec_batch): F32, BF16 and F16 in row
  * blocks that stay in L2, four tokens per row, with matvec_avx2's bits
  * per token; other types go to matvec_batch_sse4. out_batch is
  * row-major (row r, token t at r * n + t).

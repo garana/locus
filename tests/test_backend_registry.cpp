@@ -745,11 +745,12 @@ TEST_CASE("avx2 q8k block-32 dots match scalar q8k, and a batch the "
     }
 }
 
-TEST_CASE("avx2 F32 / BF16 matvec matches scalar, and its batch the "
+TEST_CASE("avx2 F32 / BF16 / F16 matvec matches scalar, and its batch the "
           "one-token bits",
           "[backend]") {
-    if (!locus::sys::detect().avx2) {
-        SKIP("CPU lacks AVX2 (running the avx2 kernels would fault)");
+    const auto feat = locus::sys::detect();
+    if (!feat.avx2 || !feat.fma || !feat.f16c) {
+        SKIP("CPU lacks AVX2 / FMA / F16C (the avx2 kernels would fault)");
     }
     // 7 rows, 6 tokens (a four-token group and a tail of 2), and 203
     // columns, so each row also runs the scalar tail after 25 x 8.
@@ -771,10 +772,21 @@ TEST_CASE("avx2 F32 / BF16 matvec matches scalar, and its batch the "
         std::memcpy(&u, &wf[i], sizeof u);
         wb[i] = static_cast<std::uint16_t>(u >> 16);
     }
+    // F16 weights (i#1277), with a subnormal and a large value in the
+    // mix so the tail and the F16C widening both meet them.
+    std::vector<std::uint16_t> wh(wf.size());
+    for (std::size_t i = 0; i < wf.size(); ++i) {
+        wh[i] = f32_to_f16(wf[i]);
+    }
+    wh[3] = 0x0001;           // the smallest subnormal
+    wh[wh.size() - 1] = 0x0002;  // a subnormal in a row's scalar tail
+    wh[10] = 0x7bff;          // 65504, the largest finite f16
     for (const auto& m :
          {Mat{TT::kF32, reinterpret_cast<const std::byte*>(wf.data()), rows,
               cols},
           Mat{TT::kBF16, reinterpret_cast<const std::byte*>(wb.data()), rows,
+              cols},
+          Mat{TT::kF16, reinterpret_cast<const std::byte*>(wh.data()), rows,
               cols}}) {
         std::vector<std::vector<float>> one(n, std::vector<float>(rows));
         for (std::uint32_t t = 0; t < n; ++t) {
