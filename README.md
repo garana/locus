@@ -252,6 +252,10 @@ UD-IQ1_S, 203 GB, streamed on a 32 GB machine) and Moonlight-16B-A3B
     cmake --build build -j
     ./build/tests/locus_tests
 
+A CUDA toolkit, when found, builds the cuda backend for sm_50;
+`-DLOCUS_CUDA_ARCHITECTURES="50;61"` adds Pascal code, whose int8 dots
+take `__dp4a`.
+
 Tests that need model files skip when the file is absent;
 `scripts/tests/fetch-test-model.sh` gets the small ones (`bge`, `e5`,
 `bge-m3` or `nomic` as its argument gets that embedding model, `qwen2`
