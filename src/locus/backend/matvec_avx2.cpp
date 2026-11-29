@@ -770,30 +770,90 @@ void row_q2_k_avx2(const std::byte* row, const ActK* a, std::size_t nb,
     }
 }
 
-/** @returns The bytes of one 256-weight block of K-quant `type`. */
-constexpr std::size_t k_block_bytes(gguf::TensorType type) {
-    using T = gguf::TensorType;
-    return type == T::kQ2_K   ? 84
-           : type == T::kQ3_K ? 110
-           : type == T::kQ4_K ? 144
-           : type == T::kQ5_K ? 176
-                              : 210;
+/**
+ * One IQ4_XS row (136 B blocks: d, 2 bytes of high scale bits, 4 of low
+ * scale nibbles, 128 of 4-bit codes) against kT tokens; out[t] per
+ * token. Each 32 weights: 16 bytes of codes through kvalues_iq4nl
+ * (weights 0-15 the low nibbles, 16-31 the high, as DecNib32), their
+ * exact int dot in eight lanes (lanes32), then one FMA by
+ * d * x_d * (ls - 32), ls the group's 6-bit scale. Not the scalar float
+ * order (it sums each group's int dot before its scale): tolerance.
+ */
+template <int kT>
+void row_iq4_xs_avx2(const std::byte* row, const ActK* a, std::size_t nb,
+                     float* out) {
+    __m256 acc[kT];
+    for (int t = 0; t < kT; ++t) {
+        acc[t] = _mm256_setzero_ps();
+    }
+    const __m128i t128 =
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_iq4nl));
+    const __m256i table = _mm256_set_m128i(t128, t128);
+    const __m256i lo4 = _mm256_set1_epi8(0x0f);
+    for (std::size_t i = 0; i < nb; ++i) {
+        const std::byte* blk = row + i * 136;
+        const float wd = f16_to_f32(load_u16(blk));
+        std::uint16_t h;
+        std::memcpy(&h, blk + 2, 2);
+        const auto* sl = reinterpret_cast<const std::uint8_t*>(blk + 4);
+        const std::byte* qs = blk + 8;
+        for (int ib = 0; ib < 8; ++ib) {
+            const int lo =
+                (ib & 1) == 0 ? (sl[ib / 2] & 0xf) : (sl[ib / 2] >> 4);
+            const int ls = lo | (((h >> (2 * ib)) & 3) << 4);
+            const __m128i b = _mm_loadu_si128(
+                reinterpret_cast<const __m128i*>(qs + ib * 16));
+            const __m256i w = _mm256_shuffle_epi8(
+                table,
+                _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(b, 4), b),
+                                 lo4));
+            const __m256i abs_w = _mm256_abs_epi8(w);
+            for (int t = 0; t < kT; ++t) {
+                const __m256 p = _mm256_cvtepi32_ps(
+                    lanes32(w, abs_w, a[t].qs + i * 256 + ib * 32));
+                acc[t] = _mm256_fmadd_ps(
+                    p,
+                    _mm256_set1_ps(wd * a[t].d[i] *
+                                   static_cast<float>(ls - 32)),
+                    acc[t]);
+            }
+        }
+    }
+    for (int t = 0; t < kT; ++t) {
+        out[t] = hsum(acc[t]);
+    }
 }
 
-/** @returns Whether w is Q2_K..Q6_K with whole 256-blocks per row. */
+/** @returns The bytes of one 256-weight block of a type that takes the
+ *  plain-order Q8_K activation here (plain_q8k). */
+constexpr std::size_t k_block_bytes(gguf::TensorType type) {
+    using T = gguf::TensorType;
+    return type == T::kQ2_K    ? 84
+           : type == T::kQ3_K  ? 110
+           : type == T::kQ4_K  ? 144
+           : type == T::kQ5_K  ? 176
+           : type == T::kIQ4_XS ? 136
+                               : 210;
+}
+
+/** @returns Whether w takes a plain-order Q8_K kernel here (Q2_K..Q6_K,
+ *  IQ4_XS) with whole 256-blocks per row. */
 bool k_type(const Mat& w) {
     using T = gguf::TensorType;
     return w.cols % 256 == 0 &&
            (w.type == T::kQ2_K || w.type == T::kQ3_K ||
-            w.type == T::kQ4_K || w.type == T::kQ5_K || w.type == T::kQ6_K);
+            w.type == T::kQ4_K || w.type == T::kQ5_K ||
+            w.type == T::kQ6_K || w.type == T::kIQ4_XS);
 }
 
-/** Row r of a K-quant matrix against kT tokens, by its type. */
+/** Row r of a plain-order Q8_K matrix against kT tokens, by its type. */
 template <int kT>
 void row_k_avx2(gguf::TensorType type, const std::byte* row,
                 const ActK* a, std::size_t nb, float* out) {
     using T = gguf::TensorType;
-    if (type == T::kQ2_K) {
+    if (type == T::kIQ4_XS) {
+        row_iq4_xs_avx2<kT>(row, a, nb, out);
+    } else if (type == T::kQ2_K) {
         row_q2_k_avx2<kT>(row, a, nb, out);
     } else if (type == T::kQ3_K) {
         row_q3_k_avx2<kT>(row, a, nb, out);
@@ -922,7 +982,8 @@ void q8k_batch_quantize_avx2(const Mat& w, std::span<const float> x_batch,
         sse4k::q8k_batch_quantize_sse4(w, x_batch, t0, t1, b);
         return;
     }
-    // Q2_K..Q6_K: per token the Q8_K quants in their plain order.
+    // Q2_K..Q6_K, IQ4_XS: per token the Q8_K quants in their plain
+    // order.
     const std::size_t nb = w.cols / 256;
     for (std::uint32_t t = t0; t < t1; ++t) {
         quantize_activation_q8k_sse4(x_batch.subspan(t * w.cols, w.cols),
