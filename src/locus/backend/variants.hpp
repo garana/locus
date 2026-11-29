@@ -261,10 +261,10 @@ void matvec_batch_avx2(const Mat& w, std::span<const float> x_batch,
  * The 8-bit activation dot (Ops::matvec_q8k) with AVX2: block-32
  * weights (Q8_0, Q4_0, IQ4_NL, Q5_0) against a Q8_0 activation, and
  * Q2_K..Q6_K and IQ4_XS against a Q8_K one (llama.cpp's AVX2 kernels for
- * the K-quants), one FMA
- * per block into eight float sums per row (not the scalar float
- * order); other types go to matvec_sse4_q8k (its AVX build when there
- * is one).
+ * the K-quants). Block-32 rows go eight a group, row l in lane l, one
+ * FMA per block for the eight; a K-quant row takes one FMA per block
+ * into eight float sums (neither the scalar float order); other types
+ * go to matvec_sse4_q8k (its AVX build when there is one).
  */
 void matvec_avx2_q8k(const Mat& w, std::span<const float> x,
                      std::span<float> out);
@@ -286,7 +286,7 @@ void q8k_batch_quantize_avx2(const Mat& w, std::span<const float> x_batch,
 
 /**
  * matvec_avx2_q8k for a batch quantized by q8k_batch_quantize_avx2:
- * block-32 types in two-row by four-token tiles, Q2_K..Q6_K / IQ4_XS four
+ * block-32 types eight rows by two tokens a pass, Q2_K..Q6_K / IQ4_XS four
  * tokens per decoded row, each (row, token) with matvec_avx2_q8k's
  * bits; other types go to matvec_q8k_batch_pre_sse4. out_batch is
  * row-major (row r, token t at r * n + t).
