@@ -379,7 +379,11 @@ passes the wall time).
 Every selectable backend must reproduce the golden outputs. A GPU does
 not always beat the CPU: on a tile GPU streaming a model larger than
 its weight pool (a Raspberry Pi 5 running DeepSeek-V2-Lite) Vulkan
-runs, but slower than neon.
+runs, but slower than neon. A 2 GB CUDA card that also drives a
+desktop sits just past the edge for Llama 3.2 1B Q8_0 at the default
+4096-token cache, and its pool then pages every step; `--ctx 1024` or
+`LOCUS_CUDA_GEMM=0` (the tile prefill, no cuBLAS) keeps it resident
+(#1286).
 
 ## Dependencies
 
