@@ -125,6 +125,62 @@ TEST_CASE("bench: k-quant matvec f32 vs Q8_K", "[.][bench]") {
 }
 
 #if defined(__x86_64__)
+// i#1276: the avx2 entry's 8-bit activation dot (matvec_q8k) and its
+// batch against the sse4 entry's, for the K-quants, 4096 x 4096.
+TEST_CASE("bench: avx2 vs sse4 K-quant q8k matvec and batch",
+          "[.][bench]") {
+    if (!locus::sys::detect().avx2) {
+        SKIP("CPU lacks AVX2");
+    }
+    using TT = locus::gguf::TensorType;
+    const Backend* a2 = find_backend("avx2");
+    const Backend* s4 = find_backend("sse4");
+    REQUIRE(a2 != nullptr);
+    REQUIRE(s4 != nullptr);
+    const std::uint32_t rows = 4096, cols = 4096, n = 64;
+    std::mt19937 rng(17);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> xb(std::size_t{cols} * n), out(rows),
+        outb(std::size_t{rows} * n);
+    for (auto& v : xb) {
+        v = dist(rng);
+    }
+    const std::span<const float> x(xb.data(), cols);
+    struct Q {
+        TT type;
+        const char* name;
+        std::size_t bytes, d_off;
+        int dmin_off;
+    };
+    for (const Q& q : {Q{TT::kQ4_K, "Q4_K", 144, 0, 2},
+                       Q{TT::kQ5_K, "Q5_K", 176, 0, 2},
+                       Q{TT::kQ6_K, "Q6_K", 210, 208, -1}}) {
+        auto w = make_kquant(rows, cols, q.bytes, q.d_off, q.dmin_off, 9);
+        const Mat m{q.type, w.data(), rows, cols};
+        const auto batch_ns = [&](const Backend& b) {
+            b.ops.matvec_q8k_batch(m, xb, outb, n);  // warm up
+            const int iters = 5;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < iters; ++i) {
+                b.ops.matvec_q8k_batch(m, xb, outb, n);
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::nano>(t1 - t0)
+                       .count() /
+                   iters;
+        };
+        const double o_s4 = time_matvec(s4->ops.matvec_q8k, m, x, out, 50);
+        const double o_a2 = time_matvec(a2->ops.matvec_q8k, m, x, out, 50);
+        const double b_s4 = batch_ns(*s4);
+        const double b_a2 = batch_ns(*a2);
+        WARN(q.name << " q8k: sse4=" << o_s4 << "ns avx2=" << o_a2 << "ns ("
+                    << o_s4 / o_a2 << "x); batch of " << n << ": sse4="
+                    << b_s4 << "ns avx2=" << b_a2 << "ns (" << b_s4 / b_a2
+                    << "x)");
+    }
+    SUCCEED();
+}
+
 // i#1276: the avx2 entry's F32 / BF16 matvec and batch against the
 // sse4 entry's (its AVX build on an AVX CPU), one token and a batch of
 // 64, on a 2048 x 2048 weight.
