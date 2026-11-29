@@ -458,8 +458,9 @@ void with_dec(const Mat& w, const F& f) {
  * Rows [0, rows) of a block-32 matrix against tokens [t0, t1) of a
  * batch (token t's scales at xd + t * nb, quants at xq + t * cols):
  * eight rows a group, packed once per call (pack_group32), then two
- * tokens a pass over it (1.0 to 1.1 times three, four or six on an
- * i5-7400), the last token alone.
+ * tokens a pass over it, the last token alone. On an i5-7400 two was
+ * up to 8% faster than three, four or six on Q4_0 and within 2% of
+ * them on Q8_0.
  */
 template <class Dec>
 void block32_rows(const Mat& w, const float* xd, const std::int8_t* xq,
