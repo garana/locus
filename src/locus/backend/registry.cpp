@@ -128,16 +128,18 @@ const std::vector<Backend>& list() {
         // avx2 runs the sse4 entry's kernels (its AVX build: every AVX2
         // CPU has AVX) for all it has no AVX2 kernel of its own, never
         // the scalar ones (i#1276); listed first, so it is the default
-        // on an AVX2 CPU. Its matvec stays sse4's too: matvec_avx2
-        // (F32 / Q8_0) has no batch twin, and a batch must give the
-        // one-token bits that sse4's matvec and matvec_batch share.
+        // on an AVX2 CPU. Its matvec and matvec_batch are set as a
+        // pair (F32 / BF16 in AVX2, the rest sse4's), so a batch gives
+        // the one-token bits.
         Backend avx2 = sse4;
         avx2.name = "avx2";
         avx2.description =
             "x86-64 AVX2 8-bit activation dots and batch "
-            "(Q8_0/Q4_0/IQ4_NL/Q5_0/Q4_K/Q6_K); the sse4 entry's "
-            "kernels for the rest";
+            "(Q8_0/Q4_0/IQ4_NL/Q5_0/Q4_K/Q6_K), F32/BF16 matvec and "
+            "batch; the sse4 entry's kernels for the rest";
         avx2.available = f.avx2;
+        avx2.ops.matvec = &matvec_avx2;
+        avx2.ops.matvec_batch = &matvec_batch_avx2;
         avx2.ops.matvec_q8k = &matvec_avx2_q8k;
         avx2.ops.matvec_q8k_batch = &matvec_batch_avx2_q8k;
         avx2.ops.q8k_batch_size = &q8k_batch_size_avx2;

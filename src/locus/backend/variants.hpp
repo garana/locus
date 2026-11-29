@@ -238,13 +238,23 @@ bool matvec_q8k_llama_avx(const Mat& w, std::span<const float> x,
 #endif
 
 /**
- * AVX2-vectorized matvec: F32 and Q8_0 rows use AVX2 inner
- * loops; other weight types delegate to the sse4 matvec (its AVX
- * build when there is one).
+ * AVX2-vectorized matvec: F32 and BF16 rows with eight-lane FMA sums;
+ * other weight types delegate to the sse4 matvec (its AVX build when
+ * there is one). matvec_batch_avx2 is its batch twin: the two give the
+ * same bits per token, so the registry uses them as a pair.
  * Compiled only on x86-64 hosts (an AVX2 + FMA target pragma).
  */
 void matvec_avx2(const Mat& w, std::span<const float> x,
                  std::span<float> out);
+
+/**
+ * The batch of matvec_avx2 (Ops::matvec_batch): F32 and BF16 in row
+ * blocks that stay in L2, four tokens per row, with matvec_avx2's bits
+ * per token; other types go to matvec_batch_sse4. out_batch is
+ * row-major (row r, token t at r * n + t).
+ */
+void matvec_batch_avx2(const Mat& w, std::span<const float> x_batch,
+                       std::span<float> out_batch, std::uint32_t n);
 
 /**
  * The 8-bit activation dot (Ops::matvec_q8k) with AVX2: block-32
