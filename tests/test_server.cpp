@@ -2251,14 +2251,16 @@ TEST_CASE("server emits 499 + error envelope on a cancelled request",
     auto tok = locus::tok::SpmTokenizer::from_gguf(g);
     TestServer ts(model, tok);
 
-    // 64 new tokens so the request is still generating (not already
-    // terminal) when the handler's first liveness poll runs.
+    // 400 new tokens so the request is still generating (not already
+    // terminal) when the handler's first liveness poll runs: stories260K
+    // decodes 64 in about 20 ms on an AVX2 CPU, which a poll can miss
+    // (i#1282), and greedy decoding here meets no EOS before 400.
     const json completions_body{{"prompt", "Once upon a time"},
-                                {"max_tokens", 64}};
+                                {"max_tokens", 400}};
     const json chat_body{
         {"messages", json::array({{{"role", "user"},
                                    {"content", "Once upon a time"}}})},
-        {"max_tokens", 64}};
+        {"max_tokens", 400}};
 
     // Sends `body` to `path`, half-closes the write side, and returns the
     // full response read to EOF.
@@ -2270,8 +2272,9 @@ TEST_CASE("server emits 499 + error envelope on a cancelled request",
         // Bound the read so a hung handler fails fast instead of wedging
         // the whole suite (which runs with no external timeout). 5000 ms
         // is a wide margin over the slowest LEGITIMATE wait here -- the
-        // negative control's full 64-token generation, tens of ms even on
-        // the slowest host -- while still well under any CI budget; it is
+        // negative control's full 400-token generation, well under a
+        // second even on the slowest host -- while still well under any
+        // CI budget; it is
         // a hang bound, not an idle-gap heuristic like drain()'s 300 ms.
         // On a timeout recv returns -1/EAGAIN, recv_to_eof returns what it
         // has (nothing), and status_of("") is -1, so a hang surfaces as a
