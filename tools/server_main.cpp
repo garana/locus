@@ -247,12 +247,10 @@ OpenAI + Anthropic compatible inference server (default port 8080):
         }
         auto g = locus::gguf::GgufFile::open(model_path);
         auto model = locus::model::TransformerModel::load(g);
-        // On Apple the default follows the model (i#867); on CUDA it
-        // counts the KV cache the engine makes (i#1286).
+        // On Apple the default follows the model (i#867).
         std::string why;
-        const auto& backend = model.use_backend_for(
-            args.choice, args.kv_type, &why,
-            args.ctx > 0 ? (args.ctx + 15) / 16 : 0);
+        const auto& backend =
+            model.use_backend_for(args.choice, args.kv_type, &why);
         if (!args.kv_type_set) {
             args.kv_type = locus_tools::default_kv_type(backend.name);
         }

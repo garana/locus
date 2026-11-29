@@ -185,28 +185,6 @@ TEST_CASE("the default backend is CUDA when the model fits the GPU",
     const auto& q8 = model.use_backend_for("", KvType::kQ8, &why);
     CHECK(&q8 == &locus::backend::best_backend());
     CHECK(why.find("KV cache that is not f32") != std::string::npos);
-    // i#1286: weights that fit, beside a KV mirror that pushes them
-    // past the budget (a cache whose mirror alone is over it): the CPU,
-    // saying why; a 16-block cache fits.
-    if (cu->ops.pool_budget != nullptr) {
-        const std::size_t budget = cu->ops.pool_budget();
-        const std::size_t per_block = model.kv_pool_bytes(2) -
-                                      model.kv_pool_bytes(1);
-        if (per_block > 0) {
-            const auto over =
-                static_cast<std::uint32_t>(budget / per_block + 2);
-            const auto& b =
-                model.use_backend_for("", KvType::kF32, &why, over);
-            CAPTURE(why, over);
-            CHECK(&b == &locus::backend::best_backend());
-            CHECK(why.find("do not fit the CUDA device together") !=
-                  std::string::npos);
-            const auto& s =
-                model.use_backend_for("", KvType::kF32, &why, 16);
-            CAPTURE(why);
-            CHECK(std::string_view(s.name) == "cuda");
-        }
-    }
     // Weights over the pool's budget (Orpheus 3B, 1.9 GB, on a 2 GB
     // card): the CPU.
     const std::string big = models + "orpheus-3b-0.1-ft-Q4_K_M.gguf";
