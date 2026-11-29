@@ -240,8 +240,9 @@ UD-IQ1_S, 203 GB, streamed on a 32 GB machine) and Moonlight-16B-A3B
   `LOCUS_CPU_FAST` at 66% of llama.cpp's on a 561-token prompt (both
   use Accelerate; 110% of it at 1680 tokens).
 - Multi-server inference, pipeline and expert parallel (#409, #24).
-- 256-bit AVX2 kernels: the avx2 backend runs the sse4 kernels
-  (#1276); F16 weights on x86 (#1277).
+- 256-bit AVX2 kernels: the avx2 backend runs the sse4 kernels for
+  the other K-quants, the IQ and TQ types, and the f32 matvec and
+  batch (#1276); F16 weights on x86 (#1277).
 - Waiting on hardware: the multi-GPU weight pager needs several GPUs
   (#62).
 
@@ -351,7 +352,7 @@ measurements behind each choice: [docs/HOSTS.md](docs/HOSTS.md).
 | Backend | Runs                                                                                     |
 |---------|------------------------------------------------------------------------------------------|
 | neon    | arm64; vectorized matvec and int8 dots, the rest scalar                                  |
-| avx2    | x86-64 with AVX2; the sse4 kernels (AVX build) until it has 256-bit ones (#1276)         |
+| avx2    | x86-64 with AVX2; int8 dots, batch: Q8_0/Q4_0/IQ4_NL/Q5_0/Q4_K/Q6_K; sse4 for the rest   |
 | sse4    | x86-64; vectorized matvec and int8 dots (built with AVX too), the rest scalar            |
 | scalar  | portable reference, every weight type                                                    |
 | vulkan  | the whole forward pass on the GPU: matmuls, norms, RoPE, paged attention, MoE routing    |
