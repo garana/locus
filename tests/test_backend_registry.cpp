@@ -745,6 +745,76 @@ TEST_CASE("avx2 q8k block-32 dots match scalar q8k, and a batch the "
     }
 }
 
+TEST_CASE("avx2 q8k Q4_K / Q6_K dots match scalar q8k, and a batch the "
+          "one-token bits",
+          "[backend]") {
+    if (!locus::sys::detect().avx2) {
+        SKIP("CPU lacks AVX2 (running the avx2 kernels would fault)");
+    }
+    // 3 rows of 3 blocks; 6 tokens run one four-token group and a
+    // tail of two.
+    using TT = locus::gguf::TensorType;
+    const std::uint32_t rows = 3, cols = 768, n = 6;
+    std::mt19937 rng(59);
+    std::uniform_int_distribution<int> byte_d(0, 255);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> xb(std::size_t{cols} * n);
+    for (auto& v : xb) {
+        v = dist(rng);
+    }
+    struct Q {
+        TT type;
+        std::size_t bytes, d_off;
+        int dmin_off;
+    };
+    for (const Q& q : {Q{TT::kQ4_K, 144, 0, 2}, Q{TT::kQ6_K, 210, 208, -1}}) {
+        std::vector<std::byte> w(static_cast<std::size_t>(rows) *
+                                 (cols / 256) * q.bytes);
+        for (auto& by : w) {
+            by = static_cast<std::byte>(byte_d(rng));
+        }
+        for (std::size_t bl = 0; bl < w.size() / q.bytes; ++bl) {
+            std::byte* blk = w.data() + bl * q.bytes;
+            const std::uint16_t d = f32_to_f16(0.01f);
+            const std::uint16_t dmin = f32_to_f16(0.005f);
+            std::memcpy(blk + q.d_off, &d, 2);
+            if (q.dmin_off >= 0) {
+                std::memcpy(blk + q.dmin_off, &dmin, 2);
+            }
+        }
+        Mat m{q.type, w.data(), rows, cols};
+        std::vector<std::vector<float>> one(n, std::vector<float>(rows));
+        for (std::uint32_t t = 0; t < n; ++t) {
+            const auto x = std::span<const float>(xb).subspan(
+                std::size_t{t} * cols, cols);
+            std::vector<float> ref(rows);
+            matvec_q8k(m, x, ref);
+            matvec_avx2_q8k(m, x, one[t]);
+            for (std::uint32_t r = 0; r < rows; ++r) {
+                INFO("type " << static_cast<int>(q.type) << " token " << t
+                             << " row " << r);
+                REQUIRE(one[t][r] ==
+                        Catch::Approx(ref[r]).epsilon(1e-5).margin(1e-4));
+            }
+        }
+        std::vector<float> got(std::size_t{rows} * n);
+        matvec_batch_avx2_q8k(m, xb, got, n);
+        QuantBatch qb;
+        REQUIRE(q8k_batch_size_avx2(m, n, qb));
+        q8k_batch_quantize_avx2(m, xb, 0, n, qb);
+        std::vector<float> pre(std::size_t{rows} * n);
+        matvec_q8k_batch_pre_avx2(m, qb, pre, n);
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            for (std::uint32_t t = 0; t < n; ++t) {
+                INFO("type " << static_cast<int>(q.type) << " token " << t
+                             << " row " << r);
+                REQUIRE(got[std::size_t{r} * n + t] == one[t][r]);
+                REQUIRE(pre[std::size_t{r} * n + t] == one[t][r]);
+            }
+        }
+    }
+}
+
 // R16 ggml-parity: SSE4 Q8_K-activation dot must equal scalar
 // matvec_q8k bit-for-bit (same host quant, same per-lane f32 order),
 // so an x86 greedy run picks the same tokens as the scalar one.

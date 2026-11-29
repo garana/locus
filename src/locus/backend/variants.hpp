@@ -248,8 +248,9 @@ void matvec_avx2(const Mat& w, std::span<const float> x,
 
 /**
  * The 8-bit activation dot (Ops::matvec_q8k) with AVX2: block-32
- * weights (Q8_0, Q4_0, IQ4_NL, Q5_0) against a Q8_0 activation, one
- * FMA per block into eight float sums per row (not the scalar float
+ * weights (Q8_0, Q4_0, IQ4_NL, Q5_0) against a Q8_0 activation, and
+ * Q4_K / Q6_K against a Q8_K one (llama.cpp's AVX2 kernels), one FMA
+ * per block into eight float sums per row (not the scalar float
  * order); other types go to matvec_sse4_q8k (its AVX build when there
  * is one).
  */
@@ -257,12 +258,26 @@ void matvec_avx2_q8k(const Mat& w, std::span<const float> x,
                      std::span<float> out);
 
 /**
- * matvec_avx2_q8k for a batch already quantized by
- * q8k_batch_size_sse4 / q8k_batch_quantize_sse4 (the sse4 layout):
- * block-32 types in two-row by four-token tiles, each (row, token)
- * with matvec_avx2_q8k's bits; other types go to
- * matvec_q8k_batch_pre_sse4. out_batch is row-major (row r, token t at
- * r * n + t).
+ * Sizes b for n tokens of w (Ops::q8k_batch_size): Q4_K / Q6_K take
+ * the Q8_K quants in their plain order and no Q6_K offsets; other
+ * types the sse4 layout (q8k_batch_size_sse4).
+ *
+ * @returns false for a type with no batched 8-bit dot.
+ */
+bool q8k_batch_size_avx2(const Mat& w, std::uint32_t n, QuantBatch& b);
+
+/** Quantizes tokens [t0, t1) of x_batch into b, sized by
+ *  q8k_batch_size_avx2 (Ops::q8k_batch_quantize). */
+void q8k_batch_quantize_avx2(const Mat& w, std::span<const float> x_batch,
+                             std::uint32_t t0, std::uint32_t t1,
+                             QuantBatch& b);
+
+/**
+ * matvec_avx2_q8k for a batch quantized by q8k_batch_quantize_avx2:
+ * block-32 types in two-row by four-token tiles, Q4_K / Q6_K four
+ * tokens per decoded row, each (row, token) with matvec_avx2_q8k's
+ * bits; other types go to matvec_q8k_batch_pre_sse4. out_batch is
+ * row-major (row r, token t at r * n + t).
  */
 void matvec_q8k_batch_pre_avx2(const Mat& w, const QuantBatch& b,
                                std::span<float> out_batch,
