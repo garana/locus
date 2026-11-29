@@ -3024,6 +3024,26 @@ class ScratchLease {
  *  after it (static teardown order) does not touch it (i#1164). */
 std::atomic<bool> g_pool_alive{false};
 
+#ifdef LOCUS_HAS_CUBLAS
+/**
+ * @returns The current device's cuBLAS handle, made once under a lock
+ *     (cuBLAS takes one handle from several threads, not across
+ *     devices); nullptr if cublasCreate fails.
+ */
+cublasHandle_t device_cublas() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    static std::mutex mu;
+    static std::unordered_map<int, cublasHandle_t> handles;
+    std::lock_guard<std::mutex> lk(mu);
+    auto [it, fresh] = handles.try_emplace(dev, nullptr);
+    if (fresh && cublasCreate(&it->second) != CUBLAS_STATUS_SUCCESS) {
+        it->second = nullptr;
+    }
+    return it->second;
+}
+#endif
+
 /**
  * Device weight pool (R8-GPU pager). Caches one device buffer per
  * weight, keyed by host pointer, so a weight is uploaded once and
@@ -3235,6 +3255,12 @@ class WeightPool {
         }
     }
 
+    /** @returns The bytes uploaded into pages so far (tests). */
+    std::uint64_t uploaded() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return upload_bytes_;
+    }
+
     /** @returns The byte budget (Ops.pool_budget). */
     std::size_t budget() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -3274,7 +3300,7 @@ class WeightPool {
             stderr,
             "[cuda-pool] budget=%zuMB resident=%zuMB hits=%llu "
             "misses=%llu hit_rate=%.1f%% prefetches=%llu "
-            "evictions=%llu drops=%llu uploaded=%lluMB\n",
+            "evictions=%llu drops=%llu streams=%llu uploaded=%lluMB\n",
             budget_ >> 20, used_ >> 20,
             static_cast<unsigned long long>(hits_),
             static_cast<unsigned long long>(misses_),
@@ -3284,6 +3310,7 @@ class WeightPool {
             static_cast<unsigned long long>(prefetches_),
             static_cast<unsigned long long>(evictions_),
             static_cast<unsigned long long>(drops_),
+            static_cast<unsigned long long>(streams_),
             static_cast<unsigned long long>(upload_bytes_ >> 20));
         // Process exit frees the device; skip cudaFree to avoid
         // ordering issues with CUDA context teardown.
@@ -3324,6 +3351,13 @@ class WeightPool {
                       << 20;
         }
         if (budget_ == 0) {
+#ifdef LOCUS_HAS_CUBLAS
+            // The prefill GEMM's cuBLAS handle first, so the free VRAM
+            // read below is what is left after it (i#1286).
+            if (cuda_prefill_gemm_on()) {
+                device_cublas();
+            }
+#endif
             std::size_t free_b = 0, total_b = 0;
             budget_ = cuda_ok(cudaMemGetInfo(&free_b, &total_b))
                           ? free_b / 5 * 4  // ~80% of free VRAM
@@ -3331,29 +3365,58 @@ class WeightPool {
         }
     }
 
-    /** Reserves room (evicting LRU) then cudaMallocs `bytes`; nullptr
-     *  if it cannot fit even after evicting every unpinned page.
-     *  Updates used_ on success. */
+    /**
+     * Reserves room (evicting LRU) then cudaMallocs `bytes`; nullptr when
+     * it cannot fit, so the caller uploads the weight for that call
+     * alone. Updates used_ on success.
+     *
+     * A dense model reads its weights in the same order every step, a
+     * cycle. When that cycle is a little larger than the pool, the LRU
+     * page is always the next one the cycle needs, so evicting it misses
+     * on every page (i#1286: 14 MB short, 46% hits, 1.3 GB uploaded a
+     * step). So a page used within the last two passes over the
+     * resident set is not evicted: the weight that does not fit is
+     * streamed, and only the overflow moves each step. A cudaMalloc that
+     * fails within the budget (the card has less free than the budget
+     * assumed) lowers the budget to what is resident, under the same
+     * rule, instead of evicting every page and retrying.
+     */
     void* alloc(std::size_t bytes) {
         if (bytes > budget_) {
             return nullptr;
         }
         while (used_ + bytes > budget_) {
-            if (!evict_one()) {
+            if (!evict_cold()) {
                 return nullptr;
             }
         }
         void* p = nullptr;
-        if (!cuda_ok(cudaMalloc(&p, bytes))) {
-            while (evict_one()) {  // reclaim slack, then retry once
-            }
-            if (!cuda_ok(cudaMalloc(&p, bytes))) {
+        while (!cuda_ok(cudaMalloc(&p, bytes))) {
+            budget_ = std::max<std::size_t>(used_, 1);
+            if (used_ + bytes <= budget_ || !evict_cold()) {
                 return nullptr;
             }
         }
         used_ += bytes;
         note_used();
         return p;
+    }
+
+    /** evict_one when the LRU page is cold: not used within the last
+     *  two passes over the resident pages (see alloc). */
+    bool evict_cold() {
+        std::uint64_t oldest = UINT64_MAX;
+        for (const auto& [host, pg] : table_) {
+            if (pg.pins == 0) {
+                oldest = std::min(oldest, pg.last_use);
+            }
+        }
+        if (oldest == UINT64_MAX ||
+            clock_ - oldest <= 2 * std::uint64_t{table_.size()}) {
+            streams_++;
+            return false;
+        }
+        return evict_one();
     }
 
     /**
@@ -3424,6 +3487,7 @@ class WeightPool {
     std::uint64_t hits_ = 0, misses_ = 0, evictions_ = 0, drops_ = 0;
     std::uint64_t prefetches_ = 0;
     std::uint64_t upload_bytes_ = 0;
+    std::uint64_t streams_ = 0;  // allocs declined to keep a cycle's set
     std::mutex mu_;
 };
 
@@ -4011,21 +4075,7 @@ bool launch_gemm(gguf::TensorType type, const std::uint8_t* w,
         !has_tile_kernel(type)) {
         return false;
     }
-    // One cuBLAS handle per device (cuBLAS takes one handle from several
-    // threads, not across devices), made once under a lock.
-    int dev = 0;
-    cudaGetDevice(&dev);
-    cublasHandle_t handle = nullptr;
-    {
-        static std::mutex mu;
-        static std::unordered_map<int, cublasHandle_t> handles;
-        std::lock_guard<std::mutex> lk(mu);
-        auto [it, fresh] = handles.try_emplace(dev, nullptr);
-        if (fresh && cublasCreate(&it->second) != CUBLAS_STATUS_SUCCESS) {
-            it->second = nullptr;
-        }
-        handle = it->second;
-    }
+    cublasHandle_t handle = device_cublas();
     if (handle == nullptr) {
         return false;
     }
@@ -4423,6 +4473,8 @@ std::pair<std::size_t, std::size_t> cuda_pool_resident() {
 }
 
 void cuda_pool_set_budget(std::size_t bytes) { pool().set_budget(bytes); }
+
+std::uint64_t cuda_pool_uploaded() { return pool().uploaded(); }
 
 void matvec_cuda_q8k(const Mat& w, std::span<const float> x,
                      std::span<float> out) {

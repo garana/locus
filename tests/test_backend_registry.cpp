@@ -1422,3 +1422,61 @@ TEST_CASE("cuda device matvec of a weight the pool cannot hold keeps "
         REQUIRE(streamed == pooled);
     }
 }
+
+// i#1290: a model read in the same order every step, one page larger
+// than the pool. LRU would evict the next page needed and miss on every
+// page; the pool keeps its resident set and streams the one that does
+// not fit, so after the first pass it uploads nothing into its pages.
+TEST_CASE("cuda pool one page short of a cyclic pass keeps its pages",
+          "[backend]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    cuda_pool_reset();
+    std::mt19937 rng(29);
+    std::uniform_int_distribution<int> qd(-127, 127);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const std::uint32_t rows = 256, cols = 2048, n_w = 8;
+    const std::size_t bytes = std::size_t{rows} * (cols / 32) * 34;
+    std::vector<std::vector<std::byte>> ws(n_w, std::vector<std::byte>(bytes));
+    for (auto& w : ws) {
+        for (std::size_t bl = 0; bl < bytes / 34; ++bl) {
+            std::byte* blk = w.data() + bl * 34;
+            const std::uint16_t d = f32_to_f16(0.02f);
+            std::memcpy(blk, &d, 2);
+            for (int i = 0; i < 32; ++i) {
+                blk[2 + i] = static_cast<std::byte>(
+                    static_cast<std::int8_t>(qd(rng)));
+            }
+        }
+    }
+    std::vector<float> x(cols);
+    for (auto& v : x) {
+        v = dist(rng);
+    }
+    cuda_pool_set_budget(bytes * (n_w - 1) + bytes / 2);
+    std::vector<float> a(rows), b(rows);
+    std::uint64_t after_first = 0;
+    for (int pass = 0; pass < 4; ++pass) {
+        for (std::uint32_t k = 0; k < n_w; ++k) {
+            Mat m{locus::gguf::TensorType::kQ8_0, ws[k].data(), rows, cols};
+            if (cuda_q8_int8_on()) {
+                matvec_q8k(m, x, a);
+            } else {
+                matvec(m, x, a);
+            }
+            matvec_cuda(m, x, b);
+            for (std::uint32_t r = 0; r < rows; ++r) {
+                REQUIRE(b[r] == Catch::Approx(a[r]).margin(1e-3));
+            }
+        }
+        if (pass == 0) {
+            after_first = cuda_pool_uploaded();
+        }
+    }
+    CAPTURE(after_first, cuda_pool_uploaded());
+    CHECK(cuda_pool_uploaded() == after_first);
+    CHECK(cuda_pool_resident().first == n_w - 1);
+    cuda_pool_set_budget(0);  // back to the free-VRAM budget
+    cuda_pool_reset();
+}
