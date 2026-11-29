@@ -152,7 +152,9 @@ TEST_CASE("bench: avx2 vs sse4 K-quant q8k matvec and batch",
         std::size_t bytes, d_off;
         int dmin_off;
     };
-    for (const Q& q : {Q{TT::kQ4_K, "Q4_K", 144, 0, 2},
+    for (const Q& q : {Q{TT::kQ2_K, "Q2_K", 84, 80, 82},
+                       Q{TT::kQ3_K, "Q3_K", 110, 108, -1},
+                       Q{TT::kQ4_K, "Q4_K", 144, 0, 2},
                        Q{TT::kQ5_K, "Q5_K", 176, 0, 2},
                        Q{TT::kQ6_K, "Q6_K", 210, 208, -1}}) {
         auto w = make_kquant(rows, cols, q.bytes, q.d_off, q.dmin_off, 9);

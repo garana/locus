@@ -619,21 +619,187 @@ void row_q5_k_avx2(const std::byte* row, const ActK* a, std::size_t nb,
     }
 }
 
-/** @returns Whether w is Q4_K, Q5_K or Q6_K with whole 256-blocks per
- *  row. */
+/** @returns The 32-byte vector whose low 16 bytes hold int16 lo and
+ *  whose high 16 hold int16 hi: one scale per 16 weights of a 32-byte
+ *  product. */
+inline __m256i scale_pair(int lo, int hi) {
+    return _mm256_set_m128i(_mm_set1_epi16(static_cast<short>(hi)),
+                            _mm_set1_epi16(static_cast<short>(lo)));
+}
+
+/**
+ * One Q3_K row (110 B blocks: 32 bytes of high-bit mask, 64 of 2-bit
+ * quants, 12 scale bytes, d) against kT tokens; out[t] per token
+ * (ggml's __AVX2__ ggml_vec_dot_q3_K_q8_K). A weight is its 2 low bits,
+ * less 4 when its mask bit is clear: maddubs takes the 2 low bits and,
+ * apart, 4 where the bit is clear, and subtracts. Each 16 weights take
+ * a 6-bit scale less 32.
+ */
+template <int kT>
+void row_q3_k_avx2(const std::byte* row, const ActK* a, std::size_t nb,
+                   float* out) {
+    constexpr std::uint32_t kmask1 = 0x03030303, kmask2 = 0x0f0f0f0f;
+    const __m256i m3 = _mm256_set1_epi8(3);
+    __m256 acc[kT];
+    for (int t = 0; t < kT; ++t) {
+        acc[t] = _mm256_setzero_ps();
+    }
+    for (std::size_t i = 0; i < nb; ++i) {
+        const std::byte* blk = row + i * 110;
+        const float wd = f16_to_f32(load_u16(blk + 108));
+        std::uint32_t aux[3];
+        std::memcpy(aux, blk + 96, 12);
+        const std::uint32_t s[4] = {
+            (aux[0] & kmask2) | (((aux[2] >> 0) & kmask1) << 4),
+            (aux[1] & kmask2) | (((aux[2] >> 2) & kmask1) << 4),
+            ((aux[0] >> 4) & kmask2) | (((aux[2] >> 4) & kmask1) << 4),
+            ((aux[1] >> 4) & kmask2) | (((aux[2] >> 6) & kmask1) << 4)};
+        std::uint8_t sc[16];
+        std::memcpy(sc, s, 16);
+        const __m256i hbits =
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk));
+        const auto* q3 = reinterpret_cast<const __m256i*>(blk + 32);
+        __m256i sumi[kT];
+        for (int t = 0; t < kT; ++t) {
+            sumi[t] = _mm256_setzero_si256();
+        }
+        for (int j = 0; j < 2; ++j) {
+            const __m256i q3bits = _mm256_loadu_si256(q3 + j);
+            __m256i ql[4], qh[4], scv[4];
+            for (int k = 0; k < 4; ++k) {
+                const int bit = 4 * j + k;
+                ql[k] = _mm256_and_si256(_mm256_srli_epi16(q3bits, 2 * k), m3);
+                // 4 where mask bit `bit` of the byte is clear, else 0.
+                qh[k] = _mm256_slli_epi16(
+                    _mm256_srli_epi16(
+                        _mm256_andnot_si256(
+                            hbits, _mm256_set1_epi8(
+                                       static_cast<char>(1 << bit))),
+                        bit),
+                    2);
+                scv[k] = scale_pair(sc[8 * j + 2 * k] - 32,
+                                    sc[8 * j + 2 * k + 1] - 32);
+            }
+            for (int t = 0; t < kT; ++t) {
+                const auto* q8 = reinterpret_cast<const __m256i*>(
+                    a[t].qs + i * 256 + j * 128);
+                __m256i sj = _mm256_setzero_si256();
+                for (int k = 0; k < 4; ++k) {
+                    const __m256i x = _mm256_loadu_si256(q8 + k);
+                    const __m256i p = _mm256_sub_epi16(
+                        _mm256_maddubs_epi16(ql[k], x),
+                        _mm256_maddubs_epi16(qh[k], x));
+                    sj = _mm256_add_epi32(sj, _mm256_madd_epi16(scv[k], p));
+                }
+                sumi[t] = _mm256_add_epi32(sumi[t], sj);
+            }
+        }
+        for (int t = 0; t < kT; ++t) {
+            const float d = a[t].d[i] * wd;
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d),
+                                     _mm256_cvtepi32_ps(sumi[t]), acc[t]);
+        }
+    }
+    for (int t = 0; t < kT; ++t) {
+        out[t] = hsum(acc[t]);
+    }
+}
+
+/**
+ * One Q2_K row (84 B blocks: 16 bytes of 4-bit scale and min pairs, 64
+ * of 2-bit quants, d, dmin) against kT tokens; out[t] per token (ggml's
+ * __AVX2__ ggml_vec_dot_q2_K_q8_K: the min term, -x_d * dmin * the 16
+ * mins against the token's 16-wide sums, FMA'd into the same eight
+ * float sums before the block's scaled dot).
+ */
+template <int kT>
+void row_q2_k_avx2(const std::byte* row, const ActK* a, std::size_t nb,
+                   float* out) {
+    const __m256i m3 = _mm256_set1_epi8(3);
+    __m256 acc[kT];
+    for (int t = 0; t < kT; ++t) {
+        acc[t] = _mm256_setzero_ps();
+    }
+    for (std::size_t i = 0; i < nb; ++i) {
+        const std::byte* blk = row + i * 84;
+        const float wd = f16_to_f32(load_u16(blk + 80));
+        const float wmin = f16_to_f32(load_u16(blk + 82));
+        const auto* scb = reinterpret_cast<const std::uint8_t*>(blk);
+        const __m128i ms =
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk));
+        const __m256i mins = _mm256_cvtepu8_epi16(_mm_and_si128(
+            _mm_srli_epi16(ms, 4), _mm_set1_epi8(0x0f)));
+        const auto* q2 = reinterpret_cast<const __m256i*>(blk + 16);
+        __m256i sumi[kT];
+        for (int t = 0; t < kT; ++t) {
+            const __m256i prod = _mm256_madd_epi16(
+                mins, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                          a[t].bsums + i * 16)));
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(-a[t].d[i] * wmin),
+                                     _mm256_cvtepi32_ps(prod), acc[t]);
+            sumi[t] = _mm256_setzero_si256();
+        }
+        for (int j = 0; j < 2; ++j) {
+            const __m256i q2bits = _mm256_loadu_si256(q2 + j);
+            __m256i qv[4], scv[4];
+            for (int k = 0; k < 4; ++k) {
+                qv[k] = _mm256_and_si256(_mm256_srli_epi16(q2bits, 2 * k), m3);
+                scv[k] = scale_pair(scb[8 * j + 2 * k] & 0x0f,
+                                    scb[8 * j + 2 * k + 1] & 0x0f);
+            }
+            for (int t = 0; t < kT; ++t) {
+                const auto* q8 = reinterpret_cast<const __m256i*>(
+                    a[t].qs + i * 256 + j * 128);
+                __m256i sj = _mm256_setzero_si256();
+                for (int k = 0; k < 4; ++k) {
+                    const __m256i p = _mm256_maddubs_epi16(
+                        qv[k], _mm256_loadu_si256(q8 + k));
+                    sj = _mm256_add_epi32(sj, _mm256_madd_epi16(scv[k], p));
+                }
+                sumi[t] = _mm256_add_epi32(sumi[t], sj);
+            }
+        }
+        for (int t = 0; t < kT; ++t) {
+            const float d = a[t].d[i] * wd;
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d),
+                                     _mm256_cvtepi32_ps(sumi[t]), acc[t]);
+        }
+    }
+    for (int t = 0; t < kT; ++t) {
+        out[t] = hsum(acc[t]);
+    }
+}
+
+/** @returns The bytes of one 256-weight block of K-quant `type`. */
+constexpr std::size_t k_block_bytes(gguf::TensorType type) {
+    using T = gguf::TensorType;
+    return type == T::kQ2_K   ? 84
+           : type == T::kQ3_K ? 110
+           : type == T::kQ4_K ? 144
+           : type == T::kQ5_K ? 176
+                              : 210;
+}
+
+/** @returns Whether w is Q2_K..Q6_K with whole 256-blocks per row. */
 bool k_type(const Mat& w) {
     using T = gguf::TensorType;
-    return w.cols % 256 == 0 && (w.type == T::kQ4_K || w.type == T::kQ5_K ||
-                                 w.type == T::kQ6_K);
+    return w.cols % 256 == 0 &&
+           (w.type == T::kQ2_K || w.type == T::kQ3_K ||
+            w.type == T::kQ4_K || w.type == T::kQ5_K || w.type == T::kQ6_K);
 }
 
 /** Row r of a K-quant matrix against kT tokens, by its type. */
 template <int kT>
 void row_k_avx2(gguf::TensorType type, const std::byte* row,
                 const ActK* a, std::size_t nb, float* out) {
-    if (type == gguf::TensorType::kQ4_K) {
+    using T = gguf::TensorType;
+    if (type == T::kQ2_K) {
+        row_q2_k_avx2<kT>(row, a, nb, out);
+    } else if (type == T::kQ3_K) {
+        row_q3_k_avx2<kT>(row, a, nb, out);
+    } else if (type == T::kQ4_K) {
         row_q4_k_avx2<kT>(row, a, nb, out);
-    } else if (type == gguf::TensorType::kQ5_K) {
+    } else if (type == T::kQ5_K) {
         row_q5_k_avx2<kT>(row, a, nb, out);
     } else {
         row_q6_k_avx2<kT>(row, a, nb, out);
@@ -647,11 +813,9 @@ void row_k_avx2(gguf::TensorType type, const std::byte* row,
 template <class Act>
 void k_rows(const Mat& w, std::uint32_t t0, std::uint32_t t1,
             const Act& act, float* out, std::size_t stride) {
-    using T = gguf::TensorType;
     constexpr int kT = 4;
     const std::size_t nb = w.cols / 256;
-    const std::size_t rb =
-        nb * (w.type == T::kQ4_K ? 144 : w.type == T::kQ5_K ? 176 : 210);
+    const std::size_t rb = nb * k_block_bytes(w.type);
     for (std::uint32_t r = 0; r < w.rows; ++r) {
         const std::byte* row = w.data + r * rb;
         float* o = out + r * stride;
@@ -758,7 +922,7 @@ void q8k_batch_quantize_avx2(const Mat& w, std::span<const float> x_batch,
         sse4k::q8k_batch_quantize_sse4(w, x_batch, t0, t1, b);
         return;
     }
-    // Q4_K / Q6_K: per token the Q8_K quants in their plain order.
+    // Q2_K..Q6_K: per token the Q8_K quants in their plain order.
     const std::size_t nb = w.cols / 256;
     for (std::uint32_t t = t0; t < t1; ++t) {
         quantize_activation_q8k_sse4(x_batch.subspan(t * w.cols, w.cols),

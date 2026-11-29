@@ -802,7 +802,7 @@ TEST_CASE("avx2 F32 / BF16 matvec matches scalar, and its batch the "
     }
 }
 
-TEST_CASE("avx2 q8k Q4_K / Q6_K dots match scalar q8k, and a batch the "
+TEST_CASE("avx2 q8k K-quant dots match scalar q8k, and a batch the "
           "one-token bits",
           "[backend]") {
     if (!locus::sys::detect().avx2) {
@@ -824,7 +824,8 @@ TEST_CASE("avx2 q8k Q4_K / Q6_K dots match scalar q8k, and a batch the "
         std::size_t bytes, d_off;
         int dmin_off;
     };
-    for (const Q& q : {Q{TT::kQ4_K, 144, 0, 2}, Q{TT::kQ5_K, 176, 0, 2},
+    for (const Q& q : {Q{TT::kQ2_K, 84, 80, 82}, Q{TT::kQ3_K, 110, 108, -1},
+                       Q{TT::kQ4_K, 144, 0, 2}, Q{TT::kQ5_K, 176, 0, 2},
                        Q{TT::kQ6_K, 210, 208, -1}}) {
         std::vector<std::byte> w(static_cast<std::size_t>(rows) *
                                  (cols / 256) * q.bytes);
