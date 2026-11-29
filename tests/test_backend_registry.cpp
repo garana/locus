@@ -1220,3 +1220,77 @@ TEST_CASE("cuda prefetch then matvec is token-exact", "[backend]") {
         REQUIRE(b[r] == Catch::Approx(a[r]).margin(1e-4));
     }
 }
+
+// i#1291: a weight the pool cannot hold stays on the device forward,
+// through a copy for that call alone, with the pooled kernel's bits;
+// before, cuda_dev_matvec failed and the whole token went per op.
+TEST_CASE("cuda device matvec of a weight the pool cannot hold keeps "
+          "the pooled bits",
+          "[backend]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    std::mt19937 rng(31);
+    std::uniform_int_distribution<int> qd(-127, 127);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const std::uint32_t rows = 256, cols = 2048, n = 3;
+    const std::size_t bytes = std::size_t{rows} * (cols / 32) * 34;
+    std::vector<std::byte> w(bytes);
+    for (std::size_t bl = 0; bl < bytes / 34; ++bl) {
+        std::byte* blk = w.data() + bl * 34;
+        const std::uint16_t d = f32_to_f16(0.02f);
+        std::memcpy(blk, &d, 2);
+        for (int i = 0; i < 32; ++i) {
+            blk[2 + i] =
+                static_cast<std::byte>(static_cast<std::int8_t>(qd(rng)));
+        }
+    }
+    std::vector<float> x(std::size_t{cols} * n);
+    for (auto& v : x) {
+        v = dist(rng);
+    }
+    const Mat m{locus::gguf::TensorType::kQ8_0, w.data(), rows, cols};
+    float* dx = cuda_dev_alloc(x.size());
+    float* dout = cuda_dev_alloc(std::size_t{rows} * n);
+    float* scratch = cuda_dev_alloc(std::size_t{rows} * n);
+    REQUIRE(dx != nullptr);
+    REQUIRE(dout != nullptr);
+    REQUIRE(scratch != nullptr);
+    REQUIRE(cuda_dev_upload(dx, x.data(), x.size()));
+    // Restores the free-VRAM budget and frees the buffers however the
+    // case ends, so a failure here does not leave a small budget for
+    // the CUDA cases after it.
+    struct Restore {
+        float* p[3];
+        ~Restore() {
+            cuda_pool_set_budget(0);
+            cuda_pool_reset();
+            for (float* q : p) {
+                cuda_dev_free(q);
+            }
+        }
+    } restore{{dx, dout, scratch}};
+    // One token, and a batch of n, each pooled and then with a budget
+    // half the weight.
+    const auto run = [&](bool batch) {
+        std::vector<float> out(std::size_t{rows} * (batch ? n : 1));
+        const bool ok =
+            batch ? cuda_dev_matvec_batch(m, dx, dout, n, scratch)
+                  : cuda_dev_matvec(m, dx, dout);
+        REQUIRE(ok);
+        REQUIRE(cuda_dev_finish());
+        REQUIRE(cuda_dev_download(out.data(), dout, out.size()));
+        return out;
+    };
+    for (const bool batch : {false, true}) {
+        INFO("batch " << batch);
+        cuda_pool_reset();
+        cuda_pool_set_budget(0);
+        const auto pooled = run(batch);
+        cuda_pool_reset();
+        cuda_pool_set_budget(bytes / 2);
+        const auto streamed = run(batch);
+        CHECK(cuda_pool_resident().first == 0);
+        REQUIRE(streamed == pooled);
+    }
+}
