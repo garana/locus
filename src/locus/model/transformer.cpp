@@ -544,7 +544,8 @@ float dsa_index_score(std::span<const float> q,
 }
 
 const backend::Backend& TransformerModel::use_backend_for(
-    std::string_view choice, kv::KvType kv_type, std::string* why) {
+    std::string_view choice, kv::KvType kv_type, std::string* why,
+    std::uint32_t n_blocks) {
     std::string note;
     const backend::Backend& b = [&]() -> const backend::Backend& {
         if (!backend::backend_defaulted(choice)) {
@@ -594,21 +595,36 @@ const backend::Backend& TransformerModel::use_backend_for(
             const std::size_t budget = cu->ops.pool_budget != nullptr
                                            ? cu->ops.pool_budget()
                                            : 0;
+            // i#1286: the KV cache's device mirror (f32, the size of
+            // the host pool) takes VRAM beside the pool. Weights that
+            // fit the pool alone but not with it page every step (a
+            // 2 GB card, Llama 3.2 1B Q8_0 at 4096 tokens: decode 1.8
+            // tok/s; at 1024 tokens, 28.8).
+            const std::size_t kv_mirror =
+                kv_pool_bytes(n_blocks, kv::KvType::kF32);
             const std::string size =
-                mb(weight_bytes_) + " MB of weights, a " + mb(budget) +
+                mb(weight_bytes_) + " MB of weights and a " +
+                mb(kv_mirror) + " MB KV mirror, a " + mb(budget) +
                 " MB weight pool";
             if (kv_type != kv::KvType::kF32) {
                 note = "default; a KV cache that is not f32 (cuda_forward "
                        "takes f32): the best backend here";
             } else {
                 use_backend(*cu);  // cuda_forward_supported reads it
-                if (cuda_forward_supported()) {
+                if (!cuda_forward_supported()) {
+                    note = "default; cuda_forward does not take this "
+                           "model (" + size + "): the best backend here";
+                } else if (budget != 0 &&
+                           weight_bytes_ + kv_mirror > budget) {
+                    note = "default; the weights and the KV mirror do not "
+                           "fit the CUDA device together (" + size +
+                           "; a smaller --ctx may fit): the best backend "
+                           "here";
+                } else {
                     note = "default; the model fits the CUDA device (" +
                            size + ")";
                     return *cu;
                 }
-                note = "default; cuda_forward does not take this model (" +
-                       size + "): the best backend here";
             }
         } else {
             note = "default; the best backend here";

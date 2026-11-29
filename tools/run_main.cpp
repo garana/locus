@@ -145,10 +145,12 @@ int main(int argc, char** argv) {
         }
         auto g = locus::gguf::GgufFile::open(model_path);
         auto model = locus::model::TransformerModel::load(g);
-        // On Apple the default follows the model (i#867).
+        // On Apple the default follows the model (i#867); on CUDA it
+        // counts the KV cache this run makes (i#1286).
         std::string why;
-        const auto& backend =
-            model.use_backend_for(args.choice, args.kv_type, &why);
+        const auto& backend = model.use_backend_for(
+            args.choice, args.kv_type, &why,
+            args.ctx > 0 ? (args.ctx + 15) / 16 : 0);
         if (!args.kv_type_set) {
             args.kv_type = locus_tools::default_kv_type(backend.name);
         }
