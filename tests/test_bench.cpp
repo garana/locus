@@ -124,6 +124,68 @@ TEST_CASE("bench: k-quant matvec f32 vs Q8_K", "[.][bench]") {
     SUCCEED();
 }
 
+#if defined(__x86_64__)
+// i#1276: the avx2 entry's F32 / BF16 matvec and batch against the
+// sse4 entry's (its AVX build on an AVX CPU), one token and a batch of
+// 64, on a 2048 x 2048 weight.
+TEST_CASE("bench: avx2 vs sse4 F32 / BF16 matvec and batch", "[.][bench]") {
+    if (!locus::sys::detect().avx2) {
+        SKIP("CPU lacks AVX2");
+    }
+    using TT = locus::gguf::TensorType;
+    const Backend* a2 = find_backend("avx2");
+    const Backend* s4 = find_backend("sse4");
+    REQUIRE(a2 != nullptr);
+    REQUIRE(s4 != nullptr);
+    const std::uint32_t rows = 2048, cols = 2048, n = 64;
+    std::mt19937 rng(13);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> wf(std::size_t{rows} * cols), xb(std::size_t{cols} * n);
+    for (auto& v : wf) {
+        v = dist(rng);
+    }
+    for (auto& v : xb) {
+        v = dist(rng);
+    }
+    std::vector<std::uint16_t> wb(wf.size());
+    for (std::size_t i = 0; i < wf.size(); ++i) {
+        std::uint32_t u;
+        std::memcpy(&u, &wf[i], sizeof u);
+        wb[i] = static_cast<std::uint16_t>(u >> 16);
+    }
+    std::vector<float> out(rows), outb(std::size_t{rows} * n);
+    const auto batch_ns = [&](const Backend& b, const Mat& m) {
+        b.ops.matvec_batch(m, xb, outb, n);  // warm up
+        const int iters = 10;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < iters; ++i) {
+            b.ops.matvec_batch(m, xb, outb, n);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::nano>(t1 - t0).count() /
+               iters;
+    };
+    const std::span<const float> x(xb.data(), cols);
+    for (const auto& [m, name] :
+         {std::pair{Mat{TT::kF32, reinterpret_cast<const std::byte*>(
+                                      wf.data()), rows, cols},
+                    "F32"},
+          std::pair{Mat{TT::kBF16, reinterpret_cast<const std::byte*>(
+                                       wb.data()), rows, cols},
+                    "BF16"}}) {
+        const double one_s4 = time_matvec(s4->ops.matvec, m, x, out, 100);
+        const double one_a2 = time_matvec(a2->ops.matvec, m, x, out, 100);
+        const double b_s4 = batch_ns(*s4, m);
+        const double b_a2 = batch_ns(*a2, m);
+        WARN(name << " matvec: sse4=" << one_s4 << "ns avx2=" << one_a2
+                  << "ns (" << one_s4 / one_a2 << "x); batch of " << n
+                  << ": sse4=" << b_s4 << "ns avx2=" << b_a2 << "ns ("
+                  << b_s4 / b_a2 << "x)");
+    }
+    SUCCEED();
+}
+#endif
+
 #if defined(__aarch64__)
 // The NEON Q8_K dots of the IQ, TQ and Q2_K types against the scalar
 // ones they match bit for bit. (IQ1_M's f16 scale is assembled from

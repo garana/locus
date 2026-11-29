@@ -745,6 +745,63 @@ TEST_CASE("avx2 q8k block-32 dots match scalar q8k, and a batch the "
     }
 }
 
+TEST_CASE("avx2 F32 / BF16 matvec matches scalar, and its batch the "
+          "one-token bits",
+          "[backend]") {
+    if (!locus::sys::detect().avx2) {
+        SKIP("CPU lacks AVX2 (running the avx2 kernels would fault)");
+    }
+    // 7 rows, 6 tokens (a four-token group and a tail of 2), and 203
+    // columns, so each row also runs the scalar tail after 25 x 8.
+    using TT = locus::gguf::TensorType;
+    const std::uint32_t rows = 7, cols = 203, n = 6;
+    std::mt19937 rng(61);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> xb(std::size_t{cols} * n);
+    for (auto& v : xb) {
+        v = dist(rng);
+    }
+    std::vector<float> wf(std::size_t{rows} * cols);
+    for (auto& v : wf) {
+        v = dist(rng);
+    }
+    std::vector<std::uint16_t> wb(wf.size());
+    for (std::size_t i = 0; i < wf.size(); ++i) {
+        std::uint32_t u;
+        std::memcpy(&u, &wf[i], sizeof u);
+        wb[i] = static_cast<std::uint16_t>(u >> 16);
+    }
+    for (const auto& m :
+         {Mat{TT::kF32, reinterpret_cast<const std::byte*>(wf.data()), rows,
+              cols},
+          Mat{TT::kBF16, reinterpret_cast<const std::byte*>(wb.data()), rows,
+              cols}}) {
+        std::vector<std::vector<float>> one(n, std::vector<float>(rows));
+        for (std::uint32_t t = 0; t < n; ++t) {
+            const auto x = std::span<const float>(xb).subspan(
+                std::size_t{t} * cols, cols);
+            std::vector<float> ref(rows);
+            matvec(m, x, ref);
+            matvec_avx2(m, x, one[t]);
+            for (std::uint32_t r = 0; r < rows; ++r) {
+                INFO("type " << static_cast<int>(m.type) << " token " << t
+                             << " row " << r);
+                REQUIRE(one[t][r] ==
+                        Catch::Approx(ref[r]).epsilon(1e-5).margin(1e-5));
+            }
+        }
+        std::vector<float> got(std::size_t{rows} * n);
+        matvec_batch_avx2(m, xb, got, n);
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            for (std::uint32_t t = 0; t < n; ++t) {
+                INFO("type " << static_cast<int>(m.type) << " token " << t
+                             << " row " << r);
+                REQUIRE(got[std::size_t{r} * n + t] == one[t][r]);
+            }
+        }
+    }
+}
+
 TEST_CASE("avx2 q8k Q4_K / Q6_K dots match scalar q8k, and a batch the "
           "one-token bits",
           "[backend]") {

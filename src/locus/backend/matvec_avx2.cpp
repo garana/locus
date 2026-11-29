@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 #include "iq_grids.h"
@@ -49,34 +50,125 @@ float hsum(__m256 v) {
     return _mm_cvtss_f32(lo);
 }
 
-float dot_f32_avx2(const float* w, const float* x,
-                   std::size_t n) {
-    __m256 acc = _mm256_setzero_ps();
+// F32 and BF16 rows against f32 activations (i#1276). One kernel per
+// type for kT tokens: per 8 weights one FMA into each token's eight
+// float sums, a horizontal sum, then the tail in index order. kT = 1 is
+// the one-token matvec and the batch runs kT = 4 over the same steps,
+// so a batch gives the one-token bits.
+
+/** F32 weights w[i..i+7]. */
+struct F32Row {
+    const float* w;
+    __m256 at(std::size_t i) const { return _mm256_loadu_ps(w + i); }
+    float one(std::size_t i) const { return w[i]; }
+};
+
+/** BF16 weights w[i..i+7], widened exactly (a bf16 is the top half of
+ *  an f32). */
+struct BF16Row {
+    const std::uint16_t* w;
+    __m256 at(std::size_t i) const {
+        const __m128i v =
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i));
+        return _mm256_castsi256_ps(
+            _mm256_slli_epi32(_mm256_cvtepu16_epi32(v), 16));
+    }
+    float one(std::size_t i) const {
+        const std::uint32_t u = static_cast<std::uint32_t>(w[i]) << 16;
+        float f;
+        std::memcpy(&f, &u, sizeof f);
+        return f;
+    }
+};
+
+/**
+ * One row against kT tokens x[0..kT-1] (n floats each): out[k]. Each
+ * token keeps two FMA chains (weights 16j..16j+7 in one, 16j+8..16j+15
+ * in the other; a last group of 8 in the first), so one token does not
+ * wait on a single chain's FMA latency.
+ */
+template <int kT, class Row>
+void dot_rows(const Row& row, const float* const* x, std::size_t n,
+              float* out) {
+    __m256 acc[kT], acc2[kT];
+    for (int k = 0; k < kT; ++k) {
+        acc[k] = _mm256_setzero_ps();
+        acc2[k] = _mm256_setzero_ps();
+    }
     std::size_t i = 0;
-    for (; i + 8 <= n; i += 8) {
-        acc = _mm256_fmadd_ps(_mm256_loadu_ps(w + i),
-                              _mm256_loadu_ps(x + i), acc);
+    for (; i + 16 <= n; i += 16) {
+        const __m256 w0 = row.at(i);
+        const __m256 w1 = row.at(i + 8);
+        for (int k = 0; k < kT; ++k) {
+            acc[k] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x[k] + i), acc[k]);
+            acc2[k] =
+                _mm256_fmadd_ps(w1, _mm256_loadu_ps(x[k] + i + 8), acc2[k]);
+        }
     }
-    float s = hsum(acc);
-    for (; i < n; ++i) {
-        s += w[i] * x[i];
+    if (i + 8 <= n) {
+        const __m256 wv = row.at(i);
+        for (int k = 0; k < kT; ++k) {
+            acc[k] = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x[k] + i), acc[k]);
+        }
+        i += 8;
     }
-    return s;
+    for (int k = 0; k < kT; ++k) {
+        float s = hsum(_mm256_add_ps(acc[k], acc2[k]));
+        for (std::size_t j = i; j < n; ++j) {
+            s += row.one(j) * x[k][j];
+        }
+        out[k] = s;
+    }
 }
 
-/** One Q8_0 block: f16 scale + 32 int8 quants (34 bytes). */
-float dot_q8_0_block_avx2(const std::byte* blk, const float* x) {
-    const float d = f16_to_f32(load_u16(blk));
-    const auto* q = reinterpret_cast<const std::int8_t*>(blk + 2);
-    __m256 acc = _mm256_setzero_ps();
-    for (int g = 0; g < 32; g += 8) {
-        const __m128i q8 = _mm_loadl_epi64(
-            reinterpret_cast<const __m128i*>(q + g));
-        const __m256 wf = _mm256_cvtepi32_ps(
-            _mm256_cvtepi8_epi32(q8));
-        acc = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x + g), acc);
+/** The row at r of an F32 or BF16 matrix. */
+template <class Row>
+Row row_at(const Mat& w, std::uint32_t r) {
+    using T = std::remove_cvref_t<decltype(*Row{}.w)>;
+    return Row{reinterpret_cast<const T*>(w.data) +
+               std::size_t{r} * w.cols};
+}
+
+/** Weight bytes a row block of the batch holds: half of a 256 KiB L2,
+ *  so the block stays there while the tokens pass (as sse4's). */
+constexpr std::size_t kRowBlockBytes = std::size_t{128} << 10;
+
+/**
+ * The F32 / BF16 batch: rows in blocks of about kRowBlockBytes, and over
+ * each block every token, 4 at a time (the last ones one at a time).
+ * out is row-major (out[r * n + t]).
+ */
+template <class Row>
+void batch_rows(const Mat& w, const float* xb, float* out,
+                std::uint32_t n) {
+    const std::size_t cols = w.cols;
+    const std::size_t row_bytes = cols * sizeof(*Row{}.w);
+    const auto block = static_cast<std::uint32_t>(std::clamp<std::size_t>(
+        kRowBlockBytes / std::max<std::size_t>(row_bytes, 1), 4,
+        std::max<std::size_t>(w.rows, 4)));
+    for (std::uint32_t r0 = 0; r0 < w.rows; r0 += block) {
+        const std::uint32_t r1 = std::min(w.rows, r0 + block);
+        std::uint32_t t = 0;
+        for (; t + 4 <= n; t += 4) {
+            const float* const x[4] = {xb + t * cols, xb + (t + 1) * cols,
+                                       xb + (t + 2) * cols,
+                                       xb + (t + 3) * cols};
+            for (std::uint32_t r = r0; r < r1; ++r) {
+                float o[4];
+                dot_rows<4>(row_at<Row>(w, r), x, cols, o);
+                for (int k = 0; k < 4; ++k) {
+                    out[std::size_t{r} * n + t + k] = o[k];
+                }
+            }
+        }
+        for (; t < n; ++t) {
+            const float* const x[1] = {xb + t * cols};
+            for (std::uint32_t r = r0; r < r1; ++r) {
+                dot_rows<1>(row_at<Row>(w, r), x, cols,
+                            out + std::size_t{r} * n + t);
+            }
+        }
     }
-    return d * hsum(acc);
 }
 
 // Block-32 weights (Q8_0, Q4_0, IQ4_NL, Q5_0) against a Q8_0
@@ -490,44 +582,44 @@ void k_rows(const Mat& w, std::uint32_t t0, std::uint32_t t1,
 
 }  // namespace
 
-void matvec_avx2(const Mat& w, std::span<const float> x,
-                 std::span<float> out) {
-    if (w.type == gguf::TensorType::kF32) {
-        const auto* rows = reinterpret_cast<const float*>(w.data);
-        for (std::uint32_t r = 0; r < w.rows; ++r) {
-            out[r] = dot_f32_avx2(
-                rows + static_cast<std::size_t>(r) * w.cols,
-                x.data(), w.cols);
-        }
-        return;
-    }
-    if (w.type == gguf::TensorType::kQ8_0) {
-        const std::size_t row_bytes = w.cols / 32ull * 34ull;
-        for (std::uint32_t r = 0; r < w.rows; ++r) {
-            const std::byte* row = w.data + r * row_bytes;
-            float acc = 0.0f;
-            for (std::uint32_t b = 0; b < w.cols / 32; ++b) {
-                acc += dot_q8_0_block_avx2(row + b * 34,
-                                           x.data() + b * 32);
-            }
-            out[r] = acc;
-        }
-        return;
-    }
-    // Other types: the sse4 kernels (their AVX build when there is
-    // one; every AVX2 CPU has AVX), not the scalar reference (i#1276).
-#if defined(LOCUS_HAS_SSE4_AVX_VARIANT)
-    sse4_avx::matvec_sse4(w, x, out);
-#else
-    matvec_sse4(w, x, out);
-#endif
-}
-
+// The sse4 kernels (their AVX build when there is one; every AVX2 CPU
+// has AVX) for what this file has no kernel of (i#1276).
 #if defined(LOCUS_HAS_SSE4_AVX_VARIANT)
 namespace sse4k = sse4_avx;
 #else
 namespace sse4k = ::locus::backend;
 #endif
+
+void matvec_avx2(const Mat& w, std::span<const float> x,
+                 std::span<float> out) {
+    const float* const xs[1] = {x.data()};
+    if (w.type == gguf::TensorType::kF32) {
+        for (std::uint32_t r = 0; r < w.rows; ++r) {
+            dot_rows<1>(row_at<F32Row>(w, r), xs, w.cols, &out[r]);
+        }
+        return;
+    }
+    if (w.type == gguf::TensorType::kBF16) {
+        for (std::uint32_t r = 0; r < w.rows; ++r) {
+            dot_rows<1>(row_at<BF16Row>(w, r), xs, w.cols, &out[r]);
+        }
+        return;
+    }
+    sse4k::matvec_sse4(w, x, out);
+}
+
+void matvec_batch_avx2(const Mat& w, std::span<const float> x_batch,
+                       std::span<float> out_batch, std::uint32_t n) {
+    if (w.type == gguf::TensorType::kF32) {
+        batch_rows<F32Row>(w, x_batch.data(), out_batch.data(), n);
+        return;
+    }
+    if (w.type == gguf::TensorType::kBF16) {
+        batch_rows<BF16Row>(w, x_batch.data(), out_batch.data(), n);
+        return;
+    }
+    sse4k::matvec_batch_sse4(w, x_batch, out_batch, n);
+}
 
 void matvec_avx2_q8k(const Mat& w, std::span<const float> x,
                      std::span<float> out) {
