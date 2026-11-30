@@ -96,7 +96,10 @@ and an x86 host tests every code PR.
   the CPU's features, `backend/registry.cpp` marks each variant
   available or not from them and uses the first available one
   (`--backend` or `LOCUS_BACKEND` overrides). Each variant is tested
-  against the scalar kernels within a tolerance.
+  against the scalar kernels within a tolerance. In a pragma file, no
+  std::vector of a type over-aligned by SIMD members (an __m256i
+  struct): GCC's allocator then calls the plain 16 B operator new;
+  align a byte buffer by hand.
 - Numerics (DESIGN.md 16): speed over exact bits. A kernel change
   needs its tolerance tests and the goldens, not bit equality with
   another kernel, variant or batch size (the batch-invariant mode
