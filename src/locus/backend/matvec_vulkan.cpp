@@ -1911,6 +1911,12 @@ void vulkan_set_prefill_f16(bool on) {
         }
         return;
     }
+    // Off is a new State's value: with no State yet there is nothing to
+    // set, and building one here (every pipeline compiled) would charge
+    // each CPU run on a GPU host for it (i#1303).
+    if (!on && !state_alive()) {
+        return;
+    }
     std::lock_guard lk(state_mu());
     State& s = state();
     if (on && !s.ctx.has_f16()) {
@@ -1923,8 +1929,8 @@ void vulkan_set_prefill_f16(bool on) {
 }
 
 bool vulkan_prefill_f16() {
-    if (!vulkan_backend_usable()) {
-        return false;
+    if (!vulkan_backend_usable() || !state_alive()) {
+        return false;  // as a new State
     }
     std::lock_guard lk(state_mu());
     return state().prefill_f16;
@@ -1954,14 +1960,12 @@ bool vulkan_backend_usable() {
     if (want >= kMaxDevices) {
         return false;
     }
+    // probe() opens the device without building a pipeline (i#1303):
+    // a CPU run on a host with a GPU must not pay the driver's compile
+    // of every shader at start; the State builds them on first use.
     std::lock_guard lk(mu);
     if (result[want] == 0) {
-        try {
-            VulkanContext ctx(want);
-            result[want] = 1;
-        } catch (const std::exception&) {
-            result[want] = 2;
-        }
+        result[want] = VulkanContext::probe(want) ? 1 : 2;
     }
     return result[want] == 1;
 }

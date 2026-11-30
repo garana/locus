@@ -1333,7 +1333,12 @@ struct VulkanContext::Impl {
     }
 
     /** @param want The device index (devices()), or -1 for the first. */
-    void init(int want) {
+    /**
+     * Opens device `want`. With pipelines false (probe()), it stops
+     * after the device, queue, command pool and fence: no pipeline,
+     * descriptor pool or query pool, so the driver compiles no shader.
+     */
+    void init(int want, bool pipelines = true) {
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.pApplicationName = "locus";
@@ -1552,6 +1557,9 @@ struct VulkanContext::Impl {
         fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         check(vkCreateFence(device, &fci, nullptr, &batch_fence),
               "create fence");
+        if (!pipelines) {
+            return;
+        }
 
         {
             VkPhysicalDeviceProperties pp;
@@ -2193,6 +2201,16 @@ std::uint32_t VulkanContext::validation_errors() {
     return g_validation_errors.load(std::memory_order_relaxed);
 }
 
+bool VulkanContext::probe(int device) {
+    try {
+        const std::unique_ptr<Impl> impl(new Impl);
+        impl->init(device, false);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 VulkanContext::VulkanContext(int device) : impl_(new Impl) {
     impl_->init(device);
 }
@@ -2794,6 +2812,8 @@ namespace locus::backend::vk {
 struct VulkanContext::Impl {};
 
 bool VulkanContext::available() { return false; }
+
+bool VulkanContext::probe(int) { return false; }
 
 std::uint32_t VulkanContext::validation_errors() { return 0; }
 

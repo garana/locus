@@ -394,7 +394,8 @@ void vulkan_attention(std::span<const float> q, std::uint32_t nq,
  */
 bool vulkan_imports_host_memory();
 
-/** @returns true when a usable Vulkan device + kernels exist. */
+/** @returns true when the build has the Vulkan kernels and the calling
+ *  thread's device opens (VulkanContext::probe: no pipeline built). */
 bool vulkan_backend_usable();
 
 /**
