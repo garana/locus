@@ -7,6 +7,10 @@
 #include <span>
 #include <vector>
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
+
 #include "locus/backend/cpu_ops.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/kv/paged_cache.hpp"
@@ -198,6 +202,192 @@ template <class KRow, class VRow>
 #endif
 
 /**
+ * Which build of the attention kernels a call takes. kAuto: the AVX
+ * build on an AVX CPU, else the 4-wide one (the same bits). kFma: the
+ * AVX2 + FMA build (i#1311), its own bits; for head sizes that are a
+ * multiple of 8 (others take kAuto's).
+ */
+enum class AttendIsa { kAuto, kFma };
+
+/** gqa_attend's default min_work: a pool dispatch costs more than it
+ *  saves under about 64K multiply-adds. */
+inline constexpr std::uint64_t kAttendMinWork = std::uint64_t{1} << 16;
+
+/** @returns Whether this CPU runs the FMA build: x86-64 with AVX2 and
+ *  FMA. */
+inline bool attend_fma_cpu() {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool on = __builtin_cpu_supports("avx2") != 0 &&
+                           __builtin_cpu_supports("fma") != 0;
+    return on;
+#else
+    return false;
+#endif
+}
+
+/** @returns kFma when op asks for it (Ops::attn_fma, the avx2 backend)
+ *  and the CPU has AVX2 and FMA; else kAuto. Decode and prefill take it
+ *  from the same op, so they keep agreeing bit for bit. */
+inline AttendIsa attend_isa(const backend::Ops& op) {
+    return op.attn_fma && attend_fma_cpu() ? AttendIsa::kFma
+                                           : AttendIsa::kAuto;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+// The AVX2 + FMA build (i#1311). Its fixed order, shared by decode and
+// prefill so a query gets the same bits either way:
+// - a score is one FMA chain per lane over the head (8 floats a step),
+//   then the eight lanes summed as ((0+1)+(2+3))+((4+5)+(6+7)) (the
+//   same tree for one lane vector, tree8, or eight at once, tree8x8),
+//   then times kq_scale;
+// - an output element is one FMA chain over positions 0, 1, 2, ...
+//   from zero, so any tiling of positions gives the same bits.
+
+/** @returns The lanes8 tree of a's eight lanes. */
+[[gnu::target("avx2,fma"), gnu::always_inline]] inline float tree8(
+    __m256 a) {
+    alignas(32) float l[8];
+    _mm256_store_ps(l, a);
+    return ((l[0] + l[1]) + (l[2] + l[3])) + ((l[4] + l[5]) + (l[6] + l[7]));
+}
+
+/** @returns Lane r = tree8(a[r]), by horizontal adds: each lane's adds
+ *  pair as tree8's do, so the bits are tree8's. */
+// By value: an array passed by address kept the caller's eight
+// accumulators in memory.
+[[gnu::target("avx2,fma"), gnu::always_inline]] inline __m256 tree8x8(
+    __m256 a0, __m256 a1, __m256 a2, __m256 a3, __m256 a4, __m256 a5,
+    __m256 a6, __m256 a7) {
+    // hadd(a, b) = [a0+a1, a2+a3, b0+b1, b2+b3 | a4+a5, a6+a7, b4+b5,
+    // b6+b7]; a second hadd gives each vector's low and high halves.
+    const __m256 g0 = _mm256_hadd_ps(_mm256_hadd_ps(a0, a1),
+                                     _mm256_hadd_ps(a2, a3));
+    const __m256 g1 = _mm256_hadd_ps(_mm256_hadd_ps(a4, a5),
+                                     _mm256_hadd_ps(a6, a7));
+    return _mm256_add_ps(_mm256_permute2f128_ps(g0, g1, 0x20),
+                         _mm256_permute2f128_ps(g0, g1, 0x31));
+}
+
+/** @returns One score's lane vector: q against k over hd floats. */
+[[gnu::target("avx2,fma"), gnu::always_inline]] inline __m256 dot_lanes_fma(
+    const float* q, const float* k, std::uint32_t hd) {
+    __m256 a = _mm256_setzero_ps();
+    for (std::uint32_t i = 0; i < hd; i += 8) {
+        a = _mm256_fmadd_ps(_mm256_loadu_ps(q + i), _mm256_loadu_ps(k + i), a);
+    }
+    return a;
+}
+
+/** Positions a value tile spans: their rows (64 x 64 floats at head
+ *  size 64) stay in L1 while every query of a block runs over them. */
+inline constexpr std::uint32_t kVTile = 64;
+
+/**
+ * out[0 .. hd) += att[t] * vp[t][0 .. hd) for t in [0, n), each element
+ * one FMA chain in position order, continued from out's values (zero
+ * before the first run). vp holds the value rows' pointers, looked up
+ * once a tile. 64 floats of out at a time in registers.
+ */
+/** v_run_fma over NV vectors (8 NV floats) from offset c: NV fixed, so
+ *  the accumulators stay in registers. */
+template <int NV>
+[[gnu::target("avx2,fma"), gnu::always_inline]] inline void v_chunk_fma(
+    float* out, const float* att, const float* const* vp, std::uint32_t n,
+    std::uint32_t c) {
+    __m256 o[NV];
+#pragma GCC unroll 8
+    for (int k = 0; k < NV; ++k) {
+        o[k] = _mm256_loadu_ps(out + c + 8 * k);
+    }
+    for (std::uint32_t t = 0; t < n; ++t) {
+        const __m256 a = _mm256_broadcast_ss(att + t);
+        const float* v = vp[t] + c;
+#pragma GCC unroll 8
+        for (int k = 0; k < NV; ++k) {
+            o[k] = _mm256_fmadd_ps(a, _mm256_loadu_ps(v + 8 * k), o[k]);
+        }
+    }
+#pragma GCC unroll 8
+    for (int k = 0; k < NV; ++k) {
+        _mm256_storeu_ps(out + c + 8 * k, o[k]);
+    }
+}
+
+[[gnu::target("avx2,fma")]] inline void v_run_fma(float* out,
+                                                 const float* att,
+                                                 const float* const* vp,
+                                                 std::uint32_t n,
+                                                 std::uint32_t hd) {
+    std::uint32_t c = 0;
+    for (; c + 64 <= hd; c += 64) {
+        v_chunk_fma<8>(out, att, vp, n, c);
+    }
+    switch ((hd - c) / 8) {
+        case 1: v_chunk_fma<1>(out, att, vp, n, c); break;
+        case 2: v_chunk_fma<2>(out, att, vp, n, c); break;
+        case 3: v_chunk_fma<3>(out, att, vp, n, c); break;
+        case 4: v_chunk_fma<4>(out, att, vp, n, c); break;
+        case 5: v_chunk_fma<5>(out, att, vp, n, c); break;
+        case 6: v_chunk_fma<6>(out, att, vp, n, c); break;
+        case 7: v_chunk_fma<7>(out, att, vp, n, c); break;
+        default: break;
+    }
+}
+
+/** gqa_head in the FMA build's order (hd a multiple of 8): eight
+ *  positions' scores at a time, then one value run. */
+template <class KRow, class VRow>
+[[gnu::target("avx2,fma")]] void gqa_head_fma(
+    const float* q, float* out, std::uint32_t h, std::uint32_t hd,
+    std::uint32_t group, std::uint32_t pos, float kq_scale,
+    const KRow& krow_at, const VRow& vrow_at) {
+    thread_local std::vector<float> att_buf;
+    att_buf.resize(std::size_t{pos} + 8);
+    float* att = att_buf.data();
+    const float* qh = q + static_cast<std::size_t>(h) * hd;
+    const std::size_t kvh = static_cast<std::size_t>(h / group) * hd;
+    const __m256 scale = _mm256_set1_ps(kq_scale);
+    std::uint32_t t = 0;
+    for (; t + 8 <= pos + 1; t += 8) {
+        const float* k[8];
+        __m256 a[8];
+#pragma GCC unroll 8
+        for (int r = 0; r < 8; ++r) {
+            k[r] = krow_at(t + r) + kvh;
+            a[r] = _mm256_setzero_ps();
+        }
+        for (std::uint32_t i = 0; i < hd; i += 8) {
+            const __m256 qv = _mm256_loadu_ps(qh + i);
+#pragma GCC unroll 8
+            for (int r = 0; r < 8; ++r) {
+                a[r] = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k[r] + i), a[r]);
+            }
+        }
+        _mm256_storeu_ps(att + t,
+                         _mm256_mul_ps(tree8x8(a[0], a[1], a[2], a[3], a[4],
+                                               a[5], a[6], a[7]),
+                                       scale));
+    }
+    for (; t <= pos; ++t) {
+        att[t] = tree8(dot_lanes_fma(qh, krow_at(t) + kvh, hd)) * kq_scale;
+    }
+    backend::softmax_inplace({att, std::size_t{pos} + 1});
+    float* oh = out + static_cast<std::size_t>(h) * hd;
+    for (std::uint32_t i = 0; i < hd; ++i) {
+        oh[i] = 0.0f;
+    }
+    const float* vp[kVTile];
+    for (std::uint32_t tp = 0; tp <= pos; tp += kVTile) {
+        const std::uint32_t m = std::min(kVTile, pos + 1 - tp);
+        for (std::uint32_t r = 0; r < m; ++r) {
+            vp[r] = vrow_at(tp + r) + kvh;
+        }
+        v_run_fma(oh, att + tp, vp, m, hd);
+    }
+}
+#endif
+
+/**
  * Decode attention for one query token over positions 0..pos, GQA:
  * head h of q (hd floats each) scores every position's key row of KV
  * head h / group, softmaxes, and weights the value rows into out.
@@ -213,15 +403,24 @@ template <class KRow, class VRow>
  * @param vrow_at Position t -> its value row.
  * @param min_work Multiply-adds below which the heads run inline (a
  *     pool dispatch costs more than it saves under ~64K).
+ * @param isa The build (attend_isa(op)); gqa_attend_batch must get the
+ *     same one for decode and prefill to agree.
  */
 template <class KRow, class VRow>
 void gqa_attend(const float* q, float* out, std::uint32_t n_heads,
                 std::uint32_t hd, std::uint32_t group, std::uint32_t pos,
                 float kq_scale, const KRow& krow_at, const VRow& vrow_at,
-                std::uint64_t min_work = std::uint64_t{1} << 16) {
+                std::uint64_t min_work = kAttendMinWork,
+                AttendIsa isa = AttendIsa::kAuto) {
     const bool avx = attend_avx();
+    const bool fma = isa == AttendIsa::kFma && hd % 8 == 0;
     auto head = [&](std::uint32_t h) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (fma) {
+            gqa_head_fma(q, out, h, hd, group, pos, kq_scale, krow_at,
+                         vrow_at);
+            return;
+        }
         if (avx) {
             gqa_head_avx(q, out, h, hd, group, pos, kq_scale, krow_at,
                          vrow_at);
@@ -229,6 +428,7 @@ void gqa_attend(const float* q, float* out, std::uint32_t n_heads,
         }
 #endif
         (void)avx;
+        (void)fma;
         gqa_head<4>(q, out, h, hd, group, pos, kq_scale, krow_at, vrow_at);
     };
     const std::size_t t = std::min<std::size_t>(mt_fanout(), n_heads);
@@ -355,6 +555,104 @@ template <class KRow, class VRow>
     gqa_kv_block<8>(q, out, q_stride, t0, t1, base, g, hd, group, kq_scale,
                     krow_at, vrow_at);
 }
+
+/**
+ * gqa_kv_block in the FMA build's order (hd a multiple of 8), so each
+ * query gets gqa_head_fma's bits: per key row, eight queries' scores
+ * at a time (the row loaded once for the eight); then the value runs
+ * in tiles of 64 positions, every query of the block over a tile while
+ * its value rows stay in L1.
+ */
+template <class KRow, class VRow>
+[[gnu::target("avx2,fma")]] void gqa_kv_block_fma(
+    const float* q, float* out, std::size_t q_stride, std::uint32_t t0,
+    std::uint32_t t1, std::uint32_t base, std::uint32_t g, std::uint32_t hd,
+    std::uint32_t group, float kq_scale, const KRow& krow_at,
+    const VRow& vrow_at) {
+    const std::uint32_t nq = (t1 - t0) * group;
+    const std::uint32_t last = base + t1 - 1;  // the furthest position
+    const std::size_t stride = std::size_t{last} + 1;
+    thread_local std::vector<float> att_buf;
+    att_buf.resize(nq * stride);
+    const std::size_t kvh = std::size_t{g} * hd;
+    // Query j: token t0 + j / group, head g * group + j % group; its q
+    // row and position looked up once here, not per step (a division).
+    thread_local std::vector<const float*> qp_buf;
+    thread_local std::vector<std::uint32_t> pos_buf;
+    qp_buf.resize(nq);
+    pos_buf.resize(nq);
+    for (std::uint32_t j = 0; j < nq; ++j) {
+        qp_buf[j] = q + std::size_t{t0 + j / group} * q_stride +
+                    std::size_t{g * group + j % group} * hd;
+        pos_buf[j] = base + t0 + j / group;
+    }
+    const float* const* qp = qp_buf.data();
+    const auto qrow = [&](std::uint32_t j) { return qp[j]; };
+    const auto pos_of = [&](std::uint32_t j) { return pos_buf[j]; };
+    const __m256 scale = _mm256_set1_ps(kq_scale);
+    std::uint32_t first = 0;  // the first query that sees p
+    for (std::uint32_t p = 0; p <= last; ++p) {
+        const float* k = krow_at(p) + kvh;
+        // The queries that see p are a suffix (pos_of grows with j), and
+        // it only shrinks as p grows.
+        while (first < nq && p > pos_of(first)) {
+            ++first;
+        }
+        std::uint32_t j = first;
+        for (; j + 8 <= nq; j += 8) {
+            // Unrolled, so the eight accumulators stay in registers (a
+            // rolled loop indexes the array in memory).
+            const float* const* qj = qp + j;
+            __m256 a[8];
+#pragma GCC unroll 8
+            for (int r = 0; r < 8; ++r) {
+                a[r] = _mm256_setzero_ps();
+            }
+            for (std::uint32_t i = 0; i < hd; i += 8) {
+                const __m256 kv = _mm256_loadu_ps(k + i);
+#pragma GCC unroll 8
+                for (int r = 0; r < 8; ++r) {
+                    a[r] = _mm256_fmadd_ps(_mm256_loadu_ps(qj[r] + i), kv,
+                                           a[r]);
+                }
+            }
+            alignas(32) float d[8];
+            _mm256_store_ps(d, _mm256_mul_ps(tree8x8(a[0], a[1], a[2], a[3],
+                                                     a[4], a[5], a[6], a[7]),
+                                             scale));
+            for (int r = 0; r < 8; ++r) {
+                att_buf[(j + r) * stride + p] = d[r];
+            }
+        }
+        for (; j < nq; ++j) {
+            att_buf[j * stride + p] =
+                tree8(dot_lanes_fma(qrow(j), k, hd)) * kq_scale;
+        }
+    }
+    for (std::uint32_t j = 0; j < nq; ++j) {
+        backend::softmax_inplace(
+            {att_buf.data() + j * stride, std::size_t{pos_of(j)} + 1});
+        float* oh = out + (qrow(j) - q);
+        for (std::uint32_t i = 0; i < hd; ++i) {
+            oh[i] = 0.0f;
+        }
+    }
+    const float* vp[kVTile];
+    for (std::uint32_t tp = 0; tp <= last; tp += kVTile) {
+        const std::uint32_t m = std::min(kVTile, last + 1 - tp);
+        for (std::uint32_t r = 0; r < m; ++r) {
+            vp[r] = vrow_at(tp + r) + kvh;
+        }
+        for (std::uint32_t j = 0; j < nq; ++j) {
+            const std::uint32_t pos = pos_of(j);
+            if (tp > pos) {
+                continue;
+            }
+            v_run_fma(out + (qrow(j) - q), att_buf.data() + j * stride + tp,
+                      vp, std::min(m, pos + 1 - tp), hd);
+        }
+    }
+}
 #endif
 
 /**
@@ -364,15 +662,16 @@ template <class KRow, class VRow>
  * and value rows must all be stored. Each task is one KV head and a
  * block of tokens (gqa_kv_block), so a key or value row is read once
  * for all the block's queries of that head, not once per query. The
- * result is bit-identical to n gqa_attend calls. Same threading rule as
- * gqa_attend.
+ * result is bit-identical to n gqa_attend calls with the same isa.
+ * Same threading rule as gqa_attend.
  */
 template <class KRow, class VRow>
 void gqa_attend_batch(const float* q, float* out, std::size_t q_stride,
                       std::uint32_t n, std::uint32_t base,
                       std::uint32_t n_heads, std::uint32_t hd,
                       std::uint32_t group, float kq_scale,
-                      const KRow& krow_at, const VRow& vrow_at) {
+                      const KRow& krow_at, const VRow& vrow_at,
+                      AttendIsa isa = AttendIsa::kAuto) {
     // Query tokens per task: at most kMaxBlock, few enough that every
     // pool thread gets a task (a short chunk, a speculative verify), and
     // few enough at long context that a task's scores (tokens x group x
@@ -397,11 +696,17 @@ void gqa_attend_batch(const float* q, float* out, std::size_t q_stride,
     const std::size_t items = std::size_t{n_kv} * n_blocks;
     const std::size_t t = std::min<std::size_t>(mt_fanout(), items);
     const bool avx = attend_avx();
+    const bool fma = isa == AttendIsa::kFma && hd % 8 == 0;
     auto item = [&](std::size_t i) {
         const auto g = static_cast<std::uint32_t>(i % n_kv);
         const auto b = static_cast<std::uint32_t>(i / n_kv);
         const std::uint32_t t0 = b * block;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (fma) {
+            gqa_kv_block_fma(q, out, q_stride, t0, std::min(n, t0 + block),
+                             base, g, hd, group, kq_scale, krow_at, vrow_at);
+            return;
+        }
         if (avx) {
             gqa_kv_block_avx(q, out, q_stride, t0, std::min(n, t0 + block),
                              base, g, hd, group, kq_scale, krow_at, vrow_at);
@@ -409,6 +714,7 @@ void gqa_attend_batch(const float* q, float* out, std::size_t q_stride,
         }
 #endif
         (void)avx;
+        (void)fma;
         gqa_kv_block<4>(q, out, q_stride, t0, std::min(n, t0 + block), base,
                         g, hd, group, kq_scale, krow_at, vrow_at);
     };

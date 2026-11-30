@@ -148,6 +148,7 @@ const std::vector<Backend>& list() {
         avx2.ops.q8k_batch_size = &q8k_batch_size_avx2;
         avx2.ops.q8k_batch_quantize = &q8k_batch_quantize_avx2;
         avx2.ops.matvec_q8k_batch_pre = &matvec_q8k_batch_pre_avx2;
+        avx2.ops.attn_fma = true;
         b.push_back(avx2);
         b.push_back(sse4);
 #endif

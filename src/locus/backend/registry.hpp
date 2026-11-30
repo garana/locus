@@ -214,6 +214,13 @@ struct Ops {
      */
     bool packs_block32 = false;
     /**
+     * True when the CPU attention (model/gqa_attend.hpp) takes its AVX2
+     * + FMA build, decode and prefill alike (i#1311): the avx2 entry.
+     * Its bits differ from the AVX / 4-wide build every other CPU
+     * backend keeps.
+     */
+    bool attn_fma = false;
+    /**
      * True when matvec and matvec_batch run on the CPU (the scalar,
      * neon, sse4 and avx2 entries, and metal's, which runs what its
      * forward does not take on the best CPU kernels): CPU-only paths
