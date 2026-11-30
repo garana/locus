@@ -101,8 +101,11 @@ EngineChoice encoder_engine() {
     if (cuda != nullptr && cuda->available) {
         return {"cuda", &cuda->ops};
     }
+    // vulkan_kernels_build last: on a discrete GPU it builds the State
+    // (the kernels) once, which this pick then uses.
     if (backend::vulkan_backend_usable() &&
-        backend::vulkan_device_beats_cpu()) {
+        backend::vulkan_device_beats_cpu() &&
+        backend::vulkan_kernels_build()) {
         return {"vulkan", &backend::vulkan_image_ops()};
     }
     return {backend::best_backend().name, nullptr};

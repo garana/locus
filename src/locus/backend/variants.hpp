@@ -399,6 +399,15 @@ bool vulkan_imports_host_memory();
 bool vulkan_backend_usable();
 
 /**
+ * @returns true when vulkan_backend_usable() and the device's kernels
+ *     build (its State, every pipeline: the first call compiles them).
+ *     A failure is cached and reported once, never thrown, so a caller
+ *     that picks Vulkan for itself (the server's encoder engine) falls
+ *     back to the CPU on a driver that opens but cannot build.
+ */
+bool vulkan_kernels_build();
+
+/**
  * @returns The Vulkan device's name, or "" when no device is usable.
  *     Opens the device on first use and takes the GPU lock, so call it
  *     once at startup, not on a hot path.

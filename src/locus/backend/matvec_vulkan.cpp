@@ -1970,6 +1970,32 @@ bool vulkan_backend_usable() {
     return result[want] == 1;
 }
 
+bool vulkan_kernels_build() {
+    if (!vulkan_backend_usable()) {
+        return false;
+    }
+    // Once per device; not under the probe's lock, since state() takes
+    // the device locks and a caller may already hold state_mu().
+    static std::atomic<int> result[kMaxDevices];  // 0 unknown, 1, 2
+    const int d = current_device();  // < kMaxDevices: usable checked
+    int r = result[d].load();
+    if (r == 0) {
+        try {
+            std::lock_guard lk(state_mu());
+            (void)state();
+            r = 1;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr,
+                         "locus: Vulkan device %d opens, but its kernels "
+                         "failed to build: %s\n",
+                         d, e.what());
+            r = 2;
+        }
+        result[d].store(r);
+    }
+    return r == 1;
+}
+
 float* vulkan_alloc_kv(std::size_t n_floats) {
     std::lock_guard lk(state_mu());
     State& s = state();
@@ -2402,7 +2428,7 @@ void conv2d_vulkan(std::span<const float> in, std::uint32_t in_ch,
 }
 
 bool vulkan_imports_host_memory() {
-    if (!vulkan_backend_usable()) {
+    if (!vulkan_kernels_build()) {
         return false;
     }
     std::lock_guard lk(state_mu());
@@ -2410,7 +2436,7 @@ bool vulkan_imports_host_memory() {
 }
 
 std::string vulkan_device_name() {
-    if (!vulkan_backend_usable()) {
+    if (!vulkan_kernels_build()) {
         return "";
     }
     std::lock_guard lk(state_mu());
