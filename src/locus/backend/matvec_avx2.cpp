@@ -527,8 +527,8 @@ void block32_rows(const Mat& w, const float* xd, const std::int8_t* xq,
 
 // K-quant rows against Q8_K activations in their plain order
 // (quantize_activation_q8k_sse4), ported from ggml's __AVX2__
-// ggml_vec_dot_q4_K_q8_K (its int part in row_q4k_exact) and
-// ggml_vec_dot_q6_K_q8_K and the others below
+// ggml_vec_dot_q4_K_q8_K and ggml_vec_dot_q6_K_q8_K (their int parts
+// in row_q4k_exact, q6_k_chunks and row_q6k_exact) and the others below
 // (ggml/src/ggml-cpu/arch/x86/quants.c at llama.cpp e8e6c7a), MIT
 // License, Copyright (c) 2023-2026 The ggml authors: see
 // third_party/ggml/LICENSE. Per block the exact int sums in eight
@@ -536,7 +536,8 @@ void block32_rows(const Mat& w, const float* xd, const std::int8_t* xq,
 // in four more), then a horizontal sum: llama.cpp's float order, not
 // the scalar kernel's. Each row is decoded once for kT tokens, and
 // every (row, token) takes the one-token steps, so a batch gives the
-// one-token bits. Q4_K takes the eight-row kernels further down.
+// one-token bits. Q4_K and Q6_K take the eight-row kernels further
+// down.
 
 /** One token's Q8_K activation: per 256-block scale, int8 quants
  *  (plain order) and 16-wide sums. */
@@ -568,79 +569,6 @@ inline float hsum4(__m128 a) {
     a = _mm_add_ps(a, _mm_movehl_ps(a, a));
     a = _mm_add_ss(a, _mm_movehdup_ps(a));
     return _mm_cvtss_f32(a);
-}
-
-/** One Q6_K row (210 B blocks) against kT tokens; out[t] per token. */
-template <int kT>
-void row_q6_k_avx2(const std::byte* row, const ActK* a, std::size_t nb,
-                   float* out) {
-    const __m256i m4 = _mm256_set1_epi8(0xF);
-    const __m256i m2 = _mm256_set1_epi8(3);
-    const __m256i m32s = _mm256_set1_epi8(32);
-    __m256 acc[kT];
-    for (int t = 0; t < kT; ++t) {
-        acc[t] = _mm256_setzero_ps();
-    }
-    for (std::size_t i = 0; i < nb; ++i) {
-        const std::byte* blk = row + i * 210;
-        const float wd = f16_to_f32(load_u16(blk + 208));
-        const auto* ql = reinterpret_cast<const __m256i*>(blk);
-        const auto* qh = reinterpret_cast<const __m256i*>(blk + 128);
-        const __m128i scales =
-            _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 192));
-        __m256i sumi[kT];
-        for (int t = 0; t < kT; ++t) {
-            sumi[t] = _mm256_setzero_si256();
-        }
-        for (int j = 0; j < 2; ++j) {
-            // Scales 2s and 2s+1 as int16, eight lanes each.
-            __m256i sc[4];
-            for (int k = 0; k < 4; ++k) {
-                const int s = 4 * j + k;
-                sc[k] = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(
-                    scales, _mm_unpacklo_epi64(
-                                _mm_set1_epi8(static_cast<char>(2 * s)),
-                                _mm_set1_epi8(static_cast<char>(2 * s + 1)))));
-            }
-            const __m256i b1 = _mm256_loadu_si256(ql + 2 * j);
-            const __m256i b2 = _mm256_loadu_si256(ql + 2 * j + 1);
-            const __m256i bh = _mm256_loadu_si256(qh + j);
-            const auto hi = [&](int shift) {
-                return _mm256_slli_epi16(
-                    _mm256_and_si256(_mm256_srli_epi16(bh, shift), m2), 4);
-            };
-            const __m256i q[4] = {
-                _mm256_or_si256(_mm256_and_si256(b1, m4), hi(0)),
-                _mm256_or_si256(_mm256_and_si256(b2, m4), hi(2)),
-                _mm256_or_si256(
-                    _mm256_and_si256(_mm256_srli_epi16(b1, 4), m4), hi(4)),
-                _mm256_or_si256(
-                    _mm256_and_si256(_mm256_srli_epi16(b2, 4), m4), hi(6))};
-            for (int t = 0; t < kT; ++t) {
-                const auto* q8 = reinterpret_cast<const __m256i*>(
-                    a[t].qs + i * 256 + j * 128);
-                __m256i s = _mm256_setzero_si256();
-                for (int k = 0; k < 4; ++k) {
-                    const __m256i x = _mm256_loadu_si256(q8 + k);
-                    // (q - 32) . x as q . x - 32 . x: maddubs needs
-                    // unsigned weights.
-                    const __m256i p = _mm256_sub_epi16(
-                        _mm256_maddubs_epi16(q[k], x),
-                        _mm256_maddubs_epi16(m32s, x));
-                    s = _mm256_add_epi32(s, _mm256_madd_epi16(sc[k], p));
-                }
-                sumi[t] = _mm256_add_epi32(sumi[t], s);
-            }
-        }
-        for (int t = 0; t < kT; ++t) {
-            const float d = a[t].d[i] * wd;
-            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d),
-                                     _mm256_cvtepi32_ps(sumi[t]), acc[t]);
-        }
-    }
-    for (int t = 0; t < kT; ++t) {
-        out[t] = hsum(acc[t]);
-    }
 }
 
 /**
@@ -1372,18 +1300,17 @@ void row_k_avx2(gguf::TensorType type, const std::byte* row,
         row_q3_k_avx2<kT>(row, a, nb, out);
     } else if (type == T::kQ5_K) {
         row_q5_k_avx2<kT>(row, a, nb, out);
-    } else if (type == T::kQ6_K) {
-        row_q6_k_avx2<kT>(row, a, nb, out);
     } else {
-        // Q4_K takes q4k_rows; any type here would decode wrong.
+        // Q4_K and Q6_K take kgroup_rows; any type here would decode
+        // wrong.
         throw std::logic_error("row_k_avx2: no row kernel for this type");
     }
 }
 
 /**
- * Rows of a plain-order Q8_K matrix (every k_type but Q4_K, which
- * takes q4k_rows) against tokens [t0, t1) of act(t): four tokens per
- * decoded row block, the rest one by one.
+ * Rows of a plain-order Q8_K matrix (every k_type but Q4_K and Q6_K,
+ * which take kgroup_rows) against tokens [t0, t1) of act(t): four
+ * tokens per decoded row block, the rest one by one.
  */
 template <class Act>
 void k_rows(const Mat& w, std::uint32_t t0, std::uint32_t t1,
@@ -1602,23 +1529,267 @@ float row_q4k_exact(const std::byte* row, const ActK& a, std::size_t nb) {
     return acc;
 }
 
+// Q6_K eight rows a group, row l in int32 lane l, as Q4_K above. The
+// 6-bit codes q stay unsigned (0..63; the weight is q - 32): two words
+// add in int16 (at most 2 * 2 * 63 * 127 = 32004), and one madd by the
+// 16-weight sub-block's int8 scale, held in both int16 halves of a
+// lane, takes them to int32. The offset term 32 sum_s sc_s bs_s (bs_s
+// the token's 16-wide sums, already int16 pairs in Q8_K's bsums) takes
+// eight madds of (sc_2q, sc_2q+1) pairs. Then one FMA by d * x_d per
+// (group, token, block). Every sum is an exact int: |sum_s sc_s q.x| is
+// at most 16 * 128 * 16 * 63 * 127, |32 sum_s sc_s bs_s| at most
+// 32 * 16 * 128 * 2032, both inside int32.
+
+/** One Q6_K block of an eight-row group, as packed. */
+struct GrpQ6K {
+    __m256i w[8][8];  // 32-weight chunk c, word j (weights 32 c + 4 j ..)
+    __m256i sc[16];   // sub-block s's scale, in both int16 halves
+    __m256i scp[8];   // scales of sub-blocks 2 q (low int16), 2 q + 1
+    __m256 d;
+};
+
+/** Writes a Q6_K block's eight 32-weight chunks of codes (0..63, the
+ *  weight plus 32) to u, in weight order, as ggml unpacks them. */
+inline void q6_k_chunks(const std::byte* blk, __m256i* u) {
+    const __m256i m4 = _mm256_set1_epi8(0xF);
+    const __m256i m2 = _mm256_set1_epi8(3);
+    for (int n = 0; n < 2; ++n) {
+        const auto* ql = reinterpret_cast<const __m256i*>(blk + 64 * n);
+        const __m256i b1 = _mm256_loadu_si256(ql);
+        const __m256i b2 = _mm256_loadu_si256(ql + 1);
+        const __m256i bh = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(blk + 128 + 32 * n));
+        const auto hi = [&](int shift) {
+            return _mm256_slli_epi16(
+                _mm256_and_si256(_mm256_srli_epi16(bh, shift), m2), 4);
+        };
+        u[4 * n] = _mm256_or_si256(_mm256_and_si256(b1, m4), hi(0));
+        u[4 * n + 1] = _mm256_or_si256(_mm256_and_si256(b2, m4), hi(2));
+        u[4 * n + 2] = _mm256_or_si256(
+            _mm256_and_si256(_mm256_srli_epi16(b1, 4), m4), hi(4));
+        u[4 * n + 3] = _mm256_or_si256(
+            _mm256_and_si256(_mm256_srli_epi16(b2, 4), m4), hi(6));
+    }
+}
+
+/** @returns The int16 bit pattern of v in the low half of a word, and
+ *  of hi in the high half. */
+inline std::int32_t int16_pair(int v, int hi) {
+    return static_cast<std::int32_t>(
+        static_cast<std::uint32_t>(static_cast<std::uint16_t>(v)) |
+        (static_cast<std::uint32_t>(static_cast<std::uint16_t>(hi)) << 16));
+}
+
+/** Packs rows r0 .. r0 + 7 of a Q6_K w into g[0 .. nb); a row past the
+ *  last repeats the last (its lane is never stored). */
+void pack_group_q6k(const Mat& w, std::uint32_t r0, GrpQ6K* g) {
+    const std::size_t nb = w.cols / 256;
+    const std::size_t rb = nb * 210;
+    const std::byte* row[8];
+    for (std::uint32_t l = 0; l < 8; ++l) {
+        row[l] = w.data + std::min(r0 + l, w.rows - 1) * rb;
+    }
+    for (std::size_t b = 0; b < nb; ++b) {
+        __m256i u[8][8];  // chunk c, row l: its 32 codes
+        alignas(32) std::int32_t sc[16][8], scp[8][8];
+        alignas(16) std::uint16_t hd[8];
+        for (int l = 0; l < 8; ++l) {
+            const std::byte* blk = row[l] + b * 210;
+            hd[l] = load_u16(blk + 208);
+            std::int8_t s8[16];
+            std::memcpy(s8, blk + 192, 16);
+            for (int s = 0; s < 16; ++s) {
+                sc[s][l] = int16_pair(s8[s], s8[s]);
+            }
+            for (int q = 0; q < 8; ++q) {
+                scp[q][l] = int16_pair(s8[2 * q], s8[2 * q + 1]);
+            }
+            __m256i c8[8];
+            q6_k_chunks(blk, c8);
+            for (int c = 0; c < 8; ++c) {
+                u[c][l] = c8[c];
+            }
+        }
+        for (int c = 0; c < 8; ++c) {
+            transpose8x32(u[c], g[b].w[c]);
+        }
+        for (int s = 0; s < 16; ++s) {
+            g[b].sc[s] = _mm256_load_si256(
+                reinterpret_cast<const __m256i*>(sc[s]));
+        }
+        for (int q = 0; q < 8; ++q) {
+            g[b].scp[q] = _mm256_load_si256(
+                reinterpret_cast<const __m256i*>(scp[q]));
+        }
+        g[b].d = _mm256_cvtph_ps(
+            _mm_load_si128(reinterpret_cast<const __m128i*>(hd)));
+    }
+}
+
 /**
- * Rows [0, rows) of a Q4_K matrix against tokens [t0, t1) of act(t):
- * from four tokens, eight rows a group, packed once per call
- * (pack_group_q4k), two tokens a pass, the last token alone; under
- * four, row_q4k_exact per (row, token). Both give the same bits.
+ * A packed Q6_K group (g, nb blocks) against kT tokens a[t]; aux is
+ * unused (Q4_K's sub-block sums).
+ *
+ * @param out Row l, token t goes to out[l * stride + t], l < lanes.
  */
-template <class Act>
-void q4k_rows(const Mat& w, std::uint32_t t0, std::uint32_t t1,
-              const Act& act, float* out, std::size_t stride) {
+template <int kT>
+void group_q6k_tokens(const GrpQ6K* g, std::size_t nb, const ActK* a,
+                      const std::int32_t* const* /*aux*/, float* out,
+                      std::size_t stride, std::uint32_t lanes) {
+    __m256 acc[kT];
+    for (int t = 0; t < kT; ++t) {
+        acc[t] = _mm256_setzero_ps();
+    }
+    for (std::size_t b = 0; b < nb; ++b) {
+        __m256i isum[kT], corr[kT];
+        for (int t = 0; t < kT; ++t) {
+            isum[t] = _mm256_setzero_si256();
+            corr[t] = _mm256_setzero_si256();
+        }
+        for (int c = 0; c < 8; ++c) {
+            // Words 0-3 are sub-block 2c, 4-7 sub-block 2c + 1; two
+            // words a madd.
+            for (int j = 0; j < 8; j += 2) {
+                const __m256i w0 = g[b].w[c][j];
+                const __m256i w1 = g[b].w[c][j + 1];
+                const __m256i s = g[b].sc[2 * c + j / 4];
+                for (int t = 0; t < kT; ++t) {
+                    const std::int8_t* x = a[t].qs + b * 256 + c * 32 + j * 4;
+                    const __m256i p = _mm256_add_epi16(
+                        _mm256_maddubs_epi16(w0, bcast_word(x)),
+                        _mm256_maddubs_epi16(w1, bcast_word(x + 4)));
+                    isum[t] = _mm256_add_epi32(isum[t],
+                                               _mm256_madd_epi16(p, s));
+                }
+            }
+        }
+        for (int q = 0; q < 8; ++q) {
+            for (int t = 0; t < kT; ++t) {
+                // bsums 2q and 2q + 1 of the block: one int16 pair.
+                corr[t] = _mm256_add_epi32(
+                    corr[t],
+                    _mm256_madd_epi16(
+                        g[b].scp[q],
+                        bcast_word(reinterpret_cast<const std::int8_t*>(
+                            a[t].bsums + b * 16 + q * 2))));
+            }
+        }
+        for (int t = 0; t < kT; ++t) {
+            const __m256i dot =
+                _mm256_sub_epi32(isum[t], _mm256_slli_epi32(corr[t], 5));
+            acc[t] = _mm256_fmadd_ps(
+                _mm256_cvtepi32_ps(dot),
+                _mm256_mul_ps(g[b].d, _mm256_set1_ps(a[t].d[b])), acc[t]);
+        }
+    }
+    for (int t = 0; t < kT; ++t) {
+        alignas(32) float v[8];
+        _mm256_store_ps(v, acc[t]);
+        for (std::uint32_t l = 0; l < lanes; ++l) {
+            out[l * stride + t] = v[l];
+        }
+    }
+}
+
+/**
+ * One Q6_K row against one token with group_q6k_tokens' bits, without
+ * the packing: per block the same exact sum_s sc_s (q - 32) . x, here
+ * as ggml's q . x - 32 . x per 32 codes and a horizontal int sum, then
+ * the same float steps (one convert, d * x_d, an FMA) on a scalar.
+ */
+float row_q6k_exact(const std::byte* row, const ActK& a, std::size_t nb) {
+    const __m256i m32s = _mm256_set1_epi8(32);
+    float acc = 0.0f;
+    for (std::size_t i = 0; i < nb; ++i) {
+        const std::byte* blk = row + i * 210;
+        std::int8_t s8[16];
+        std::memcpy(s8, blk + 192, 16);
+        __m256i u[8];
+        q6_k_chunks(blk, u);
+        __m256i sumi = _mm256_setzero_si256();
+        for (int c = 0; c < 8; ++c) {
+            const __m256i x = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(a.qs + i * 256 + c * 32));
+            const __m256i p = _mm256_sub_epi16(_mm256_maddubs_epi16(u[c], x),
+                                               _mm256_maddubs_epi16(m32s, x));
+            // Int16 lanes 0-7 hold weights 0-15 (sub-block 2c), 8-15
+            // weights 16-31 (2c + 1).
+            const __m256i s = _mm256_set_m128i(_mm_set1_epi16(s8[2 * c + 1]),
+                                               _mm_set1_epi16(s8[2 * c]));
+            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(p, s));
+        }
+        acc = std::fma(static_cast<float>(hsum_i32(sumi)),
+                       f16_to_f32(load_u16(blk + 208)) * a.d[i], acc);
+    }
+    return acc;
+}
+
+/** Q4_K's eight-row group kernels for kgroup_rows. */
+struct KQ4K {
+    using Grp = GrpQ4K;
+    static constexpr std::size_t kBlk = 144;
+    /** Aux words per block: each token's sub-block sums (two 16-wide
+     *  sums each, at most 32 * 127 = 4064), two to a word. */
+    static constexpr std::size_t kAux = 4;
+    static void pack(const Mat& w, std::uint32_t r0, Grp* g) {
+        pack_group_q4k(w, r0, g);
+    }
+    template <int T>
+    static void tokens(const Grp* g, std::size_t nb, const ActK* a,
+                       const std::int32_t* const* aux, float* out,
+                       std::size_t stride, std::uint32_t lanes) {
+        group_q4k_tokens<T>(g, nb, a, aux, out, stride, lanes);
+    }
+    static float exact(const std::byte* row, const ActK& a, std::size_t nb) {
+        return row_q4k_exact(row, a, nb);
+    }
+    static void aux(const ActK& a, std::size_t nb, std::int32_t* dst) {
+        for (std::size_t k = 0; k < nb * 4; ++k) {
+            const std::int16_t* s = a.bsums + k * 4;
+            dst[k] = int16_pair(s[0] + s[1], s[2] + s[3]);
+        }
+    }
+};
+
+/** Q6_K's eight-row group kernels for kgroup_rows. */
+struct KQ6K {
+    using Grp = GrpQ6K;
+    static constexpr std::size_t kBlk = 210;
+    static constexpr std::size_t kAux = 0;  // reads the bsums as they are
+    static void pack(const Mat& w, std::uint32_t r0, Grp* g) {
+        pack_group_q6k(w, r0, g);
+    }
+    template <int T>
+    static void tokens(const Grp* g, std::size_t nb, const ActK* a,
+                       const std::int32_t* const* aux, float* out,
+                       std::size_t stride, std::uint32_t lanes) {
+        group_q6k_tokens<T>(g, nb, a, aux, out, stride, lanes);
+    }
+    static float exact(const std::byte* row, const ActK& a, std::size_t nb) {
+        return row_q6k_exact(row, a, nb);
+    }
+    static void aux(const ActK&, std::size_t, std::int32_t*) {}
+};
+
+/**
+ * Rows [0, rows) of a Q4_K (K = KQ4K) or Q6_K (KQ6K) matrix against
+ * tokens [t0, t1) of act(t): from four tokens, eight rows a group,
+ * packed once per call (K::pack), two tokens a pass, the last token
+ * alone; under four, K::exact per (row, token), whose packing would
+ * cost more than it saves. Both give the same bits.
+ */
+template <class K, class Act>
+void kgroup_rows(const Mat& w, std::uint32_t t0, std::uint32_t t1,
+                 const Act& act, float* out, std::size_t stride) {
+    using Grp = typename K::Grp;
     constexpr int kT = 2;
     const std::size_t nb = w.cols / 256;
     if (t1 - t0 < 4) {
-        const std::size_t rb = nb * 144;
+        const std::size_t rb = nb * K::kBlk;
         for (std::uint32_t t = t0; t < t1; ++t) {
             const ActK a = act(t);
             for (std::uint32_t r = 0; r < w.rows; ++r) {
-                out[r * stride + t] = row_q4k_exact(w.data + r * rb, a, nb);
+                out[r * stride + t] = K::exact(w.data + r * rb, a, nb);
             }
         }
         return;
@@ -1626,24 +1797,16 @@ void q4k_rows(const Mat& w, std::uint32_t t0, std::uint32_t t1,
     // Hand-aligned, as block32_rows' scratch (GCC's allocator under the
     // target pragma gives 16 B).
     thread_local std::vector<std::byte> grp_bytes;
-    thread_local std::vector<std::int32_t> bsp;
-    grp_bytes.resize((nb + 1) * sizeof(GrpQ4K));
+    thread_local std::vector<std::int32_t> aux;
+    grp_bytes.resize((nb + 1) * sizeof(Grp));
     void* grp_p = grp_bytes.data();
     std::size_t grp_space = grp_bytes.size();
-    GrpQ4K* const grp = static_cast<GrpQ4K*>(std::align(
-        alignof(GrpQ4K), nb * sizeof(GrpQ4K), grp_p, grp_space));
-    // Each token's sub-block sums (two 16-wide sums each, at most 32 *
-    // 127 = 4064), two to an int32 word for the min madds.
-    bsp.resize((t1 - t0) * nb * 4);
-    for (std::uint32_t t = t0; t < t1; ++t) {
-        const ActK a = act(t);
-        for (std::size_t k = 0; k < nb * 4; ++k) {
-            const std::int16_t* s = a.bsums + k * 4;
-            const auto lo = static_cast<std::uint16_t>(s[0] + s[1]);
-            const auto hi = static_cast<std::uint16_t>(s[2] + s[3]);
-            bsp[(t - t0) * nb * 4 + k] = static_cast<std::int32_t>(
-                static_cast<std::uint32_t>(lo) |
-                (static_cast<std::uint32_t>(hi) << 16));
+    Grp* const grp = static_cast<Grp*>(
+        std::align(alignof(Grp), nb * sizeof(Grp), grp_p, grp_space));
+    if constexpr (K::kAux > 0) {
+        aux.resize((t1 - t0) * nb * K::kAux);
+        for (std::uint32_t t = t0; t < t1; ++t) {
+            K::aux(act(t), nb, aux.data() + (t - t0) * nb * K::kAux);
         }
     }
     const auto run = [&]<int T>(std::uint32_t r0, std::uint32_t t,
@@ -1652,14 +1815,15 @@ void q4k_rows(const Mat& w, std::uint32_t t0, std::uint32_t t1,
         const std::int32_t* c[T];
         for (int k = 0; k < T; ++k) {
             a[k] = act(t + k);
-            c[k] = bsp.data() + (t + k - t0) * nb * 4;
+            c[k] = K::kAux > 0 ? aux.data() + (t + k - t0) * nb * K::kAux
+                               : nullptr;
         }
-        group_q4k_tokens<T>(grp, nb, a, c, out + r0 * stride + t, stride,
-                            lanes);
+        K::template tokens<T>(grp, nb, a, c, out + r0 * stride + t, stride,
+                              lanes);
     };
     for (std::uint32_t r0 = 0; r0 < w.rows; r0 += 8) {
         const std::uint32_t lanes = std::min<std::uint32_t>(8, w.rows - r0);
-        pack_group_q4k(w, r0, grp);
+        K::pack(w, r0, grp);
         std::uint32_t t = t0;
         for (; t + kT <= t1; t += kT) {
             run.template operator()<kT>(r0, t, lanes);
@@ -1668,6 +1832,22 @@ void q4k_rows(const Mat& w, std::uint32_t t0, std::uint32_t t1,
             run.template operator()<1>(r0, t, lanes);
         }
     }
+}
+
+/** Calls kgroup_rows for w's type and returns true, or returns false
+ *  for a type that takes k_rows. */
+template <class Act>
+bool kgroup_rows_for(const Mat& w, std::uint32_t t0, std::uint32_t t1,
+                     const Act& act, float* out, std::size_t stride) {
+    if (w.type == gguf::TensorType::kQ4_K) {
+        kgroup_rows<KQ4K>(w, t0, t1, act, out, stride);
+        return true;
+    }
+    if (w.type == gguf::TensorType::kQ6_K) {
+        kgroup_rows<KQ6K>(w, t0, t1, act, out, stride);
+        return true;
+    }
+    return false;
 }
 
 }  // namespace
@@ -1745,9 +1925,7 @@ void matvec_avx2_q8k(const Mat& w, std::span<const float> x,
         quantize_activation_q8k_sse4(x, hd.data(), hqs.data(), hbs.data());
         const ActK a{hd.data(), hqs.data(), hbs.data()};
         const auto act = [&](std::uint32_t) { return a; };
-        if (w.type == gguf::TensorType::kQ4_K) {
-            q4k_rows(w, 0, 1, act, out.data(), 1);
-        } else {
+        if (!kgroup_rows_for(w, 0, 1, act, out.data(), 1)) {
             k_rows(w, 0, 1, act, out.data(), 1);
         }
         return;
@@ -1806,10 +1984,8 @@ void matvec_q8k_batch_pre_avx2(const Mat& w, const QuantBatch& b,
                         b.bsums.data() + t * nb * 16};
         };
         for (std::uint32_t t0 = 0; t0 < n; t0 += tile) {
-            if (w.type == gguf::TensorType::kQ4_K) {
-                q4k_rows(w, t0, std::min(n, t0 + tile), act,
-                         out_batch.data(), n);
-            } else {
+            if (!kgroup_rows_for(w, t0, std::min(n, t0 + tile), act,
+                                 out_batch.data(), n)) {
                 k_rows(w, t0, std::min(n, t0 + tile), act,
                        out_batch.data(), n);
             }
