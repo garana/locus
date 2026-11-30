@@ -325,6 +325,70 @@ TEST_CASE("gqa attention AVX build gives the 4-wide bits", "[threads]") {
     }
 }
 
+// i#1311: the AVX2 + FMA build has its own bits, but decode and batch
+// must agree on them, whatever the block, thread count, the eight-query
+// groups' tails and the 64-position value tiles; and it must stay close
+// to the AVX / 4-wide build.
+TEST_CASE("gqa attention FMA build: decode and batch agree", "[threads]") {
+    if (!locus::model::attend_fma_cpu()) {
+        SKIP("CPU lacks AVX2 / FMA (or not x86-64)");
+    }
+    using locus::model::AttendIsa;
+    constexpr std::uint32_t heads = 8, group = 4;
+    std::uint32_t s = 13;
+    auto rnd = [&s] {
+        s = s * 1664525u + 1013904223u;
+        return static_cast<float>(s >> 8) / (1u << 24) - 0.5f;
+    };
+    // {head size, query tokens, positions cached before them}
+    const std::uint32_t shapes[][3] = {
+        {64, 13, 40}, {64, 20, 0}, {64, 9, 150}, {128, 7, 70}};
+    for (const auto& [hd, n, base] : shapes) {
+        const std::uint32_t kv = heads / group * hd;
+        const std::uint32_t total = base + n;
+        std::vector<float> q(std::size_t{n} * heads * hd),
+            k(std::size_t{total} * kv), v(std::size_t{total} * kv);
+        for (auto* vec : {&q, &k, &v}) {
+            for (auto& x : *vec) {
+                x = rnd();
+            }
+        }
+        auto krow = [&](std::uint32_t t) { return k.data() + t * kv; };
+        auto vrow = [&](std::uint32_t t) { return v.data() + t * kv; };
+        const std::size_t qs = std::size_t{heads} * hd;
+        const auto decode = [&](AttendIsa isa) {
+            std::vector<float> out(q.size(), -1.0f);
+            for (std::uint32_t t = 0; t < n; ++t) {
+                locus::model::gqa_attend(
+                    q.data() + t * qs, out.data() + t * qs, heads, hd, group,
+                    base + t, 0.25f, krow, vrow,
+                    locus::model::kAttendMinWork, isa);
+            }
+            return out;
+        };
+        const std::vector<float> dec = decode(AttendIsa::kFma);
+        const std::vector<float> ref = decode(AttendIsa::kAuto);
+        for (const char* th : {"1", "4"}) {
+            DYNAMIC_SECTION("hd " << hd << " n " << n << " base " << base
+                                  << " threads " << th) {
+                setenv("LOCUS_THREADS", th, 1);
+                std::vector<float> bat(q.size(), -1.0f);
+                locus::model::gqa_attend_batch(q.data(), bat.data(), qs, n,
+                                               base, heads, hd, group, 0.25f,
+                                               krow, vrow, AttendIsa::kFma);
+                unsetenv("LOCUS_THREADS");
+                REQUIRE(std::memcmp(bat.data(), dec.data(),
+                                    dec.size() * sizeof(float)) == 0);
+                for (std::size_t i = 0; i < dec.size(); ++i) {
+                    INFO("element " << i);
+                    REQUIRE(dec[i] ==
+                            Catch::Approx(ref[i]).epsilon(1e-4).margin(1e-5));
+                }
+            }
+        }
+    }
+}
+
 // i#45: a Scope makes a pool of its own the calling thread's current
 // one, so every loop that thread runs fans out there; it nests, and
 // other threads keep the process-wide pool.

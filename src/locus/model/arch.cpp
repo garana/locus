@@ -127,7 +127,8 @@ void llama_attention(const TransformerModel& m,
     };
 
     gqa_attend(ws.q.data(), ws.out.data(), hp.n_heads, hd, group, pos,
-               hp.kq_scale, krow_at, vrow_at);
+               hp.kq_scale, krow_at, vrow_at, kAttendMinWork,
+               attend_isa(op));
 }
 
 std::uint32_t llama_kv_dim(const Hparams& hp) {
@@ -769,7 +770,8 @@ void qwen2moe_attention(const TransformerModel& m,
     };
 
     gqa_attend(ws.q.data(), ws.out.data(), hp.n_heads, hd, group, pos,
-               hp.kq_scale, krow_at, vrow_at);
+               hp.kq_scale, krow_at, vrow_at, kAttendMinWork,
+               attend_isa(op));
 }
 
 // ---- qwen3moe (Qwen3 MoE, Qwen3-Coder): GQA with per-head q/k RMS
@@ -891,7 +893,8 @@ void qwen3moe_attention(const TransformerModel& m,
     };
 
     gqa_attend(q.data(), ws.out.data(), hp.n_heads, hd, group, pos,
-               hp.kq_scale, krow_at, vrow_at);
+               hp.kq_scale, krow_at, vrow_at, kAttendMinWork,
+               attend_isa(op));
 }
 
 // ---- dbrx (Databricks DBRX): GQA with a FUSED qkv projection +
@@ -1008,7 +1011,8 @@ void dbrx_attention(const TransformerModel& m,
     };
 
     gqa_attend(ws.q.data(), ws.out.data(), hp.n_heads, hd, group, pos,
-               hp.kq_scale, krow_at, vrow_at);
+               hp.kq_scale, krow_at, vrow_at, kAttendMinWork,
+               attend_isa(op));
 }
 
 /**
@@ -1450,7 +1454,8 @@ void kolibri1_attend(const TransformerModel& m,
     gqa_attend(
         q.data(), out, hp.n_heads, hd, group, n - 1, hp.kq_scale,
         [&](std::uint32_t t) { return krow_at(t0 + t); },
-        [&](std::uint32_t t) { return vrow_at(t0 + t); });
+        [&](std::uint32_t t) { return vrow_at(t0 + t); }, kAttendMinWork,
+        attend_isa(m.ops()));
 }
 
 /**

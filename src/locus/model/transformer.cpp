@@ -1224,7 +1224,8 @@ void TransformerModel::attend_plain_batch(
                 },
                 [&](std::uint32_t p) -> const float* {
                     return cache.v(s, l, p);
-                });
+                },
+                kAttendMinWork, attend_isa(op));
         }
     }
     matvec_batch(op, lay.wo, b.xb2, b.q, n);
@@ -1947,7 +1948,8 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                     },
                     [&](std::uint32_t p) -> const float* {
                         return cache.v(seq, l, p);
-                    });
+                    },
+                    attend_isa(op));
             }
             matvec_batch(op, lay.wo, ab, {qb.data(), std::size_t{n} * E},
                          n);
