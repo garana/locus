@@ -22,6 +22,7 @@
 #include "locus/backend/metal/context.hpp"
 #include "locus/backend/metal/matvec.hpp"
 #include "locus/backend/registry.hpp"
+#include "locus/backend/repack.hpp"
 #include "locus/backend/variants.hpp"
 #include "locus/embed/embedding_model.hpp"
 #include "locus/gguf/gguf.hpp"
@@ -384,6 +385,59 @@ TEST_CASE("bench: neon q8k block-32 prefill batch", "[.][bench]") {
     }
     SUCCEED();
 }
+
+#if defined(LOCUS_HAS_NEON_DOTPROD_FAST_VARIANT)
+TEST_CASE("bench: neon dotprod fast K-quant load-time copy",
+          "[.][bench]") {
+    // i#1243: Llama 3.2 1B's ffn_down (2048 x 8192) as Q4_K and Q6_K,
+    // one thread, ns per token for one token and a 64-token batch, the
+    // rows as stored against the load-time copy.
+    if (!locus::sys::detect().dotprod) {
+        SKIP("CPU has no dotprod");
+    }
+    using TT = locus::gguf::TensorType;
+    namespace fast = locus::backend::neon_dotprod_fast;
+    const std::uint32_t rows = 2048, cols = 8192;
+    constexpr std::uint32_t kN = 64;
+    std::mt19937 rng(1243);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> xb(std::size_t{kN} * cols), ob(std::size_t{kN} * rows);
+    for (auto& v : xb) {
+        v = dist(rng);
+    }
+    const int iters = 5;
+    for (const auto& [type, name, bytes, d_off, dmin_off] :
+         {std::tuple{TT::kQ4_K, "Q4_K", std::size_t{144}, std::size_t{0}, 2},
+          std::tuple{TT::kQ6_K, "Q6_K", std::size_t{210}, std::size_t{208},
+                     -1}}) {
+        auto w = make_kquant(rows, cols, bytes, d_off, dmin_off, 12);
+        const Mat m{type, w.data(), rows, cols};
+        std::vector<float> out(rows);
+        const auto run = [&](const char* how) {
+            const double one = time_matvec(
+                &fast::matvec_neon_q8k, m,
+                std::span<const float>(xb.data(), cols), out, iters);
+            fast::matvec_batch_neon_q8k(m, xb, ob, kN);  // warm
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < iters; ++i) {
+                fast::matvec_batch_neon_q8k(m, xb, ob, kN);
+            }
+            const double b = std::chrono::duration<double, std::nano>(
+                                 std::chrono::steady_clock::now() - t0)
+                                 .count() /
+                             iters / kN;
+            WARN(name << " " << how << ": one-token " << one
+                      << "ns; batched " << kN << ": " << b << "ns/token");
+        };
+        run("rows");
+        locus::backend::PackedBlock32 pk(m);
+        locus::backend::PackedBlock32* const set[] = {&pk};
+        locus::backend::register_packed(set);
+        run("copy");
+    }
+    SUCCEED();
+}
+#endif
 #endif
 
 // i#52 measure-first: the last stage projects out_w_ (the LM head, the
