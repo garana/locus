@@ -323,3 +323,15 @@ TEST_CASE("vulkan weights written through mapped reach the kernel",
         ctx.destroy_buffer(b);
     }
 }
+
+// i#1303: the start-up check opens a device without its pipelines; it
+// must agree with a full construction, and refuse a missing device.
+TEST_CASE("vulkan probe agrees with a full context", "[vulkan][device]") {
+    const bool full = VulkanContext::available();
+    CHECK(VulkanContext::probe() == full);
+    const auto n = VulkanContext::devices().size();
+    CHECK_FALSE(VulkanContext::probe(static_cast<int>(n)));
+    if (full) {
+        CHECK(locus::backend::vulkan_backend_usable());
+    }
+}

@@ -394,8 +394,18 @@ void vulkan_attention(std::span<const float> q, std::uint32_t nq,
  */
 bool vulkan_imports_host_memory();
 
-/** @returns true when a usable Vulkan device + kernels exist. */
+/** @returns true when the build has the Vulkan kernels and the calling
+ *  thread's device opens (VulkanContext::probe: no pipeline built). */
 bool vulkan_backend_usable();
+
+/**
+ * @returns true when vulkan_backend_usable() and the device's kernels
+ *     build (its State, every pipeline: the first call compiles them).
+ *     A failure is cached and reported once, never thrown, so a caller
+ *     that picks Vulkan for itself (the server's encoder engine) falls
+ *     back to the CPU on a driver that opens but cannot build.
+ */
+bool vulkan_kernels_build();
 
 /**
  * @returns The Vulkan device's name, or "" when no device is usable.

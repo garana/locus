@@ -245,6 +245,15 @@ class VulkanContext {
     static bool available();
 
     /**
+     * @returns Whether `device` (as the constructor takes it) opens:
+     *     the constructor's instance, device, queue and feature steps,
+     *     with no pipeline built, so no shader is compiled. A driver
+     *     that fails only on a pipeline passes here and throws at
+     *     construction.
+     */
+    static bool probe(int device = -1);
+
+    /**
      * Per-process batch timing, collected when LOCUS_VK_PROFILE is
      * set (GPU time via timestamp queries). host_ms covers
      * begin_batch .. end_batch on the CPU (recording plus any host
