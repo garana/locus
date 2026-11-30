@@ -20,6 +20,7 @@
 #include <cstring>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -1371,8 +1372,11 @@ void row_k_avx2(gguf::TensorType type, const std::byte* row,
         row_q3_k_avx2<kT>(row, a, nb, out);
     } else if (type == T::kQ5_K) {
         row_q5_k_avx2<kT>(row, a, nb, out);
-    } else {
+    } else if (type == T::kQ6_K) {
         row_q6_k_avx2<kT>(row, a, nb, out);
+    } else {
+        // Q4_K takes q4k_rows; any type here would decode wrong.
+        throw std::logic_error("row_k_avx2: no row kernel for this type");
     }
 }
 
