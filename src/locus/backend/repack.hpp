@@ -1,11 +1,11 @@
 #pragma once
 
-// Load-time weight repack (i#1243): a Q8_0, Q4_0, Q4_K or Q6_K matrix
-// copied once, four rows at a time, into llama.cpp's block_q8_0x4 or
-// block_q4_0x4 layout or a four-row K-quant one, so the four-row sdot
-// kernel
-// (matvec_neon_dotprod_fast.cpp) reads each quad of rows as it
-// computes instead of transposing it per token tile.
+// Load-time weight repack (i#1243): a block-32 (Q8_0, Q4_0, IQ4_NL,
+// Q5_0), Q4_K or Q6_K matrix copied once, four rows at a time, into
+// llama.cpp's block_q8_0x4 or block_q4_0x4 layout or a four-row K-quant
+// one, so the four-row sdot kernel (matvec_neon_dotprod_fast.cpp) reads
+// each quad of rows as it computes instead of transposing it per token
+// tile.
 //
 // The copy lives beside the mapped weights: Mat::data still points at
 // the file's rows, which everything else reads (embedding rows, a tied
@@ -43,6 +43,20 @@ inline constexpr std::size_t kPackedQ8_0Block = 136;
  */
 inline constexpr std::size_t kPackedQ4_0Block = 72;
 
+// IQ4_NL takes kPackedQ4_0Block's layout without the xor (its nibbles
+// index kvalues_iq4nl).
+
+/**
+ * Bytes of one packed Q5_0 quad block, the four source blocks' size:
+ * four f16 scales; the nibble bytes as kPackedQ4_0Block without the xor
+ * (byte 8 + 16 k + 4 j + i is nibble byte 4 k + i of row j); then 16
+ * bytes of high bits, byte 72 + 4 j + i holding in bit k the high bit
+ * of row j's weight 4 k + i and in bit 4 + k that of weight 16 + 4 k +
+ * i (k 0 .. 3), so (byte >> k) & 0x11 has both at the bits a shift and
+ * insert needs. A weight is (nibble | high bit << 4) - 16.
+ */
+inline constexpr std::size_t kPackedQ5_0Block = 88;
+
 /**
  * Bytes of one packed Q4_K quad block (256 columns of 4 rows), its 6-bit
  * scales and mins decoded at load so the kernel does not unpack them:
@@ -68,7 +82,8 @@ inline constexpr std::size_t kPackedQ4KBlock = 608;
 inline constexpr std::size_t kPackedQ6KBlock = 848;
 
 /**
- * A matrix (Q8_0, Q4_0, Q4_K or Q6_K) repacked four rows at a time.
+ * A matrix (Q8_0, Q4_0, IQ4_NL, Q5_0, Q4_K or Q6_K) repacked four rows
+ * at a time.
  * find_packed sees it once it is registered (register_packed); a
  * registered copy that is destroyed unregisters itself. A last quad
  * short of rows repeats the last row (its extra lanes are never
@@ -115,16 +130,16 @@ void register_packed(std::span<PackedBlock32* const> set);
 void unregister_packed(std::span<PackedBlock32* const> set);
 
 /**
- * @returns Whether w can be repacked: Q8_0 or Q4_0 with cols a positive
- *     multiple of 32, or Q4_K or Q6_K with cols a positive multiple of
- *     256; rows >= 1 and data not null.
+ * @returns Whether w can be repacked: Q8_0, Q4_0, IQ4_NL or Q5_0 with
+ *     cols a positive multiple of 32, or Q4_K or Q6_K with cols a
+ *     positive multiple of 256; rows >= 1 and data not null.
  */
 bool packs_block32(const Mat& w);
 
 /**
  * @returns The bytes of w's packed copy: one packed block per 32 (Q8_0,
- *     Q4_0) or 256 (Q4_K, Q6_K) columns per quad of rows, a last short
- *     quad counted whole. packs_block32(w) must hold.
+ *     Q4_0, IQ4_NL, Q5_0) or 256 (Q4_K, Q6_K) columns per quad of rows, a
+ *     last short quad counted whole. packs_block32(w) must hold.
  */
 std::size_t packed_size(const Mat& w);
 
@@ -132,8 +147,8 @@ std::size_t packed_size(const Mat& w);
  * @returns The packed quads of w's rows when w starts on a quad of a
  *     registered matrix of the same type and row width, else nullptr.
  *     Quad q of w (rows 4 q .. 4 q + 3) is at result + q * nb * block,
- *     nb = cols / 32 with block kPackedQ8_0Block or kPackedQ4_0Block,
- *     or cols / 256 with kPackedQ4KBlock or kPackedQ6KBlock. Safe to
+ *     nb = cols / 32 with block kPackedQ8_0Block, kPackedQ4_0Block
+ *     (Q4_0, IQ4_NL) or kPackedQ5_0Block, or cols / 256 with kPackedQ4KBlock or kPackedQ6KBlock. Safe to
  *     call from any thread.
  */
 const std::byte* find_packed(const Mat& w);
@@ -147,6 +162,14 @@ void pack_q8_0_quad(const Mat& w, std::uint32_t r0, std::byte* out);
 
 /** As pack_q8_0_quad for a Q4_0 w: nb * 72 bytes. */
 void pack_q4_0_quad(const Mat& w, std::uint32_t r0, std::byte* out);
+
+/** As pack_q4_0_quad for an IQ4_NL w, the nibbles not xored: nb * 72
+ *  bytes. */
+void pack_iq4_nl_quad(const Mat& w, std::uint32_t r0, std::byte* out);
+
+/** As pack_q8_0_quad for a Q5_0 w, in kPackedQ5_0Block's layout: nb *
+ *  88 bytes. */
+void pack_q5_0_quad(const Mat& w, std::uint32_t r0, std::byte* out);
 
 /** As pack_q8_0_quad for a Q4_K w: cols / 256 * 608 bytes. */
 void pack_q4_k_quad(const Mat& w, std::uint32_t r0, std::byte* out);

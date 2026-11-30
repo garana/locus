@@ -13,6 +13,7 @@ namespace {
 
 constexpr std::size_t kBlkQ8 = 34;  // f16 scale + 32 int8
 constexpr std::size_t kBlkQ4 = 18;  // f16 scale + 16 bytes of nibbles
+constexpr std::size_t kBlkQ5 = 22;  // f16 scale, 32 high bits, nibbles
 constexpr std::size_t kBlkQ4K = 144;  // d, dmin, 12 B of scales, 128 B
 constexpr std::size_t kBlkQ6K = 210;  // ql 128, qh 64, scales 16, d
 
@@ -82,7 +83,9 @@ bool packs_block32(const Mat& w) {
         return w.cols % 256 == 0;
     }
     return (w.type == gguf::TensorType::kQ8_0 ||
-            w.type == gguf::TensorType::kQ4_0) &&
+            w.type == gguf::TensorType::kQ4_0 ||
+            w.type == gguf::TensorType::kIQ4_NL ||
+            w.type == gguf::TensorType::kQ5_0) &&
            w.cols % 32 == 0;
 }
 
@@ -96,7 +99,7 @@ std::size_t quad_bytes_of(const Mat& w) {
     if (w.type == gguf::TensorType::kQ6_K) {
         return std::size_t{w.cols} / 256 * kPackedQ6KBlock;
     }
-    return 4 * mat_row_bytes(w);  // Q8_0, Q4_0: the source's size
+    return 4 * mat_row_bytes(w);  // block-32 types: the source's size
 }
 
 }  // namespace
@@ -123,7 +126,11 @@ void pack_q8_0_quad(const Mat& w, std::uint32_t r0, std::byte* out) {
     }
 }
 
-void pack_q4_0_quad(const Mat& w, std::uint32_t r0, std::byte* out) {
+namespace {
+
+/** pack_q4_0_quad's layout for 18-byte nibble blocks, each byte xor x. */
+void pack_nibble_quad(const Mat& w, std::uint32_t r0, std::byte* out,
+                      std::byte x) {
     const std::size_t nb = w.cols / 32;
     const std::byte* rows[4];
     quad_rows(w, r0, nb * kBlkQ4, rows);
@@ -136,9 +143,46 @@ void pack_q4_0_quad(const Mat& w, std::uint32_t r0, std::byte* out) {
             for (std::size_t j = 0; j < 4; ++j) {
                 for (std::size_t i = 0; i < 4; ++i) {
                     o[8 + 16 * k + 4 * j + i] =
-                        rows[j][b * kBlkQ4 + 2 + 4 * k + i] ^
-                        std::byte{0x88};
+                        rows[j][b * kBlkQ4 + 2 + 4 * k + i] ^ x;
                 }
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void pack_q4_0_quad(const Mat& w, std::uint32_t r0, std::byte* out) {
+    pack_nibble_quad(w, r0, out, std::byte{0x88});
+}
+
+void pack_iq4_nl_quad(const Mat& w, std::uint32_t r0, std::byte* out) {
+    pack_nibble_quad(w, r0, out, std::byte{0});
+}
+
+void pack_q5_0_quad(const Mat& w, std::uint32_t r0, std::byte* out) {
+    const std::size_t nb = w.cols / 32;
+    const std::byte* rows[4];
+    quad_rows(w, r0, nb * kBlkQ5, rows);
+    for (std::size_t b = 0; b < nb; ++b) {
+        std::byte* o = out + b * kPackedQ5_0Block;
+        for (std::size_t j = 0; j < 4; ++j) {
+            // d, 32 high bits (bit e: weight e), 16 nibble bytes (byte
+            // i: weights i and 16 + i).
+            const std::byte* blk = rows[j] + b * kBlkQ5;
+            std::memcpy(o + 2 * j, blk, 2);
+            std::uint32_t qh;
+            std::memcpy(&qh, blk + 2, 4);
+            for (std::size_t k = 0; k < 4; ++k) {
+                std::memcpy(o + 8 + 16 * k + 4 * j, blk + 6 + 4 * k, 4);
+            }
+            for (std::size_t i = 0; i < 4; ++i) {
+                unsigned h = 0;
+                for (std::size_t k = 0; k < 4; ++k) {
+                    h |= ((qh >> (4 * k + i)) & 1u) << k;
+                    h |= ((qh >> (16 + 4 * k + i)) & 1u) << (4 + k);
+                }
+                o[72 + 4 * j + i] = static_cast<std::byte>(h);
             }
         }
     }
@@ -222,6 +266,10 @@ PackedBlock32::PackedBlock32(const Mat& w)
             pack_q8_0_quad(w, 4 * q, out);
         } else if (w.type == gguf::TensorType::kQ4_0) {
             pack_q4_0_quad(w, 4 * q, out);
+        } else if (w.type == gguf::TensorType::kIQ4_NL) {
+            pack_iq4_nl_quad(w, 4 * q, out);
+        } else if (w.type == gguf::TensorType::kQ5_0) {
+            pack_q5_0_quad(w, 4 * q, out);
         } else if (w.type == gguf::TensorType::kQ4_K) {
             pack_q4_k_quad(w, 4 * q, out);
         } else {

@@ -2285,6 +2285,97 @@ TEST_CASE("neon dotprod fast Q4_0 from a load-time copy gives the scalar "
     REQUIRE(sp == got);
 }
 
+TEST_CASE("neon dotprod fast IQ4_NL and Q5_0 from a load-time copy give "
+          "the scalar bits",
+          "[ops][neon][fast][repack]") {
+    if (!locus::sys::detect().dotprod) {
+        SKIP("CPU has no dotprod");
+    }
+    // As the Q4_0 test: 37 rows, 256 columns, 70 tokens. IQ4_NL's copy
+    // keeps its nibbles (table lookups in the kernel); Q5_0's its
+    // nibbles and high bits, rearranged.
+    for (const auto& [type, bytes, packed] :
+         {std::tuple{TensorType::kIQ4_NL, std::size_t{18}, std::size_t{72}},
+          std::tuple{TensorType::kQ5_0, std::size_t{22}, std::size_t{88}}}) {
+        INFO("type " << static_cast<int>(type));
+        const std::uint32_t rows = 37, cols = 256, n = 70;
+        const std::size_t nb = cols / 32;
+        std::mt19937 rng(12438);
+        std::uniform_int_distribution<int> byte_d(0, 255);
+        std::uniform_real_distribution<float> scale_d(0.001f, 0.05f);
+        std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+        std::vector<std::byte> w(std::size_t{rows} * nb * bytes);
+        for (auto& by : w) {
+            by = static_cast<std::byte>(byte_d(rng));
+        }
+        for (std::size_t bl = 0; bl < w.size() / bytes; ++bl) {
+            const std::uint16_t d = f32_to_f16(scale_d(rng));
+            std::memcpy(w.data() + bl * bytes, &d, 2);
+        }
+        std::vector<float> x(std::size_t{n} * cols);
+        for (auto& v : x) {
+            v = ud(rng);
+        }
+        const Mat m{type, w.data(), rows, cols};
+        std::vector<std::vector<float>> scal(n, std::vector<float>(rows));
+        for (std::uint32_t tk = 0; tk < n; ++tk) {
+            matvec_q8k(m, {x.data() + std::size_t{tk} * cols, cols},
+                       scal[tk]);
+        }
+        locus::backend::PackedBlock32 pk(m);
+        REQUIRE(pk.bytes() == std::size_t{10} * nb * packed);
+        locus::backend::PackedBlock32* const one[] = {&pk};
+        locus::backend::register_packed(one);
+        REQUIRE(locus::backend::find_packed(m) != nullptr);
+        std::vector<float> got(std::size_t{rows} * n);
+        neon_dotprod_fast::matvec_batch_neon_q8k(m, x, got, n);
+        for (std::uint32_t tk = 0; tk < n; ++tk) {
+            INFO("t=" << tk);
+            std::vector<float> o1(rows);
+            neon_dotprod_fast::matvec_neon_q8k(
+                m, {x.data() + std::size_t{tk} * cols, cols}, o1);
+            REQUIRE(o1 == scal[tk]);
+            for (std::uint32_t r = 0; r < rows; ++r) {
+                REQUIRE(got[std::size_t{r} * n + tk] == scal[tk][r]);
+            }
+        }
+        // A slice on a quad reads the copy at its scaled offset; one off
+        // a quad, the rows as stored.
+        for (const std::uint32_t r0 : {8u, 5u}) {
+            INFO("r0=" << r0);
+            const Mat s = locus::backend::mat_rows(m, r0, rows - r0);
+            REQUIRE((locus::backend::find_packed(s) != nullptr) ==
+                    (r0 % 4 == 0));
+            std::vector<float> sg(std::size_t{s.rows} * n);
+            neon_dotprod_fast::matvec_batch_neon_q8k(s, x, sg, n);
+            for (std::uint32_t r = 0; r < s.rows; ++r) {
+                for (std::uint32_t tk = 0; tk < n; ++tk) {
+                    REQUIRE(sg[std::size_t{r} * n + tk] ==
+                            scal[tk][r0 + r]);
+                }
+            }
+        }
+        REQUIRE(locus::backend::find_packed(
+                    locus::backend::mat_rows(m, 8, 4)) ==
+                locus::backend::find_packed(m) + 2 * nb * packed);
+        // The split batch (#1261's hooks) reads the copy too.
+        locus::backend::QuantBatch qb;
+        REQUIRE(neon_dotprod_fast::q8k_batch_size_neon(m, n, qb));
+        neon_dotprod_fast::q8k_batch_quantize_neon(m, x, 0, 33, qb);
+        neon_dotprod_fast::q8k_batch_quantize_neon(m, x, 33, n, qb);
+        std::vector<float> sp(std::size_t{rows} * n);
+        neon_dotprod_fast::matvec_q8k_batch_pre_neon(
+            locus::backend::mat_rows(m, 0, 16), qb,
+            std::span(sp.data(), std::size_t{16} * n), n);
+        neon_dotprod_fast::matvec_q8k_batch_pre_neon(
+            locus::backend::mat_rows(m, 16, rows - 16), qb,
+            std::span(sp.data() + std::size_t{16} * n,
+                      std::size_t{rows - 16} * n),
+            n);
+        REQUIRE(sp == got);
+    }
+}
+
 TEST_CASE("neon dotprod fast Q4_K from a load-time copy gives the row "
           "kernel's bits",
           "[ops][neon][fast][repack]") {
@@ -2467,6 +2558,89 @@ TEST_CASE("neon dotprod fast Q6_K from a load-time copy gives the row "
 }
 #endif
 #endif
+
+TEST_CASE("pack_iq4_nl_quad and pack_q5_0_quad keep every weight",
+          "[ops][repack]") {
+    // 6 rows, 2 blocks: quad 1 holds rows 4 and 5, then row 5 twice more.
+    const std::uint32_t rows = 6, cols = 64;
+    const std::size_t nb = cols / 32;
+    std::mt19937 rng(12439);
+    std::uniform_int_distribution<int> byte_d(0, 255);
+    const auto u = [](std::byte b) { return std::to_integer<int>(b); };
+    // IQ4_NL: block_q4_0x4's layout with the nibbles as stored.
+    {
+        std::vector<std::byte> w(std::size_t{rows} * nb * 18);
+        for (auto& by : w) {
+            by = static_cast<std::byte>(byte_d(rng));
+        }
+        const Mat m{TensorType::kIQ4_NL, w.data(), rows, cols};
+        REQUIRE(locus::backend::packs_block32(m));
+        REQUIRE(locus::backend::packed_size(m) == 2 * nb * 72);
+        std::vector<std::byte> out(nb * 72);
+        for (const std::uint32_t r0 : {0u, 4u}) {
+            locus::backend::pack_iq4_nl_quad(m, r0, out.data());
+            for (std::size_t b = 0; b < nb; ++b) {
+                const std::byte* o = out.data() + b * 72;
+                for (std::uint32_t j = 0; j < 4; ++j) {
+                    const std::uint32_t r = std::min(r0 + j, rows - 1);
+                    const std::byte* src = w.data() + (r * nb + b) * 18;
+                    REQUIRE(o[2 * j] == src[0]);
+                    REQUIRE(o[2 * j + 1] == src[1]);
+                    for (std::size_t k = 0; k < 4; ++k) {
+                        for (std::size_t i = 0; i < 4; ++i) {
+                            REQUIRE(o[8 + 16 * k + 4 * j + i] ==
+                                    src[2 + 4 * k + i]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Q5_0: each weight decoded by kPackedQ5_0Block's layout, times d,
+    // is dequant_row's.
+    {
+        std::vector<std::byte> w(std::size_t{rows} * nb * 22);
+        for (auto& by : w) {
+            by = static_cast<std::byte>(byte_d(rng));
+        }
+        for (std::size_t bl = 0; bl < w.size() / 22; ++bl) {
+            const std::uint16_t d = f32_to_f16(0.01f * float(bl + 1));
+            std::memcpy(w.data() + bl * 22, &d, 2);
+        }
+        const Mat m{TensorType::kQ5_0, w.data(), rows, cols};
+        REQUIRE(locus::backend::packs_block32(m));
+        REQUIRE(locus::backend::packed_size(m) == 2 * nb * 88);
+        std::vector<std::byte> out(nb * 88);
+        for (const std::uint32_t r0 : {0u, 4u}) {
+            locus::backend::pack_q5_0_quad(m, r0, out.data());
+            for (std::uint32_t j = 0; j < 4; ++j) {
+                const std::uint32_t r = std::min(r0 + j, rows - 1);
+                std::vector<float> want(cols);
+                dequant_row(m, r, want);
+                for (std::size_t b = 0; b < nb; ++b) {
+                    INFO("r0=" << r0 << " j=" << j << " b=" << b);
+                    const std::byte* o = out.data() + b * 88;
+                    const std::byte* src = w.data() + (r * nb + b) * 22;
+                    REQUIRE(o[2 * j] == src[0]);
+                    REQUIRE(o[2 * j + 1] == src[1]);
+                    const float d = f16_to_f32(
+                        static_cast<std::uint16_t>(u(src[0]) |
+                                                   u(src[1]) << 8));
+                    for (std::size_t e = 0; e < 32; ++e) {
+                        const std::size_t hi = e / 16, k = e % 16 / 4,
+                                          i = e % 4;
+                        const int nib =
+                            (u(o[8 + 16 * k + 4 * j + i]) >> (4 * hi)) & 15;
+                        const int hb =
+                            (u(o[72 + 4 * j + i]) >> (k + 4 * hi)) & 1;
+                        const int q = (nib | (hb << 4)) - 16;
+                        REQUIRE(d * float(q) == want[b * 32 + e]);
+                    }
+                }
+            }
+        }
+    }
+}
 
 TEST_CASE("pack_q6_k_quad keeps every row's codes, scales and d",
           "[ops][repack]") {
