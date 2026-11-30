@@ -421,7 +421,7 @@ TEST_CASE("metal matmuls match the CPU matvec per token",
             }
         }
     } guard;
-    const char* tile = GENERATE("64", "128", "hh");
+    const char* tile = GENERATE("64", "128", "tt", "hh", "hhtt", "ll");
     ::setenv("LOCUS_METAL_MM_TILE", tile, 1);
     CAPTURE(tile);
     // Rows and tokens off both tiles (64 or 128 x 32), strided rows.

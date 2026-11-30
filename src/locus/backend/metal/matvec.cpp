@@ -496,12 +496,14 @@ bool record_matmul(Context& ctx, gguf::TensorType t, std::uint32_t rows,
                      0};
     const Context::Arg args[] = {{&w, 0}, {&x, 0}, {&out, 0}};
     const std::uint32_t group = tm == 128 ? 256 : 128;
-    // LOCUS_METAL_MM_TILE=hh: the 64-row tile with A and B staged in
-    // half (i#1267, being measured).
+    // LOCUS_METAL_MM_TILE=hh, tt or hhtt: the 64-row tile with A and B
+    // staged in half, with the token tiles stepped first, or both
+    // (i#1267, being measured).
     const char* e = std::getenv("LOCUS_METAL_MM_TILE");
-    const bool hh = e != nullptr && std::string_view(e) == "hh";
+    const std::string_view v = e != nullptr ? e : "";
+    const bool var = v == "hh" || v == "tt" || v == "hhtt" || v == "ll";
     const std::string name = tm == 128 ? kernel + "_r128"
-                             : hh      ? kernel + "_hh"
+                             : var     ? kernel + "_" + std::string(v)
                                        : kernel;
     ctx.dispatch(name.c_str(), args, std::as_bytes(std::span(&p, 1)),
                  row_tiles * tok_tiles * group, group);

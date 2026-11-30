@@ -1511,14 +1511,23 @@ struct MmLoadBF16 {
 // columns are the slots idx[first ..] (sorted by expert), their x rows
 // slot / slot_div, their outputs at row slot.
 // S is the staging type of A and B: float, or half (mm_*_hh, i#1267:
-// half x half products, float sums).
-template <typename L, bool G, typename S = float>
+// half x half products, float sums). TF: threadgroups step through the
+// token tiles first, so the ones running together share weight rows
+// (llama.cpp's order; mm_*_tt, i#1267); else the row tiles first.
+// LL (with S = half): llama.cpp's step order (mm_*_ll, i#1267): A
+// converted to half before the barrier, B read after it straight into
+// sb, so fewer values stay live across it, and its simdgroup barriers
+// around the loads.
+template <typename L, bool G, typename S = float, bool TF = false,
+          bool LL = false>
 inline void mm_tile(device const uchar* wbase, device const float* xbase,
                     device float* ybase, constant MmParams& p, uint tgi,
                     uint tid, uint sg, threadgroup S* sa,
                     threadgroup S* sb, threadgroup float* so,
                     device const uint* idx) {
-    const uint2 tg = uint2(tgi % p.row_tiles, tgi / p.row_tiles);
+    const uint tok_tiles = (p.n_tok + kMmTN - 1) / kMmTN;
+    const uint2 tg = TF ? uint2(tgi / tok_tiles, tgi % tok_tiles)
+                        : uint2(tgi % p.row_tiles, tgi / p.row_tiles);
     device const uchar* w = wbase + p.w_off;
     device const float* x = xbase + p.x_off;
     device float* y = ybase + p.out_off;
@@ -1587,26 +1596,42 @@ inline void mm_tile(device const uchar* wbase, device const float* xbase,
     threadgroup const S* lsb0 = sb + 2 * 64 * (sg >> 1);
 
     for (uint k0 = 0; k0 < p.cols; k0 += kMmTK) {
-        float va[16];
-        L::load(wrow, k0, ah, va);
         // packed: a token row's offset need not be 16-byte aligned.
         device const packed_float4* src =
             (device const packed_float4*)(xrow + k0 + bk);
-        const float4 vb0 = float4(src[0]);
-        const float4 vb1 = float4(src[1]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = 0; i < 8; ++i) da[8 * i] = S(va[i]);
-        for (uint i = 0; i < 8; ++i) da[64 * 8 + 8 * i] = S(va[8 + i]);
-        ((threadgroup vec<S, 4>*)db)[0] = vec<S, 4>(vb0);
-        ((threadgroup vec<S, 4>*)db)[1] = vec<S, 4>(vb1);
+        if (LL) {
+            S ha[16];
+            {
+                float va[16];
+                L::load(wrow, k0, ah, va);
+                for (uint i = 0; i < 16; ++i) ha[i] = S(va[i]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = 0; i < 8; ++i) da[8 * i] = ha[i];
+            for (uint i = 0; i < 8; ++i) da[64 * 8 + 8 * i] = ha[8 + i];
+            ((threadgroup vec<S, 4>*)db)[0] = vec<S, 4>(float4(src[0]));
+            ((threadgroup vec<S, 4>*)db)[1] = vec<S, 4>(float4(src[1]));
+        } else {
+            float va[16];
+            L::load(wrow, k0, ah, va);
+            const float4 vb0 = float4(src[0]);
+            const float4 vb1 = float4(src[1]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = 0; i < 8; ++i) da[8 * i] = S(va[i]);
+            for (uint i = 0; i < 8; ++i) da[64 * 8 + 8 * i] = S(va[8 + i]);
+            ((threadgroup vec<S, 4>*)db)[0] = vec<S, 4>(vb0);
+            ((threadgroup vec<S, 4>*)db)[1] = vec<S, 4>(vb1);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         threadgroup const S* lsa = lsa0;
         threadgroup const S* lsb = lsb0;
         for (uint kk = 0; kk < kMmTK / 8; ++kk) {
             simdgroup_matrix<S, 8, 8> ma[4], mb[2];
+            if (LL) simdgroup_barrier(mem_flags::mem_none);
             for (uint i = 0; i < 4; ++i) simdgroup_load(ma[i], lsa + 64 * i, 8);
             simdgroup_barrier(mem_flags::mem_none);
             for (uint i = 0; i < 2; ++i) simdgroup_load(mb[i], lsb + 64 * i, 8);
+            if (LL) simdgroup_barrier(mem_flags::mem_none);
             for (uint i = 0; i < 8; ++i) {
                 simdgroup_multiply_accumulate(mc[i], mb[i / 4], ma[i % 4],
                                               mc[i]);
@@ -1697,6 +1722,46 @@ MM_KERNEL(mm_bf16, MmLoadBF16)
         threadgroup half* sb = sa + kMmTM * kMmTK;                      \
         mm_tile<loader, false, half>(wbase, xbase, ybase, p, tgi, tid,  \
                                      sg, sa, sb, buf, nullptr);         \
+    }                                                                   \
+    kernel void name##_hhtt(device const uchar* wbase [[buffer(0)]],    \
+                            device const float* xbase [[buffer(1)]],    \
+                            device float* ybase [[buffer(2)]],          \
+                            constant MmParams& p [[buffer(3)]],         \
+                            uint tgi [[threadgroup_position_in_grid]],  \
+                            uint tid [[thread_index_in_threadgroup]],   \
+                            uint sg [[simdgroup_index_in_threadgroup]]) { \
+        threadgroup float buf[kMmTM * kMmTN];                           \
+        threadgroup half* sa = (threadgroup half*)buf;                  \
+        threadgroup half* sb = sa + kMmTM * kMmTK;                      \
+        mm_tile<loader, false, half, true>(wbase, xbase, ybase, p, tgi, \
+                                           tid, sg, sa, sb, buf,        \
+                                           nullptr);                    \
+    }                                                                   \
+    kernel void name##_tt(device const uchar* wbase [[buffer(0)]],      \
+                          device const float* xbase [[buffer(1)]],      \
+                          device float* ybase [[buffer(2)]],            \
+                          constant MmParams& p [[buffer(3)]],           \
+                          uint tgi [[threadgroup_position_in_grid]],    \
+                          uint tid [[thread_index_in_threadgroup]],     \
+                          uint sg [[simdgroup_index_in_threadgroup]]) { \
+        threadgroup float sa[kMmTM * kMmTK];                            \
+        threadgroup float sb[kMmTN * kMmTK];                            \
+        mm_tile<loader, false, float, true>(wbase, xbase, ybase, p, tgi, \
+                                            tid, sg, sa, sb, sa,        \
+                                            nullptr);                   \
+    }                                                                   \
+    kernel void name##_ll(device const uchar* wbase [[buffer(0)]],      \
+                          device const float* xbase [[buffer(1)]],      \
+                          device float* ybase [[buffer(2)]],            \
+                          constant MmParams& p [[buffer(3)]],           \
+                          uint tgi [[threadgroup_position_in_grid]],    \
+                          uint tid [[thread_index_in_threadgroup]],     \
+                          uint sg [[simdgroup_index_in_threadgroup]]) { \
+        threadgroup float buf[kMmTM * kMmTN];                           \
+        threadgroup half* sa = (threadgroup half*)buf;                  \
+        threadgroup half* sb = sa + kMmTM * kMmTK;                      \
+        mm_tile<loader, false, half, false, true>(                      \
+            wbase, xbase, ybase, p, tgi, tid, sg, sa, sb, buf, nullptr); \
     }
 
 MM_HH_KERNEL(mm_q4_k, MmLoadQ4K)
