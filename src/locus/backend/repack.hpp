@@ -1,8 +1,9 @@
 #pragma once
 
-// Load-time weight repack (i#1243): a block-32 matrix (Q8_0 or Q4_0)
+// Load-time weight repack (i#1243): a Q8_0, Q4_0, Q4_K or Q6_K matrix
 // copied once, four rows at a time, into llama.cpp's block_q8_0x4 or
-// block_q4_0x4 layout, so the four-row sdot kernel
+// block_q4_0x4 layout or a four-row K-quant one, so the four-row sdot
+// kernel
 // (matvec_neon_dotprod_fast.cpp) reads each quad of rows as it
 // computes instead of transposing it per token tile.
 //
@@ -55,7 +56,19 @@ inline constexpr std::size_t kPackedQ4_0Block = 72;
 inline constexpr std::size_t kPackedQ4KBlock = 608;
 
 /**
- * A block-32 matrix (Q8_0 or Q4_0) repacked four rows at a time.
+ * Bytes of one packed Q6_K quad block (256 columns of 4 rows): d[4] as
+ * f32 (from f16, exact); sc[16][4], group g's int8 scale of row j at 16
+ * + 4 g + j; 512 bytes of ql, byte 80 + 16 v + 4 j + i being ql byte 4 v
+ * + i of row j (v 0 .. 31); 256 bytes of qh, byte 592 + 16 u + 4 j + i
+ * being qh byte 4 u + i of row j (u 0 .. 15). Each 16 bytes thus hold
+ * four bytes of each row, as the four-row sdot kernel reads them. 8
+ * bytes more than the four source blocks (840), so the lookup scales
+ * the offset.
+ */
+inline constexpr std::size_t kPackedQ6KBlock = 848;
+
+/**
+ * A matrix (Q8_0, Q4_0, Q4_K or Q6_K) repacked four rows at a time.
  * find_packed sees it once it is registered (register_packed); a
  * registered copy that is destroyed unregisters itself. A last quad
  * short of rows repeats the last row (its extra lanes are never
@@ -103,15 +116,15 @@ void unregister_packed(std::span<PackedBlock32* const> set);
 
 /**
  * @returns Whether w can be repacked: Q8_0 or Q4_0 with cols a positive
- *     multiple of 32, or Q4_K with cols a positive multiple of 256;
- *     rows >= 1 and data not null.
+ *     multiple of 32, or Q4_K or Q6_K with cols a positive multiple of
+ *     256; rows >= 1 and data not null.
  */
 bool packs_block32(const Mat& w);
 
 /**
  * @returns The bytes of w's packed copy: one packed block per 32 (Q8_0,
- *     Q4_0) or 256 (Q4_K) columns per quad of rows, a last short quad
- *     counted whole. packs_block32(w) must hold.
+ *     Q4_0) or 256 (Q4_K, Q6_K) columns per quad of rows, a last short
+ *     quad counted whole. packs_block32(w) must hold.
  */
 std::size_t packed_size(const Mat& w);
 
@@ -120,7 +133,8 @@ std::size_t packed_size(const Mat& w);
  *     registered matrix of the same type and row width, else nullptr.
  *     Quad q of w (rows 4 q .. 4 q + 3) is at result + q * nb * block,
  *     nb = cols / 32 with block kPackedQ8_0Block or kPackedQ4_0Block,
- *     or cols / 256 with kPackedQ4KBlock. Safe to call from any thread.
+ *     or cols / 256 with kPackedQ4KBlock or kPackedQ6KBlock. Safe to
+ *     call from any thread.
  */
 const std::byte* find_packed(const Mat& w);
 
@@ -136,5 +150,8 @@ void pack_q4_0_quad(const Mat& w, std::uint32_t r0, std::byte* out);
 
 /** As pack_q8_0_quad for a Q4_K w: cols / 256 * 608 bytes. */
 void pack_q4_k_quad(const Mat& w, std::uint32_t r0, std::byte* out);
+
+/** As pack_q8_0_quad for a Q6_K w: cols / 256 * 848 bytes. */
+void pack_q6_k_quad(const Mat& w, std::uint32_t r0, std::byte* out);
 
 }  // namespace locus::backend

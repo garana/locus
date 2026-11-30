@@ -382,9 +382,104 @@ void block32_batch(const Mat& w, const std::byte* pk,
     block32_rows<Q4>(w, pk, d.data(), q.data(), n, out.data(), n);
 }
 
-/** w's load-time Q4_K copy, or null. */
-const std::byte* q4_k_copy(const Mat& w) {
-    return w.type == gguf::TensorType::kQ4_K ? find_packed(w) : nullptr;
+/** w's load-time Q4_K or Q6_K copy, or null. */
+const std::byte* k_copy(const Mat& w) {
+    return w.type == gguf::TensorType::kQ4_K ||
+                   w.type == gguf::TensorType::kQ6_K
+               ? find_packed(w)
+               : nullptr;
+}
+
+/** Lane j: row j's integer dot of 16 quants (w[k]: 4 per row) with the
+ *  16 activations x (lane k of x meets w[k]). */
+inline int32x4_t dot4x16(const int8x16_t w[4], int8x16_t x) {
+    int32x4_t s = vdupq_n_s32(0);
+    s = vdotq_laneq_s32(s, w[0], x, 0);
+    s = vdotq_laneq_s32(s, w[1], x, 1);
+    s = vdotq_laneq_s32(s, w[2], x, 2);
+    s = vdotq_laneq_s32(s, w[3], x, 3);
+    return s;
+}
+
+/**
+ * A packed Q6_K quad (nb blocks of 848 bytes at pq, repack.hpp) against
+ * T Q8_K tokens (token t's scales at d + t * nb, quants at q + t *
+ * cols): lane j of sum[t] is row j's dot with token t. The codes of a
+ * 64-column slice are decoded once for all T tokens. Per (row, token,
+ * block) the 16 scaled group dots sum exactly in int32, then sum + (d *
+ * dy) * A, no fma: rows_q6_k_q8k_xt's steps per lane, so its bits.
+ */
+template <int T>
+void quad_q6k_tokens(const std::byte* pq, std::size_t nb, std::size_t cols,
+                     const float* d, const std::int8_t* q,
+                     float32x4_t sum[T]) {
+    const uint8x16_t m3f = vdupq_n_u8(0x3f);
+    const int8x16_t k32 = vdupq_n_s8(32);
+    for (int t = 0; t < T; ++t) {
+        sum[t] = vdupq_n_f32(0.0f);
+    }
+    for (std::size_t b = 0; b < nb; ++b) {
+        const std::byte* o = pq + b * kPackedQ6KBlock;
+        const auto* u8 = reinterpret_cast<const std::uint8_t*>(o);
+        const auto* sc = reinterpret_cast<const std::int8_t*>(o + 16);
+        float bdv[4];
+        std::memcpy(bdv, o, sizeof(bdv));
+        const float32x4_t bd = vld1q_f32(bdv);
+        int32x4_t acc[T];
+        for (int t = 0; t < T; ++t) {
+            acc[t] = vdupq_n_s32(0);
+        }
+        // Half n (128 columns), part s: ql chunks 16 n + 8 s + c hold
+        // columns 128 n + 32 s + 4 c + i (low nibbles) and 64 more (high
+        // ones); their 2-bit tops are qh chunk 8 n + c's bits 2 s + 0..1
+        // and 2 s + 4..5.
+        for (int n = 0; n < 2; ++n) {
+            for (int s = 0; s < 2; ++s) {
+                int8x16_t lo[8], hi[8];
+                for (int c = 0; c < 8; ++c) {
+                    uint8x16_t h = vld1q_u8(u8 + 592 + 16 * (8 * n + c));
+                    if (s == 1) {
+                        h = vshrq_n_u8(h, 2);
+                    }
+                    const uint8x16_t l =
+                        vld1q_u8(u8 + 80 + 16 * (16 * n + 8 * s + c));
+                    // Low code: l's low nibble under h's bits 0..1 (sli
+                    // keeps l's low 4 bits); high code: l's high nibble
+                    // under h's bits 4..5 (sri keeps h's top 4 bits).
+                    lo[c] = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(
+                                         vsliq_n_u8(l, h, 4), m3f)),
+                                     k32);
+                    hi[c] = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(
+                                         vsriq_n_u8(h, l, 4), m3f)),
+                                     k32);
+                }
+                // Groups g, g + 1 (low nibbles), g + 4, g + 5 (high).
+                const int g = 8 * n + 2 * s;
+                const int16x8_t sa = vmovl_s8(vld1_s8(sc + 4 * g));
+                const int16x8_t sb = vmovl_s8(vld1_s8(sc + 4 * (g + 4)));
+                const int32x4_t s0 = vmovl_s16(vget_low_s16(sa));
+                const int32x4_t s1 = vmovl_high_s16(sa);
+                const int32x4_t s2 = vmovl_s16(vget_low_s16(sb));
+                const int32x4_t s3 = vmovl_high_s16(sb);
+                for (int t = 0; t < T; ++t) {
+                    const std::int8_t* x =
+                        q + t * cols + b * 256 + 128 * n + 32 * s;
+                    acc[t] = vmlaq_s32(acc[t], dot4x16(lo, vld1q_s8(x)), s0);
+                    acc[t] = vmlaq_s32(acc[t],
+                                       dot4x16(lo + 4, vld1q_s8(x + 16)), s1);
+                    acc[t] = vmlaq_s32(acc[t],
+                                       dot4x16(hi, vld1q_s8(x + 64)), s2);
+                    acc[t] = vmlaq_s32(acc[t],
+                                       dot4x16(hi + 4, vld1q_s8(x + 80)), s3);
+                }
+            }
+        }
+        for (int t = 0; t < T; ++t) {
+            const float dy = d[t * nb + b];
+            sum[t] = vaddq_f32(
+                sum[t], vmulq_f32(vmulq_n_f32(bd, dy), vcvtq_f32_s32(acc[t])));
+        }
+    }
 }
 
 /** One sub-block pair's 8 lane dots: lane j is row j's integer dot of
@@ -480,16 +575,31 @@ void quad_q4k_tokens(const std::byte* pq, std::size_t nb, std::size_t cols,
     }
 }
 
+/** quad_q4k_tokens (Q6 false) or quad_q6k_tokens (Q6 true; ys unused). */
+template <bool Q6, int T>
+void quad_k_tokens(const std::byte* pq, std::size_t nb, std::size_t cols,
+                   const float* d, const std::int8_t* q,
+                   const std::int16_t* ys, float32x4_t sum[T]) {
+    if constexpr (Q6) {
+        quad_q6k_tokens<T>(pq, nb, cols, d, q, sum);
+    } else {
+        quad_q4k_tokens<T>(pq, nb, cols, d, q, ys, sum);
+    }
+}
+
 /**
- * out[r * ostride + t] for every row of a Q4_K w with a load-time copy
- * pk and n Q8_K tokens (scales d at t * nb, quants q at t * cols,
- * 16-sums ys at t * nb * 16): per token tile, each quad dotted against
- * the tile's tokens 4 at a time, then one by one.
+ * out[r * ostride + t] for every row of a Q4_K (Q6 false) or Q6_K (Q6
+ * true) w with a load-time copy pk and n Q8_K tokens (scales d at t *
+ * nb, quants q at t * cols, 16-sums ys at t * nb * 16, which Q6_K does
+ * not read): per token tile, each quad dotted against the tile's tokens
+ * 4 at a time, then one by one.
  */
-void q4k_rows(const Mat& w, const std::byte* pk, const float* d,
+template <bool Q6>
+void k_rows_t(const Mat& w, const std::byte* pk, const float* d,
               const std::int8_t* q, const std::int16_t* ys, std::uint32_t n,
               float* out, std::size_t ostride) {
     const std::size_t nb = w.cols / 256;
+    constexpr std::size_t kBlock = Q6 ? kPackedQ6KBlock : kPackedQ4KBlock;
     const auto store = [&](std::uint32_t r0, std::uint32_t t,
                            float32x4_t v4) {
         float v[4];
@@ -502,33 +612,43 @@ void q4k_rows(const Mat& w, const std::byte* pk, const float* d,
     for (std::uint32_t t0 = 0; t0 < n; t0 += tile) {
         const std::uint32_t t1 = std::min(n, t0 + tile);
         for (std::uint32_t r0 = 0; r0 < w.rows; r0 += 4) {
-            const std::byte* pq = pk + std::size_t{r0 / 4} * nb *
-                                           kPackedQ4KBlock;
+            const std::byte* pq = pk + std::size_t{r0 / 4} * nb * kBlock;
             std::uint32_t t = t0;
             for (; t + 4 <= t1; t += 4) {
                 float32x4_t sum[4];
-                quad_q4k_tokens<4>(pq, nb, w.cols, d + std::size_t{t} * nb,
-                                   q + std::size_t{t} * w.cols,
-                                   ys + std::size_t{t} * nb * 16, sum);
+                quad_k_tokens<Q6, 4>(pq, nb, w.cols, d + std::size_t{t} * nb,
+                                     q + std::size_t{t} * w.cols,
+                                     ys + std::size_t{t} * nb * 16, sum);
                 for (int k = 0; k < 4; ++k) {
                     store(r0, t + k, sum[k]);
                 }
             }
             for (; t < t1; ++t) {
                 float32x4_t sum[1];
-                quad_q4k_tokens<1>(pq, nb, w.cols, d + std::size_t{t} * nb,
-                                   q + std::size_t{t} * w.cols,
-                                   ys + std::size_t{t} * nb * 16, sum);
+                quad_k_tokens<Q6, 1>(pq, nb, w.cols, d + std::size_t{t} * nb,
+                                     q + std::size_t{t} * w.cols,
+                                     ys + std::size_t{t} * nb * 16, sum);
                 store(r0, t, sum[0]);
             }
         }
     }
 }
 
-/** All n tokens of x_batch quantized to Q8_K, then q4k_rows. */
-void q4k_batch(const Mat& w, const std::byte* pk,
-               std::span<const float> x_batch, std::span<float> out,
-               std::uint32_t n) {
+/** k_rows_t for w's type (Q4_K or Q6_K). */
+void k_rows(const Mat& w, const std::byte* pk, const float* d,
+            const std::int8_t* q, const std::int16_t* ys, std::uint32_t n,
+            float* out, std::size_t ostride) {
+    if (w.type == gguf::TensorType::kQ6_K) {
+        k_rows_t<true>(w, pk, d, q, ys, n, out, ostride);
+    } else {
+        k_rows_t<false>(w, pk, d, q, ys, n, out, ostride);
+    }
+}
+
+/** All n tokens of x_batch quantized to Q8_K, then k_rows. */
+void k_batch(const Mat& w, const std::byte* pk,
+             std::span<const float> x_batch, std::span<float> out,
+             std::uint32_t n) {
     const std::size_t nb = w.cols / 256;
     thread_local std::vector<float> d;
     thread_local std::vector<std::int8_t> q;
@@ -542,7 +662,7 @@ void q4k_batch(const Mat& w, const std::byte* pk,
             d.data() + t * nb, q.data() + std::size_t{t} * w.cols,
             ys.data() + t * nb * 16);
     }
-    q4k_rows(w, pk, d.data(), q.data(), ys.data(), n, out.data(), n);
+    k_rows(w, pk, d.data(), q.data(), ys.data(), n, out.data(), n);
 }
 
 }  // namespace
@@ -551,14 +671,14 @@ void matvec_neon_q8k(const Mat& w, std::span<const float> x,
                      std::span<float> out) {
     // Without a load-time copy one token takes the one-row sdot kernel,
     // the faster there (same bits); with one, the copy (see
-    // block32_rows), for Q8_0, Q4_0 and Q4_K alike (Q4_K decode on the
-    // Pi 5: the copy and the rows as stored level, 5 rounds).
+    // block32_rows), for Q8_0, Q4_0, Q4_K and Q6_K alike (Q4_K decode on
+    // the Pi 5: the copy and the rows as stored level, 5 rounds).
     if (const std::byte* pk = q4_0_copy(w)) {
         block32_batch<true>(w, pk, x, out, 1);
         return;
     }
-    if (const std::byte* pk = q4_k_copy(w)) {
-        q4k_batch(w, pk, x, out, 1);
+    if (const std::byte* pk = k_copy(w)) {
+        k_batch(w, pk, x, out, 1);
         return;
     }
     const std::byte* pk = takes(w) ? find_packed(w) : nullptr;
@@ -575,8 +695,8 @@ void matvec_batch_neon_q8k(const Mat& w, std::span<const float> x_batch,
         block32_batch<true>(w, pk, x_batch, out_batch, n);
         return;
     }
-    if (const std::byte* pk = q4_k_copy(w)) {
-        q4k_batch(w, pk, x_batch, out_batch, n);
+    if (const std::byte* pk = k_copy(w)) {
+        k_batch(w, pk, x_batch, out_batch, n);
         return;
     }
     if (!takes(w)) {
@@ -625,11 +745,11 @@ void matvec_q8k_batch_pre_neon(const Mat& w, const QuantBatch& b,
                            out_batch.data(), n);
         return;
     }
-    // Q4_K's Q8_K activations are the dotprod build's layout too (d at
-    // t * nb, qs at t * cols, 16-sums at t * nb * 16).
-    if (const std::byte* pk = q4_k_copy(w)) {
-        q4k_rows(w, pk, b.d.data(), b.qs.data(), b.bsums.data(), n,
-                 out_batch.data(), n);
+    // Q4_K's and Q6_K's Q8_K activations are the dotprod build's layout
+    // too (d at t * nb, qs at t * cols, 16-sums at t * nb * 16).
+    if (const std::byte* pk = k_copy(w)) {
+        k_rows(w, pk, b.d.data(), b.qs.data(), b.bsums.data(), n,
+               out_batch.data(), n);
         return;
     }
     if (!takes(w)) {

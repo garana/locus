@@ -14,6 +14,7 @@ namespace {
 constexpr std::size_t kBlkQ8 = 34;  // f16 scale + 32 int8
 constexpr std::size_t kBlkQ4 = 18;  // f16 scale + 16 bytes of nibbles
 constexpr std::size_t kBlkQ4K = 144;  // d, dmin, 12 B of scales, 128 B
+constexpr std::size_t kBlkQ6K = 210;  // ql 128, qh 64, scales 16, d
 
 /** One registered matrix: its mapped rows and their packed copy. */
 struct Entry {
@@ -76,7 +77,8 @@ bool packs_block32(const Mat& w) {
     if (w.data == nullptr || w.rows == 0 || w.cols == 0) {
         return false;
     }
-    if (w.type == gguf::TensorType::kQ4_K) {
+    if (w.type == gguf::TensorType::kQ4_K ||
+        w.type == gguf::TensorType::kQ6_K) {
         return w.cols % 256 == 0;
     }
     return (w.type == gguf::TensorType::kQ8_0 ||
@@ -90,6 +92,9 @@ namespace {
 std::size_t quad_bytes_of(const Mat& w) {
     if (w.type == gguf::TensorType::kQ4_K) {
         return std::size_t{w.cols} / 256 * kPackedQ4KBlock;
+    }
+    if (w.type == gguf::TensorType::kQ6_K) {
+        return std::size_t{w.cols} / 256 * kPackedQ6KBlock;
     }
     return 4 * mat_row_bytes(w);  // Q8_0, Q4_0: the source's size
 }
@@ -178,6 +183,31 @@ void pack_q4_k_quad(const Mat& w, std::uint32_t r0, std::byte* out) {
     }
 }
 
+void pack_q6_k_quad(const Mat& w, std::uint32_t r0, std::byte* out) {
+    const std::size_t nb = w.cols / 256;
+    const std::byte* rows[4];
+    quad_rows(w, r0, nb * kBlkQ6K, rows);
+    for (std::size_t b = 0; b < nb; ++b) {
+        std::byte* o = out + b * kPackedQ6KBlock;
+        for (std::size_t j = 0; j < 4; ++j) {
+            const std::byte* blk = rows[j] + b * kBlkQ6K;
+            std::uint16_t h;
+            std::memcpy(&h, blk + 208, 2);
+            const float d = f16_to_f32(h);
+            std::memcpy(o + 4 * j, &d, 4);
+            for (std::size_t g = 0; g < 16; ++g) {
+                o[16 + 4 * g + j] = blk[192 + g];
+            }
+            for (std::size_t v = 0; v < 32; ++v) {
+                std::memcpy(o + 80 + 16 * v + 4 * j, blk + 4 * v, 4);
+            }
+            for (std::size_t u = 0; u < 16; ++u) {
+                std::memcpy(o + 592 + 16 * u + 4 * j, blk + 128 + 4 * u, 4);
+            }
+        }
+    }
+}
+
 PackedBlock32::PackedBlock32(const Mat& w)
     : type_(w.type),
       src_(w.data),
@@ -192,8 +222,10 @@ PackedBlock32::PackedBlock32(const Mat& w)
             pack_q8_0_quad(w, 4 * q, out);
         } else if (w.type == gguf::TensorType::kQ4_0) {
             pack_q4_0_quad(w, 4 * q, out);
-        } else {
+        } else if (w.type == gguf::TensorType::kQ4_K) {
             pack_q4_k_quad(w, 4 * q, out);
+        } else {
+            pack_q6_k_quad(w, 4 * q, out);
         }
     }
 }
