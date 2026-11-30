@@ -524,17 +524,18 @@ void block32_rows(const Mat& w, const float* xd, const std::int8_t* xq,
     }
 }
 
-// Q4_K and Q6_K rows against Q8_K activations in their plain order
+// K-quant rows against Q8_K activations in their plain order
 // (quantize_activation_q8k_sse4), ported from ggml's __AVX2__
-// ggml_vec_dot_q4_K_q8_K and ggml_vec_dot_q6_K_q8_K
+// ggml_vec_dot_q4_K_q8_K (its int part in row_q4k_exact) and
+// ggml_vec_dot_q6_K_q8_K and the others below
 // (ggml/src/ggml-cpu/arch/x86/quants.c at llama.cpp e8e6c7a), MIT
 // License, Copyright (c) 2023-2026 The ggml authors: see
 // third_party/ggml/LICENSE. Per block the exact int sums in eight
-// int32 lanes, one FMA of them into eight float sums (Q4_K's min term
+// int32 lanes, one FMA of them into eight float sums (Q5_K's min term
 // in four more), then a horizontal sum: llama.cpp's float order, not
 // the scalar kernel's. Each row is decoded once for kT tokens, and
 // every (row, token) takes the one-token steps, so a batch gives the
-// one-token bits.
+// one-token bits. Q4_K takes the eight-row kernels further down.
 
 /** One token's Q8_K activation: per 256-block scale, int8 quants
  *  (plain order) and 16-wide sums. */
@@ -566,68 +567,6 @@ inline float hsum4(__m128 a) {
     a = _mm_add_ps(a, _mm_movehl_ps(a, a));
     a = _mm_add_ss(a, _mm_movehdup_ps(a));
     return _mm_cvtss_f32(a);
-}
-
-/** One Q4_K row (144 B blocks) against kT tokens; out[t] per token. */
-template <int kT>
-void row_q4_k_avx2(const std::byte* row, const ActK* a, std::size_t nb,
-                   float* out) {
-    const __m256i m4 = _mm256_set1_epi8(0xF);
-    __m256 acc[kT];
-    __m128 acc_m[kT];
-    for (int t = 0; t < kT; ++t) {
-        acc[t] = _mm256_setzero_ps();
-        acc_m[t] = _mm_setzero_ps();
-    }
-    for (std::size_t i = 0; i < nb; ++i) {
-        const std::byte* blk = row + i * 144;
-        const float wd = f16_to_f32(load_u16(blk));
-        const float wmin = f16_to_f32(load_u16(blk + 2));
-        const __m128i sm8 = q4_k_scales_mins(blk);
-        alignas(16) std::uint8_t sm[16];
-        _mm_store_si128(reinterpret_cast<__m128i*>(sm), sm8);
-        // The eight mins as int16, against each token's 32-wide sums.
-        const __m128i mins = _mm_cvtepu8_epi16(_mm_srli_si128(sm8, 8));
-        __m256i sumi[kT];
-        for (int t = 0; t < kT; ++t) {
-            const __m256i bs = _mm256_loadu_si256(
-                reinterpret_cast<const __m256i*>(a[t].bsums + i * 16));
-            const __m128i q8s = _mm_hadd_epi16(_mm256_castsi256_si128(bs),
-                                               _mm256_extracti128_si256(bs, 1));
-            const __m128i prod = _mm_madd_epi16(mins, q8s);
-            const float dmin = -a[t].d[i] * wmin;
-            acc_m[t] = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod),
-                                    acc_m[t]);
-            sumi[t] = _mm256_setzero_si256();
-        }
-        const auto* q4 = reinterpret_cast<const __m256i*>(blk + 16);
-        for (int j = 0; j < 4; ++j) {
-            const __m256i sc_l = _mm256_set1_epi16(sm[2 * j]);
-            const __m256i sc_h = _mm256_set1_epi16(sm[2 * j + 1]);
-            const __m256i q4bits = _mm256_loadu_si256(q4 + j);
-            const __m256i q4l = _mm256_and_si256(q4bits, m4);
-            const __m256i q4h =
-                _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);
-            for (int t = 0; t < kT; ++t) {
-                const auto* q8 = reinterpret_cast<const __m256i*>(
-                    a[t].qs + i * 256 + j * 64);
-                const __m256i pl = _mm256_madd_epi16(
-                    sc_l, _mm256_maddubs_epi16(q4l, _mm256_loadu_si256(q8)));
-                const __m256i ph = _mm256_madd_epi16(
-                    sc_h,
-                    _mm256_maddubs_epi16(q4h, _mm256_loadu_si256(q8 + 1)));
-                sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(pl, ph));
-            }
-        }
-        for (int t = 0; t < kT; ++t) {
-            const float d = a[t].d[i] * wd;
-            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d),
-                                     _mm256_cvtepi32_ps(sumi[t]), acc[t]);
-        }
-    }
-    for (int t = 0; t < kT; ++t) {
-        out[t] = hsum(acc[t]) + hsum4(acc_m[t]);
-    }
 }
 
 /** One Q6_K row (210 B blocks) against kT tokens; out[t] per token. */
@@ -708,8 +647,7 @@ void row_q6_k_avx2(const std::byte* row, const ActK* a, std::size_t nb,
  * high bits, 128 of nibbles) against kT tokens; out[t] per token. As
  * Q4_K, plus each weight's fifth bit: bit 2j of qh byte l is weight l
  * of sub-block 2j, bit 2j + 1 weight l of sub-block 2j + 1 (ggml's
- * __AVX2__ ggml_vec_dot_q5_K_q8_K; the min term in four float lanes,
- * as row_q4_k_avx2 keeps it).
+ * __AVX2__ ggml_vec_dot_q5_K_q8_K; the min term in four float lanes).
  */
 template <int kT>
 void row_q5_k_avx2(const std::byte* row, const ActK* a, std::size_t nb,
@@ -1431,8 +1369,6 @@ void row_k_avx2(gguf::TensorType type, const std::byte* row,
         row_q2_k_avx2<kT>(row, a, nb, out);
     } else if (type == T::kQ3_K) {
         row_q3_k_avx2<kT>(row, a, nb, out);
-    } else if (type == T::kQ4_K) {
-        row_q4_k_avx2<kT>(row, a, nb, out);
     } else if (type == T::kQ5_K) {
         row_q5_k_avx2<kT>(row, a, nb, out);
     } else {
@@ -1441,8 +1377,9 @@ void row_k_avx2(gguf::TensorType type, const std::byte* row,
 }
 
 /**
- * Rows of a Q4_K / Q5_K / Q6_K matrix against tokens [t0, t1) of
- * act(t): four tokens per decoded row block, the rest one by one.
+ * Rows of a plain-order Q8_K matrix (every k_type but Q4_K, which
+ * takes q4k_rows) against tokens [t0, t1) of act(t): four tokens per
+ * decoded row block, the rest one by one.
  */
 template <class Act>
 void k_rows(const Mat& w, std::uint32_t t0, std::uint32_t t1,
@@ -1619,7 +1556,7 @@ float row_q4k_exact(const std::byte* row, const ActK& a, std::size_t nb) {
         _mm_store_si128(reinterpret_cast<__m128i*>(sm),
                         q4_k_scales_mins(blk));
         // sum_s mn_s bs_s: the mins as int16 against the 16-wide sums
-        // added in pairs (bs_s), as row_q4_k_avx2.
+        // added in pairs (bs_s), as ggml.
         const __m256i bs = _mm256_loadu_si256(
             reinterpret_cast<const __m256i*>(a.bsums + i * 16));
         const __m128i ms = _mm_madd_epi16(
