@@ -474,8 +474,27 @@ std::uint32_t token_tile(std::size_t cols) {
 }
 
 /**
- * out[r * ostride + t] for every row of w and n tokens (scales d at
- * t * nb, quants q at t * cols). With a load-time copy (pk, i#1243)
+ * Lane k of v4 (row r0 + k's dot with token t) to out[(r0 + k) * rs + t
+ * * ts], rows past the last dropped: one 16-byte store when the rows
+ * are adjacent (rs 1, token-major output) and all four exist.
+ */
+inline void store_quad(float* out, std::uint32_t rows, std::uint32_t r0,
+                       std::uint32_t t, std::size_t rs, std::size_t ts,
+                       float32x4_t v4) {
+    if (rs == 1 && r0 + 4 <= rows) {
+        vst1q_f32(out + std::size_t{t} * ts + r0, v4);
+        return;
+    }
+    float v[4];
+    vst1q_f32(v, v4);
+    for (std::uint32_t k = 0; k < 4 && r0 + k < rows; ++k) {
+        out[std::size_t{r0 + k} * rs + std::size_t{t} * ts] = v[k];
+    }
+}
+
+/**
+ * out[r * ostride + t * tstride] for every row of w and n tokens (scales
+ * d at t * nb, quants q at t * cols). With a load-time copy (pk, i#1243)
  * each quad is read as packed; else, per token tile, each quad of rows
  * is packed once here (one token: dotted as stored, quad_direct). Each
  * quad is dotted against the tile's whole 4-token groups by quad_groups
@@ -487,7 +506,7 @@ std::uint32_t token_tile(std::size_t cols) {
 template <B32 L = B32::kInt8>
 void block32_rows(const Mat& w, const std::byte* pk, const float* d,
                   const std::int8_t* q, std::uint32_t n, float* out,
-                  std::size_t ostride) {
+                  std::size_t ostride, std::size_t tstride = 1) {
     const std::size_t nb = w.cols / 32;
     constexpr std::size_t kBlock = L == B32::kInt8   ? kPackedQ8_0Block
                                    : L == B32::kQ5_0 ? kPackedQ5_0Block
@@ -505,11 +524,7 @@ void block32_rows(const Mat& w, const std::byte* pk, const float* d,
     };
     const auto store = [&](std::uint32_t r0, std::uint32_t t,
                            float32x4_t v4) {
-        float v[4];
-        vst1q_f32(v, v4);
-        for (std::uint32_t k = 0; k < 4 && r0 + k < w.rows; ++k) {
-            out[std::size_t{r0 + k} * ostride + t] = v[k];
-        }
+        store_quad(out, w.rows, r0, t, ostride, tstride, v4);
     };
     // One token reads the copy too when there is one: reading the rows
     // as stored while prefill reads the copy keeps both hot, and on the
@@ -588,13 +603,13 @@ const std::byte* nibble_copy(const Mat& w) {
 /** block32_rows for nibble_copy(w) = pk, in the layout of w's type. */
 void nibble_rows(const Mat& w, const std::byte* pk, const float* d,
                  const std::int8_t* q, std::uint32_t n, float* out,
-                 std::size_t ostride) {
+                 std::size_t ostride, std::size_t tstride = 1) {
     if (w.type == gguf::TensorType::kQ4_0) {
-        block32_rows<B32::kQ4_0>(w, pk, d, q, n, out, ostride);
+        block32_rows<B32::kQ4_0>(w, pk, d, q, n, out, ostride, tstride);
     } else if (w.type == gguf::TensorType::kIQ4_NL) {
-        block32_rows<B32::kIQ4NL>(w, pk, d, q, n, out, ostride);
+        block32_rows<B32::kIQ4NL>(w, pk, d, q, n, out, ostride, tstride);
     } else {
-        block32_rows<B32::kQ5_0>(w, pk, d, q, n, out, ostride);
+        block32_rows<B32::kQ5_0>(w, pk, d, q, n, out, ostride, tstride);
     }
 }
 
@@ -827,7 +842,8 @@ void quad_k_tokens(const std::byte* pq, std::size_t nb, std::size_t cols,
 }
 
 /**
- * out[r * ostride + t] for every row of a Q4_K (Q6 false) or Q6_K (Q6
+ * out[r * ostride + t * tstride] for every row of a Q4_K (Q6 false) or
+ * Q6_K (Q6
  * true) w with a load-time copy pk and n Q8_K tokens (scales d at t *
  * nb, quants q at t * cols, 16-sums ys at t * nb * 16, which Q6_K does
  * not read): per token tile, each quad dotted against the tile's tokens
@@ -836,16 +852,12 @@ void quad_k_tokens(const std::byte* pq, std::size_t nb, std::size_t cols,
 template <bool Q6>
 void k_rows_t(const Mat& w, const std::byte* pk, const float* d,
               const std::int8_t* q, const std::int16_t* ys, std::uint32_t n,
-              float* out, std::size_t ostride) {
+              float* out, std::size_t ostride, std::size_t tstride = 1) {
     const std::size_t nb = w.cols / 256;
     constexpr std::size_t kBlock = Q6 ? kPackedQ6KBlock : kPackedQ4KBlock;
     const auto store = [&](std::uint32_t r0, std::uint32_t t,
                            float32x4_t v4) {
-        float v[4];
-        vst1q_f32(v, v4);
-        for (std::uint32_t k = 0; k < 4 && r0 + k < w.rows; ++k) {
-            out[std::size_t{r0 + k} * ostride + t] = v[k];
-        }
+        store_quad(out, w.rows, r0, t, ostride, tstride, v4);
     };
     const std::uint32_t tile = token_tile(w.cols);
     for (std::uint32_t t0 = 0; t0 < n; t0 += tile) {
@@ -876,11 +888,11 @@ void k_rows_t(const Mat& w, const std::byte* pk, const float* d,
 /** k_rows_t for w's type (Q4_K or Q6_K). */
 void k_rows(const Mat& w, const std::byte* pk, const float* d,
             const std::int8_t* q, const std::int16_t* ys, std::uint32_t n,
-            float* out, std::size_t ostride) {
+            float* out, std::size_t ostride, std::size_t tstride = 1) {
     if (w.type == gguf::TensorType::kQ6_K) {
-        k_rows_t<true>(w, pk, d, q, ys, n, out, ostride);
+        k_rows_t<true>(w, pk, d, q, ys, n, out, ostride, tstride);
     } else {
-        k_rows_t<false>(w, pk, d, q, ys, n, out, ostride);
+        k_rows_t<false>(w, pk, d, q, ys, n, out, ostride, tstride);
     }
 }
 
@@ -997,6 +1009,28 @@ void matvec_q8k_batch_pre_neon(const Mat& w, const QuantBatch& b,
     }
     block32_rows(w, find_packed(w), b.d.data(), b.qs.data(), n,
                  out_batch.data(), n);
+}
+
+bool matvec_q8k_batch_pre_tm_neon(const Mat& w, const QuantBatch& b,
+                                  float* out, std::size_t ldo,
+                                  std::uint32_t n) {
+    // matvec_q8k_batch_pre_neon's routes with row stride 1 and token
+    // stride ldo; the baseline's types are left to the caller.
+    if (const std::byte* pk = nibble_copy(w)) {
+        nibble_rows(w, pk, b.d.data(), b.qs.data(), n, out, 1, ldo);
+        return true;
+    }
+    if (const std::byte* pk = k_copy(w)) {
+        k_rows(w, pk, b.d.data(), b.qs.data(), b.bsums.data(), n, out, 1,
+               ldo);
+        return true;
+    }
+    if (!takes(w)) {
+        return false;
+    }
+    block32_rows(w, find_packed(w), b.d.data(), b.qs.data(), n, out, 1,
+                 ldo);
+    return true;
 }
 
 }  // namespace locus::backend::neon_dotprod_fast
