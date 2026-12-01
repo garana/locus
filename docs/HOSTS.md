@@ -277,35 +277,37 @@ Automatic: `neon` (it uses its dotprod kernels on this CPU).
 Recommended: no flags; leave `--kv-type` at f32 and `--engines` at 1.
 
 Against llama.cpp (a956a85, CPU build, `-ngl 0`, 4 threads;
-2026-12-01, started from 60 C, 70 C at the end, not throttled), main
-4f2e32c5 (the load-time copies of #1243 in), `--backend neon`.
-llama.cpp has no Vulkan build here. tok/s:
+2026-12-01, started from 56 C, 70 C at the end, not throttled), main
+491ad576 (#1243's load-time copies, #1322's interleaved activations
+and #1324's token-major output in), `--backend neon`. llama.cpp has
+no Vulkan build here. tok/s:
 
 | model                      | phase                   | CPU (neon) | llama.cpp CPU | share |
 |----------------------------|-------------------------|------------|---------------|-------|
-| llama-3.2-1b-q8_0          | prefill 512 (501 tok)   | 60.7       | 53.0          | 1.14x |
-| llama-3.2-1b-q8_0          | decode 128              | 5.8        | 5.6           | 1.04x |
-| llama-3.2-1b-q8_0          | prefill 2048 (2120 tok) | 45.4       | 47.0          | 0.97x |
-| llama-3.2-1b-q4_k_m        | prefill 512 (501 tok)   | 44.6       | 67.4          | 0.66x |
-| llama-3.2-1b-q4_k_m        | decode 128              | 7.2        | 8.3           | 0.87x |
-| llama-3.2-1b-q4_k_m        | prefill 2048 (2120 tok) | 40.1       | 58.6          | 0.68x |
-| llama-3.2-1b-q4_0          | prefill 512 (501 tok)   | 63.1       | 98.6          | 0.64x |
-| llama-3.2-1b-q4_0          | decode 128              | 8.7        | 8.2           | 1.06x |
-| llama-3.2-1b-q4_0          | prefill 2048 (2120 tok) | 49.4       | 86.5          | 0.57x |
-| qwen2.5-0.5b-instruct-q8_0 | prefill 512 (501 tok)   | 138.7      | 203.8         | 0.68x |
-| qwen2.5-0.5b-instruct-q8_0 | decode 128              | 14.5       | 10.8          | 1.35x |
-| qwen2.5-0.5b-instruct-q8_0 | prefill 2048 (2147 tok) | 91.1       | 155.8         | 0.58x |
+| llama-3.2-1b-q8_0          | prefill 512 (501 tok)   | 72.8       | 57.1          | 1.28x |
+| llama-3.2-1b-q8_0          | decode 128              | 6.6        | 5.9           | 1.12x |
+| llama-3.2-1b-q8_0          | prefill 2048 (2120 tok) | 52.6       | 48.5          | 1.08x |
+| llama-3.2-1b-q4_k_m        | prefill 512 (501 tok)   | 66.6       | 71.2          | 0.94x |
+| llama-3.2-1b-q4_k_m        | decode 128              | 9.2        | 9.6           | 0.96x |
+| llama-3.2-1b-q4_k_m        | prefill 2048 (2120 tok) | 52.9       | 60.4          | 0.88x |
+| llama-3.2-1b-q4_0          | prefill 512 (501 tok)   | 81.5       | 118.9         | 0.69x |
+| llama-3.2-1b-q4_0          | decode 128              | 9.8        | 9.1           | 1.07x |
+| llama-3.2-1b-q4_0          | prefill 2048 (2120 tok) | 57.3       | 91.9          | 0.62x |
+| qwen2.5-0.5b-instruct-q8_0 | prefill 512 (501 tok)   | 171.7      | 231.7         | 0.74x |
+| qwen2.5-0.5b-instruct-q8_0 | decode 128              | 16.4       | 13.1          | 1.25x |
+| qwen2.5-0.5b-instruct-q8_0 | prefill 2048 (2147 tok) | 111.7      | 177.2         | 0.63x |
 
-The script runs back to back, so the Pi warms through it: Llama 1B
-Q4_K_M runs started under 60 C each (4 rounds, the same main) give
-prefill 51.6 and decode 8.35 after the 512-token prompt (the table's
-7.2 is the heat). There, the copies against `LOCUS_CPU_REPACK=0`:
+The script runs back to back, so the Pi warms through it; each run
+started under 60 C gives a few percent more (Llama 1B Q4_K_M at main
+4f2e32c5: decode 8.35 against the table's 7.2 then). The copies
+against `LOCUS_CPU_REPACK=0` at 4f2e32c5, runs started under 60 C:
 Q4_K_M prefill 51.6 against 38.9, decode 8.35 against 8.1; Q8_0
 prefill 58.1 against 47.8, decode 5.75 against 5.9.
 
-llama.cpp's own load-time repack is most of its prefill lead (its
-pp512 with `--repack 0` against `1`: Q8_0 1.40x, Q4_K_M 1.68x, Q4_0
-2.99x, Qwen2.5 Q8_0 2.16x); locus's copies (#1243) closed part of it.
+Most of what is left of the Q4_0 gap is the gemm kernel: llama.cpp's
+is hand-written asm that keeps 16 tokens' accumulators in registers,
+where GCC 12 spills them; prefill attention is slower too, more so on
+longer prompts (#1320).
 
 | workload                         | command               | number                                                                  | source     |
 |----------------------------------|-----------------------|-------------------------------------------------------------------------|------------|
