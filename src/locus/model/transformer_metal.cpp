@@ -1795,11 +1795,25 @@ bool TransformerModel::metal_forward_batch(
                     const Context::Arg aa[] = {
                         {&s.q, 0}, {pool, 0}, {&s.blocks, 0}, {&s.att, 0}};
                     if (mma_attn) {
-                        // 64 queries of a head a threadgroup, on the
-                        // simdgroup matrices.
-                        ctx.dispatch(kv_kernel("attn_rows_mma", half), aa,
-                                     bytes_of(ap), ((m + 63) / 64) * H * 256,
-                                     256);
+                        // An f16 cache at head 64: ggml's flash-attention
+                        // structure, 8 queries of a head a threadgroup of
+                        // 4 simdgroups (i#1335: prefill +2.6% on the M4
+                        // Max, +4.8% on the M2 Pro). LOCUS_METAL_ATTN_FA=0
+                        // takes the one below (tests, benches).
+                        static const bool fa = [] {
+                            const char* e = std::getenv("LOCUS_METAL_ATTN_FA");
+                            return e == nullptr || e[0] != '0';
+                        }();
+                        if (fa && half && hd == 64) {
+                            ctx.dispatch("attn_fa_f16_h64", aa, bytes_of(ap),
+                                         ((m + 7) / 8) * H * 128, 128);
+                        } else {
+                            // 64 queries of a head a threadgroup, on the
+                            // simdgroup matrices.
+                            ctx.dispatch(kv_kernel("attn_rows_mma", half), aa,
+                                         bytes_of(ap),
+                                         ((m + 63) / 64) * H * 256, 256);
+                        }
                     } else if (tiled_attn) {
                         // 8 queries of a head a threadgroup, K / V staged.
                         ctx.dispatch(kv_kernel("attn_rows_tiled", half), aa,
