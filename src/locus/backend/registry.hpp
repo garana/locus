@@ -128,6 +128,17 @@ struct Ops {
     void (*matvec_q8k_batch_pre)(const Mat&, const QuantBatch&,
                                  std::span<float>, std::uint32_t n) = nullptr;
     /**
+     * Optional, with matvec_q8k_batch_pre: the same dots written token
+     * major, out[t * ldo + r] for w's row r, so the model needs no
+     * transpose (i#1323).
+     *
+     * @returns False, writing nothing, for a matrix it does not take;
+     *     the caller then uses matvec_q8k_batch_pre.
+     */
+    bool (*matvec_q8k_batch_pre_tm)(const Mat&, const QuantBatch&,
+                                    float* out, std::size_t ldo,
+                                    std::uint32_t n) = nullptr;
+    /**
      * True when the backend parallelizes the weight rows itself and
      * wants the WHOLE matrix in each matvec, matvec_q8k and
      * matvec_batch call (a GPU backend: its kernel grids over all

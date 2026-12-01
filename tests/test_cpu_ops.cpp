@@ -2,6 +2,7 @@
 #include <cmath>
 #include <limits>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -2373,6 +2374,77 @@ TEST_CASE("neon dotprod fast IQ4_NL and Q5_0 from a load-time copy give "
                       std::size_t{rows - 16} * n),
             n);
         REQUIRE(sp == got);
+    }
+}
+
+TEST_CASE("neon dotprod fast split batch writes token major the same "
+          "values",
+          "[ops][neon][fast][repack]") {
+    if (!locus::sys::detect().dotprod) {
+        SKIP("CPU has no dotprod");
+    }
+    // i#1323: matvec_q8k_batch_pre_tm_neon == matvec_q8k_batch_pre_neon
+    // transposed, for Q8_0 without a copy and Q4_0, Q5_0 and Q4_K with
+    // one; rows 0 .. 7 and 8 .. 36 as two slices into one output (ldo
+    // 37, a last quad of one row); Q4_K without a copy is declined.
+    const std::uint32_t rows = 37, n = 21;
+    std::mt19937 rng(13230);
+    std::uniform_int_distribution<int> byte_d(0, 255);
+    std::uniform_real_distribution<float> scale_d(0.001f, 0.05f);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    for (const auto& [type, cols, bytes, copy] :
+         {std::tuple{TensorType::kQ8_0, 256u, std::size_t{34}, false},
+          std::tuple{TensorType::kQ4_0, 256u, std::size_t{18}, true},
+          std::tuple{TensorType::kQ5_0, 256u, std::size_t{22}, true},
+          std::tuple{TensorType::kQ4_K, 512u, std::size_t{144}, true},
+          std::tuple{TensorType::kQ4_K, 512u, std::size_t{144}, false}}) {
+        INFO("type " << static_cast<int>(type) << " copy " << copy);
+        const std::size_t blk = type == TensorType::kQ4_K ? 256 : 32;
+        std::vector<std::byte> w(std::size_t{rows} * cols / blk * bytes);
+        for (auto& by : w) {
+            by = static_cast<std::byte>(byte_d(rng));
+        }
+        for (std::size_t bl = 0; bl < w.size() / bytes; ++bl) {
+            const std::uint16_t d = f32_to_f16(scale_d(rng));
+            std::memcpy(w.data() + bl * bytes, &d, 2);
+            if (type == TensorType::kQ4_K) {
+                const std::uint16_t dmin = f32_to_f16(scale_d(rng));
+                std::memcpy(w.data() + bl * bytes + 2, &dmin, 2);
+            }
+        }
+        std::vector<float> x(std::size_t{n} * cols);
+        for (auto& v : x) {
+            v = ud(rng);
+        }
+        const Mat m{type, w.data(), rows, cols};
+        std::unique_ptr<locus::backend::PackedBlock32> pk;
+        if (copy) {
+            pk = std::make_unique<locus::backend::PackedBlock32>(m);
+            locus::backend::PackedBlock32* const one[] = {pk.get()};
+            locus::backend::register_packed(one);
+        }
+        locus::backend::QuantBatch qb;
+        REQUIRE(neon_dotprod_fast::q8k_batch_size_neon(m, n, qb));
+        neon_dotprod_fast::q8k_batch_quantize_neon(m, x, 0, n, qb);
+        std::vector<float> rm(std::size_t{rows} * n);
+        neon_dotprod_fast::matvec_q8k_batch_pre_neon(m, qb, rm, n);
+        std::vector<float> tm(std::size_t{n} * rows, -1.0f);
+        const bool took = neon_dotprod_fast::matvec_q8k_batch_pre_tm_neon(
+            locus::backend::mat_rows(m, 0, 8), qb, tm.data(), rows, n);
+        if (type == TensorType::kQ4_K && !copy) {
+            REQUIRE_FALSE(took);
+            continue;
+        }
+        REQUIRE(took);
+        REQUIRE(neon_dotprod_fast::matvec_q8k_batch_pre_tm_neon(
+            locus::backend::mat_rows(m, 8, rows - 8), qb, tm.data() + 8,
+            rows, n));
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            for (std::uint32_t t = 0; t < n; ++t) {
+                REQUIRE(tm[std::size_t{t} * rows + r] ==
+                        rm[std::size_t{r} * n + t]);
+            }
+        }
     }
 }
 

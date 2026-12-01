@@ -2506,6 +2506,13 @@ void matvec_batch(const backend::Ops& op, const Mat& w,
             for_row_slices(
                 op, oc, [&](std::uint32_t r0, std::uint32_t r1) {
                     const Mat sub = backend::mat_rows(w, r0, r1 - r0);
+                    // i#1323: written token major in place, no transpose.
+                    if (op.matvec_q8k_batch_pre_tm != nullptr &&
+                        op.matvec_q8k_batch_pre_tm(sub, qb,
+                                                   out_batch.data() + r0,
+                                                   oc, n)) {
+                        return;
+                    }
                     thread_local std::vector<float> rt;
                     rt.resize(static_cast<std::size_t>(r1 - r0) * n);
                     op.matvec_q8k_batch_pre(sub, qb, rt, n);

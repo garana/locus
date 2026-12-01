@@ -77,6 +77,8 @@ const std::vector<Backend>& list() {
             o.q8k_batch_quantize = &neon_dotprod_fast::q8k_batch_quantize_neon;
             o.matvec_q8k_batch_pre =
                 &neon_dotprod_fast::matvec_q8k_batch_pre_neon;
+            o.matvec_q8k_batch_pre_tm =
+                &neon_dotprod_fast::matvec_q8k_batch_pre_tm_neon;
         }
 #endif
 #if defined(LOCUS_HAS_NEON_I8MM_VARIANT)
@@ -91,6 +93,7 @@ const std::vector<Backend>& list() {
             o.q8k_batch_size = nullptr;
             o.q8k_batch_quantize = nullptr;
             o.matvec_q8k_batch_pre = nullptr;
+            o.matvec_q8k_batch_pre_tm = nullptr;
         }
 #endif
 #endif

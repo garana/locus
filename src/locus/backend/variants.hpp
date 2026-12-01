@@ -139,6 +139,12 @@ void q8k_batch_quantize_neon(const Mat& w, std::span<const float> x_batch,
                              QuantBatch& b);
 void matvec_q8k_batch_pre_neon(const Mat& w, const QuantBatch& b,
                                std::span<float> out_batch, std::uint32_t n);
+/** matvec_q8k_batch_pre_neon written token major (Ops::
+ *  matvec_q8k_batch_pre_tm): the copy kernels' types and Q8_0; false
+ *  for the others. */
+bool matvec_q8k_batch_pre_tm_neon(const Mat& w, const QuantBatch& b,
+                                  float* out, std::size_t ldo,
+                                  std::uint32_t n);
 }  // namespace neon_dotprod_fast
 #endif
 #endif
