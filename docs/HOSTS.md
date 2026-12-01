@@ -304,9 +304,10 @@ against `LOCUS_CPU_REPACK=0` at 4f2e32c5, runs started under 60 C:
 Q4_K_M prefill 51.6 against 38.9, decode 8.35 against 8.1; Q8_0
 prefill 58.1 against 47.8, decode 5.75 against 5.9.
 
-What is left of the Q4_0 gap is the gemm kernel: llama.cpp's is
-hand-written asm that keeps 16 tokens' accumulators in registers,
-where GCC 12 spills them (#1320).
+Most of what is left of the Q4_0 gap is the gemm kernel: llama.cpp's
+is hand-written asm that keeps 16 tokens' accumulators in registers,
+where GCC 12 spills them; prefill attention is slower too, more so on
+longer prompts (#1320).
 
 | workload                         | command               | number                                                                  | source     |
 |----------------------------------|-----------------------|-------------------------------------------------------------------------|------------|
