@@ -126,6 +126,13 @@ void matvec_q8k_batch_pre_neon(const Mat& w, const QuantBatch& b,
 /** matvec_q8k_batch_pre_neon written token major (Ops::
  *  matvec_q8k_batch_pre_tm): the copy kernels' types and Q8_0; false
  *  for the others. */
+/**
+ * Turns llama.cpp's asm Q4_0 gemm (i#1334) on or off for the Q4_0
+ * copy's token-major batch (on by default; LOCUS_CPU_ASM=0 starts it
+ * off): tests compare it with the intrinsics kernel, its reference.
+ * @returns The previous setting (false where it is not built).
+ */
+bool set_q4_0_asm(bool on);
 bool matvec_q8k_batch_pre_tm_neon(const Mat& w, const QuantBatch& b,
                                   float* out, std::size_t ldo,
                                   std::uint32_t n);

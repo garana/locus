@@ -378,7 +378,11 @@ The areas built after the MVP:
   Unicode tables (`third_party/llama/unicode-data.{h,cpp}`, MIT, commit
   cd959bae9). Ported, not vendored: ggml's x86 AVX Q4_K / Q6_K dots
   (`backend/matvec_sse4.cpp`, the AVX one-token rows, from llama.cpp
-  e8e6c7a), under the same MIT notice (`third_party/ggml/LICENSE`).
+  e8e6c7a) and its ARM Q4_0 4x4 gemm, inline asm unchanged
+  (`backend/matvec_neon_dotprod_fast.cpp`, from
+  `ggml/src/ggml-cpu/arch/arm/repack.cpp` at llama.cpp a956a85, sha256
+  eb7f06d5...37c2 in the file), under the same MIT notice
+  (`third_party/ggml/LICENSE`).
 - No FetchContent and no network at configure or build time.
 - Optional system dependencies, found at configure time: the Vulkan
   loader and a shader compiler, the CUDA toolkit. On CUDA builds, the
@@ -1492,8 +1496,12 @@ interleaved per token tile; row slices start on multiples of 4 so each
 finds its quads. Q4_0 takes the same kernel from its copy only
 (`block_q4_0x4`, the nibbles xor 0x88 so a shift or a mask gives 16
 times each signed quant; the exact dot is the sdot sum over 16), else
-the one-row and four-token kernels. IQ4_NL keeps that layout without
-the xor and maps its nibbles through its table (`vqtbl1q_s8`); Q5_0
+the one-row and four-token kernels; its prefill (the token-major split
+batch) takes llama.cpp's asm gemm on whole 4-token groups and quads,
+16 tokens' sums held in registers, in its fused order (#1334;
+`LOCUS_CPU_ASM=0` keeps the intrinsics kernel). IQ4_NL keeps that
+layout without the xor and maps its nibbles through its table
+(`vqtbl1q_s8`); Q5_0
 too, with its high bits rearranged in 16 more bytes (the source's
 size; an int8 copy, 1.55 times that, cost 10% of Pi 5 decode). Q4_K
 likewise, from a copy of four

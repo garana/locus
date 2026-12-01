@@ -2299,6 +2299,78 @@ TEST_CASE("neon dotprod fast IQ4_NL and Q5_0 from a load-time copy give "
     }
 }
 
+/** Turns the Q4_0 asm gemm off for a scope (tests that hold the
+ *  intrinsics kernel's bits), then back to its setting. */
+struct Q4_0AsmOff {
+    bool was = neon_dotprod_fast::set_q4_0_asm(false);
+    ~Q4_0AsmOff() { neon_dotprod_fast::set_q4_0_asm(was); }
+    Q4_0AsmOff() = default;
+    Q4_0AsmOff(const Q4_0AsmOff&) = delete;
+    Q4_0AsmOff& operator=(const Q4_0AsmOff&) = delete;
+};
+
+// i#1334: llama.cpp's asm Q4_0 gemm (the copy's token-major batch)
+// within the matmul tolerance of the intrinsics kernel, its reference:
+// token counts below 4, a 16-token pass and its tails, a last quad of
+// one row, two row slices into one output.
+TEST_CASE("neon dotprod fast Q4_0 asm gemm stays within tolerance of the "
+          "intrinsics kernel",
+          "[ops][neon][fast][repack]") {
+    if (!locus::sys::detect().dotprod) {
+        SKIP("CPU has no dotprod");
+    }
+    const std::uint32_t rows = 37;
+    std::mt19937 rng(13340);
+    std::uniform_int_distribution<int> byte_d(0, 255);
+    std::uniform_real_distribution<float> scale_d(0.001f, 0.05f);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    for (const std::uint32_t cols : {256u, 2048u}) {
+        const std::size_t nb = cols / 32;
+        std::vector<std::byte> w(std::size_t{rows} * nb * 18);
+        for (auto& by : w) {
+            by = static_cast<std::byte>(byte_d(rng));
+        }
+        for (std::size_t bl = 0; bl < nb * rows; ++bl) {
+            const std::uint16_t d = f32_to_f16(scale_d(rng));
+            std::memcpy(w.data() + bl * 18, &d, 2);
+        }
+        const Mat m{TensorType::kQ4_0, w.data(), rows, cols};
+        locus::backend::PackedBlock32 pk(m);
+        locus::backend::PackedBlock32* const one[] = {&pk};
+        locus::backend::register_packed(one);
+        for (const std::uint32_t n : {3u, 4u, 21u, 70u}) {
+            INFO("cols " << cols << " n " << n);
+            std::vector<float> x(std::size_t{n} * cols);
+            for (auto& v : x) {
+                v = ud(rng);
+            }
+            locus::backend::QuantBatch qb;
+            REQUIRE(neon_dotprod_fast::q8k_batch_size_neon(m, n, qb));
+            neon_dotprod_fast::q8k_batch_quantize_neon(m, x, 0, n, qb);
+            const auto run = [&](bool on) {
+                const bool was = neon_dotprod_fast::set_q4_0_asm(on);
+                std::vector<float> o(std::size_t{n} * rows, -1.0f);
+                REQUIRE(neon_dotprod_fast::matvec_q8k_batch_pre_tm_neon(
+                    locus::backend::mat_rows(m, 0, 8), qb, o.data(), rows,
+                    n));
+                REQUIRE(neon_dotprod_fast::matvec_q8k_batch_pre_tm_neon(
+                    locus::backend::mat_rows(m, 8, rows - 8), qb,
+                    o.data() + 8, rows, n));
+                neon_dotprod_fast::set_q4_0_asm(was);
+                return o;
+            };
+            const std::vector<float> ref = run(false);
+            const std::vector<float> got = run(true);
+            for (std::size_t i = 0; i < ref.size(); ++i) {
+                INFO("element " << i);
+                REQUIRE(got[i] == Catch::Approx(ref[i])
+                                      .epsilon(1e-4)
+                                      .margin(1e-3));
+            }
+        }
+    }
+}
+
 TEST_CASE("neon dotprod fast split batch writes token major the same "
           "values",
           "[ops][neon][fast][repack]") {
@@ -2309,6 +2381,8 @@ TEST_CASE("neon dotprod fast split batch writes token major the same "
     // transposed, for Q8_0 without a copy and Q4_0, Q5_0 and Q4_K with
     // one; rows 0 .. 7 and 8 .. 36 as two slices into one output (ldo
     // 37, a last quad of one row); Q4_K without a copy is declined.
+    // Q4_0's asm gemm (its own float order) is off here: its test below.
+    const Q4_0AsmOff asm_off;
     const std::uint32_t rows = 37, n = 21;
     std::mt19937 rng(13230);
     std::uniform_int_distribution<int> byte_d(0, 255);
