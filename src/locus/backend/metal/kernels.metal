@@ -2774,6 +2774,145 @@ kernel void attn_fa_f16_h64(device const float* q [[buffer(0)]],
     attn_fa<kFaSg, 8>(src, g, sg, lane, spall, pall, dgall, mrg);
 }
 
+// The prefill attention in ggml's flash-attention structure (i#1335,
+// LOCUS_METAL_ATTN_FA=2, being measured; f16 KV, head 64): threadgroup
+// g takes the 8 queries q0 .. q0 + 7 of head g / nqb (query blocks
+// first), with 4 simdgroups. Q (half) and O (float) live in
+// threadgroup memory, not in registers. Per 64-position step:
+// 1. S = Q K^T, 8 x 64 into ss: simdgroup s takes the blocks of 8 keys
+//    s and s + 4, K read straight from the pool (a page's rows sit at
+//    a fixed stride; loaded transposed);
+// 2. the online softmax, simdgroup s for rows s and s + 4: a lane takes
+//    two scores; the row's max and sum by simd_max / simd_sum; P back
+//    into ss, the O row scaled;
+// 3. O += P V, simdgroup s for O's column blocks s and s + 4, V read
+//    straight from the pool.
+// A threadgroup barrier between the steps; the causal mask is the
+// position test in step 2.
+constant constexpr uint kFa2Sg = 4;
+constant constexpr uint kFa2C = 64;  // positions a step
+kernel void attn_fa2_f16_h64(device const float* q [[buffer(0)]],
+                             device const half* pool [[buffer(1)]],
+                             device const uint* blocks [[buffer(2)]],
+                             device float* out [[buffer(3)]],
+                             constant AttnRowsParams& pr [[buffer(4)]],
+                             uint g [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint hd = 64;
+    threadgroup half sq[8 * hd];
+    threadgroup float so[8 * hd];
+    threadgroup float ss[8 * kFa2C];
+    const MmaPagedT<half> src{q, pool, blocks, out, &pr};
+    const uint n_q = src.n_q();
+    const uint nqb = (n_q + 7) / 8;
+    const uint h = g / nqb, q0 = (g % nqb) * 8;
+    for (uint e = tid; e < 8 * hd; e += kFa2Sg * 32) {
+        const uint r = e / hd, i = e % hd;
+        sq[e] = half(q0 + r < n_q ? src.qv(q0 + r, h, i) * src.scale()
+                                  : 0.0f);
+        so[e] = 0.0f;
+    }
+    // This simdgroup's two rows' running max and sum (the same in every
+    // lane).
+    float rm[2] = {-INFINITY, -INFINITY}, rs[2] = {0.0f, 0.0f};
+    const uint last = src.kv_end(min(q0 + 8, n_q));
+    const ulong stride = src.row_stride();
+    const ulong v_off = src.pp->a.v_off;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint ic = 0; ic < last; ic += kFa2C) {
+        // The step's 8 blocks' K row offsets: lane b < 8 finds block b's
+        // (its page lookup), shared by shuffles. A block past `last`
+        // reads position 0's row instead (its page may not exist); its
+        // scores are masked, so its P is exactly 0.
+        uint2 rw;
+        {
+            const uint k0 = ic + 8 * (lane % 8);
+            const ulong r = src.k_at(k0 < last ? k0 : 0, h);
+            rw = uint2(uint(r), uint(r >> 32));
+        }
+        ulong rows[kFa2C / 8];
+        for (uint b = 0; b < kFa2C / 8; ++b) {
+            const uint2 x = simd_shuffle(rw, ushort(b));
+            rows[b] = ulong(x.x) | (ulong(x.y) << 32);
+        }
+        // 1. S = Q K^T.
+        for (uint cc = 0; cc < 2; ++cc) {
+            const uint b = cc * kFa2Sg + sg;  // block of 8 keys
+            const ulong krow = rows[b];
+            simdgroup_float8x8 mqk(0.0f);
+            for (uint i = 0; i < hd / 8; ++i) {
+                simdgroup_half8x8 mq, mk;
+                simdgroup_load(mq, sq + 8 * i, hd);
+                simdgroup_load(mk, src.kbuf() + krow + 8 * i, stride,
+                               ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
+            }
+            simdgroup_store(mqk, ss + 8 * b, kFa2C);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // 2. The online softmax of rows sg and sg + 4; a step that all 8
+        // queries see whole skips the mask test.
+        const bool whole = q0 + 8 <= n_q && src.sees(q0, ic + kFa2C - 1);
+        for (uint jj = 0; jj < 2; ++jj) {
+            const uint j = jj * kFa2Sg + sg, qi = q0 + j;
+            float2 s2 = *(threadgroup float2*)(ss + j * kFa2C + 2 * lane);
+            if (!whole) {
+                for (uint e = 0; e < 2; ++e) {
+                    const uint key = ic + 2 * lane + e;
+                    if (!(qi < n_q && key < last && src.sees(qi, key))) {
+                        s2[e] = -INFINITY;
+                    }
+                }
+            }
+            const float mold = rm[jj];
+            const float mnew = simd_max(max(mold, max(s2[0], s2[1])));
+            const float ms = mold == -INFINITY ? 0.0f : exp(mold - mnew);
+            float2 p2;
+            for (uint e = 0; e < 2; ++e) {
+                p2[e] = s2[e] == -INFINITY ? 0.0f : exp(s2[e] - mnew);
+            }
+            rs[jj] = rs[jj] * ms + simd_sum(p2[0] + p2[1]);
+            rm[jj] = mnew;
+            *(threadgroup float2*)(ss + j * kFa2C + 2 * lane) = p2;
+            so[j * hd + lane] *= ms;
+            so[j * hd + 32 + lane] *= ms;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // 3. O += P V: column blocks sg and sg + 4.
+        simdgroup_float8x8 lo[2];
+        for (uint ii = 0; ii < 2; ++ii) {
+            simdgroup_load(lo[ii], so + 8 * (sg + kFa2Sg * ii), hd);
+        }
+        for (uint cc = 0; cc < kFa2C / 8; ++cc) {
+            simdgroup_float8x8 ps;
+            simdgroup_load(ps, ss + 8 * cc, kFa2C);
+            const ulong vrow = rows[cc] + v_off;
+            for (uint ii = 0; ii < 2; ++ii) {
+                simdgroup_half8x8 mv;
+                simdgroup_load(mv, src.vbuf() + vrow + 8 * (sg + kFa2Sg * ii),
+                               stride);
+                simdgroup_multiply_accumulate(lo[ii], ps, mv, lo[ii]);
+            }
+        }
+        for (uint ii = 0; ii < 2; ++ii) {
+            simdgroup_store(lo[ii], so + 8 * (sg + kFa2Sg * ii), hd);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // O / sum, rows sg and sg + 4 by this simdgroup.
+    for (uint jj = 0; jj < 2; ++jj) {
+        const uint j = jj * kFa2Sg + sg;
+        if (q0 + j >= n_q) {
+            continue;
+        }
+        device float* o = src.o_at(q0 + j, h);
+        o[lane] = so[j * hd + lane] / rs[jj];
+        o[32 + lane] = so[j * hd + 32 + lane] / rs[jj];
+    }
+}
+
 // Unmasked attention of n_q query rows over n_kv key / value rows (the
 // image transformers, metal::Seq): as attn_rows_mma, rows at off + t *
 // stride, every head its own K / V head, kSeqAttnSg simdgroups (8

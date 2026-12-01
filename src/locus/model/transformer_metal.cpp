@@ -1801,13 +1801,18 @@ bool TransformerModel::metal_forward_batch(
                         // layout, 8 queries of a head a threadgroup of
                         // two simdgroups (i#1335, being measured; f16 KV,
                         // head 64).
-                        static const bool fa = [] {
+                        // =2: ggml's structure, Q and O in threadgroup
+                        // memory, 4 simdgroups.
+                        static const char fa = [] {
                             const char* e = std::getenv("LOCUS_METAL_ATTN_FA");
-                            return e != nullptr && e[0] == '1';
+                            return e != nullptr ? e[0] : '0';
                         }();
-                        if (fa && half && hd == 64) {
+                        if (fa == '1' && half && hd == 64) {
                             ctx.dispatch("attn_fa_f16_h64", aa, bytes_of(ap),
                                          ((m + 7) / 8) * H * 64, 64);
+                        } else if (fa == '2' && half && hd == 64) {
+                            ctx.dispatch("attn_fa2_f16_h64", aa, bytes_of(ap),
+                                         ((m + 7) / 8) * H * 128, 128);
                         } else {
                             ctx.dispatch(kv_kernel("attn_rows_mma", half), aa,
                                          bytes_of(ap),
