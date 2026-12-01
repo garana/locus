@@ -7,6 +7,7 @@
 
 #include "catch_amalgamated.hpp"
 #include "locus/model/sampling.hpp"
+#include "locus/model/transformer.hpp"
 
 using locus::model::sample;
 using locus::model::SamplingParams;
@@ -24,7 +25,61 @@ struct AllowSet : locus::model::TokenConstraint {
     }
     void commit(TokenId) override {}
 };
+
+/** The plain greedy loop argmax replaced (i#1332): its reference. */
+TokenId argmax_loop(std::span<const float> x) {
+    std::size_t best = 0;
+    for (std::size_t i = 1; i < x.size(); ++i) {
+        if (x[i] > x[best]) {
+            best = i;
+        }
+    }
+    return static_cast<TokenId>(best);
+}
 }  // namespace
+
+// i#1332: the vectorized argmax gives the plain loop's index on random,
+// tied, signed-zero and NaN logits, at every length around its 16-lane
+// blocks and at Llama's vocabulary size.
+TEST_CASE("argmax matches the plain loop", "[sampling]") {
+    using locus::model::argmax;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    std::uniform_real_distribution<float> d(-10.0f, 10.0f);
+    std::uniform_int_distribution<int> small(-2, 2);
+    std::vector<std::size_t> sizes;
+    for (std::size_t n = 1; n <= 40; ++n) {
+        sizes.push_back(n);
+    }
+    sizes.push_back(128256);
+    for (const std::size_t n : sizes) {
+        for (int trial = 0; trial < 20; ++trial) {
+            std::vector<float> x(n);
+            // Half the trials from a few values, so ties are common.
+            for (auto& v : x) {
+                v = trial % 2 == 0 ? d(rng) : float(small(rng));
+            }
+            if (trial % 5 == 1) {
+                x[rng() % n] = nan;
+            }
+            if (trial % 5 == 2) {
+                x[0] = nan;
+            }
+            if (trial % 5 == 3) {
+                for (auto& v : x) {
+                    v = (rng() & 1) != 0 ? 0.0f : -0.0f;
+                }
+            }
+            if (trial % 7 == 4) {
+                x[rng() % n] = -inf;
+                x[rng() % n] = inf;
+            }
+            INFO("n " << n << " trial " << trial);
+            REQUIRE(argmax(x) == argmax_loop(x));
+        }
+    }
+    CHECK(argmax(std::vector<float>{}) == 0);
+}
 
 // i#173: the radix sort must give exactly std::stable_sort's order
 // (descending logit, ties in input order), including negatives, -0 and
