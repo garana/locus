@@ -713,16 +713,6 @@ void add_scaled_two(__m128i s0, __m128i s1, int c0, int c1, __m128i& lo,
     hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(s0, s1), scv));
 }
 
-/** Adds scale * (m0 + m1) to the int32 lanes lo (0..3) and hi (4..7),
- *  m0 and m1 being two int16 pair sums per lane (maddubs results): the
- *  two interleaved, one madd by the scale adds both, exactly. */
-void add_scaled_pairs(__m128i m0, __m128i m1, int scale, __m128i& lo,
-                      __m128i& hi) {
-    const __m128i scv = _mm_set1_epi16(static_cast<short>(scale));
-    lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(m0, m1), scv));
-    hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(m0, m1), scv));
-}
-
 /** Unpacks a Q4_K / Q5_K block's 12 packed scale bytes (at blk + 4)
  *  as scalar vec_dot_q4_k_q8_k does: afterwards the bytes of utmp[0..1]
  *  are the eight 6-bit scales and those of utmp[2..3] the eight mins. */
@@ -754,12 +744,14 @@ int k_min_term(const std::uint32_t utmp[4], const std::int16_t* bsums) {
             mins16(utmp[3]))));
 }
 
-/** SSE4 Q4_K x Q8_K: fills aux32[8] and sumi (the bsums min term)
- *  exactly as scalar vec_dot_q4_k_q8_k does, so the caller's f32 sums
- *  match bit-for-bit. q8il is the block's q8 in lane_pairs_mask order;
+/** SSE4 Q4_K x Q8_K: fills aux32[0..3] (aux32[4..7] zero) and sumi (the
+ *  bsums min term). q8il is the block's q8 in lane_pairs_mask order;
  *  the nibbles get the same shuffle, so _mm_maddubs_epi16 (unsigned
- *  nibble x signed q8) sums two products of one lane. Integer sums are
- *  exact, so the add order inside a lane does not matter. */
+ *  nibble x signed q8) sums two products of one lane. Each group's
+ *  int16 sums fold into 4 int32 lanes by one madd by its scale
+ *  (i#1244), as q4_k_q8k_aux32_sse4_xt does, so a token gets the same
+ *  bits alone or in a batch; the scalar kernel keeps 8 lanes, so the
+ *  f32 sums may differ from it in the low bits. */
 void q4_k_q8k_aux32_sse4(const std::byte* blk, const std::int8_t* q8il,
                          const std::int16_t* bsums, std::int32_t aux32[8],
                          int& sumi) {
@@ -770,7 +762,7 @@ void q4_k_q8k_aux32_sse4(const std::byte* blk, const std::int8_t* q8il,
     sumi = k_min_term(utmp, bsums);
     const __m128i lo4 = _mm_set1_epi8(0x0f);
     const __m128i il = lane_pairs_mask();
-    __m128i acc_lo = _mm_setzero_si128(), acc_hi = _mm_setzero_si128();
+    __m128i acc = _mm_setzero_si128();
     // Sub-blocks 2k (low nibbles) and 2k + 1 (high nibbles) share one
     // 32-byte chunk: load and shuffle it once for both.
     for (int k = 0; k < 4; ++k) {
@@ -797,12 +789,14 @@ void q4_k_q8k_aux32_sse4(const std::byte* blk, const std::int8_t* q8il,
                 reinterpret_cast<const __m128i*>(q8g + 16));
             s[h] = _mm_add_epi16(_mm_maddubs_epi16(n0, a0),
                                  _mm_maddubs_epi16(n1, a1));
+            acc = _mm_add_epi32(
+                acc, _mm_madd_epi16(s[h], _mm_set1_epi16(static_cast<short>(
+                                              scales[2 * k + h]))));
         }
-        add_scaled_two(s[0], s[1], scales[2 * k], scales[2 * k + 1], acc_lo,
-                       acc_hi);
     }
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(aux32), acc_lo);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(aux32 + 4), acc_hi);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(aux32), acc);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(aux32 + 4),
+                     _mm_setzero_si128());
 }
 
 /** SSE4 Q5_K x Q8_K: like q4_k_q8k_aux32_sse4, plus the 5th bit from
@@ -1446,13 +1440,17 @@ float row_k_q8k_sse4_t(const std::byte* row, const Q8kAct& a,
         const auto* v = reinterpret_cast<const __m128i*>(aux32);
         s_lo = _mm_add_ps(s_lo,
                           _mm_mul_ps(d, _mm_cvtepi32_ps(_mm_load_si128(v))));
-        s_hi = _mm_add_ps(
-            s_hi, _mm_mul_ps(d, _mm_cvtepi32_ps(_mm_load_si128(v + 1))));
+        if constexpr (kType != T::kQ4_K) {
+            s_hi = _mm_add_ps(
+                s_hi, _mm_mul_ps(d, _mm_cvtepi32_ps(_mm_load_si128(v + 1))));
+        }
     }
+    // Q4_K has 4 lanes (q4_k_q8k_aux32_sse4), the others 8.
+    constexpr int kLanes = kType == T::kQ4_K ? 4 : 8;
     alignas(16) float sums[8];
     _mm_store_ps(sums, s_lo);
     _mm_store_ps(sums + 4, s_hi);
-    for (int l = 0; l < 8; ++l) {
+    for (int l = 0; l < kLanes; ++l) {
         sumf += sums[l];
     }
     return sumf;
@@ -1713,12 +1711,18 @@ float row_k_q8k_sse4(gguf::TensorType type, const std::byte* row,
 
 /**
  * q4_k_q8k_aux32_sse4 for kT tokens at once: the block's nibbles are
- * decoded once and dotted with each token's q8, so each token's aux32
- * and sumi are the same integers the one-token kernel gives.
+ * decoded once and dotted with each token's q8. Per token and group of
+ * 32 the two maddubs results add in int16 (each is at most 2 * 15 * 127,
+ * so the sum fits) and one madd by the scale folds them into 4 int32
+ * lanes (i#1244): fewer steps than the one-token kernel's 8 lanes, the
+ * same integer total, so only the f32 sums' grouping differs from it.
+ *
+ * @param aux32 Each token's 4 int32 lane sums.
+ * @param sumi Each token's min term (bsums), as the one-token kernel.
  */
 template <int kT>
 void q4_k_q8k_aux32_sse4_xt(const std::byte* blk, const Q8kAct* a,
-                            std::size_t b, std::int32_t (*aux32)[8],
+                            std::size_t b, std::int32_t (*aux32)[4],
                             int* sumi) {
     const auto* q4 = reinterpret_cast<const std::uint8_t*>(blk + 16);
     std::uint32_t utmp[4];
@@ -1729,10 +1733,9 @@ void q4_k_q8k_aux32_sse4_xt(const std::byte* blk, const Q8kAct* a,
     }
     const __m128i lo4 = _mm_set1_epi8(0x0f);
     const __m128i il = lane_pairs_mask();
-    __m128i acc_lo[kT], acc_hi[kT];
+    __m128i acc[kT];
     for (int t = 0; t < kT; ++t) {
-        acc_lo[t] = _mm_setzero_si128();
-        acc_hi[t] = _mm_setzero_si128();
+        acc[t] = _mm_setzero_si128();
     }
     for (int k = 0; k < 4; ++k) {
         const std::uint8_t* q4b = q4 + k * 32;
@@ -1749,52 +1752,55 @@ void q4_k_q8k_aux32_sse4_xt(const std::byte* blk, const Q8kAct* a,
             const __m128i n1 =
                 h == 0 ? _mm_and_si128(r1, lo4)
                        : _mm_and_si128(_mm_srli_epi16(r1, 4), lo4);
+            const __m128i scv =
+                _mm_set1_epi16(static_cast<short>(scales[j]));
             for (int t = 0; t < kT; ++t) {
                 const std::int8_t* q8g = a[t].qs + b * 256 + j * 32;
                 const __m128i a0 =
                     _mm_loadu_si128(reinterpret_cast<const __m128i*>(q8g));
                 const __m128i a1 = _mm_loadu_si128(
                     reinterpret_cast<const __m128i*>(q8g + 16));
-                add_scaled_pairs(_mm_maddubs_epi16(n0, a0),
-                                 _mm_maddubs_epi16(n1, a1), scales[j],
-                                 acc_lo[t], acc_hi[t]);
+                acc[t] = _mm_add_epi32(
+                    acc[t], _mm_madd_epi16(
+                                _mm_add_epi16(_mm_maddubs_epi16(n0, a0),
+                                              _mm_maddubs_epi16(n1, a1)),
+                                scv));
             }
         }
     }
     for (int t = 0; t < kT; ++t) {
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(aux32[t]), acc_lo[t]);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(aux32[t] + 4),
-                         acc_hi[t]);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(aux32[t]), acc[t]);
     }
 }
 
 /**
- * row_k_q8k_sse4 for a Q4_K row and kT tokens: each token's f32 sums in
- * the one-token order (the min term per block, 8 lanes, lanes last),
- * the block decoded once for all of them.
+ * row_k_q8k_sse4 for a Q4_K row and kT tokens, the block decoded once
+ * for all of them: per block the min term, then 4 f32 lane sums, lanes
+ * added last (i#1244: not the one-token kernel's 8-lane order, so the
+ * low bits may differ from it).
  */
 template <int kT>
 void row_q4_k_q8k_sse4_xt(const std::byte* row, const Q8kAct* a,
                           std::size_t nb, float* out) {
-    float sums[kT][8] = {};
+    float sums[kT][4] = {};
     float sumf[kT] = {};
     for (std::size_t b = 0; b < nb; ++b) {
         const std::byte* blk = row + b * 144;
         const float bd = f16_to_f32(load_u16(blk));
         const float bdmin = f16_to_f32(load_u16(blk + 2));
-        std::int32_t aux32[kT][8];
+        std::int32_t aux32[kT][4];
         int sumi[kT];
         q4_k_q8k_aux32_sse4_xt<kT>(blk, a, b, aux32, sumi);
         for (int t = 0; t < kT; ++t) {
             sumf[t] -= bdmin * a[t].d[b] * static_cast<float>(sumi[t]);
             const float d = bd * a[t].d[b];
-            for (int l = 0; l < 8; ++l) {
+            for (int l = 0; l < 4; ++l) {
                 sums[t][l] += d * static_cast<float>(aux32[t][l]);
             }
         }
     }
     for (int t = 0; t < kT; ++t) {
-        for (int l = 0; l < 8; ++l) {
+        for (int l = 0; l < 4; ++l) {
             sumf[t] += sums[t][l];
         }
         out[t] = sumf[t];

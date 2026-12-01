@@ -1145,8 +1145,16 @@ TEST_CASE("matvec_batch_sse4_q8k matches the per-token and scalar q8k "
             for (std::uint32_t r = 0; r < rows; ++r) {
                 INFO("type " << static_cast<int>(m.type) << " cols " << cols
                              << " r=" << r << " t=" << tk);
-                REQUIRE(one[r] == ref[r]);
-                REQUIRE(got[std::size_t{r} * n + tk] == ref[r]);
+                // Q4_K folds its integer sums into 4 lanes (i#1244): the
+                // scalar kernel's total in another f32 grouping. The
+                // batch keeps the one-token bits either way.
+                if (m.type == TensorType::kQ4_K) {
+                    REQUIRE(one[r] ==
+                            Approx(ref[r]).epsilon(1e-5).margin(1e-4));
+                } else {
+                    REQUIRE(one[r] == ref[r]);
+                }
+                REQUIRE(got[std::size_t{r} * n + tk] == one[r]);
             }
         }
     };
