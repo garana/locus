@@ -325,13 +325,14 @@ TEST_CASE("gqa attention AVX build gives the 4-wide bits", "[threads]") {
     }
 }
 
-// i#1311: the AVX2 + FMA build has its own bits, but decode and batch
+// i#1311 / i#1327: the FMA build (AVX2 + FMA, or NEON) has its own
+// bits, but decode and batch
 // must agree on them, whatever the block, thread count, the eight-query
 // groups' tails and the 64-position value tiles; and it must stay close
 // to the AVX / 4-wide build.
 TEST_CASE("gqa attention FMA build: decode and batch agree", "[threads]") {
     if (!locus::model::attend_fma_cpu()) {
-        SKIP("CPU lacks AVX2 / FMA (or not x86-64)");
+        SKIP("no FMA build here (x86-64 without AVX2 / FMA)");
     }
     using locus::model::AttendIsa;
     constexpr std::uint32_t heads = 8, group = 4;

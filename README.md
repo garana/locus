@@ -353,7 +353,7 @@ measurements behind each choice: [docs/HOSTS.md](docs/HOSTS.md).
 
 | Backend | Runs                                                                                               |
 |---------|----------------------------------------------------------------------------------------------------|
-| neon    | arm64; vectorized matvec and int8 dots, the rest scalar                                            |
+| neon    | arm64; vectorized matvec and int8 dots, FMA attention, the rest scalar                             |
 | avx2    | x86-64 with AVX2/FMA/F16C; 256-bit F32/BF16/F16, every int8 dot sse4 has, FMA attention; else sse4 |
 | sse4    | x86-64; vectorized matvec and int8 dots (built with AVX too), the rest scalar                      |
 | scalar  | portable reference, every weight type                                                              |
