@@ -1428,9 +1428,16 @@ struct MmLoadQ8_0 {
                      thread float* da) {
         device const uchar* blk = row + (k0 / 32) * 34;
         const float d = f16_at(blk);
-        device const char* qv = (device const char*)(blk + 2) + ah;
-        for (uint i = 0; i < 16; ++i) {
-            da[i] = d * float(qv[i]);
+        // Four 4-byte loads, as llama.cpp's dequantize_q8_0 (the block
+        // is 34 bytes, so packed: no alignment assumed).
+        device const packed_char4* qv =
+            (device const packed_char4*)(blk + 2 + ah);
+        for (uint i = 0; i < 4; ++i) {
+            const float4 f = float4(char4(qv[i])) * d;
+            da[4 * i] = f.x;
+            da[4 * i + 1] = f.y;
+            da[4 * i + 2] = f.z;
+            da[4 * i + 3] = f.w;
         }
     }
 };
@@ -1514,14 +1521,23 @@ struct MmLoadBF16 {
 // products, float sums, as llama.cpp's kernel_mul_mm on these GPUs; A
 // converted to half before the barrier and B read after it, so fewer
 // values stay live across it, and simdgroup barriers around the loads).
-template <typename L, bool G, typename S = float>
+// F (mm_*_llf): every tile of the dispatch is full, its output is stored
+// directly, with no scale and no accumulate; the compiler then drops the
+// staged-output path and the accumulate load, which kept registers live
+// (llama.cpp specializes its kernel_mul_mm the same way, by function
+// constants).
+template <typename L, bool G, typename S = float, bool F = false>
 inline void mm_tile(device const uchar* wbase, device const float* xbase,
                     device float* ybase, constant MmParams& p, uint tgi,
                     uint tid, uint sg, threadgroup S* sa,
                     threadgroup S* sb, threadgroup float* so,
                     device const uint* idx) {
     constexpr bool kHalf = !is_same<S, float>::value;
-    const uint2 tg = uint2(tgi % p.row_tiles, tgi / p.row_tiles);
+    // F walks the token tiles fastest (llama.cpp's grid order), so
+    // neighbouring threadgroups share a weight tile.
+    const uint tok_tiles = p.n_tok / kMmTN;
+    const uint2 tg = F ? uint2(tgi / tok_tiles, tgi % tok_tiles)
+                       : uint2(tgi % p.row_tiles, tgi / p.row_tiles);
     device const uchar* w = wbase + p.w_off;
     device const float* x = xbase + p.x_off;
     device float* y = ybase + p.out_off;
@@ -1552,12 +1568,12 @@ inline void mm_tile(device const uchar* wbase, device const float* xbase,
     // A full tile goes to the output directly; adding to it starts the
     // sums from what is there. Others (a partial tile, a scale, routed
     // rows) are staged and stored element by element.
-    const bool direct = !G && full && p.scale == 1.0f;
+    const bool direct = F || (!G && full && p.scale == 1.0f);
     device float* yt = y + ulong(n0 + 16 * (sg >> 1)) * p.out_stride + m0 +
                        32 * (sg & 1);
     simdgroup_float8x8 mc[8];
     for (uint i = 0; i < 8; ++i) {
-        if (direct && p.accumulate != 0) {
+        if (!F && direct && p.accumulate != 0) {
             simdgroup_load(mc[i], yt + 8 * (i % 4) + 8 * p.out_stride * (i / 4),
                            p.out_stride);
         } else {
@@ -1726,6 +1742,167 @@ MM_LL_KERNEL(mm_q5_0, MmLoadQ5_0)
 MM_LL_KERNEL(mm_f32, MmLoadF32)
 MM_LL_KERNEL(mm_f16, MmLoadF16)
 MM_LL_KERNEL(mm_bf16, MmLoadBF16)
+
+// mm_*_ll for dispatches whose tiles are all full, stored directly (F):
+// A and B in 6 KB of half, no output stage.
+#define MM_LLF_KERNEL(name, loader)                                      \
+    kernel void name##_llf(device const uchar* wbase [[buffer(0)]],     \
+                           device const float* xbase [[buffer(1)]],     \
+                           device float* ybase [[buffer(2)]],           \
+                           constant MmParams& p [[buffer(3)]],          \
+                           uint tgi [[threadgroup_position_in_grid]],   \
+                           uint tid [[thread_index_in_threadgroup]],    \
+                           uint sg [[simdgroup_index_in_threadgroup]]) {\
+        threadgroup half sa[kMmTM * kMmTK];                             \
+        threadgroup half sb[kMmTN * kMmTK];                             \
+        mm_tile<loader, false, half, true>(wbase, xbase, ybase, p, tgi, \
+                                           tid, sg, sa, sb, nullptr,    \
+                                           nullptr);                    \
+    }
+
+// Test kernel (i#1074, not for merge): llama.cpp's kernel_mul_mm for
+// Q8_0 x f32 -> f32 (ggml/src/ggml-metal/kernels/mul_mm.metal at
+// llama.cpp b12774, MIT, Copyright (c) 2023-2026 The ggml authors),
+// ported line for line with locus's MmParams, to time it against
+// mm_tile on locus's bench. Threadgroup tgi: token tile tgi % tok
+// tiles, row tile tgi / tok tiles (llama.cpp's grid order).
+struct GgBlockQ8_0 {
+    half d;
+    char qs[32];
+};
+
+kernel void mm_q8_0_gg(device const uchar* wbase [[buffer(0)]],
+                       device const float* xbase [[buffer(1)]],
+                       device float* ybase [[buffer(2)]],
+                       constant MmParams& p [[buffer(3)]],
+                       uint tgi [[threadgroup_position_in_grid]],
+                       ushort tiitg [[thread_index_in_threadgroup]],
+                       ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short NR0 = 64, NR1 = 32, NK = 32;
+    constexpr short NL0 = NK / 16, NL1 = NK / 8;
+    // One 8 KB buffer: sa and sb in half, then the output stage (as
+    // llama.cpp's shmem with bounds checks on the output).
+    threadgroup float temp[NR0 * NR1];
+    threadgroup half* sa = (threadgroup half*)temp;
+    threadgroup half* sb = sa + NR0 * NK;
+    const uint tok_tiles = (p.n_tok + NR1 - 1) / NR1;
+    const int r0 = (tgi / tok_tiles) * NR0;
+    const int r1 = (tgi % tok_tiles) * NR1;
+    const short nr0 = (int(p.rows) - r0 < NR0) ? short(int(p.rows) - r0) : NR0;
+    const short nr1 =
+        (int(p.n_tok) - r1 < NR1) ? short(int(p.n_tok) - r1) : NR1;
+    const short lr0 = (short(tiitg) / NL0) < nr0 ? (short(tiitg) / NL0)
+                                                 : short(nr0 - 1);
+    const short lr1 = (short(tiitg) / NL1) < nr1 ? (short(tiitg) / NL1)
+                                                 : short(nr1 - 1);
+    const short il0 = short(tiitg) % NL0;
+    short il = il0;
+    const ulong nb01 = ulong(p.cols / 32) * 34;
+    device const GgBlockQ8_0* x =
+        (device const GgBlockQ8_0*)(wbase + p.w_off + nb01 * (r0 + lr0));
+    const short iy = 8 * (short(tiitg) % NL1);
+    device const float* y =
+        xbase + p.x_off + ulong(r1 + lr1) * p.x_stride + iy;
+
+    simdgroup_half8x8 ma[4];
+    simdgroup_half8x8 mb[2];
+    simdgroup_float8x8 mc[8];
+    for (short i = 0; i < 8; i++) {
+        mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    }
+    for (uint loop_k = 0; loop_k < p.cols; loop_k += NK) {
+        half4x4 temp_a;
+        {
+            device const packed_char4* qs =
+                (device const packed_char4*)x->qs;
+            const float d = x->d;
+            float4x4 reg_f;
+            for (int i = 0; i < 4; ++i) {
+                reg_f[i] = float4(char4(qs[4 * il + i])) * d;
+            }
+            temp_a = (half4x4)reg_f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+        for (short i = 0; i < 16; i++) {
+            const short sx = 2 * il0 + i / 8;
+            const short sy = (short(tiitg) / NL0) / 8;
+            const short lx = (short(tiitg) / NL0) % 8;
+            const short ly = i % 8;
+            const short ib = 8 * sx + sy;
+            *(sa + 64 * ib + 8 * ly + lx) = temp_a[i / 4][i % 4];
+        }
+        {
+            const short sx = short(tiitg) % NL1;
+            const short sy = (short(tiitg) / NL1) / 8;
+            const short ly = (short(tiitg) / NL1) % 8;
+            const short ib = 4 * sx + sy;
+            *(threadgroup half2x4*)(sb + 64 * ib + 8 * ly) =
+                (half2x4)(*((device const float2x4*)y));
+        }
+        il = (il + 2 < 2) ? il + 2 : il % 2;
+        x = (il < 2) ? x + 1 : x;
+        y += NK;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup const half* lsma = sa + 4 * 64 * (sgitg % 2);
+        threadgroup const half* lsmb = sb + 2 * 64 * (sgitg / 2);
+#pragma clang loop unroll(full)
+        for (short ik = 0; ik < NK / 8; ik++) {
+            simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+            for (short i = 0; i < 4; i++) {
+                simdgroup_load(ma[i], lsma + 64 * i, 8, 0, false);
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+            for (short i = 0; i < 2; i++) {
+                simdgroup_load(mb[i], lsmb + 64 * i, 8, 0, false);
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+            for (short i = 0; i < 8; i++) {
+                simdgroup_multiply_accumulate(mc[i], mb[i / 4], ma[i % 4],
+                                              mc[i]);
+            }
+            lsma += 8 * 64;
+            lsmb += 4 * 64;
+        }
+    }
+    device float* yo = ybase + p.out_off;
+    if (r0 + NR0 <= int(p.rows) && r1 + NR1 <= int(p.n_tok)) {
+        device float* C = yo + (r0 + 32 * (sgitg & 1)) +
+                          ulong(r1 + 16 * (sgitg >> 1)) * p.out_stride;
+        for (short i = 0; i < 8; i++) {
+            simdgroup_store(mc[i],
+                            C + 8 * (i % 4) + ulong(8 * p.out_stride) * (i / 4),
+                            p.out_stride, 0, false);
+        }
+    } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* temp_str =
+            temp + 32 * (sgitg & 1) + (16 * (sgitg >> 1)) * NR0;
+        for (short i = 0; i < 8; i++) {
+            simdgroup_store(mc[i], temp_str + 8 * (i % 4) + 8 * NR0 * (i / 4),
+                            NR0, 0, false);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg == 0) {
+            for (int j = tiitg; j < nr1; j += NR1) {
+                device float* D = yo + r0 + ulong(r1 + j) * p.out_stride;
+                threadgroup float* Cs = temp + j * NR0;
+                for (int i = 0; i < nr0; i++) {
+                    D[i] = Cs[i];
+                }
+            }
+        }
+    }
+}
+
+MM_LLF_KERNEL(mm_q4_k, MmLoadQ4K)
+MM_LLF_KERNEL(mm_q6_k, MmLoadQ6K)
+MM_LLF_KERNEL(mm_q8_0, MmLoadQ8_0)
+MM_LLF_KERNEL(mm_q4_0, MmLoadQ4_0)
+MM_LLF_KERNEL(mm_q5_0, MmLoadQ5_0)
 
 // mm_tile 128 rows tall (i#1074): 128 weight rows x 32 tokens, a
 // threadgroup of 256 (8 simdgroups), so each staged token tile serves

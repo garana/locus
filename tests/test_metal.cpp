@@ -1933,7 +1933,24 @@ TEST_CASE("bench: metal prefill matmuls at Llama 1B's shapes",
             run();  // warm up
             const int reps = 20;
             const auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < reps; ++i) run();
+            if (std::getenv("LOCUS_BENCH_ONE_BATCH") != nullptr) {
+                // i#1074 test: the 20 runs in one command buffer, as
+                // test-backend-ops times its op.
+                std::lock_guard lk(mb::device_mutex());
+                ctx.begin_batch();
+                for (int i = 0; i < reps; ++i) {
+                    if (std::getenv("LOCUS_BENCH_NO_BARRIER") != nullptr &&
+                        i > 0) {
+                        ctx.overlap_next();  // no barrier before it
+                    }
+                    REQUIRE(mb::record_matmul(ctx, ty, rows, cols, n_tok, wb,
+                                              0, xb, 0, cols, ob, 0, rows,
+                                              false));
+                }
+                ctx.end_batch();
+            } else {
+                for (int i = 0; i < reps; ++i) run();
+            }
             const double s = std::chrono::duration<double>(
                                  std::chrono::steady_clock::now() - t0)
                                  .count() /

@@ -154,16 +154,39 @@ Context& Context::get() {
             }
             MTLCompileOptions* opt = [MTLCompileOptions new];
             opt.mathMode = MTLMathModeSafe;  // no fast-math reassociation
+            if (std::getenv("LOCUS_METAL_FASTMATH") != nullptr) {
+                opt.mathMode = MTLMathModeFast;  // i#1074 test only
+            }
+            if (const char* lv = std::getenv("LOCUS_METAL_LANG")) {
+                // i#1074 test only: 32 = 3.2, 40 = 4.0.
+                const int v = std::atoi(lv);
+                opt.languageVersion = static_cast<MTLLanguageVersion>(
+                    ((v / 10) << 16) | (v % 10));
+            }
+            if (std::getenv("LOCUS_METAL_PSO_INFO") != nullptr) {
+                std::fprintf(stderr, "metal language version 0x%lx\n",
+                             static_cast<unsigned long>(opt.languageVersion));
+            }
             std::string src;
             for (const char* piece : kKernelParts) {
                 src += piece;
             }
             NSError* err = nil;
-            id<MTLLibrary> lib = [impl->device
-                newLibraryWithSource:[NSString
-                                         stringWithUTF8String:src.c_str()]
-                             options:opt
-                               error:&err];
+            id<MTLLibrary> lib = nil;
+            if (const char* ml = std::getenv("LOCUS_METAL_LIB")) {
+                // i#1074 test only: a metallib compiled offline.
+                lib = [impl->device
+                    newLibraryWithURL:[NSURL fileURLWithPath:
+                                                 [NSString
+                                                     stringWithUTF8String:ml]]
+                                error:&err];
+            } else {
+                lib = [impl->device
+                    newLibraryWithSource:[NSString
+                                             stringWithUTF8String:src.c_str()]
+                                 options:opt
+                                   error:&err];
+            }
             if (lib == nil) {
                 throw std::runtime_error("metal: kernels: " + ns_error(err));
             }
@@ -176,6 +199,14 @@ Context& Context::get() {
                     throw std::runtime_error(
                         "metal: pipeline " + std::string([fname UTF8String]) +
                         ": " + ns_error(err));
+                }
+                if (std::getenv("LOCUS_METAL_PSO_INFO") != nullptr) {
+                    std::fprintf(stderr, "pso %-32s max_threads %4lu tg_mem %6lu\n",
+                                 [fname UTF8String],
+                                 static_cast<unsigned long>(
+                                     [pso maxTotalThreadsPerThreadgroup]),
+                                 static_cast<unsigned long>(
+                                     [pso staticThreadgroupMemoryLength]));
                 }
                 impl->kernels.emplace([fname UTF8String], pso);
             }

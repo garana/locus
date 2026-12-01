@@ -504,6 +504,47 @@ bool record_matmul(Context& ctx, gguf::TensorType t, std::uint32_t rows,
     const std::string name = tile == MmTile::k128 ? kernel + "_r128"
                              : tile == MmTile::kLl ? kernel + "_ll"
                                                    : kernel;
+    // The whole 32-token tiles through mm_*_llf (every tile full, stored
+    // directly: fewer registers, so more threadgroups resident, i#1074),
+    // the rest through mm_*_ll. LOCUS_METAL_MM_LLF=0 keeps mm_*_ll.
+    // Test path (i#1074): LOCUS_METAL_MM_GG=1 sends Q8_0 to mm_q8_0_gg,
+    // llama.cpp's kernel_mul_mm ported, for timing against mm_tile.
+    static const bool gg_on = std::getenv("LOCUS_METAL_MM_GG") != nullptr;
+    if (gg_on && t == gguf::TensorType::kQ8_0 && !accumulate &&
+        scale == 1.0f) {
+        const std::uint32_t rt = (rows + 63) / 64;
+        ctx.dispatch("mm_q8_0_gg", args, std::as_bytes(std::span(&p, 1)),
+                     rt * tok_tiles * 128, 128);
+        return true;
+    }
+    static const bool llf_on = [] {
+        const char* e = std::getenv("LOCUS_METAL_MM_LLF");
+        return e == nullptr || e[0] != '0';
+    }();
+    const bool llf_type = t == gguf::TensorType::kQ4_K ||
+                          t == gguf::TensorType::kQ6_K ||
+                          t == gguf::TensorType::kQ8_0 ||
+                          t == gguf::TensorType::kQ4_0 ||
+                          t == gguf::TensorType::kQ5_0;
+    const std::uint32_t n_full = n_tok / 32 * 32;
+    if (llf_on && tile == MmTile::kLl && llf_type && !accumulate &&
+        scale == 1.0f && rows % 64 == 0 && n_full > 0) {
+        MmParams pf = p;
+        pf.n_tok = n_full;
+        const std::string fname = kernel + "_llf";
+        ctx.dispatch(fname.c_str(), args, std::as_bytes(std::span(&pf, 1)),
+                     row_tiles * (n_full / 32) * group, group);
+        if (n_full == n_tok) {
+            return true;
+        }
+        MmParams pr = p;
+        pr.n_tok = n_tok - n_full;
+        pr.x_off = x_off + std::uint64_t{n_full} * x_stride;
+        pr.out_off = out_off + std::uint64_t{n_full} * out_stride;
+        ctx.dispatch(name.c_str(), args, std::as_bytes(std::span(&pr, 1)),
+                     row_tiles * group, group);
+        return true;
+    }
     ctx.dispatch(name.c_str(), args, std::as_bytes(std::span(&p, 1)),
                  row_tiles * tok_tiles * group, group);
     return true;
