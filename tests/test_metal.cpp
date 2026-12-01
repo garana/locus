@@ -873,9 +873,11 @@ TEST_CASE("metal tiled and simdgroup-matrix attention match attn_rows",
     }
 }
 
-// i#1335: attn_fa_f16_h64 (the prefill attention for an f16 cache at
-// head 64) against attn_rows over the same halves as floats. Its Q is
-// rounded to half, so it matches within a tolerance, not exactly.
+// i#1335, i#1336: attn_fa_h<hd> and attn_fa_h<hd>_f16 (the prefill
+// attention at heads 64 and 128) against attn_rows over the same halves
+// as floats. Their Q is rounded to half, so they match within a
+// tolerance, not exactly. The page slots past the sequence hold NaN, as
+// a reused page might: no output may see them.
 TEST_CASE("metal flash-attention prefill matches attn_rows", "[metal]") {
     if (!Context::usable()) {
         SKIP("no Metal device");
@@ -892,13 +894,22 @@ TEST_CASE("metal flash-attention prefill matches attn_rows", "[metal]") {
     Context& ctx = Context::get();
     std::mt19937 rng(31);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-    // Queries off the 8-query block, a base off the 64-position step,
-    // past one step and several; a lone query.
-    for (const auto& [m, base] :
-         {std::pair<std::uint32_t, std::uint32_t>{21, 37}, {70, 0},
-          {70, 150}, {1, 300}, {8, 64}}) {
-        CAPTURE(m, base);
-        const std::uint32_t hd = 64, H = 4, KV = 2, bt = 16;
+    // Heads 64 and 128 with: queries off the 8-query block, a base off
+    // the 64-position step, past one step and several; a lone query.
+    struct Case {
+        std::uint32_t hd, m, base;
+    };
+    std::vector<Case> cases;
+    for (const std::uint32_t hd : {64u, 128u}) {
+        for (const auto& [m, base] :
+             {std::pair<std::uint32_t, std::uint32_t>{21, 37}, {70, 0},
+              {70, 150}, {1, 300}, {8, 64}}) {
+            cases.push_back({hd, m, base});
+        }
+    }
+    for (const auto& [hd, m, base] : cases) {
+        CAPTURE(hd, m, base);
+        const std::uint32_t H = 4, KV = 2, bt = 16;
         const std::uint32_t n_pos = base + m;
         const std::uint32_t n_blocks = (n_pos + bt - 1) / bt;
         const std::size_t kvd = std::size_t{KV} * hd;
@@ -914,6 +925,17 @@ TEST_CASE("metal flash-attention prefill matches attn_rows", "[metal]") {
             pool16[i] = locus::backend::f32_to_f16(dist(rng));
             pool[i] = locus::backend::f16_to_f32(pool16[i]);
         }
+        // NaN in the last page's slots past the sequence, K and V.
+        for (std::uint32_t t = n_pos; t < n_blocks * bt; ++t) {
+            const std::size_t row =
+                std::size_t{blocks[t / bt]} * layer + (t % bt) * kvd;
+            for (std::size_t i = 0; i < kvd; ++i) {
+                for (const std::size_t at : {row + i, row + bt * kvd + i}) {
+                    pool[at] = std::numeric_limits<float>::quiet_NaN();
+                    pool16[at] = 0x7e00;  // an f16 NaN
+                }
+            }
+        }
         const std::uint32_t qs = H * hd;
         std::vector<float> q(std::size_t{m} * qs);
         for (auto& v : q) {
@@ -925,6 +947,7 @@ TEST_CASE("metal flash-attention prefill matches attn_rows", "[metal]") {
         Context::Buffer qb = ctx.upload(std::as_bytes(std::span(q)));
         Context::Buffer o1 = ctx.alloc(q.size() * 4);
         Context::Buffer o2 = ctx.alloc(q.size() * 4);
+        Context::Buffer o3 = ctx.alloc(q.size() * 4);
         const AttnRowsParams p{{layer, 0, bt * kvd, m, bt, H, KV, hd,
                                 1.0f / std::sqrt(float(hd))},
                                base,
@@ -932,18 +955,25 @@ TEST_CASE("metal flash-attention prefill matches attn_rows", "[metal]") {
         const auto params = std::as_bytes(std::span(&p, 1));
         const Context::Arg a1[] = {{&qb, 0}, {&pb, 0}, {&bb, 0}, {&o1, 0}};
         const Context::Arg a2[] = {{&qb, 0}, {&ph, 0}, {&bb, 0}, {&o2, 0}};
+        const Context::Arg a3[] = {{&qb, 0}, {&pb, 0}, {&bb, 0}, {&o3, 0}};
+        const std::string fa = "attn_fa_h" + std::to_string(hd);
         ctx.dispatch("attn_rows", a1, params, m * H * 256, 256);
-        ctx.dispatch("attn_fa_f16_h64", a2, params, ((m + 7) / 8) * H * 128,
-                     128);
+        ctx.dispatch(fa + "_f16", a2, params, ((m + 7) / 8) * H * 128, 128);
+        ctx.dispatch(fa, a3, params, ((m + 7) / 8) * H * 128, 128);
         const auto* r = static_cast<const float*>(o1.data);
-        const auto* f = static_cast<const float*>(o2.data);
-        float worst = 0.0f;
-        for (std::size_t i = 0; i < q.size(); ++i) {
-            worst = std::max(worst, std::abs(f[i] - r[i]));
+        for (const Context::Buffer* o : {&o2, &o3}) {
+            const auto* f = static_cast<const float*>(o->data);
+            float worst = 0.0f;
+            bool finite = true;
+            for (std::size_t i = 0; i < q.size(); ++i) {
+                finite = finite && std::isfinite(f[i]);
+                worst = std::max(worst, std::abs(f[i] - r[i]));
+            }
+            CAPTURE(o == &o2 ? "f16" : "f32", worst);
+            CHECK(finite);
+            CHECK(worst <= 2.5e-4f);  // seen: up to 6e-5 (M4 Max)
         }
-        CAPTURE(worst);
-        CHECK(worst <= 2.5e-4f);  // seen: up to 6e-5 (M4 Max)
-        for (auto* b : {&pb, &ph, &bb, &qb, &o1, &o2}) {
+        for (auto* b : {&pb, &ph, &bb, &qb, &o1, &o2, &o3}) {
             ctx.free(*b);
         }
     }
