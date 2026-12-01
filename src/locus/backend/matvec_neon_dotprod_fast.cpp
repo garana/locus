@@ -1,7 +1,7 @@
 // Q8_0 weights x Q8_0 activations through sdot by lane on four
 // interleaved weight rows, the default Q8_0 batch kernel on a CPU with
-// dotprod (i#1076; matvec_neon_i8mm.cpp takes Q8_0 instead under
-// LOCUS_CPU_FAST on an i8mm CPU). Four rows' blocks are transposed so
+// dotprod (i#1076), i8mm CPUs included (smmla measured slower, i#1317).
+// Four rows' blocks are transposed so
 // that each 32-bit lane of a vector holds 4 bytes of one row: one
 // vdotq_laneq_s32 then dots 4 rows against 4 activation bytes, and one
 // convert, one multiply and one add per block serve the 4 rows, where
@@ -17,8 +17,7 @@
 // vec_dot_block32_q8_0, llama.cpp's repacked one): per block an exact
 // integer dot, times d_w * d_x, then added to the sum, a multiply then
 // an add. So a token gets the same bits alone (the one-row kernels) or
-// in a batch (matvec_batch_neon_q8k here), on a dotprod CPU as on an
-// i8mm one.
+// in a batch (matvec_batch_neon_q8k here).
 //
 // Like matvec_neon_dotprod.cpp, the file keeps the baseline flags and
 // gives only its own functions the dotprod target (a pragma opened
@@ -578,7 +577,9 @@ void block32_rows(const Mat& w, const std::byte* pk, const float* d,
     }
 }
 
-// Other types go to the sdot kernels, as in matvec_neon_i8mm.cpp.
+// Other types go to the sdot kernels: where the dot product is a
+// variant of its own (GCC's default arm64 target), the baseline build
+// would be the slower one.
 #if defined(LOCUS_HAS_NEON_DOTPROD_VARIANT)
 namespace base = ::locus::backend::neon_dotprod;
 #else
