@@ -3250,6 +3250,7 @@ class WeightPool {
     void set_budget(std::size_t bytes) {
         std::lock_guard<std::mutex> lk(mu_);
         budget_ = bytes;
+        cap_ = bytes;
         if (budget_ == 0) {
             init_budget();
         }
@@ -3363,6 +3364,27 @@ class WeightPool {
                           ? free_b / 5 * 4  // ~80% of free VRAM
                           : (std::size_t{512} << 20);
         }
+        cap_ = budget_;
+    }
+
+    /**
+     * Raises a budget that a cudaMalloc failure lowered (alloc) back
+     * toward cap_ once the card has room again: the first failure can
+     * come while a prefill's GEMM scratch is out, and a budget left at
+     * that low point streams the overflow every step after (i#1290).
+     * Reads free VRAM at most once a pass over the resident pages.
+     */
+    void regrow() {
+        if (budget_ >= cap_ ||
+            clock_ - probe_clock_ <= std::uint64_t{table_.size()}) {
+            return;
+        }
+        probe_clock_ = clock_;
+        std::size_t free_b = 0, total_b = 0;
+        if (cuda_ok(cudaMemGetInfo(&free_b, &total_b))) {
+            budget_ = std::max(budget_,
+                               std::min(cap_, used_ + free_b / 5 * 4));
+        }
     }
 
     /**
@@ -3382,6 +3404,7 @@ class WeightPool {
      * rule, instead of evicting every page and retrying.
      */
     void* alloc(std::size_t bytes) {
+        regrow();
         if (bytes > budget_) {
             return nullptr;
         }
@@ -3482,6 +3505,8 @@ class WeightPool {
     cudaStream_t stream_ = nullptr;
     int device_ = -1;  // device the pool bound to (i#24, bind_check_locked)
     std::size_t budget_ = 0;
+    std::size_t cap_ = 0;  // the budget as set; regrow's ceiling
+    std::uint64_t probe_clock_ = 0;  // clock_ at regrow's last read
     std::size_t used_ = 0;
     std::uint64_t clock_ = 0;
     std::uint64_t hits_ = 0, misses_ = 0, evictions_ = 0, drops_ = 0;
@@ -4714,25 +4739,71 @@ std::vector<const void*>& dev_pins() {
 }
 
 /**
+ * The device forward's demand buffer (i#1290): a weight the pool cannot
+ * hold is copied here for its call. One per thread, grown to the
+ * largest such weight and kept until cuda_dev_finish, which waits for
+ * the device anyway. A buffer per call cost a cudaFree each, and
+ * cudaFree waits for the whole device, so the host stopped queuing work
+ * after every streamed matvec. Reuse is safe: the kernels and the
+ * cudaMemcpy that fills the buffer share the default stream, so the next
+ * copy starts after the kernels that read the last one.
+ */
+struct DemandBuf {
+    void* p = nullptr;
+    std::size_t cap = 0;
+
+    /** @returns Room for `bytes`, grown if needed; nullptr if
+     *  cudaMalloc fails. */
+    void* get(std::size_t bytes) {
+        if (bytes <= cap) {
+            return p;
+        }
+        release();
+        if (!cuda_ok(cudaMalloc(&p, bytes))) {
+            p = nullptr;
+            return nullptr;
+        }
+        cap = bytes;
+        gpu_metrics(GpuApi::kCuda)
+            .add_bytes(MemKind::kScratch, static_cast<std::int64_t>(cap));
+        return p;
+    }
+
+    void release() {
+        if (p != nullptr) {
+            cudaFree(p);
+            gpu_metrics(GpuApi::kCuda)
+                .add_bytes(MemKind::kScratch, -static_cast<std::int64_t>(cap));
+        }
+        p = nullptr;
+        cap = 0;
+    }
+};
+
+DemandBuf& dev_demand() {
+    thread_local DemandBuf d;
+    return d;
+}
+
+/**
  * @returns w's device copy for one device-forward matvec: its pool page
  *     (pinned until cuda_dev_finish), or, when the pool cannot hold it,
- *     a copy uploaded into `demand` for this call alone (i#1291), so the
- *     token stays on the device forward instead of leaving it for the
- *     host per-op path, whose norms round differently. nullptr when
- *     not even that fits. The caller's `demand` outlives the launch: its
- *     cudaFree waits for the device.
+ *     a copy in the demand buffer for this call (i#1291), so the token
+ *     stays on the device forward instead of leaving it for the host
+ *     per-op path, whose norms round differently. nullptr when not even
+ *     that fits.
  */
-const void* dev_weight(const Mat& w, std::size_t bytes, DevBuf& demand) {
+const void* dev_weight(const Mat& w, std::size_t bytes) {
     if (const void* dw = pool().acquire(w.data, bytes)) {
         dev_pins().push_back(w.data);
         return dw;
     }
-    if (!demand.alloc(bytes) ||
-        !cuda_ok(cudaMemcpy(demand.p, w.data, bytes,
-                            cudaMemcpyHostToDevice))) {
+    void* p = dev_demand().get(bytes);
+    if (p == nullptr ||
+        !cuda_ok(cudaMemcpy(p, w.data, bytes, cudaMemcpyHostToDevice))) {
         return nullptr;
     }
-    return demand.p;
+    return p;
 }
 
 /** rmsnorm per token: one block of 256 per token; each thread sums the
@@ -4913,8 +4984,7 @@ bool cuda_dev_matvec(const Mat& w, const float* dx, float* dout) {
     if (bytes == 0 || !tables_for(w.type, t)) {
         return false;
     }
-    DevBuf demand;
-    const void* dw = dev_weight(w, bytes, demand);
+    const void* dw = dev_weight(w, bytes);
     if (dw == nullptr) {
         return false;  // no device room even for this call: the host
     }
@@ -4938,8 +5008,7 @@ bool cuda_dev_matvec_batch(const Mat& w, const float* dx, float* dout,
     }
     ensure_device();
     const std::size_t bytes = device_weight_bytes(w);
-    DevBuf demand;
-    const void* dw = dev_weight(w, bytes, demand);
+    const void* dw = dev_weight(w, bytes);
     if (dw == nullptr) {
         return false;
     }
@@ -5027,6 +5096,9 @@ bool cuda_dev_finish() {
         pool().release(p);
     }
     dev_pins().clear();
+    // After the sync, so its cudaFree waits for nothing; the room goes
+    // back for the pool between tokens.
+    dev_demand().release();
     return ok;
 }
 

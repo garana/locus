@@ -485,6 +485,14 @@ device memory still runs.
   failed). Unified memory (V3D, MoltenVK) keeps the unbounded default.
   Weights stay quantized on the device for every type whose kernel
   dequantizes in-shader (Q4_K is about 0.5 bytes per weight).
+- CUDA over budget: a dense model reads its weights in the same order
+  every step, so evicting the LRU page would evict the next one needed.
+  The LRU page goes only when cold (unused for two passes over the
+  resident pages); else the weight streams for that call through a
+  per-thread buffer, and only the overflow moves each step (i#1290: 46%
+  to 98% hits, Llama 3.2 1B Q8_0 on a 2 GB GT 1030). A cudaMalloc that
+  fails within the budget lowers it to what is resident; it grows back,
+  up to the budget as set, as VRAM frees.
 - Page table: host pointer to {buffer, last use, pinned}. Buffers used
   by the command batch being recorded are pinned; unpinned ones evict
   least-recently-used. The host mmap stays the source of truth.
