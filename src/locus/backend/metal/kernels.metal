@@ -2368,12 +2368,15 @@ struct MmaRows {
 };
 
 // NSG simdgroups a threadgroup, 8 queries each.
-template <typename S, uint NSG>
+// ND, when not 0, is hd / 8 at compile time (attn_rows_mma_f16_n8,
+// i#1267: Q and O arrays and their loops sized to the head, not to 16).
+template <typename S, uint NSG, uint ND = 0>
 inline void attn_mma(thread const S& src, uint g, uint sg,
                      uint lane, threadgroup float* kv,
                      threadgroup float* spall, threadgroup float* dgall) {
     constexpr uint kQ = 8 * NSG;
-    const uint hd = src.hd(), nd = hd / 8, n_q = src.n_q();
+    constexpr uint kNd = ND != 0 ? ND : 16;
+    const uint hd = src.hd(), nd = ND != 0 ? ND : hd / 8, n_q = src.n_q();
     const uint h = g % src.heads(), t0 = (g / src.heads()) * kQ;
     const uint q0 = t0 + sg * 8;  // this simdgroup's first query
     threadgroup float* sp = spall + sg * 8 * kFaC;
@@ -2381,7 +2384,7 @@ inline void attn_mma(thread const S& src, uint g, uint sg,
 
     // Q, scaled, as nd 8 x 8 matrices through dg (rows past the queries
     // as zero).
-    simdgroup_float8x8 qm[16], om[16];
+    simdgroup_float8x8 qm[kNd], om[kNd];
     for (uint k = 0; k < nd; ++k) {
         for (uint e = lane; e < 64; e += 32) {
             const uint r = e / 8, c = e % 8;
@@ -2579,6 +2582,24 @@ kernel void attn_rows_mma_f16(device const float* q [[buffer(0)]],
     const MmaPagedT<half> src{q, pool, blocks, out, &pr};
     attn_mma<MmaPagedT<half>, kAttnRowsSg>(src, g, sg, lane, kv, spall,
                                            dgall);
+}
+
+// attn_rows_mma_f16 for head size 64 only, its arrays sized to it
+// (i#1267, LOCUS_METAL_ATTN_ND=1, being measured).
+kernel void attn_rows_mma_f16_n8(device const float* q [[buffer(0)]],
+                                 device const half* pool [[buffer(1)]],
+                                 device const uint* blocks [[buffer(2)]],
+                                 device float* out [[buffer(3)]],
+                                 constant AttnRowsParams& pr [[buffer(4)]],
+                                 uint g [[threadgroup_position_in_grid]],
+                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float kv[kFaC * 128];
+    threadgroup float spall[kAttnRowsSg * 8 * kFaC];
+    threadgroup float dgall[kAttnRowsSg * 64];
+    const MmaPagedT<half> src{q, pool, blocks, out, &pr};
+    attn_mma<MmaPagedT<half>, kAttnRowsSg, 8>(src, g, sg, lane, kv, spall,
+                                              dgall);
 }
 
 // Unmasked attention of n_q query rows over n_kv key / value rows (the
