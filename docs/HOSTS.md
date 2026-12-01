@@ -269,7 +269,7 @@ Qwen2.5's decode leaves its small matmuls' launch overhead bare.
 ## Raspberry Pi 5
 
 Match rule: arm64 with dotprod, no i8mm; a V3D 7.x GPU (Mesa V3DV).
-The CPU rows hold for any arm64 CPU with dotprod and no i8mm. Measured
+The CPU rows hold for any arm64 CPU with dotprod. Measured
 on a Raspberry Pi 5 (BCM2712, 4 Cortex-A76 at 2.4 GHz), 4 GB RAM,
 V3D 7.1 (Mesa 24.2.8, Vulkan 1.2); Debian 12, GCC 12.
 
