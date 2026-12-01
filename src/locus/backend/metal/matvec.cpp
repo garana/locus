@@ -68,12 +68,13 @@ enum class MmTile {
 };
 
 /**
- * @returns The prefill matmul tile: the 64-row one staged in half on
- * every GPU family (i#1267: Llama 1B prefill 3 to 4% faster than the
- * float tile on the M4, 1.3% faster than the 128-row one on the M2).
- * LOCUS_METAL_MM_TILE=64 or 128 picks a float tile (tests, benches).
+ * @returns The prefill matmul tile: with half, the 64-row one staged in
+ * half on every GPU family (i#1267: Llama 1B prefill 3 to 4% faster
+ * than the float tile on the M4, 1.3% faster than the 128-row one on
+ * the M2); else the float 64-row one. LOCUS_METAL_MM_TILE=64 or 128
+ * picks a float tile either way (tests, benches).
  */
-MmTile mm_tile() {
+MmTile mm_tile(bool half) {
     if (const char* e = std::getenv("LOCUS_METAL_MM_TILE")) {
         const std::string_view v(e);
         if (v == "64") {
@@ -83,7 +84,7 @@ MmTile mm_tile() {
             return MmTile::k128;
         }
     }
-    return MmTile::kLl;
+    return half ? MmTile::kLl : MmTile::k64;
 }
 
 /**
@@ -484,13 +485,13 @@ bool record_matmul(Context& ctx, gguf::TensorType t, std::uint32_t rows,
                    const Context::Buffer& x, std::uint64_t x_off,
                    std::uint32_t x_stride, const Context::Buffer& out,
                    std::uint64_t out_off, std::uint32_t out_stride,
-                   bool accumulate, float scale) {
+                   bool accumulate, float scale, bool half) {
     const auto [kernel, block] = mm_kernel(t);
     if (kernel.empty() || cols % block != 0 || n_tok == 0) {
         return false;
     }
     // 128 rows on 256 threads, or 64 on 128.
-    const MmTile tile = mm_tile();
+    const MmTile tile = mm_tile(half);
     const std::uint32_t tm = tile == MmTile::k128 ? 128 : 64;
     const std::uint32_t row_tiles = (rows + tm - 1) / tm;
     const std::uint32_t tok_tiles = (n_tok + 31) / 32;

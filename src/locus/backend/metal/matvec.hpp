@@ -184,6 +184,10 @@ bool record_matvec_fused(Context& ctx, gguf::TensorType t,
  * once for a tile of 32 tokens. Token t of x starts at x_off + t *
  * x_stride (floats); the products are times scale. The caller holds
  * device_mutex().
+ * @param half The tile that stages the weights and the activations in
+ *     half (i#1267: the LLM prefill's, 3 to 4% faster on the M4, its
+ *     outputs off by up to about 2e-3 of their RMS); else the float one.
+ *     LOCUS_METAL_MM_TILE=64 or 128 picks a float tile either way.
  * @returns false, recording nothing, for a type without a matmul
  *     kernel (Q4_K, Q6_K, Q8_0, Q4_0, Q5_0, F32, F16, BF16) or
  *     columns that are not whole k stages: the caller loops
@@ -195,7 +199,7 @@ bool record_matmul(Context& ctx, gguf::TensorType t, std::uint32_t rows,
                    const Context::Buffer& x, std::uint64_t x_off,
                    std::uint32_t x_stride, const Context::Buffer& out,
                    std::uint64_t out_off, std::uint32_t out_stride,
-                   bool accumulate, float scale = 1.0f);
+                   bool accumulate, float scale = 1.0f, bool half = false);
 
 /**
  * record_matmul with a tile 8 tokens wide (i#1191): for 2 to 8

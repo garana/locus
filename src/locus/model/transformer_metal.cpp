@@ -682,7 +682,7 @@ struct BatchRec : MetalRec {
         if (!(cols_on && m <= mv_rows) &&
             metal::record_matmul(ctx, wt.type, wt.rows, wt.cols, m, *r.buf,
                                  r.off, in, 0, in_stride, out, out_off,
-                                 out_stride, acc)) {
+                                 out_stride, acc, 1.0f, /*half=*/true)) {
             return;
         }
         for (std::uint32_t t = 0; t < m; ++t) {
