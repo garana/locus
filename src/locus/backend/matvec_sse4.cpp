@@ -773,7 +773,7 @@ void q4_k_q8k_aux32_sse4(const std::byte* blk, const std::int8_t* q8il,
             _mm_loadu_si128(reinterpret_cast<const __m128i*>(q4b + 16)),
             il);
         // Sub-block 2k + h's 8 per-lane int16 sums: |pair sum| <= 2 * 15
-        // * 127 per maddubs lane, two of them <= 7620, exact.
+        // * 128 per maddubs lane (q8 >= -128), two of them <= 7680, exact.
         __m128i s[2];
         for (int h = 0; h < 2; ++h) {
             const std::int8_t* q8g = q8il + (2 * k + h) * 32;
@@ -1712,10 +1712,10 @@ float row_k_q8k_sse4(gguf::TensorType type, const std::byte* row,
 /**
  * q4_k_q8k_aux32_sse4 for kT tokens at once: the block's nibbles are
  * decoded once and dotted with each token's q8. Per token and group of
- * 32 the two maddubs results add in int16 (each is at most 2 * 15 * 127,
- * so the sum fits) and one madd by the scale folds them into 4 int32
- * lanes (i#1244): fewer steps than the one-token kernel's 8 lanes, the
- * same integer total, so only the f32 sums' grouping differs from it.
+ * 32 the two maddubs results add in int16 (each is at most 2 * 15 * 128
+ * in size, q8 being as low as -128, so the sum fits) and one madd by the
+ * scale folds them into 4 int32 lanes (i#1244), as the one-token kernel
+ * does, so a token gets the same bits alone or in a batch.
  *
  * @param aux32 Each token's 4 int32 lane sums.
  * @param sumi Each token's min term (bsums), as the one-token kernel.
