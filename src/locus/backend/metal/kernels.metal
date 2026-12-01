@@ -2647,45 +2647,60 @@ kernel void attn_rows_mma_f16(device const float* q [[buffer(0)]],
                                            dgall);
 }
 
-// The prefill attention for an f16 cache at head 64, in ggml's
-// flash-attention structure (i#1335; LOCUS_METAL_ATTN_FA=0 takes
-// attn_rows_mma_f16): threadgroup g takes the 8 queries q0 .. q0 + 7
-// of head g / nqb (query blocks first, so groups that run together
-// read one head's K and V), with 4 simdgroups. Q (half) and O (float)
-// live in threadgroup memory, not in registers (5 KB, and few
-// registers a thread). Per 64-position step:
+// The prefill attention in ggml's flash-attention structure (i#1335,
+// i#1336; LOCUS_METAL_ATTN_FA=0 takes attn_rows_mma), for a KT (float
+// or half) cache at head HD (a multiple of 32): threadgroup g takes
+// the 8 queries q0 .. q0 + 7 of head g / nqb (query blocks first, so
+// groups that run together read one head's K and V), with 4
+// simdgroups. Q (as KT: an f32 cache keeps it float) and O (float)
+// live in threadgroup memory, not in registers (few registers a
+// thread). Per 64-position step:
 // 1. S = Q K^T, 8 x 64 into ss: simdgroup s takes the blocks of 8 keys
-//    s and s + 4, K read straight from the pool (a page's rows sit at
-//    a fixed stride; loaded transposed);
+//    s and s + 4, K read straight from the pool (a block's 8 rows sit
+//    in one page at a fixed stride, as the page size is a multiple of
+//    8; loaded transposed);
 // 2. the online softmax, simdgroup s for rows s and s + 4: a lane takes
 //    two scores; the row's max and sum by simd_max / simd_sum; P back
 //    into ss, the O row scaled;
-// 3. O += P V, simdgroup s for O's column blocks s and s + 4, V read
-//    straight from the pool.
+// 3. O += P V, simdgroup s for O's column blocks s, s + 4, ... (HD /
+//    32 of them), V read straight from the pool; in the block that
+//    holds `last`, V is staged with its rows from `last` on as zero
+//    (a reused page may hold anything there, and 0 x NaN is NaN).
 // A threadgroup barrier between the steps; the causal mask is the
 // position test in step 2.
 constant constexpr uint kFaSg = 4;
 constant constexpr uint kFaStep = 64;  // positions a step
-kernel void attn_fa_f16_h64(device const float* q [[buffer(0)]],
-                            device const half* pool [[buffer(1)]],
-                            device const uint* blocks [[buffer(2)]],
-                            device float* out [[buffer(3)]],
-                            constant AttnRowsParams& pr [[buffer(4)]],
-                            uint g [[threadgroup_position_in_grid]],
-                            uint tid [[thread_index_in_threadgroup]],
-                            uint sg [[simdgroup_index_in_threadgroup]],
-                            uint lane [[thread_index_in_simdgroup]]) {
-    constexpr uint hd = 64;
-    threadgroup half sq[8 * hd];
-    threadgroup float so[8 * hd];
-    threadgroup float ss[8 * kFaStep];
-    const MmaPagedT<half> src{q, pool, blocks, out, &pr};
+// lo[ii] += P's 8 x 8 block at p times V's block at v + 8 kFaSg ii (V
+// rows at the given stride): one block of 8 keys of step 3.
+template <typename KT, uint NO>
+inline void attn_fa_pv(thread simdgroup_float8x8* lo,
+                       threadgroup const float* p, device const KT* v,
+                       ulong stride) {
+    simdgroup_float8x8 ps;
+    simdgroup_load(ps, p, kFaStep);
+    for (uint ii = 0; ii < NO; ++ii) {
+        simdgroup_matrix<KT, 8, 8> mv;
+        simdgroup_load(mv, v + 8 * kFaSg * ii, stride);
+        simdgroup_multiply_accumulate(lo[ii], ps, mv, lo[ii]);
+    }
+}
+template <typename KT, uint HD>
+inline void attn_fa(device const float* q, device const KT* pool,
+                    device const uint* blocks, device float* out,
+                    constant AttnRowsParams& pr, uint g, uint tid, uint sg,
+                    uint lane, threadgroup KT* sq, threadgroup float* so,
+                    threadgroup float* ss, threadgroup KT* vt) {
+    static_assert(HD % 32 == 0, "attn_fa: O's column blocks by 4");
+    constexpr uint hd = HD;
+    constexpr uint NO = HD / 32;  // O's column blocks a simdgroup
+    vt += sg * NO * 64;           // this simdgroup's staged V blocks
+    const MmaPagedT<KT> src{q, pool, blocks, out, &pr};
     const uint n_q = src.n_q();
     const uint nqb = (n_q + 7) / 8;
     const uint h = g / nqb, q0 = (g % nqb) * 8;
     for (uint e = tid; e < 8 * hd; e += kFaSg * 32) {
         const uint r = e / hd, i = e % hd;
-        sq[e] = half(q0 + r < n_q ? src.qv(q0 + r, h, i) * src.scale()
+        sq[e] = KT(q0 + r < n_q ? src.qv(q0 + r, h, i) * src.scale()
                                   : 0.0f);
         so[e] = 0.0f;
     }
@@ -2718,7 +2733,8 @@ kernel void attn_fa_f16_h64(device const float* q [[buffer(0)]],
             const ulong krow = rows[b];
             simdgroup_float8x8 mqk(0.0f);
             for (uint i = 0; i < hd / 8; ++i) {
-                simdgroup_half8x8 mq, mk;
+                simdgroup_matrix<KT, 8, 8> mq;
+                simdgroup_matrix<KT, 8, 8> mk;
                 simdgroup_load(mq, sq + 8 * i, hd);
                 simdgroup_load(mk, src.kbuf() + krow + 8 * i, stride,
                                ulong2(0, 0), true);
@@ -2751,27 +2767,53 @@ kernel void attn_fa_f16_h64(device const float* q [[buffer(0)]],
             rs[jj] = rs[jj] * ms + simd_sum(p2[0] + p2[1]);
             rm[jj] = mnew;
             *(threadgroup float2*)(ss + j * kFaStep + 2 * lane) = p2;
-            so[j * hd + lane] *= ms;
-            so[j * hd + 32 + lane] *= ms;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        // 3. O += P V: column blocks sg and sg + 4.
-        simdgroup_float8x8 lo[2];
-        for (uint ii = 0; ii < 2; ++ii) {
-            simdgroup_load(lo[ii], so + 8 * (sg + kFaSg * ii), hd);
-        }
-        for (uint cc = 0; cc < kFaStep / 8; ++cc) {
-            simdgroup_float8x8 ps;
-            simdgroup_load(ps, ss + 8 * cc, kFaStep);
-            const ulong vrow = rows[cc] + v_off;
-            for (uint ii = 0; ii < 2; ++ii) {
-                simdgroup_half8x8 mv;
-                simdgroup_load(mv, src.vbuf() + vrow + 8 * (sg + kFaSg * ii),
-                               stride);
-                simdgroup_multiply_accumulate(lo[ii], ps, mv, lo[ii]);
+            for (uint i = lane; i < hd; i += 32) {
+                so[j * hd + i] *= ms;
             }
         }
-        for (uint ii = 0; ii < 2; ++ii) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // 3. O += P V: column blocks sg, sg + 4, ...
+        simdgroup_float8x8 lo[NO];
+        for (uint ii = 0; ii < NO; ++ii) {
+            simdgroup_load(lo[ii], so + 8 * (sg + kFaSg * ii), hd);
+        }
+        // The step's whole blocks of 8 below `last`; a step short of 8
+        // is the last one: the blocks past `last` are skipped (their P
+        // is 0), and the block that holds `last` has its V rows from
+        // `last` on staged as zero.
+        const uint nfull = min(kFaStep / 8, (last - ic) / 8);
+        if (nfull == kFaStep / 8) {
+            for (uint cc = 0; cc < kFaStep / 8; ++cc) {
+                attn_fa_pv<KT, NO>(lo, ss + 8 * cc,
+                                   src.vbuf() + rows[cc] + v_off + 8 * sg,
+                                   stride);
+            }
+        } else {
+            for (uint cc = 0; cc < nfull; ++cc) {
+                attn_fa_pv<KT, NO>(lo, ss + 8 * cc,
+                                   src.vbuf() + rows[cc] + v_off + 8 * sg,
+                                   stride);
+            }
+            const uint live = last % 8;  // the tail block's rows below
+            if (live != 0) {
+                const ulong vrow = rows[nfull] + v_off;
+                for (uint e = lane; e < NO * 64; e += 32) {
+                    const uint ii = e / 64, r = (e % 64) / 8, c = e % 8;
+                    vt[e] = r < live ? src.vbuf()[vrow + r * stride +
+                                                  8 * (sg + kFaSg * ii) + c]
+                                     : KT(0);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_float8x8 ps;
+                simdgroup_load(ps, ss + 8 * nfull, kFaStep);
+                for (uint ii = 0; ii < NO; ++ii) {
+                    simdgroup_matrix<KT, 8, 8> mv;
+                    simdgroup_load(mv, vt + ii * 64, 8);
+                    simdgroup_multiply_accumulate(lo[ii], ps, mv, lo[ii]);
+                }
+            }
+        }
+        for (uint ii = 0; ii < NO; ++ii) {
             simdgroup_store(lo[ii], so + 8 * (sg + kFaSg * ii), hd);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2783,10 +2825,34 @@ kernel void attn_fa_f16_h64(device const float* q [[buffer(0)]],
             continue;
         }
         device float* o = src.o_at(q0 + j, h);
-        o[lane] = so[j * hd + lane] / rs[jj];
-        o[32 + lane] = so[j * hd + 32 + lane] / rs[jj];
+        for (uint i = lane; i < hd; i += 32) {
+            o[i] = so[j * hd + i] / rs[jj];
+        }
     }
 }
+
+// attn_fa_h<HD> (a float cache) and attn_fa_h<HD>_f16.
+#define ATTN_FA_KERNEL(NAME, KT, HD)                                       \
+    kernel void NAME(device const float* q [[buffer(0)]],                  \
+                     device const KT* pool [[buffer(1)]],                  \
+                     device const uint* blocks [[buffer(2)]],              \
+                     device float* out [[buffer(3)]],                      \
+                     constant AttnRowsParams& pr [[buffer(4)]],            \
+                     uint g [[threadgroup_position_in_grid]],              \
+                     uint tid [[thread_index_in_threadgroup]],             \
+                     uint sg [[simdgroup_index_in_threadgroup]],           \
+                     uint lane [[thread_index_in_simdgroup]]) {            \
+        threadgroup KT sq[8 * HD];                                         \
+        threadgroup float so[8 * HD];                                      \
+        threadgroup float ss[8 * kFaStep];                                 \
+        threadgroup KT vt[kFaSg * (HD / 32) * 64];                         \
+        attn_fa<KT, HD>(q, pool, blocks, out, pr, g, tid, sg, lane, sq, so, \
+                        ss, vt);                                           \
+    }
+ATTN_FA_KERNEL(attn_fa_h64, float, 64)
+ATTN_FA_KERNEL(attn_fa_h64_f16, half, 64)
+ATTN_FA_KERNEL(attn_fa_h128, float, 128)
+ATTN_FA_KERNEL(attn_fa_h128_f16, half, 128)
 
 // Unmasked attention of n_q query rows over n_kv key / value rows (the
 // image transformers, metal::Seq): as attn_rows_mma, rows at off + t *
