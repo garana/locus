@@ -311,6 +311,11 @@ __global__ void gqa_attend_flash(
     const std::uint32_t kvh = blockIdx.x, q0 = blockIdx.y * qt;
     const std::uint32_t nq = min(qt, n_q - q0);
     const unsigned tid = threadIdx.x, nt = blockDim.x;
+    // The score and output steps map threads for exactly kAttendThreads;
+    // another launch size would drop heads, so it stops here instead.
+    if (nt != kAttendThreads) {
+        __trap();
+    }
     float* qs = sh;                    // [h][KS], h = query * group + g
     float* kvs = qs + H * KS;          // [KT][KS]
     float* ps = kvs + KT * KS;         // [h][KT]
