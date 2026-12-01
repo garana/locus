@@ -281,8 +281,9 @@ constexpr std::uint32_t kFlashHeads = 32;
  * V tile (rows padded by one float, so lanes on different rows hit
  * different banks), H * KT scores, 3 H for the running max, sum and
  * rescale; KT row offsets, computed once a tile. A thread scores one
- * query-head against 4 positions, and sums its kPer heads' outputs
- * from one V float a position (i#1254).
+ * query-head against 4 positions, and sums the outputs of HW heads by
+ * HD / 32 columns, so a position's V floats and scores each serve
+ * several sums (i#1254). Launched with kAttendThreads threads.
  */
 template <std::uint32_t HD>
 __global__ void gqa_attend_flash(
@@ -294,7 +295,10 @@ __global__ void gqa_attend_flash(
     float* __restrict__ out) {
     constexpr std::uint32_t KT = HD <= 64 ? 32 : 16;
     constexpr std::uint32_t KS = HD + 1;  // padded row stride
-    constexpr std::uint32_t kPer = kFlashHeads * HD / kAttendThreads;
+    constexpr std::uint32_t HW = kFlashHeads / (kAttendThreads / 32);
+    constexpr std::uint32_t R = HD / 32;  // output columns a lane
+    static_assert(HD % 32 == 0 && kFlashHeads % (kAttendThreads / 32) == 0,
+                  "outputs: R columns a lane, HW heads a warp");
     constexpr std::uint32_t JG = 4;  // positions a thread scores at once
     constexpr std::uint32_t GL = KT / JG;  // a query-head's score lanes
     static_assert(32 % GL == 0, "a head's score lanes sit in one warp");
@@ -331,10 +335,18 @@ __global__ void gqa_attend_flash(
         mh[h] = -INFINITY;
         lh[h] = 0.0f;
     }
-    float acc[kPer];
+    // Outputs: warp w owns query-heads w HW .. w HW + HW - 1, lane l the
+    // columns l, l + 32, ... (R of them), so a position's V floats serve
+    // HW heads and its HW scores R columns; neighbouring lanes read
+    // neighbouring banks.
+    const std::uint32_t ow = tid / 32, ol = tid % 32;
+    float acc[HW][R];
 #pragma unroll
-    for (std::uint32_t k = 0; k < kPer; ++k) {
-        acc[k] = 0.0f;
+    for (std::uint32_t a = 0; a < HW; ++a) {
+#pragma unroll
+        for (std::uint32_t r = 0; r < R; ++r) {
+            acc[a][r] = 0.0f;
+        }
     }
     const auto row_of = [&](std::uint32_t t) {
         return blocks[t / bt] * block_stride + layer_off +
@@ -427,37 +439,49 @@ __global__ void gqa_attend_flash(
                 j < n ? __ldg(kv + rowoff[j] + v_off + d) : 0.0f;
         }
         __syncthreads();
-        // Outputs: thread owns (h, d) = e / HD, e % HD for e = tid + k nt
-        // (one d, kPer query-heads), so each V float read serves kPer
-        // heads; per head the sum runs over j in order, as before.
+        // O += P V for this thread's HW heads and R columns; per (head,
+        // column) the sum runs over j in order, as before.
 #pragma unroll
-        for (std::uint32_t k = 0; k < kPer; ++k) {
-            const std::uint32_t h = (tid + k * nt) / HD;
+        for (std::uint32_t a = 0; a < HW; ++a) {
+            const std::uint32_t h = ow * HW + a;
             if (h < H) {
-                acc[k] *= rs[h];
+#pragma unroll
+                for (std::uint32_t r = 0; r < R; ++r) {
+                    acc[a][r] *= rs[h];
+                }
             }
         }
-        const std::uint32_t dcol = tid % HD;
         for (std::uint32_t j = 0; j < n; ++j) {
-            const float vv = kvs[j * KS + dcol];
+            float vv[R];
 #pragma unroll
-            for (std::uint32_t k = 0; k < kPer; ++k) {
-                const std::uint32_t h = (tid + k * nt) / HD;
+            for (std::uint32_t r = 0; r < R; ++r) {
+                vv[r] = kvs[j * KS + ol + 32 * r];
+            }
+#pragma unroll
+            for (std::uint32_t a = 0; a < HW; ++a) {
+                const std::uint32_t h = ow * HW + a;
                 if (h < H) {
-                    acc[k] += ps[h * KT + j] * vv;
+                    const float p = ps[h * KT + j];
+#pragma unroll
+                    for (std::uint32_t r = 0; r < R; ++r) {
+                        acc[a][r] += p * vv[r];
+                    }
                 }
             }
         }
     }
     __syncthreads();
 #pragma unroll
-    for (std::uint32_t k = 0; k < kPer; ++k) {
-        const std::uint32_t e = tid + k * nt;
-        const std::uint32_t h = e / HD, d = e % HD;
+    for (std::uint32_t a = 0; a < HW; ++a) {
+        const std::uint32_t h = ow * HW + a;
         const std::uint32_t i = h / group;
         if (h < H && i < nq) {
-            out[(q0 + i) * q_stride + head0 + std::size_t{h % group} * HD +
-                d] = acc[k] / lh[h];
+#pragma unroll
+            for (std::uint32_t r = 0; r < R; ++r) {
+                out[(q0 + i) * q_stride + head0 +
+                    std::size_t{h % group} * HD + ol + 32 * r] =
+                    acc[a][r] / lh[h];
+            }
         }
     }
 }
