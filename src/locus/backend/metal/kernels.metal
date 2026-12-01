@@ -1213,7 +1213,35 @@ inline void attn_split_t(device const float* q, device const KT* pool,
     const uint cnt = min(kAttnGroup, p.n_pos - t0);
     device const float4* qh = (device const float4*)(q + h * p.head_dim);
     float d = -INFINITY;
-    if (tid < cnt) {
+    const uint n4k = p.head_dim / 4;
+    if (32 % n4k == 0) {
+        // Scores with each K row read by n4k adjacent lanes, one float4
+        // each (coalesced), summed across them (i#1074): 32 / n4k
+        // positions a simdgroup step, where a thread a position read 32
+        // rows at once.
+        if (tid < cnt) {
+            rows[tid] = kv_row(p, blocks, t0 + tid) + kvh * p.head_dim;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint lane = tid % 32, sg = tid / 32;
+        const uint pps = 32 / n4k, sub = lane / n4k, i = lane % n4k;
+        const uint step = (kAttnGroup / 32) * pps;
+        const float4 qv = qh[i];
+        for (uint tb = sg * pps; tb < kAttnGroup; tb += step) {
+            const uint t = tb + sub;
+            float x = t < cnt ? dot(qv, kv4(pool, rows[t], i)) : 0.0f;
+            for (uint o = n4k / 2; o > 0; o >>= 1) {
+                x += simd_shuffle_xor(x, o);
+            }
+            if (i == 0 && t < cnt) {
+                s[t] = x * p.kq_scale;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < cnt) {
+            d = s[tid];
+        }
+    } else if (tid < cnt) {
         const ulong row = kv_row(p, blocks, t0 + tid) + kvh * p.head_dim;
         rows[tid] = row;
         d = 0.0f;
