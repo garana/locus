@@ -277,25 +277,35 @@ Automatic: `neon` (it uses its dotprod kernels on this CPU).
 Recommended: no flags; leave `--kv-type` at f32 and `--engines` at 1.
 
 Against llama.cpp (a956a85, CPU build, `-ngl 0`, 4 threads;
-2026-11-27, started from under 60 C, 69 C at the end, not
-throttled), main 6e13558f,
-`--backend neon`. llama.cpp has no Vulkan build here. tok/s:
+2026-12-01, started from 60 C, 70 C at the end, not throttled), main
+4f2e32c5 (the load-time copies of #1243 in), `--backend neon`.
+llama.cpp has no Vulkan build here. tok/s:
 
 | model                      | phase                   | CPU (neon) | llama.cpp CPU | share |
 |----------------------------|-------------------------|------------|---------------|-------|
-| llama-3.2-1b-q8_0          | prefill 512 (501 tok)   | 45.1       | 52.7          | 0.86x |
-| llama-3.2-1b-q8_0          | decode 128              | 6.1        | 5.8           | 1.06x |
-| llama-3.2-1b-q8_0          | prefill 2048 (2101 tok) | 33.6       | 46.1          | 0.73x |
-| llama-3.2-1b-q4_k_m        | prefill 512 (501 tok)   | 39.2       | 67.1          | 0.58x |
-| llama-3.2-1b-q4_k_m        | decode 128              | 8.5        | 8.1           | 1.05x |
-| llama-3.2-1b-q4_k_m        | prefill 2048 (2101 tok) | 32.3       | 58.2          | 0.55x |
-| qwen2.5-0.5b-instruct-q8_0 | prefill 512 (501 tok)   | 113.0      | 190.2         | 0.59x |
-| qwen2.5-0.5b-instruct-q8_0 | decode 128              | 15.1       | 10.7          | 1.41x |
-| qwen2.5-0.5b-instruct-q8_0 | prefill 2048 (2123 tok) | 84.9       | 158.0         | 0.54x |
+| llama-3.2-1b-q8_0          | prefill 512 (501 tok)   | 60.7       | 53.0          | 1.14x |
+| llama-3.2-1b-q8_0          | decode 128              | 5.8        | 5.6           | 1.04x |
+| llama-3.2-1b-q8_0          | prefill 2048 (2120 tok) | 45.4       | 47.0          | 0.97x |
+| llama-3.2-1b-q4_k_m        | prefill 512 (501 tok)   | 44.6       | 67.4          | 0.66x |
+| llama-3.2-1b-q4_k_m        | decode 128              | 7.2        | 8.3           | 0.87x |
+| llama-3.2-1b-q4_k_m        | prefill 2048 (2120 tok) | 40.1       | 58.6          | 0.68x |
+| llama-3.2-1b-q4_0          | prefill 512 (501 tok)   | 63.1       | 98.6          | 0.64x |
+| llama-3.2-1b-q4_0          | decode 128              | 8.7        | 8.2           | 1.06x |
+| llama-3.2-1b-q4_0          | prefill 2048 (2120 tok) | 49.4       | 86.5          | 0.57x |
+| qwen2.5-0.5b-instruct-q8_0 | prefill 512 (501 tok)   | 138.7      | 203.8         | 0.68x |
+| qwen2.5-0.5b-instruct-q8_0 | decode 128              | 14.5       | 10.8          | 1.35x |
+| qwen2.5-0.5b-instruct-q8_0 | prefill 2048 (2147 tok) | 91.1       | 155.8         | 0.58x |
 
-llama.cpp's load-time repack is most of its prefill lead here (its
+The script runs back to back, so the Pi warms through it: Llama 1B
+Q4_K_M runs started under 60 C each (4 rounds, the same main) give
+prefill 51.6 and decode 8.35 after the 512-token prompt (the table's
+7.2 is the heat). There, the copies against `LOCUS_CPU_REPACK=0`:
+Q4_K_M prefill 51.6 against 38.9, decode 8.35 against 8.1; Q8_0
+prefill 58.1 against 47.8, decode 5.75 against 5.9.
+
+llama.cpp's own load-time repack is most of its prefill lead (its
 pp512 with `--repack 0` against `1`: Q8_0 1.40x, Q4_K_M 1.68x, Q4_0
-2.99x, Qwen2.5 Q8_0 2.16x; #1243).
+2.99x, Qwen2.5 Q8_0 2.16x); locus's copies (#1243) closed part of it.
 
 | workload                         | command               | number                                                                  | source     |
 |----------------------------------|-----------------------|-------------------------------------------------------------------------|------------|
