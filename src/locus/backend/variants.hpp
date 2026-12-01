@@ -652,6 +652,10 @@ std::pair<std::size_t, std::size_t> cuda_pool_resident();
  */
 void cuda_pool_set_budget(std::size_t bytes);
 
+/** @returns The bytes the CUDA weight pool has uploaded into its pages
+ *  (0 on non-CUDA builds); for tests. */
+std::uint64_t cuda_pool_uploaded();
+
 /**
  * Async weight prefetch (Ops.prefetch): begins a cudaMemcpyAsync of
  * w onto a dedicated stream into the CUDA weight pool, so a later

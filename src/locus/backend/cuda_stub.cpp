@@ -105,6 +105,8 @@ std::pair<std::size_t, std::size_t> cuda_pool_resident() { return {0, 0}; }
 
 void cuda_pool_set_budget(std::size_t) {}
 
+std::uint64_t cuda_pool_uploaded() { return 0; }
+
 void conv1d_cuda(std::span<const float> in, std::uint32_t in_ch,
                  std::uint32_t in_len, std::span<const float> weight,
                  std::uint32_t out_ch, std::uint32_t k,
