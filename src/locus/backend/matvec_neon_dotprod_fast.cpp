@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 #include <span>
 #include <vector>
 
@@ -326,13 +327,150 @@ void quad_tokens(const std::byte* pq, std::size_t nb, std::size_t cols,
 }
 
 /**
+ * Block b of a packed quad (laid out as L) as quad_step's eight weight
+ * vectors (wv[k] against activation bytes 4k .. 4k + 3), its four row
+ * scales in ws. For Q4_0 each weight is 16 times its quant (quad4_step's
+ * shift), so its dots are 16 times exact.
+ */
+template <B32 L>
+inline void block_weights(const std::byte* pq, std::size_t b,
+                          int8x16_t wv[8], float32x4_t& ws) {
+    if constexpr (L == B32::kQ5_0) {
+        const std::byte* o = pq + b * kPackedQ5_0Block;
+        const auto* u8 = reinterpret_cast<const std::uint8_t*>(o);
+        const uint8x16_t h = vld1q_u8(u8 + 72);
+        q5_chunk<0>(vld1q_u8(u8 + 8), h, wv);
+        q5_chunk<1>(vld1q_u8(u8 + 24), h, wv);
+        q5_chunk<2>(vld1q_u8(u8 + 40), h, wv);
+        q5_chunk<3>(vld1q_u8(u8 + 56), h, wv);
+        ws = packed_scales(o);
+    } else if constexpr (L == B32::kIQ4NL) {
+        const std::byte* o = pq + b * kPackedQ4_0Block;
+        const int8x16_t tbl = vld1q_s8(kvalues_iq4nl);
+        const uint8x16_t m4 = vdupq_n_u8(0x0f);
+        for (int k = 0; k < 4; ++k) {
+            const uint8x16_t v = vld1q_u8(
+                reinterpret_cast<const std::uint8_t*>(o + 8 + k * 16));
+            wv[k] = vqtbl1q_s8(tbl, vandq_u8(v, m4));
+            wv[k + 4] = vqtbl1q_s8(tbl, vshrq_n_u8(v, 4));
+        }
+        ws = packed_scales(o);
+    } else if constexpr (L == B32::kQ4_0) {
+        const std::byte* o = pq + b * kPackedQ4_0Block;
+        const int8x16_t high = vdupq_n_s8(static_cast<std::int8_t>(0xF0));
+        for (int k = 0; k < 4; ++k) {
+            const int8x16_t v = vld1q_s8(
+                reinterpret_cast<const std::int8_t*>(o + 8 + k * 16));
+            wv[k] = vshlq_n_s8(v, 4);
+            wv[k + 4] = vandq_s8(v, high);
+        }
+        ws = packed_scales(o);
+    } else {
+        const std::byte* o = pq + b * kPackedQ8_0Block;
+        for (int k = 0; k < 8; ++k) {
+            wv[k] = vld1q_s8(
+                reinterpret_cast<const std::int8_t*>(o + 8 + k * 16));
+        }
+        ws = packed_scales(o);
+    }
+}
+
+/**
+ * A packed quad (nb blocks at pq, laid out as L) against G groups of 4
+ * tokens whose activations are interleaved (interleave_tokens): group g's
+ * block b at xi + (g * nb + b) * 128 (byte 16k + 4j + i is token j's
+ * quant 4k + i) with the 4 tokens' scales at xs + (g * nb + b) * 4. Lane
+ * r of sum[4g + j] is row r's dot with token j of group g. Each block's
+ * weights are decoded once for all 4G tokens, and one 16-byte load feeds
+ * the 4 tokens' sdot lanes (llama.cpp's gemm shape). Per (row, token)
+ * the exact integer dot, then quad_step's float steps, so the same bits
+ * as quad_tokens.
+ */
+template <int G, B32 L>
+void quad_groups(const std::byte* pq, std::size_t nb, const std::int8_t* xi,
+                 const float* xs, float32x4_t sum[4 * G]) {
+    // Local accumulators, written out once at the end, and loops fully
+    // unrolled, so they stay in registers (16 at G = 4, as llama.cpp's
+    // hand-scheduled gemm keeps its 16).
+    float32x4_t acc[4 * G];
+#pragma GCC unroll 16
+    for (int t = 0; t < 4 * G; ++t) {
+        acc[t] = vdupq_n_f32(0.0f);
+    }
+    const std::size_t gstride = nb * 128;  // a group's activation bytes
+    for (std::size_t b = 0; b < nb; ++b, xi += 128, xs += 4) {
+        int8x16_t wv[8];
+        float32x4_t ws;
+        block_weights<L>(pq, b, wv, ws);
+#pragma GCC unroll 4
+        for (int g = 0; g < G; ++g) {
+            const std::int8_t* a = xi + g * gstride;
+            int32x4_t s0 = vdupq_n_s32(0), s1 = vdupq_n_s32(0),
+                      s2 = vdupq_n_s32(0), s3 = vdupq_n_s32(0);
+#pragma GCC unroll 8
+            for (int k = 0; k < 8; ++k) {
+                const int8x16_t av = vld1q_s8(a + 16 * k);
+                s0 = vdotq_laneq_s32(s0, wv[k], av, 0);
+                s1 = vdotq_laneq_s32(s1, wv[k], av, 1);
+                s2 = vdotq_laneq_s32(s2, wv[k], av, 2);
+                s3 = vdotq_laneq_s32(s3, wv[k], av, 3);
+            }
+            // quad_step's steps per token: ws * d_x, then a multiply and
+            // an add.
+            const float32x4_t dv = vld1q_f32(xs + g * nb * 4);
+            const auto cvt = [](int32x4_t v) {
+                return L == B32::kQ4_0 ? vcvtq_n_f32_s32(v, 4)
+                                       : vcvtq_f32_s32(v);
+            };
+            float32x4_t* o = acc + 4 * g;
+            o[0] = vaddq_f32(o[0],
+                             vmulq_f32(cvt(s0), vmulq_laneq_f32(ws, dv, 0)));
+            o[1] = vaddq_f32(o[1],
+                             vmulq_f32(cvt(s1), vmulq_laneq_f32(ws, dv, 1)));
+            o[2] = vaddq_f32(o[2],
+                             vmulq_f32(cvt(s2), vmulq_laneq_f32(ws, dv, 2)));
+            o[3] = vaddq_f32(o[3],
+                             vmulq_f32(cvt(s3), vmulq_laneq_f32(ws, dv, 3)));
+        }
+    }
+#pragma GCC unroll 16
+    for (int t = 0; t < 4 * G; ++t) {
+        sum[t] = acc[t];
+    }
+}
+
+/**
+ * Tokens [t, t + 4 * groups) of a tile's quantized activations (token
+ * u's scales at d + u * nb, quants at q + u * cols) interleaved as
+ * quad_groups reads them, into xi and xs.
+ */
+void interleave_tokens(const float* d, const std::int8_t* q, std::size_t nb,
+                       std::size_t cols, std::uint32_t t,
+                       std::uint32_t groups, std::int8_t* xi, float* xs) {
+    for (std::uint32_t g = 0; g < groups; ++g) {
+        for (std::size_t b = 0; b < nb; ++b) {
+            std::int8_t* o = xi + (g * nb + b) * 128;
+            for (std::uint32_t j = 0; j < 4; ++j) {
+                const std::size_t u = t + 4 * g + j;
+                const std::int8_t* src = q + u * cols + b * 32;
+                for (std::size_t k = 0; k < 8; ++k) {
+                    std::memcpy(o + 16 * k + 4 * j, src + 4 * k, 4);
+                }
+                xs[(g * nb + b) * 4 + j] = d[u * nb + b];
+            }
+        }
+    }
+}
+
+/**
  * Tokens per tile: as many quantized activation rows (cols bytes each)
- * as fit about 64 KiB, as the baseline kernels' tile, so each quad is
- * packed once per 64 tokens at most widths.
+ * as fit about 64 KiB, at least 16 (quad_groups' widest pass) and at
+ * most 64. Tiles of 8 to 512 tokens measured within noise on the Pi 5
+ * (i#1320), so the floor costs nothing.
  */
 std::uint32_t token_tile(std::size_t cols) {
     return static_cast<std::uint32_t>(
-        std::clamp<std::size_t>((std::size_t{64} << 10) / cols, 4, 64));
+        std::clamp<std::size_t>((std::size_t{64} << 10) / cols, 16, 64));
 }
 
 /**
@@ -340,7 +478,8 @@ std::uint32_t token_tile(std::size_t cols) {
  * t * nb, quants q at t * cols). With a load-time copy (pk, i#1243)
  * each quad is read as packed; else, per token tile, each quad of rows
  * is packed once here (one token: dotted as stored, quad_direct). Each
- * quad is dotted against the tile's tokens 4 at a time, then one by
+ * quad is dotted against the tile's whole 4-token groups by quad_groups
+ * (16, 8, then 4 tokens a weight decode), then the last tokens one by
  * one; every path takes the same steps per (row, token). Only Q8_0
  * packs here: the other types (Q4_0, IQ4_NL, Q5_0) come with their
  * copy, pk never null.
@@ -382,21 +521,38 @@ void block32_rows(const Mat& w, const std::byte* pk, const float* d,
         return;
     }
     // The tile keeps its tokens' activations in cache across the rows,
-    // with or without a load-time copy.
+    // with or without a load-time copy; its whole 4-token groups are
+    // interleaved once for quad_groups, which takes 16 tokens a weight
+    // decode (then 8, then 4).
     const std::uint32_t tile = token_tile(w.cols);
+    thread_local std::vector<std::int8_t> xi;
+    thread_local std::vector<float> xs;
     for (std::uint32_t t0 = 0; t0 < n; t0 += tile) {
         const std::uint32_t t1 = std::min(n, t0 + tile);
+        const std::uint32_t groups = (t1 - t0) / 4;
+        xi.resize(std::size_t{groups} * nb * 128);
+        xs.resize(std::size_t{groups} * nb * 4);
+        interleave_tokens(d, q, nb, w.cols, t0, groups, xi.data(), xs.data());
         for (std::uint32_t r0 = 0; r0 < w.rows; r0 += 4) {
             const std::byte* pq = quad(r0);
-            std::uint32_t t = t0;
-            for (; t + 4 <= t1; t += 4) {
-                float32x4_t sum[4];
-                quad_tokens<4, L>(pq, nb, w.cols, d + std::size_t{t} * nb,
-                                  q + std::size_t{t} * w.cols, sum);
-                for (int k = 0; k < 4; ++k) {
-                    store(r0, t + k, sum[k]);
+            std::uint32_t g = 0;
+            const auto run = [&](auto gc) {
+                constexpr int kGc = decltype(gc)::value;
+                for (; g + kGc <= groups; g += kGc) {
+                    float32x4_t sum[4 * kGc];
+                    quad_groups<kGc, L>(pq, nb,
+                                        xi.data() + std::size_t{g} * nb * 128,
+                                        xs.data() + std::size_t{g} * nb * 4,
+                                        sum);
+                    for (int k = 0; k < 4 * kGc; ++k) {
+                        store(r0, t0 + 4 * g + k, sum[k]);
+                    }
                 }
-            }
+            };
+            run(std::integral_constant<int, 4>{});
+            run(std::integral_constant<int, 2>{});
+            run(std::integral_constant<int, 1>{});
+            std::uint32_t t = t0 + 4 * groups;
             for (; t < t1; ++t) {
                 float32x4_t sum[1];
                 quad_tokens<1, L>(pq, nb, w.cols, d + std::size_t{t} * nb,
