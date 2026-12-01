@@ -1482,7 +1482,11 @@ interleaved per token tile; row slices start on multiples of 4 so each
 finds its quads. Q4_0 takes the same kernel from its copy only
 (`block_q4_0x4`, the nibbles xor 0x88 so a shift or a mask gives 16
 times each signed quant; the exact dot is the sdot sum over 16), else
-the one-row and four-token kernels. Q4_K likewise, from a copy of four
+the one-row and four-token kernels. IQ4_NL keeps that layout without
+the xor and maps its nibbles through its table (`vqtbl1q_s8`); Q5_0
+too, with its high bits rearranged in 16 more bytes (the source's
+size; an int8 copy, 1.55 times that, cost 10% of Pi 5 decode). Q4_K
+likewise, from a copy of four
 rows a 608-byte block (scales and mins decoded at load, f32 d and
 dmin, the quants 4 bytes of each row in turn; 6% larger than the rows,
 so the lookup scales the offset), with the row kernel's steps per

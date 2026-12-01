@@ -155,13 +155,13 @@ where the backend's int8 dot is the fast path (neon, sse4, scalar),
 as llama.cpp does; `LOCUS_F32_ACTIVATIONS=1` selects f32 activations.
 Block-32 weights (Q8_0, Q4_0, Q5_0, IQ4_NL) take llama.cpp's repacked
 float order on every CPU kernel (per block an exact integer dot, then
-one multiply and one add), so on ARM CPUs with dotprod a Q8_0 or Q4_0
+one multiply and one add), so on ARM CPUs with dotprod a block-32
 prefill dots four interleaved weight rows per `sdot` lane, with the
 bits of the one-token kernel. There the model interleaves its Q8_0,
-Q4_0, Q4_K and Q6_K weights once at load (llama.cpp's `block_q8_0x4`
-and `block_q4_0x4` layouts, four Q4_K rows with their 6-bit scales
-decoded, four Q6_K rows), about the size of those weights in
-anonymous memory, unless
+Q4_0, IQ4_NL, Q5_0, Q4_K and Q6_K weights once at load (llama.cpp's
+`block_q8_0x4` and `block_q4_0x4` layouts, the latter for IQ4_NL and
+Q5_0 too, four Q4_K rows with their 6-bit scales decoded, four Q6_K
+rows), about the size of those weights in anonymous memory, unless
 they are streamed or with the copy would pass 3/4 of RAM;
 `LOCUS_CPU_REPACK=0` keeps the rows as stored.
 Every CPU softmax (attention, including the image and video models',

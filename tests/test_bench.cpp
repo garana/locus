@@ -387,11 +387,11 @@ TEST_CASE("bench: neon q8k block-32 prefill batch", "[.][bench]") {
 }
 
 #if defined(LOCUS_HAS_NEON_DOTPROD_FAST_VARIANT)
-TEST_CASE("bench: neon dotprod fast K-quant load-time copy",
-          "[.][bench]") {
-    // i#1243: Llama 3.2 1B's ffn_down (2048 x 8192) as Q4_K and Q6_K,
-    // one thread, ns per token for one token and a 64-token batch, the
-    // rows as stored against the load-time copy.
+TEST_CASE("bench: neon dotprod fast load-time copy", "[.][bench]") {
+    // i#1243: Llama 3.2 1B's ffn_down (2048 x 8192) in each type, one
+    // thread, ns per token for one token and a 64-token batch, the rows
+    // as stored against the load-time copy (for the types that take
+    // one).
     if (!locus::sys::detect().dotprod) {
         SKIP("CPU has no dotprod");
     }
@@ -406,11 +406,20 @@ TEST_CASE("bench: neon dotprod fast K-quant load-time copy",
         v = dist(rng);
     }
     const int iters = 5;
+    // A block-32 type takes make_kquant's columns times 8: cols / 32
+    // blocks of `bytes` a row, each with its f16 scale.
     for (const auto& [type, name, bytes, d_off, dmin_off] :
-         {std::tuple{TT::kQ4_K, "Q4_K", std::size_t{144}, std::size_t{0}, 2},
+         {std::tuple{TT::kQ8_0, "Q8_0", std::size_t{34}, std::size_t{0}, -1},
+          std::tuple{TT::kQ4_0, "Q4_0", std::size_t{18}, std::size_t{0}, -1},
+          std::tuple{TT::kIQ4_NL, "IQ4_NL", std::size_t{18}, std::size_t{0},
+                     -1},
+          std::tuple{TT::kQ5_0, "Q5_0", std::size_t{22}, std::size_t{0}, -1},
+          std::tuple{TT::kQ4_K, "Q4_K", std::size_t{144}, std::size_t{0}, 2},
           std::tuple{TT::kQ6_K, "Q6_K", std::size_t{210}, std::size_t{208},
                      -1}}) {
-        auto w = make_kquant(rows, cols, bytes, d_off, dmin_off, 12);
+        const bool b32 = bytes < 144;
+        auto w = make_kquant(rows, b32 ? cols * 8 : cols, bytes, d_off,
+                             dmin_off, 12);
         const Mat m{type, w.data(), rows, cols};
         std::vector<float> out(rows);
         const auto run = [&](const char* how) {
@@ -430,6 +439,9 @@ TEST_CASE("bench: neon dotprod fast K-quant load-time copy",
                       << "ns; batched " << kN << ": " << b << "ns/token");
         };
         run("rows");
+        if (!locus::backend::packs_block32(m)) {
+            continue;
+        }
         locus::backend::PackedBlock32 pk(m);
         locus::backend::PackedBlock32* const set[] = {&pk};
         locus::backend::register_packed(set);

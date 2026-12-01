@@ -36,6 +36,7 @@
 #include <span>
 #include <vector>
 
+#include "iq_grids.h"
 #include "locus/backend/cpu_ops.hpp"
 #include "locus/backend/repack.hpp"
 
@@ -218,21 +219,79 @@ inline float32x4_t packed_scales(const std::byte* o) {
     return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(h)));
 }
 
+/** A packed block-32 quad's layout: Q8_0's int8 (136 bytes), Q4_0's
+ *  xored nibbles or IQ4_NL's plain ones (72), Q5_0's (88). */
+enum class B32 { kInt8, kQ4_0, kIQ4NL, kQ5_0 };
+
 /**
- * A packed quad (nb blocks at pq: Q8_0's 136 bytes, or Q4_0's 72 when
- * Q4) against T tokens (token t's scales at d + t * nb, its quants at q
- * + t * cols): lane r of sum[t] is row r's dot with token t. Each (row,
- * token) takes the same steps whatever T is, and whether the quad was
- * packed at load or here.
+ * Chunk K of a packed Q5_0 quad block (nibble bytes v, high bits h) as
+ * quad_step's wv[K] (weights 4K ..) and wv[K + 4] (16 + 4K ..). z =
+ * (h >> K) & 0x11 holds the low weight's high bit at bit 0 and the high
+ * one's at bit 4: sli puts z's bit 0 over v's low nibble, sri v's high
+ * nibble under z's bit 4.
  */
-template <int T, bool Q4 = false>
+template <int K>
+inline void q5_chunk(uint8x16_t v, uint8x16_t h, int8x16_t wv[8]) {
+    const int8x16_t k16 = vdupq_n_s8(16);
+    uint8x16_t z = h;
+    if constexpr (K > 0) {
+        z = vshrq_n_u8(h, K);
+    }
+    z = vandq_u8(z, vdupq_n_u8(0x11));
+    wv[K] = vsubq_s8(vreinterpretq_s8_u8(vsliq_n_u8(v, z, 4)), k16);
+    wv[K + 4] = vsubq_s8(vreinterpretq_s8_u8(vsriq_n_u8(z, v, 4)), k16);
+}
+
+/**
+ * A packed quad (nb blocks at pq, laid out as L) against T tokens
+ * (token t's scales at d + t * nb, its quants at q + t * cols): lane r
+ * of sum[t] is row r's dot with token t. Each (row, token) takes the
+ * same steps whatever T is, and whether the quad was packed at load or
+ * here.
+ */
+template <int T, B32 L = B32::kInt8>
 void quad_tokens(const std::byte* pq, std::size_t nb, std::size_t cols,
                  const float* d, const std::int8_t* q, float32x4_t sum[T]) {
     for (int t = 0; t < T; ++t) {
         sum[t] = vdupq_n_f32(0.0f);
     }
     for (std::size_t b = 0; b < nb; ++b) {
-        if constexpr (Q4) {
+        if constexpr (L == B32::kQ5_0) {
+            const std::byte* o = pq + b * kPackedQ5_0Block;
+            const auto* u8 = reinterpret_cast<const std::uint8_t*>(o);
+            const uint8x16_t h = vld1q_u8(u8 + 72);
+            int8x16_t wv[8];
+            q5_chunk<0>(vld1q_u8(u8 + 8), h, wv);
+            q5_chunk<1>(vld1q_u8(u8 + 24), h, wv);
+            q5_chunk<2>(vld1q_u8(u8 + 40), h, wv);
+            q5_chunk<3>(vld1q_u8(u8 + 56), h, wv);
+            const float32x4_t ws = packed_scales(o);
+            for (int t = 0; t < T; ++t) {
+                const std::int8_t* x = q + t * cols + b * 32;
+                sum[t] = quad_step(sum[t], wv, ws, vld1q_s8(x),
+                                   vld1q_s8(x + 16), d[t * nb + b]);
+            }
+        } else if constexpr (L == B32::kIQ4NL) {
+            // Chunk k's low nibbles are quants 4k .. 4k + 3 (lane k of
+            // x0), its high ones 16 more (lane k of x1): quad_step's wv
+            // once each maps through the table.
+            const std::byte* o = pq + b * kPackedQ4_0Block;
+            const int8x16_t tbl = vld1q_s8(kvalues_iq4nl);
+            const uint8x16_t m4 = vdupq_n_u8(0x0f);
+            int8x16_t wv[8];
+            for (int k = 0; k < 4; ++k) {
+                const uint8x16_t v = vld1q_u8(
+                    reinterpret_cast<const std::uint8_t*>(o + 8 + k * 16));
+                wv[k] = vqtbl1q_s8(tbl, vandq_u8(v, m4));
+                wv[k + 4] = vqtbl1q_s8(tbl, vshrq_n_u8(v, 4));
+            }
+            const float32x4_t ws = packed_scales(o);
+            for (int t = 0; t < T; ++t) {
+                const std::int8_t* x = q + t * cols + b * 32;
+                sum[t] = quad_step(sum[t], wv, ws, vld1q_s8(x),
+                                   vld1q_s8(x + 16), d[t * nb + b]);
+            }
+        } else if constexpr (L == B32::kQ4_0) {
             const std::byte* o = pq + b * kPackedQ4_0Block;
             const int8x16_t high = vdupq_n_s8(static_cast<std::int8_t>(0xF0));
             int8x16_t lo[4], hi[4];
@@ -282,21 +341,24 @@ std::uint32_t token_tile(std::size_t cols) {
  * each quad is read as packed; else, per token tile, each quad of rows
  * is packed once here (one token: dotted as stored, quad_direct). Each
  * quad is dotted against the tile's tokens 4 at a time, then one by
- * one; every path takes the same steps per (row, token). Q4 (Q4_0)
- * needs the copy: pk is never null there.
+ * one; every path takes the same steps per (row, token). Only Q8_0
+ * packs here: the other types (Q4_0, IQ4_NL, Q5_0) come with their
+ * copy, pk never null.
  */
-template <bool Q4 = false>
+template <B32 L = B32::kInt8>
 void block32_rows(const Mat& w, const std::byte* pk, const float* d,
                   const std::int8_t* q, std::uint32_t n, float* out,
                   std::size_t ostride) {
     const std::size_t nb = w.cols / 32;
-    constexpr std::size_t kBlock = Q4 ? kPackedQ4_0Block : kPackedQ8_0Block;
+    constexpr std::size_t kBlock = L == B32::kInt8   ? kPackedQ8_0Block
+                                   : L == B32::kQ5_0 ? kPackedQ5_0Block
+                                                     : kPackedQ4_0Block;
     thread_local std::vector<std::byte> qp;
     if (pk == nullptr) {
         qp.resize(nb * kPackedQ8_0Block);
     }
     const auto quad = [&](std::uint32_t r0) -> const std::byte* {
-        if (Q4 || pk != nullptr) {
+        if (pk != nullptr) {
             return pk + std::size_t{r0 / 4} * nb * kBlock;
         }
         pack_quad(w, r0, nb, qp.data());
@@ -313,7 +375,7 @@ void block32_rows(const Mat& w, const std::byte* pk, const float* d,
     // One token reads the copy too when there is one: reading the rows
     // as stored while prefill reads the copy keeps both hot, and on the
     // Pi 5 (4 GB) decode then ran 22% slower against 2% (i#1243).
-    if (!Q4 && n == 1 && pk == nullptr) {
+    if (n == 1 && pk == nullptr) {
         for (std::uint32_t r0 = 0; r0 < w.rows; r0 += 4) {
             store(r0, 0, quad_direct(w, r0, nb, d, q));
         }
@@ -329,16 +391,16 @@ void block32_rows(const Mat& w, const std::byte* pk, const float* d,
             std::uint32_t t = t0;
             for (; t + 4 <= t1; t += 4) {
                 float32x4_t sum[4];
-                quad_tokens<4, Q4>(pq, nb, w.cols, d + std::size_t{t} * nb,
-                                   q + std::size_t{t} * w.cols, sum);
+                quad_tokens<4, L>(pq, nb, w.cols, d + std::size_t{t} * nb,
+                                  q + std::size_t{t} * w.cols, sum);
                 for (int k = 0; k < 4; ++k) {
                     store(r0, t + k, sum[k]);
                 }
             }
             for (; t < t1; ++t) {
                 float32x4_t sum[1];
-                quad_tokens<1, Q4>(pq, nb, w.cols, d + std::size_t{t} * nb,
-                                   q + std::size_t{t} * w.cols, sum);
+                quad_tokens<1, L>(pq, nb, w.cols, d + std::size_t{t} * nb,
+                                  q + std::size_t{t} * w.cols, sum);
                 store(r0, t, sum[0]);
             }
         }
@@ -357,15 +419,32 @@ bool takes(const Mat& w) {
            w.cols > 0;
 }
 
-/** w's load-time Q4_0 copy, or null (a Q4_0 w without one, any other
- *  type). */
-const std::byte* q4_0_copy(const Mat& w) {
-    return w.type == gguf::TensorType::kQ4_0 ? find_packed(w) : nullptr;
+/** w's load-time copy when w is a Q4_0, IQ4_NL or Q5_0 matrix that has
+ *  one (these types read only their copy here), else null. */
+const std::byte* nibble_copy(const Mat& w) {
+    return w.type == gguf::TensorType::kQ4_0 ||
+                   w.type == gguf::TensorType::kIQ4_NL ||
+                   w.type == gguf::TensorType::kQ5_0
+               ? find_packed(w)
+               : nullptr;
+}
+
+/** block32_rows for nibble_copy(w) = pk, in the layout of w's type. */
+void nibble_rows(const Mat& w, const std::byte* pk, const float* d,
+                 const std::int8_t* q, std::uint32_t n, float* out,
+                 std::size_t ostride) {
+    if (w.type == gguf::TensorType::kQ4_0) {
+        block32_rows<B32::kQ4_0>(w, pk, d, q, n, out, ostride);
+    } else if (w.type == gguf::TensorType::kIQ4_NL) {
+        block32_rows<B32::kIQ4NL>(w, pk, d, q, n, out, ostride);
+    } else {
+        block32_rows<B32::kQ5_0>(w, pk, d, q, n, out, ostride);
+    }
 }
 
 /** All n tokens of x_batch quantized (scales at t * nb, quants at t *
- *  cols), then w's rows through block32_rows. */
-template <bool Q4>
+ *  cols), then w's rows through block32_rows (Nib: nibble_rows). */
+template <bool Nib>
 void block32_batch(const Mat& w, const std::byte* pk,
                    std::span<const float> x_batch, std::span<float> out,
                    std::uint32_t n) {
@@ -379,7 +458,11 @@ void block32_batch(const Mat& w, const std::byte* pk,
             x_batch.subspan(std::size_t{t} * w.cols, w.cols),
             d.data() + t * nb, q.data() + std::size_t{t} * w.cols);
     }
-    block32_rows<Q4>(w, pk, d.data(), q.data(), n, out.data(), n);
+    if constexpr (Nib) {
+        nibble_rows(w, pk, d.data(), q.data(), n, out.data(), n);
+    } else {
+        block32_rows(w, pk, d.data(), q.data(), n, out.data(), n);
+    }
 }
 
 /** w's load-time Q4_K or Q6_K copy, or null. */
@@ -671,9 +754,9 @@ void matvec_neon_q8k(const Mat& w, std::span<const float> x,
                      std::span<float> out) {
     // Without a load-time copy one token takes the one-row sdot kernel,
     // the faster there (same bits); with one, the copy (see
-    // block32_rows), for Q8_0, Q4_0, Q4_K and Q6_K alike (Q4_K decode on
-    // the Pi 5: the copy and the rows as stored level, 5 rounds).
-    if (const std::byte* pk = q4_0_copy(w)) {
+    // block32_rows), for every type with one (Q4_K decode on the Pi 5:
+    // the copy and the rows as stored level, 5 rounds).
+    if (const std::byte* pk = nibble_copy(w)) {
         block32_batch<true>(w, pk, x, out, 1);
         return;
     }
@@ -691,7 +774,7 @@ void matvec_neon_q8k(const Mat& w, std::span<const float> x,
 
 void matvec_batch_neon_q8k(const Mat& w, std::span<const float> x_batch,
                            std::span<float> out_batch, std::uint32_t n) {
-    if (const std::byte* pk = q4_0_copy(w)) {
+    if (const std::byte* pk = nibble_copy(w)) {
         block32_batch<true>(w, pk, x_batch, out_batch, n);
         return;
     }
@@ -737,12 +820,12 @@ void matvec_q8k_batch_pre_neon(const Mat& w, const QuantBatch& b,
                                std::span<float> out_batch, std::uint32_t n) {
     // The load-time copy where the model made one (i#1243), as the whole
     // batch call: a row slice starts on a multiple of 4 (slice_row), so
-    // find_packed finds its quads. Q4_0's activations are the dotprod
-    // build's block-32 layout (d at t * nb, qs at t * cols), which its
-    // size and quantize hooks fill, so only the dots differ.
-    if (const std::byte* pk = q4_0_copy(w)) {
-        block32_rows<true>(w, pk, b.d.data(), b.qs.data(), n,
-                           out_batch.data(), n);
+    // find_packed finds its quads. Q4_0's, IQ4_NL's and Q5_0's
+    // activations are the dotprod build's block-32 layout (d at t * nb,
+    // qs at t * cols), which its size and quantize hooks fill, so only
+    // the dots differ.
+    if (const std::byte* pk = nibble_copy(w)) {
+        nibble_rows(w, pk, b.d.data(), b.qs.data(), n, out_batch.data(), n);
         return;
     }
     // Q4_K's and Q6_K's Q8_K activations are the dotprod build's layout
@@ -756,8 +839,8 @@ void matvec_q8k_batch_pre_neon(const Mat& w, const QuantBatch& b,
         base::matvec_q8k_batch_pre_neon(w, b, out_batch, n);
         return;
     }
-    block32_rows<false>(w, find_packed(w), b.d.data(), b.qs.data(), n,
-                        out_batch.data(), n);
+    block32_rows(w, find_packed(w), b.d.data(), b.qs.data(), n,
+                 out_batch.data(), n);
 }
 
 }  // namespace locus::backend::neon_dotprod_fast
