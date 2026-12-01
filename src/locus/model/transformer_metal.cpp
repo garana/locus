@@ -218,6 +218,23 @@ std::string kv_kernel(std::string_view name, bool half) {
     return k;
 }
 
+/**
+ * @returns The split decode attention's pass 1 for ctx's GPU (i#1074):
+ *     attn_split_rows (each K row read by adjacent lanes) below Apple
+ *     family 9 (the M2 Pro: decode 3.6 to 5% faster at 2120
+ *     positions), attn_split (a thread a position) on 9 and up (the
+ *     M4 Max: 2.7 to 5% faster). LOCUS_METAL_ATTN_ROWS=0 or 1 picks one
+ *     (benches).
+ */
+std::string_view attn_split_kernel(const Context& ctx) {
+    static const int forced = [] {
+        const char* e = std::getenv("LOCUS_METAL_ATTN_ROWS");
+        return e == nullptr || *e == '\0' ? -1 : (e[0] == '0' ? 0 : 1);
+    }();
+    const bool rows = forced >= 0 ? forced == 1 : ctx.apple_family() < 9;
+    return rows ? "attn_split_rows" : "attn_split";
+}
+
 // The kernels' parameter blocks (kernels.metal).
 struct NormParams {
     std::uint32_t n;
@@ -1165,7 +1182,7 @@ bool TransformerModel::metal_forward(tok::TokenId token, const float* embd,
                     const AttnSplitParams spp{ap, n_parts};
                     const Context::Arg pa[] = {
                         {&s.q, 0}, {pool, 0}, {&s.blocks, 0}, {&s.parts, 0}};
-                    ctx.dispatch(kv_kernel("attn_split", half), pa,
+                    ctx.dispatch(kv_kernel(attn_split_kernel(ctx), half), pa,
                                  bytes_of(spp), H * n_parts * kAttnGroup,
                                  kAttnGroup);
                     const Context::Arg ma[] = {{&s.parts, 0}, {&s.att, 0}};
@@ -1556,8 +1573,8 @@ bool TransformerModel::metal_forward_multi(
                                                    {pool, 0},
                                                    {&s.blocks, bo},
                                                    {&s.parts, po}};
-                        ctx.dispatch(kv_kernel("attn_split", half), pa,
-                                     bytes_of(spp), H * parts * kAttnGroup,
+                        ctx.dispatch(kv_kernel(attn_split_kernel(ctx), half),
+                                     pa, bytes_of(spp), H * parts * kAttnGroup,
                                      kAttnGroup);
                         const Context::Arg ma[] = {{&s.parts, po},
                                                    {&s.att, qo}};
