@@ -1,11 +1,11 @@
 // Q8_0 weights x Q8_0 activations through sdot by lane on four
 // interleaved weight rows, the default Q8_0 batch kernel on a CPU with
 // dotprod (i#1076), i8mm CPUs included (smmla measured slower, i#1317).
-// Four rows' blocks are transposed so
-// that each 32-bit lane of a vector holds 4 bytes of one row: one
-// vdotq_laneq_s32 then dots 4 rows against 4 activation bytes, and one
-// convert, one multiply and one add per block serve the 4 rows, where
-// the one-row kernels spend them per row.
+// Four rows' blocks are transposed so that each 32-bit lane of a vector
+// holds 4 bytes of one row: one vdotq_laneq_s32 then dots 4 rows
+// against 4 activation bytes, and one convert, one multiply and one add
+// per block serve the 4 rows, where the one-row kernels spend them per
+// row.
 //
 // Q4_0 takes the same shape from a load-time copy only (repack.hpp:
 // block_q4_0x4, its nibbles xor 0x88): b << 4 and b & 0xF0 are 16 times
