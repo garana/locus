@@ -43,6 +43,8 @@ const std::vector<Backend>& list() {
                       .q8k_batch_quantize = &q8k_batch_quantize_neon,
                       .matvec_q8k_batch_pre = &matvec_q8k_batch_pre_neon,
                       .prefers_q8k = true,
+                      // The NEON FMA attention build (i#1327).
+                      .attn_fma = true,
                       .cpu = true}});
 #if defined(LOCUS_HAS_NEON_DOTPROD_VARIANT)
         // The same kernels built with sdot, on a CPU that has it

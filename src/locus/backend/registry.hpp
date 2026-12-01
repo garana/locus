@@ -226,10 +226,10 @@ struct Ops {
      */
     bool packs_block32 = false;
     /**
-     * True when the CPU attention (model/gqa_attend.hpp) takes its AVX2
-     * + FMA build, decode and prefill alike (i#1311): the avx2 entry.
-     * Its bits differ from the AVX / 4-wide build every other CPU
-     * backend keeps.
+     * True when the CPU attention (model/gqa_attend.hpp) takes its FMA
+     * build, decode and prefill alike: AVX2 + FMA on the avx2 entry
+     * (i#1311), NEON on the neon entry (i#1327). Its bits differ from
+     * the AVX / 4-wide build the other CPU backends keep.
      */
     bool attn_fma = false;
     /**

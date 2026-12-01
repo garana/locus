@@ -10,6 +10,9 @@
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "locus/backend/cpu_ops.hpp"
 #include "locus/backend/registry.hpp"
@@ -204,8 +207,9 @@ template <class KRow, class VRow>
 /**
  * Which build of the attention kernels a call takes. kAuto: the AVX
  * build on an AVX CPU, else the 4-wide one (the same bits). kFma: the
- * AVX2 + FMA build (i#1311), its own bits; for head sizes that are a
- * multiple of 8 (others take kAuto's).
+ * FMA build, AVX2 + FMA on x86-64 (i#1311) or NEON on aarch64 (i#1327),
+ * its own bits; for head sizes that are a multiple of 8 (others take
+ * kAuto's).
  */
 enum class AttendIsa { kAuto, kFma };
 
@@ -214,19 +218,21 @@ enum class AttendIsa { kAuto, kFma };
 inline constexpr std::uint64_t kAttendMinWork = std::uint64_t{1} << 16;
 
 /** @returns Whether this CPU runs the FMA build: x86-64 with AVX2 and
- *  FMA. */
+ *  FMA, or any aarch64 CPU (NEON's FMA is in every ARMv8-A core). */
 inline bool attend_fma_cpu() {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     static const bool on = __builtin_cpu_supports("avx2") != 0 &&
                            __builtin_cpu_supports("fma") != 0;
     return on;
+#elif defined(__aarch64__)
+    return true;
 #else
     return false;
 #endif
 }
 
-/** @returns kFma when op asks for it (Ops::attn_fma, the avx2 backend)
- *  and the CPU has AVX2 and FMA; else kAuto. Decode and prefill take it
+/** @returns kFma when op asks for it (Ops::attn_fma: the avx2 and neon
+ *  backends) and attend_fma_cpu(); else kAuto. Decode and prefill take it
  *  from the same op, so they keep agreeing bit for bit. */
 inline AttendIsa attend_isa(const backend::Ops& op) {
     return op.attn_fma && attend_fma_cpu() ? AttendIsa::kFma
@@ -387,6 +393,157 @@ template <class KRow, class VRow>
 }
 #endif
 
+#if defined(__aarch64__)
+// The FMA build on NEON (i#1327), the x86 build's order: an 8-lane
+// vector is two float32x4 (lanes 0-3, 4-7); a score is one FMA chain
+// per lane, then ((0+1)+(2+3))+((4+5)+(6+7)) by pairwise adds (the same
+// pairing for one score, tree8, and eight, tree8x8), times kq_scale; an
+// output element is one FMA chain over positions 0, 1, 2, ... from
+// zero.
+
+/** Eight lanes as two vectors. */
+struct Lanes8x {
+    float32x4_t lo, hi;
+};
+
+/** @returns The lanes8 tree of a's eight lanes. */
+[[gnu::always_inline]] inline float tree8(Lanes8x a) {
+    // [0+1, 2+3, 4+5, 6+7], then [(0+1)+(2+3), (4+5)+(6+7), ..].
+    const float32x4_t p = vpaddq_f32(a.lo, a.hi);
+    const float32x4_t pp = vpaddq_f32(p, p);
+    return vgetq_lane_f32(pp, 0) + vgetq_lane_f32(pp, 1);
+}
+
+/** Lanes r of the four results: tree8(a_r) for r = 0 .. 3, by pairwise
+ *  adds that pair each a_r's lanes as tree8 does. */
+[[gnu::always_inline]] inline float32x4_t tree8x4(Lanes8x a0, Lanes8x a1,
+                                                  Lanes8x a2, Lanes8x a3) {
+    // s_r = [A, B, C, D] = [0+1, 2+3, 4+5, 6+7] of a_r; then
+    // [A0+B0, C0+D0, A1+B1, C1+D1] and its pair for a2, a3; then
+    // [(A0+B0)+(C0+D0), (A1+B1)+(C1+D1), ...].
+    const float32x4_t s0 = vpaddq_f32(a0.lo, a0.hi);
+    const float32x4_t s1 = vpaddq_f32(a1.lo, a1.hi);
+    const float32x4_t s2 = vpaddq_f32(a2.lo, a2.hi);
+    const float32x4_t s3 = vpaddq_f32(a3.lo, a3.hi);
+    return vpaddq_f32(vpaddq_f32(s0, s1), vpaddq_f32(s2, s3));
+}
+
+/** @returns One score's lanes: q against k over hd floats (hd a
+ *  multiple of 8). */
+[[gnu::always_inline]] inline Lanes8x dot_lanes_fma(const float* q,
+                                                    const float* k,
+                                                    std::uint32_t hd) {
+    Lanes8x a{vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+    for (std::uint32_t i = 0; i < hd; i += 8) {
+        a.lo = vfmaq_f32(a.lo, vld1q_f32(q + i), vld1q_f32(k + i));
+        a.hi = vfmaq_f32(a.hi, vld1q_f32(q + i + 4), vld1q_f32(k + i + 4));
+    }
+    return a;
+}
+
+/** Positions a value tile spans (as the x86 build). */
+inline constexpr std::uint32_t kVTile = 64;
+
+/** out[c .. c + 4 NV) += att[t] * vp[t][c ..] for t in [0, n), each
+ *  element one FMA chain in position order; NV fixed, so the
+ *  accumulators stay in registers. */
+template <int NV>
+[[gnu::always_inline]] inline void v_chunk_fma(float* out, const float* att,
+                                               const float* const* vp,
+                                               std::uint32_t n,
+                                               std::uint32_t c) {
+    float32x4_t o[NV];
+#pragma GCC unroll 16
+    for (int k = 0; k < NV; ++k) {
+        o[k] = vld1q_f32(out + c + 4 * k);
+    }
+    for (std::uint32_t t = 0; t < n; ++t) {
+        const float a = att[t];
+        const float* v = vp[t] + c;
+#pragma GCC unroll 16
+        for (int k = 0; k < NV; ++k) {
+            o[k] = vfmaq_n_f32(o[k], vld1q_f32(v + 4 * k), a);
+        }
+    }
+#pragma GCC unroll 16
+    for (int k = 0; k < NV; ++k) {
+        vst1q_f32(out + c + 4 * k, o[k]);
+    }
+}
+
+/** out[0 .. hd) += att[t] * vp[t][0 .. hd) for t in [0, n), 64 floats
+ *  of out at a time in registers (hd a multiple of 8). */
+inline void v_run_fma(float* out, const float* att, const float* const* vp,
+                      std::uint32_t n, std::uint32_t hd) {
+    std::uint32_t c = 0;
+    for (; c + 64 <= hd; c += 64) {
+        v_chunk_fma<16>(out, att, vp, n, c);
+    }
+    switch ((hd - c) / 8) {
+        case 1: v_chunk_fma<2>(out, att, vp, n, c); break;
+        case 2: v_chunk_fma<4>(out, att, vp, n, c); break;
+        case 3: v_chunk_fma<6>(out, att, vp, n, c); break;
+        case 4: v_chunk_fma<8>(out, att, vp, n, c); break;
+        case 5: v_chunk_fma<10>(out, att, vp, n, c); break;
+        case 6: v_chunk_fma<12>(out, att, vp, n, c); break;
+        case 7: v_chunk_fma<14>(out, att, vp, n, c); break;
+        default: break;
+    }
+}
+
+/** gqa_head in the FMA build's order (hd a multiple of 8): eight
+ *  positions' scores at a time, then one value run. */
+template <class KRow, class VRow>
+void gqa_head_fma(const float* q, float* out, std::uint32_t h,
+                  std::uint32_t hd, std::uint32_t group, std::uint32_t pos,
+                  float kq_scale, const KRow& krow_at, const VRow& vrow_at) {
+    thread_local std::vector<float> att_buf;
+    att_buf.resize(std::size_t{pos} + 8);
+    float* att = att_buf.data();
+    const float* qh = q + static_cast<std::size_t>(h) * hd;
+    const std::size_t kvh = static_cast<std::size_t>(h / group) * hd;
+    std::uint32_t t = 0;
+    for (; t + 8 <= pos + 1; t += 8) {
+        const float* k[8];
+        Lanes8x a[8];
+#pragma GCC unroll 8
+        for (int r = 0; r < 8; ++r) {
+            k[r] = krow_at(t + r) + kvh;
+            a[r] = Lanes8x{vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+        }
+        for (std::uint32_t i = 0; i < hd; i += 8) {
+            const float32x4_t q0 = vld1q_f32(qh + i);
+            const float32x4_t q1 = vld1q_f32(qh + i + 4);
+#pragma GCC unroll 8
+            for (int r = 0; r < 8; ++r) {
+                a[r].lo = vfmaq_f32(a[r].lo, q0, vld1q_f32(k[r] + i));
+                a[r].hi = vfmaq_f32(a[r].hi, q1, vld1q_f32(k[r] + i + 4));
+            }
+        }
+        vst1q_f32(att + t, vmulq_n_f32(tree8x4(a[0], a[1], a[2], a[3]),
+                                       kq_scale));
+        vst1q_f32(att + t + 4, vmulq_n_f32(tree8x4(a[4], a[5], a[6], a[7]),
+                                           kq_scale));
+    }
+    for (; t <= pos; ++t) {
+        att[t] = tree8(dot_lanes_fma(qh, krow_at(t) + kvh, hd)) * kq_scale;
+    }
+    backend::softmax_inplace({att, std::size_t{pos} + 1});
+    float* oh = out + static_cast<std::size_t>(h) * hd;
+    for (std::uint32_t i = 0; i < hd; ++i) {
+        oh[i] = 0.0f;
+    }
+    const float* vp[kVTile];
+    for (std::uint32_t tp = 0; tp <= pos; tp += kVTile) {
+        const std::uint32_t m = std::min(kVTile, pos + 1 - tp);
+        for (std::uint32_t r = 0; r < m; ++r) {
+            vp[r] = vrow_at(tp + r) + kvh;
+        }
+        v_run_fma(oh, att + tp, vp, m, hd);
+    }
+}
+#endif
+
 /**
  * Decode attention for one query token over positions 0..pos, GQA:
  * head h of q (hd floats each) scores every position's key row of KV
@@ -415,6 +572,13 @@ void gqa_attend(const float* q, float* out, std::uint32_t n_heads,
     const bool avx = attend_avx();
     const bool fma = isa == AttendIsa::kFma && hd % 8 == 0;
     auto head = [&](std::uint32_t h) {
+#if defined(__aarch64__)
+        if (fma) {
+            gqa_head_fma(q, out, h, hd, group, pos, kq_scale, krow_at,
+                         vrow_at);
+            return;
+        }
+#endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         if (fma) {
             gqa_head_fma(q, out, h, hd, group, pos, kq_scale, krow_at,
@@ -655,6 +819,103 @@ template <class KRow, class VRow>
 }
 #endif
 
+#if defined(__aarch64__)
+/**
+ * gqa_kv_block in the NEON FMA build's order (hd a multiple of 8), so
+ * each query gets gqa_head_fma's bits: per key row, eight queries'
+ * scores at a time (the row loaded once for the eight); then the value
+ * runs in tiles of 64 positions, every query of the block over a tile
+ * while its value rows stay in L1.
+ */
+template <class KRow, class VRow>
+void gqa_kv_block_fma(const float* q, float* out, std::size_t q_stride,
+                      std::uint32_t t0, std::uint32_t t1, std::uint32_t base,
+                      std::uint32_t g, std::uint32_t hd, std::uint32_t group,
+                      float kq_scale, const KRow& krow_at,
+                      const VRow& vrow_at) {
+    const std::uint32_t nq = (t1 - t0) * group;
+    const std::uint32_t last = base + t1 - 1;  // the furthest position
+    const std::size_t stride = std::size_t{last} + 1;
+    thread_local std::vector<float> att_buf;
+    att_buf.resize(nq * stride);
+    const std::size_t kvh = std::size_t{g} * hd;
+    // Query j: token t0 + j / group, head g * group + j % group; its q
+    // row and position looked up once here, not per step.
+    thread_local std::vector<const float*> qp_buf;
+    thread_local std::vector<std::uint32_t> pos_buf;
+    qp_buf.resize(nq);
+    pos_buf.resize(nq);
+    for (std::uint32_t j = 0; j < nq; ++j) {
+        qp_buf[j] = q + std::size_t{t0 + j / group} * q_stride +
+                    std::size_t{g * group + j % group} * hd;
+        pos_buf[j] = base + t0 + j / group;
+    }
+    const float* const* qp = qp_buf.data();
+    std::uint32_t first = 0;  // the first query that sees p
+    for (std::uint32_t p = 0; p <= last; ++p) {
+        const float* k = krow_at(p) + kvh;
+        // The queries that see p are a suffix, which only shrinks as p
+        // grows.
+        while (first < nq && p > pos_buf[first]) {
+            ++first;
+        }
+        std::uint32_t j = first;
+        for (; j + 8 <= nq; j += 8) {
+            const float* const* qj = qp + j;
+            Lanes8x a[8];
+#pragma GCC unroll 8
+            for (int r = 0; r < 8; ++r) {
+                a[r] = Lanes8x{vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+            }
+            for (std::uint32_t i = 0; i < hd; i += 8) {
+                const float32x4_t k0 = vld1q_f32(k + i);
+                const float32x4_t k1 = vld1q_f32(k + i + 4);
+#pragma GCC unroll 8
+                for (int r = 0; r < 8; ++r) {
+                    a[r].lo = vfmaq_f32(a[r].lo, vld1q_f32(qj[r] + i), k0);
+                    a[r].hi = vfmaq_f32(a[r].hi, vld1q_f32(qj[r] + i + 4), k1);
+                }
+            }
+            float d[8];
+            vst1q_f32(d, vmulq_n_f32(tree8x4(a[0], a[1], a[2], a[3]),
+                                     kq_scale));
+            vst1q_f32(d + 4, vmulq_n_f32(tree8x4(a[4], a[5], a[6], a[7]),
+                                         kq_scale));
+            for (int r = 0; r < 8; ++r) {
+                att_buf[(j + r) * stride + p] = d[r];
+            }
+        }
+        for (; j < nq; ++j) {
+            att_buf[j * stride + p] =
+                tree8(dot_lanes_fma(qp[j], k, hd)) * kq_scale;
+        }
+    }
+    for (std::uint32_t j = 0; j < nq; ++j) {
+        backend::softmax_inplace(
+            {att_buf.data() + j * stride, std::size_t{pos_buf[j]} + 1});
+        float* oh = out + (qp[j] - q);
+        for (std::uint32_t i = 0; i < hd; ++i) {
+            oh[i] = 0.0f;
+        }
+    }
+    const float* vp[kVTile];
+    for (std::uint32_t tp = 0; tp <= last; tp += kVTile) {
+        const std::uint32_t m = std::min(kVTile, last + 1 - tp);
+        for (std::uint32_t r = 0; r < m; ++r) {
+            vp[r] = vrow_at(tp + r) + kvh;
+        }
+        for (std::uint32_t j = 0; j < nq; ++j) {
+            const std::uint32_t pos = pos_buf[j];
+            if (tp > pos) {
+                continue;
+            }
+            v_run_fma(out + (qp[j] - q), att_buf.data() + j * stride + tp,
+                      vp, std::min(m, pos + 1 - tp), hd);
+        }
+    }
+}
+#endif
+
 /**
  * gqa_attend for n query tokens at positions base .. base + n - 1 in
  * one pool dispatch: token t's q row is q + t * q_stride, its output
@@ -701,6 +962,13 @@ void gqa_attend_batch(const float* q, float* out, std::size_t q_stride,
         const auto g = static_cast<std::uint32_t>(i % n_kv);
         const auto b = static_cast<std::uint32_t>(i / n_kv);
         const std::uint32_t t0 = b * block;
+#if defined(__aarch64__)
+        if (fma) {
+            gqa_kv_block_fma(q, out, q_stride, t0, std::min(n, t0 + block),
+                             base, g, hd, group, kq_scale, krow_at, vrow_at);
+            return;
+        }
+#endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         if (fma) {
             gqa_kv_block_fma(q, out, q_stride, t0, std::min(n, t0 + block),
