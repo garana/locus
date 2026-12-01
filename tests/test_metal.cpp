@@ -228,6 +228,22 @@ std::vector<std::byte> random_weights(TensorType t, std::uint32_t rows,
     return w;
 }
 
+/**
+ * @returns The error allowed in a prefill matmul output against the
+ * CPU: the default tile stages A and B in half (i#1267), so its error
+ * scales with the terms of each sum, not with each output; it is held
+ * to 4e-3 of the outputs' RMS (about 2e-3 seen; the float tiles about
+ * 1e-5).
+ * @param want The reference outputs the error is measured against.
+ */
+double mm_tol(std::span<const float> want) {
+    double ss = 0.0;
+    for (const float v : want) {
+        ss += double(v) * v;
+    }
+    return 4e-3 * std::sqrt(ss / double(want.size()));
+}
+
 }  // namespace
 
 TEST_CASE("metal matvec matches the CPU for each weight type",
@@ -402,8 +418,9 @@ TEST_CASE("metal matmuls match the CPU matvec per token",
     Context& ctx = Context::get();
     std::mt19937 rng(17);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-    // Both prefill tiles on every Mac (i#1074: the default is the GPU
-    // family's), the caller's LOCUS_METAL_MM_TILE put back after.
+    // Every prefill tile on every Mac (i#1074, i#1267: "ll", the
+    // default, stages A and B in half), the caller's LOCUS_METAL_MM_TILE
+    // put back after.
     struct EnvGuard {
         std::string old;
         bool had = false;
@@ -421,9 +438,10 @@ TEST_CASE("metal matmuls match the CPU matvec per token",
             }
         }
     } guard;
-    const char* tile = GENERATE("64", "128");
+    const char* tile = GENERATE("ll", "64", "128");
     ::setenv("LOCUS_METAL_MM_TILE", tile, 1);
     CAPTURE(tile);
+    const bool half_tile = std::string_view(tile) == "ll";
     // Rows and tokens off both tiles (64 or 128 x 32), strided rows.
     for (const TensorType ty :
          {TensorType::kQ4_K, TensorType::kQ6_K, TensorType::kQ8_0,
@@ -461,13 +479,19 @@ TEST_CASE("metal matmuls match the CPU matvec per token",
                 for (std::uint32_t t = 0; t < n_tok; ++t) {
                     locus::backend::matvec(
                         m, {x.data() + std::size_t{t} * xs, cols}, want);
+                    const double tol = half_tile ? mm_tol(want) : 0.0;
                     for (std::uint32_t r = 0; r < rows; ++r) {
                         const float base =
                             acc ? init[std::size_t{t} * os + r] : 0.0f;
-                        REQUIRE(got[std::size_t{t} * os + r] ==
-                                Catch::Approx(base + want[r])
-                                    .margin(1e-3)
-                                    .epsilon(1e-4));
+                        const float g = got[std::size_t{t} * os + r];
+                        if (half_tile) {
+                            REQUIRE(std::abs(double(g) - (base + want[r])) <=
+                                    tol);
+                        } else {
+                            REQUIRE(g == Catch::Approx(base + want[r])
+                                             .margin(1e-3)
+                                             .epsilon(1e-4));
+                        }
                     }
                     // Past the rows, the stride's padding is untouched.
                     for (std::uint32_t r = rows; r < os; ++r) {
@@ -742,7 +766,10 @@ TEST_CASE("metal batched prefill tracks the CPU", "[metal][e2e]") {
                 worst = std::max(worst, std::abs(a[r] - b[r]));
                 scale = std::max(scale, std::abs(b[r]));
             }
-            CHECK(worst <= 0.01f * scale);
+            // 3% of the logit scale: the prefill matmul stages A and B
+            // in half (i#1267; Qwen3-Coder 30B at about 2.0% then, 1%
+            // with the float tile).
+            CHECK(worst <= 0.03f * scale);
         };
         const auto cpu = prefill(locus::backend::best_backend().name,
                                  false);
@@ -897,9 +924,9 @@ TEST_CASE("metal matvec_batch matches the CPU batch, row-major",
         }
         locus::backend::matvec_batch_scalar(m, x, want, n);
         mb::matvec_batch(m, x, got, n);
+        const double tol = mm_tol(want);
         for (std::size_t i = 0; i < want.size(); ++i) {
-            REQUIRE(got[i] ==
-                    Catch::Approx(want[i]).margin(1e-3).epsilon(1e-4));
+            REQUIRE(std::abs(double(got[i]) - want[i]) <= tol);
         }
     }
     const auto& ops = mb::image_ops();
@@ -1264,9 +1291,18 @@ TEST_CASE("metal::Seq ops match CPU references", "[metal]") {
             std::vector<float> want(rows);
             for (std::uint32_t t = 0; t < n; ++t) {
                 locus::backend::matvec(w, {x.data() + at(t, 0), d}, want);
+                // Q8_0 takes the prefill matmul (mm_tol); Q5_K a matvec
+                // a row.
+                const double tol =
+                    ty == TensorType::kQ8_0 ? mm_tol(want) : 0.0;
                 for (std::uint32_t r = 0; r < rows; ++r) {
-                    REQUIRE(near(got[4 + std::size_t{t} * (rows + 4) + r],
-                                 want[r] + b[r]));
+                    const float g = got[4 + std::size_t{t} * (rows + 4) + r];
+                    if (tol > 0.0) {
+                        REQUIRE(std::abs(double(g) - (want[r] + b[r])) <=
+                                tol);
+                    } else {
+                        REQUIRE(near(g, want[r] + b[r]));
+                    }
                 }
             }
         }
@@ -1282,8 +1318,10 @@ TEST_CASE("metal::Seq ops match CPU references", "[metal]") {
         std::vector<float> want(rows);
         for (std::uint32_t t = 0; t < n; ++t) {
             locus::backend::matvec(w, {x.data() + at(t, 0), d}, want);
+            const double tol = 0.5 * mm_tol(want);  // the 0.5 scale
             for (std::uint32_t r = 0; r < rows; ++r) {
-                REQUIRE(near(got[at(t, r)], y[at(t, r)] + 0.5f * want[r]));
+                REQUIRE(std::abs(double(got[at(t, r)]) -
+                                 (y[at(t, r)] + 0.5f * want[r])) <= tol);
             }
         }
     }
