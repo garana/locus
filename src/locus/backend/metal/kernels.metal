@@ -1200,7 +1200,9 @@ struct AttnSplitParams {
 // It writes the part's max score m, its exp sum l and its unnormalized
 // value sums into part[g * (head_dim + 4) ..]: head_dim sums, m, l
 // (the stride a float4 multiple).
-template <typename KT>
+// Rows: the score pass reads each K row with adjacent lanes (the
+// attn_split_rows kernels, picked per GPU family by the host).
+template <typename KT, bool Rows>
 inline void attn_split_t(device const float* q, device const KT* pool,
                          device const uint* blocks, device float* part_out,
                          constant AttnSplitParams& sp, uint g, uint tid,
@@ -1213,7 +1215,35 @@ inline void attn_split_t(device const float* q, device const KT* pool,
     const uint cnt = min(kAttnGroup, p.n_pos - t0);
     device const float4* qh = (device const float4*)(q + h * p.head_dim);
     float d = -INFINITY;
-    if (tid < cnt) {
+    const uint n4k = p.head_dim / 4;
+    if (Rows && 32 % n4k == 0) {
+        // Scores with each K row read by n4k adjacent lanes, one float4
+        // each (coalesced), summed across them (i#1074): 32 / n4k
+        // positions a simdgroup step, where a thread a position read 32
+        // rows at once.
+        if (tid < cnt) {
+            rows[tid] = kv_row(p, blocks, t0 + tid) + kvh * p.head_dim;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint lane = tid % 32, sg = tid / 32;
+        const uint pps = 32 / n4k, sub = lane / n4k, i = lane % n4k;
+        const uint step = (kAttnGroup / 32) * pps;
+        const float4 qv = qh[i];
+        for (uint tb = sg * pps; tb < kAttnGroup; tb += step) {
+            const uint t = tb + sub;
+            float x = t < cnt ? dot(qv, kv4(pool, rows[t], i)) : 0.0f;
+            for (uint o = n4k / 2; o > 0; o >>= 1) {
+                x += simd_shuffle_xor(x, o);
+            }
+            if (i == 0 && t < cnt) {
+                s[t] = x * p.kq_scale;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < cnt) {
+            d = s[tid];
+        }
+    } else if (tid < cnt) {
         const ulong row = kv_row(p, blocks, t0 + tid) + kvh * p.head_dim;
         rows[tid] = row;
         d = 0.0f;
@@ -1263,7 +1293,8 @@ kernel void attn_split(device const float* q [[buffer(0)]],
     threadgroup ulong rows[kAttnGroup];
     threadgroup float part[32];
     threadgroup float4 red[kAttnGroup];
-    attn_split_t(q, pool, blocks, part_out, sp, g, tid, s, rows, part, red);
+    attn_split_t<float, false>(q, pool, blocks, part_out, sp, g, tid, s, rows,
+                               part, red);
 }
 
 kernel void attn_split_f16(device const float* q [[buffer(0)]],
@@ -1277,7 +1308,38 @@ kernel void attn_split_f16(device const float* q [[buffer(0)]],
     threadgroup ulong rows[kAttnGroup];
     threadgroup float part[32];
     threadgroup float4 red[kAttnGroup];
-    attn_split_t(q, pool, blocks, part_out, sp, g, tid, s, rows, part, red);
+    attn_split_t<half, false>(q, pool, blocks, part_out, sp, g, tid, s, rows,
+                              part, red);
+}
+
+kernel void attn_split_rows(device const float* q [[buffer(0)]],
+                            device const float* pool [[buffer(1)]],
+                            device const uint* blocks [[buffer(2)]],
+                            device float* part_out [[buffer(3)]],
+                            constant AttnSplitParams& sp [[buffer(4)]],
+                            uint g [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s[kAttnGroup];
+    threadgroup ulong rows[kAttnGroup];
+    threadgroup float part[32];
+    threadgroup float4 red[kAttnGroup];
+    attn_split_t<float, true>(q, pool, blocks, part_out, sp, g, tid, s, rows,
+                              part, red);
+}
+
+kernel void attn_split_rows_f16(device const float* q [[buffer(0)]],
+                                device const half* pool [[buffer(1)]],
+                                device const uint* blocks [[buffer(2)]],
+                                device float* part_out [[buffer(3)]],
+                                constant AttnSplitParams& sp [[buffer(4)]],
+                                uint g [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s[kAttnGroup];
+    threadgroup ulong rows[kAttnGroup];
+    threadgroup float part[32];
+    threadgroup float4 red[kAttnGroup];
+    attn_split_t<half, true>(q, pool, blocks, part_out, sp, g, tid, s, rows,
+                             part, red);
 }
 
 // Pass 2, a thread a (head, dimension): the parts rescaled to the
