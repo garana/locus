@@ -490,9 +490,11 @@ device memory still runs.
   The LRU page goes only when cold (unused for two passes over the
   resident pages); else the weight streams for that call through a
   per-thread buffer, and only the overflow moves each step (i#1290: 46%
-  to 98% hits, Llama 3.2 1B Q8_0 on a 2 GB GT 1030). A cudaMalloc that
-  fails within the budget lowers it to what is resident; it grows back,
-  up to the budget as set, as VRAM frees.
+  to 98% hits, Llama 3.2 1B Q8_0 on a 2 GB GT 1030). When a step reads
+  more than twice the resident pages, every LRU page is cold and this
+  is plain LRU, as before. A cudaMalloc that fails within the budget
+  lowers it to what is resident; it grows back, up to the budget as
+  set, as VRAM frees.
 - Page table: host pointer to {buffer, last use, pinned}. Buffers used
   by the command batch being recorded are pinned; unpinned ones evict
   least-recently-used. The host mmap stays the source of truth.
