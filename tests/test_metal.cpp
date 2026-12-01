@@ -2570,7 +2570,11 @@ TEST_CASE("metal prefill matmul throughput", "[.metal-mm-bench]") {
     }
     namespace mb = locus::backend::metal;
     Context& ctx = Context::get();
-    constexpr std::uint32_t kTok = 512;
+    // LOCUS_MM_BENCH_TOK overrides the 512 tokens (i#1267's 2048 run).
+    const char* tok_env = std::getenv("LOCUS_MM_BENCH_TOK");
+    const std::uint32_t kTok =
+        tok_env != nullptr ? static_cast<std::uint32_t>(std::atoi(tok_env))
+                           : 512;
     constexpr int kReps = 10;
     std::mt19937 rng(3);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);

@@ -2462,29 +2462,39 @@ struct MmaRows {
     }
 };
 
-// NSG simdgroups a threadgroup, 8 queries each.
-template <typename S, uint NSG>
+// NSG simdgroups a threadgroup, 8 queries each. T is the type of Q, K,
+// V and P in the products: float, or half (attn_rows_mma_f16hh, i#1267:
+// half x half products, float sums, P converted through php). With half,
+// kv holds the staged K / V (and Q once, before the loop) and php the
+// half P of each simdgroup.
+template <typename S, uint NSG, typename T = float>
 inline void attn_mma(thread const S& src, uint g, uint sg,
-                     uint lane, threadgroup float* kv,
-                     threadgroup float* spall, threadgroup float* dgall) {
+                     uint lane, threadgroup T* kv,
+                     threadgroup float* spall, threadgroup float* dgall,
+                     threadgroup T* php = nullptr) {
     constexpr uint kQ = 8 * NSG;
     const uint hd = src.hd(), nd = hd / 8, n_q = src.n_q();
     const uint h = g % src.heads(), t0 = (g / src.heads()) * kQ;
     const uint q0 = t0 + sg * 8;  // this simdgroup's first query
     threadgroup float* sp = spall + sg * 8 * kFaC;
     threadgroup float* dg = dgall + sg * 64;
+    constexpr bool kHalf = !is_same<T, float>::value;
 
     // Q, scaled, as nd 8 x 8 matrices through dg (rows past the queries
-    // as zero).
-    simdgroup_float8x8 qm[16], om[16];
+    // as zero); for half, through this simdgroup's 64 entries of kv,
+    // which the loop's first barrier then hands to the K / V staging.
+    simdgroup_matrix<T, 8, 8> qm[16];
+    simdgroup_float8x8 om[16];
+    threadgroup T* qs = kHalf ? kv + sg * 64 : (threadgroup T*)dg;
     for (uint k = 0; k < nd; ++k) {
         for (uint e = lane; e < 64; e += 32) {
             const uint r = e / 8, c = e % 8;
-            dg[e] = q0 + r < n_q ? src.qv(q0 + r, h, k * 8 + c) * src.scale()
-                                 : 0.0f;
+            qs[e] = T(q0 + r < n_q
+                          ? src.qv(q0 + r, h, k * 8 + c) * src.scale()
+                          : 0.0f);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        simdgroup_load(qm[k], dg, 8);
+        simdgroup_load(qm[k], qs, 8);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         om[k] = simdgroup_float8x8(0.0f);
     }
@@ -2498,7 +2508,8 @@ inline void attn_mma(thread const S& src, uint g, uint sg,
     // K and V of a chunk in one staging pass when both fit the buffer
     // (head width up to 64): one barrier pair a chunk, not two (i#1074).
     const bool both = 2 * hd <= 128;
-    threadgroup float* vs = both ? kv + hd * kFaC : kv;
+    threadgroup T* vs = both ? kv + hd * kFaC : kv;
+    threadgroup T* pq = kHalf ? php + sg * 8 * kFaC : nullptr;
     for (uint c = 0; c < last; c += kFaC) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (both) {
@@ -2506,8 +2517,8 @@ inline void attn_mma(thread const S& src, uint g, uint sg,
                 const uint j = c + r;
                 const ulong at = j < last ? src.v_at(j, h) : 0;
                 for (uint i = lane * 4; i < hd; i += 128) {
-                    *(threadgroup float4*)(vs + r * hd + i) =
-                        j < last ? kvp4(src.vbuf(), at + i) : float4(0.0f);
+                    *(threadgroup vec<T, 4>*)(vs + r * hd + i) = vec<T, 4>(
+                        j < last ? kvp4(src.vbuf(), at + i) : float4(0.0f));
                 }
             }
         }
@@ -2521,10 +2532,10 @@ inline void attn_mma(thread const S& src, uint g, uint sg,
             for (uint i = sg * 4; i < hd; i += NSG * 4) {
                 const float4 v =
                     j < last ? kvp4(src.kbuf(), at + i) : float4(0.0f);
-                kv[i * kFaC + lane] = v.x;
-                kv[(i + 1) * kFaC + lane] = v.y;
-                kv[(i + 2) * kFaC + lane] = v.z;
-                kv[(i + 3) * kFaC + lane] = v.w;
+                kv[i * kFaC + lane] = T(v.x);
+                kv[(i + 1) * kFaC + lane] = T(v.y);
+                kv[(i + 2) * kFaC + lane] = T(v.z);
+                kv[(i + 3) * kFaC + lane] = T(v.w);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2539,7 +2550,7 @@ inline void attn_mma(thread const S& src, uint g, uint sg,
             }
             for (uint k = 0; k < nd; ++k) {
                 for (uint cb = 0; cb < kFaC / 8; ++cb) {
-                    simdgroup_float8x8 kb;
+                    simdgroup_matrix<T, 8, 8> kb;
                     simdgroup_load(kb, kv + k * 8 * kFaC + cb * 8, kFaC);
                     simdgroup_multiply_accumulate(acc[cb], qm[k], kb,
                                                   acc[cb]);
@@ -2570,7 +2581,11 @@ inline void attn_mma(thread const S& src, uint g, uint sg,
             float sum = 0.0f;
             for (uint e = 0; e < 8; ++e) {
                 const float p = sv[e] == -INFINITY ? 0.0f : exp(sv[e] - mn);
-                srow[e] = p;
+                if (kHalf) {
+                    pq[my_r * kFaC + my_c + e] = T(p);
+                } else {
+                    srow[e] = p;
+                }
                 sum += p;
             }
             sum += simd_shuffle_xor(sum, 1);
@@ -2609,13 +2624,20 @@ inline void attn_mma(thread const S& src, uint g, uint sg,
         }
         if (act) {
             // O += P V.
-            simdgroup_float8x8 pm[kFaC / 8];
+            simdgroup_matrix<T, 8, 8> pm[kFaC / 8];
+            if (kHalf) {
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
             for (uint kb = 0; kb < kFaC / 8; ++kb) {
-                simdgroup_load(pm[kb], sp + kb * 8, kFaC);
+                if (kHalf) {
+                    simdgroup_load(pm[kb], pq + kb * 8, kFaC);
+                } else {
+                    simdgroup_load(pm[kb], (threadgroup T*)sp + kb * 8, kFaC);
+                }
             }
             for (uint n = 0; n < nd; ++n) {
                 for (uint kb = 0; kb < kFaC / 8; ++kb) {
-                    simdgroup_float8x8 vb;
+                    simdgroup_matrix<T, 8, 8> vb;
                     simdgroup_load(vb, vs + kb * 8 * hd + n * 8, hd);
                     simdgroup_multiply_accumulate(om[n], pm[kb], vb, om[n]);
                 }
@@ -2674,6 +2696,25 @@ kernel void attn_rows_mma_f16(device const float* q [[buffer(0)]],
     const MmaPagedT<half> src{q, pool, blocks, out, &pr};
     attn_mma<MmaPagedT<half>, kAttnRowsSg>(src, g, sg, lane, kv, spall,
                                            dgall);
+}
+
+// attn_rows_mma_f16 with Q, K, V and P half in the products, float sums
+// (i#1267, LOCUS_METAL_ATTN=hh, being measured).
+kernel void attn_rows_mma_f16hh(device const float* q [[buffer(0)]],
+                                device const half* pool [[buffer(1)]],
+                                device const uint* blocks [[buffer(2)]],
+                                device float* out [[buffer(3)]],
+                                constant AttnRowsParams& pr [[buffer(4)]],
+                                uint g [[threadgroup_position_in_grid]],
+                                uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half kv[kFaC * 128];
+    threadgroup float spall[kAttnRowsSg * 8 * kFaC];
+    threadgroup float dgall[kAttnRowsSg * 64];
+    threadgroup half php[kAttnRowsSg * 8 * kFaC];
+    const MmaPagedT<half> src{q, pool, blocks, out, &pr};
+    attn_mma<MmaPagedT<half>, kAttnRowsSg, half>(src, g, sg, lane, kv,
+                                                 spall, dgall, php);
 }
 
 // Unmasked attention of n_q query rows over n_kv key / value rows (the

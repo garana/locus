@@ -1797,9 +1797,15 @@ bool TransformerModel::metal_forward_batch(
                     if (mma_attn) {
                         // 64 queries of a head a threadgroup, on the
                         // simdgroup matrices.
-                        ctx.dispatch(kv_kernel("attn_rows_mma", half), aa,
-                                     bytes_of(ap), ((m + 63) / 64) * H * 256,
-                                     256);
+                        // LOCUS_METAL_ATTN=hh: Q, K, V and P half in the
+                        // products (i#1267, being measured; f16 KV only).
+                        const char* ae = std::getenv("LOCUS_METAL_ATTN");
+                        const bool hh = half && ae != nullptr &&
+                                        std::string_view(ae) == "hh";
+                        ctx.dispatch(hh ? std::string("attn_rows_mma_f16hh")
+                                        : kv_kernel("attn_rows_mma", half),
+                                     aa, bytes_of(ap),
+                                     ((m + 63) / 64) * H * 256, 256);
                     } else if (tiled_attn) {
                         // 8 queries of a head a threadgroup, K / V staged.
                         ctx.dispatch(kv_kernel("attn_rows_tiled", half), aa,
