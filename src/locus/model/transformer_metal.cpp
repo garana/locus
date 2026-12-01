@@ -1797,9 +1797,22 @@ bool TransformerModel::metal_forward_batch(
                     if (mma_attn) {
                         // 64 queries of a head a threadgroup, on the
                         // simdgroup matrices.
-                        ctx.dispatch(kv_kernel("attn_rows_mma", half), aa,
-                                     bytes_of(ap), ((m + 63) / 64) * H * 256,
-                                     256);
+                        // LOCUS_METAL_ATTN_FA=1: ggml's flash-attention
+                        // layout, 8 queries of a head a threadgroup of
+                        // two simdgroups (i#1335, being measured; f16 KV,
+                        // head 64).
+                        static const bool fa = [] {
+                            const char* e = std::getenv("LOCUS_METAL_ATTN_FA");
+                            return e != nullptr && e[0] == '1';
+                        }();
+                        if (fa && half && hd == 64) {
+                            ctx.dispatch("attn_fa_f16_h64", aa, bytes_of(ap),
+                                         ((m + 7) / 8) * H * 64, 64);
+                        } else {
+                            ctx.dispatch(kv_kernel("attn_rows_mma", half), aa,
+                                         bytes_of(ap),
+                                         ((m + 63) / 64) * H * 256, 256);
+                        }
                     } else if (tiled_attn) {
                         // 8 queries of a head a threadgroup, K / V staged.
                         ctx.dispatch(kv_kernel("attn_rows_tiled", half), aa,
