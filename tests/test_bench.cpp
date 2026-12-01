@@ -422,14 +422,19 @@ TEST_CASE("bench: neon dotprod fast load-time copy", "[.][bench]") {
                              dmin_off, 12);
         const Mat m{type, w.data(), rows, cols};
         std::vector<float> out(rows);
-        const auto run = [&](const char* how) {
-            const double one = time_matvec(
-                &fast::matvec_neon_q8k, m,
-                std::span<const float>(xb.data(), cols), out, iters);
-            fast::matvec_batch_neon_q8k(m, xb, ob, kN);  // warm
+        using One = void (*)(const Mat&, std::span<const float>,
+                             std::span<float>);
+        using Batch = void (*)(const Mat&, std::span<const float>,
+                               std::span<float>, std::uint32_t);
+        const auto run_with = [&](const char* how, One one_fn,
+                                  Batch batch_fn) {
+            const double one =
+                time_matvec(one_fn, m, std::span<const float>(xb.data(), cols),
+                            out, iters);
+            batch_fn(m, xb, ob, kN);  // warm
             const auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; i < iters; ++i) {
-                fast::matvec_batch_neon_q8k(m, xb, ob, kN);
+                batch_fn(m, xb, ob, kN);
             }
             const double b = std::chrono::duration<double, std::nano>(
                                  std::chrono::steady_clock::now() - t0)
@@ -438,7 +443,18 @@ TEST_CASE("bench: neon dotprod fast load-time copy", "[.][bench]") {
             WARN(name << " " << how << ": one-token " << one
                       << "ns; batched " << kN << ": " << b << "ns/token");
         };
+        const auto run = [&](const char* how) {
+            run_with(how, &fast::matvec_neon_q8k,
+                     &fast::matvec_batch_neon_q8k);
+        };
         run("rows");
+#if defined(LOCUS_HAS_NEON_I8MM_VARIANT)
+        // i#1317: the smmla path (LOCUS_CPU_FAST) on the rows as stored.
+        if (type == TT::kQ8_0 && locus::sys::detect().i8mm) {
+            run_with("i8mm rows", &locus::backend::neon_i8mm::matvec_neon_q8k,
+                     &locus::backend::neon_i8mm::matvec_batch_neon_q8k);
+        }
+#endif
         if (!locus::backend::packs_block32(m)) {
             continue;
         }

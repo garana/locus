@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 #include <span>
@@ -40,6 +41,7 @@
 #include "iq_grids.h"
 #include "locus/backend/cpu_ops.hpp"
 #include "locus/backend/repack.hpp"
+#include "locus/sys/features.hpp"
 
 #if defined(__clang__)
 #pragma clang attribute push( \
@@ -439,6 +441,123 @@ void quad_groups(const std::byte* pq, std::size_t nb, const std::int8_t* xi,
     }
 }
 
+#if defined(LOCUS_HAS_NEON_I8MM_VARIANT)
+/**
+ * quad_groups through smmla (i#1317): G groups of 4 tokens laid out by
+ * interleave_tokens_mm (group g's block b at xi + (g * nb + b) * 128:
+ * token pair p, 8-column chunk c at 16 (4 p + c), the pair's tokens'
+ * columns 8 c .. 8 c + 7 one after the other). The quad's weights are
+ * zipped into row pairs (rows 0, 1 and 2, 3; 8 columns each) once per
+ * block. One smmla gives a row pair's dots with a token pair over 8
+ * columns, so a block takes 16 smmla per 4 tokens where quad_groups
+ * takes 32 sdot. The int dots are exact and the float steps per (row,
+ * token) are quad_groups', so the bits are the same.
+ */
+template <int G, B32 L>
+[[gnu::target("arch=armv8.2-a+dotprod+i8mm")]] void quad_groups_mm(
+    const std::byte* pq, std::size_t nb, const std::int8_t* xi,
+    const float* xs, float32x4_t sum[4 * G]) {
+    float32x4_t acc[4 * G];
+#pragma GCC unroll 16
+    for (int t = 0; t < 4 * G; ++t) {
+        acc[t] = vdupq_n_f32(0.0f);
+    }
+    const std::size_t gstride = nb * 128;
+    for (std::size_t b = 0; b < nb; ++b, xi += 128, xs += 4) {
+        int8x16_t wv[8];
+        float32x4_t ws;
+        block_weights<L>(pq, b, wv, ws);
+        // wv[k] lane j: row j's columns 4k .. 4k + 3. Chunk c (columns
+        // 8c .. 8c + 7): rows 0, 1 and rows 2, 3, 8 bytes each.
+        int8x16_t w01[4], w23[4];
+#pragma GCC unroll 4
+        for (int c = 0; c < 4; ++c) {
+            const int32x4_t lo = vreinterpretq_s32_s8(wv[2 * c]);
+            const int32x4_t hi = vreinterpretq_s32_s8(wv[2 * c + 1]);
+            w01[c] = vreinterpretq_s8_s32(vzip1q_s32(lo, hi));
+            w23[c] = vreinterpretq_s8_s32(vzip2q_s32(lo, hi));
+        }
+#pragma GCC unroll 4
+        for (int g = 0; g < G; ++g) {
+            const std::int8_t* a = xi + g * gstride;
+            // Pair p's lanes: (row a, token A), (a, B), (b, A), (b, B).
+            int32x4_t p01[2], p23[2];
+#pragma GCC unroll 2
+            for (int p = 0; p < 2; ++p) {
+                int32x4_t s01 = vdupq_n_s32(0), s23 = vdupq_n_s32(0);
+#pragma GCC unroll 4
+                for (int c = 0; c < 4; ++c) {
+                    const int8x16_t x = vld1q_s8(a + 16 * (4 * p + c));
+                    s01 = vmmlaq_s32(s01, w01[c], x);
+                    s23 = vmmlaq_s32(s23, w23[c], x);
+                }
+                p01[p] = s01;
+                p23[p] = s23;
+            }
+            // Token j's four rows: uzp1 takes token A of a pair, uzp2 B.
+            const int32x4_t s0 = vuzp1q_s32(p01[0], p23[0]);
+            const int32x4_t s1 = vuzp2q_s32(p01[0], p23[0]);
+            const int32x4_t s2 = vuzp1q_s32(p01[1], p23[1]);
+            const int32x4_t s3 = vuzp2q_s32(p01[1], p23[1]);
+            const float32x4_t dv = vld1q_f32(xs + g * nb * 4);
+            const auto cvt = [](int32x4_t v) {
+                return L == B32::kQ4_0 ? vcvtq_n_f32_s32(v, 4)
+                                       : vcvtq_f32_s32(v);
+            };
+            float32x4_t* o = acc + 4 * g;
+            o[0] = vaddq_f32(o[0],
+                             vmulq_f32(cvt(s0), vmulq_laneq_f32(ws, dv, 0)));
+            o[1] = vaddq_f32(o[1],
+                             vmulq_f32(cvt(s1), vmulq_laneq_f32(ws, dv, 1)));
+            o[2] = vaddq_f32(o[2],
+                             vmulq_f32(cvt(s2), vmulq_laneq_f32(ws, dv, 2)));
+            o[3] = vaddq_f32(o[3],
+                             vmulq_f32(cvt(s3), vmulq_laneq_f32(ws, dv, 3)));
+        }
+    }
+#pragma GCC unroll 16
+    for (int t = 0; t < 4 * G; ++t) {
+        sum[t] = acc[t];
+    }
+}
+
+/**
+ * As interleave_tokens, in quad_groups_mm's layout: per group and block,
+ * token pair p (tokens 2p, 2p + 1 of the group) and chunk c at 16 (4 p +
+ * c), token 2p's columns 8c .. 8c + 7 then token 2p + 1's.
+ */
+void interleave_tokens_mm(const float* d, const std::int8_t* q,
+                          std::size_t nb, std::size_t cols, std::uint32_t t,
+                          std::uint32_t groups, std::int8_t* xi, float* xs) {
+    for (std::uint32_t g = 0; g < groups; ++g) {
+        for (std::size_t b = 0; b < nb; ++b) {
+            std::int8_t* o = xi + (g * nb + b) * 128;
+            for (std::uint32_t j = 0; j < 4; ++j) {
+                const std::size_t u = t + 4 * g + j;
+                const std::int8_t* src = q + u * cols + b * 32;
+                const std::uint32_t p = j / 2, h = j % 2;
+                for (std::size_t c = 0; c < 4; ++c) {
+                    std::memcpy(o + 16 * (4 * p + c) + 8 * h, src + 8 * c, 8);
+                }
+                xs[(g * nb + b) * 4 + j] = d[u * nb + b];
+            }
+        }
+    }
+}
+
+/** @returns Whether this CPU runs quad_groups_mm (i8mm); LOCUS_I8MM=0
+ *  keeps the sdot kernel (same bits), for measuring both. */
+bool use_mm() {
+    static const bool on = [] {
+        const char* e = std::getenv("LOCUS_I8MM");
+        return sys::detect().i8mm && !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+#else
+bool use_mm() { return false; }
+#endif
+
 /**
  * Tokens [t, t + 4 * groups) of a tile's quantized activations (token
  * u's scales at d + u * nb, quants at q + u * cols) interleaved as
@@ -542,12 +661,22 @@ void block32_rows(const Mat& w, const std::byte* pk, const float* d,
     const std::uint32_t tile = token_tile(w.cols);
     thread_local std::vector<std::int8_t> xi;
     thread_local std::vector<float> xs;
+    const bool mm = use_mm();
     for (std::uint32_t t0 = 0; t0 < n; t0 += tile) {
         const std::uint32_t t1 = std::min(n, t0 + tile);
         const std::uint32_t groups = (t1 - t0) / 4;
         xi.resize(std::size_t{groups} * nb * 128);
         xs.resize(std::size_t{groups} * nb * 4);
-        interleave_tokens(d, q, nb, w.cols, t0, groups, xi.data(), xs.data());
+#if defined(LOCUS_HAS_NEON_I8MM_VARIANT)
+        if (mm) {
+            interleave_tokens_mm(d, q, nb, w.cols, t0, groups, xi.data(),
+                                 xs.data());
+        } else
+#endif
+        {
+            interleave_tokens(d, q, nb, w.cols, t0, groups, xi.data(),
+                              xs.data());
+        }
         for (std::uint32_t r0 = 0; r0 < w.rows; r0 += 4) {
             const std::byte* pq = quad(r0);
             std::uint32_t g = 0;
@@ -555,10 +684,17 @@ void block32_rows(const Mat& w, const std::byte* pk, const float* d,
                 constexpr int kGc = decltype(gc)::value;
                 for (; g + kGc <= groups; g += kGc) {
                     float32x4_t sum[4 * kGc];
-                    quad_groups<kGc, L>(pq, nb,
-                                        xi.data() + std::size_t{g} * nb * 128,
-                                        xs.data() + std::size_t{g} * nb * 4,
-                                        sum);
+                    const std::int8_t* gx =
+                        xi.data() + std::size_t{g} * nb * 128;
+                    const float* gs = xs.data() + std::size_t{g} * nb * 4;
+#if defined(LOCUS_HAS_NEON_I8MM_VARIANT)
+                    if (mm) {
+                        quad_groups_mm<kGc, L>(pq, nb, gx, gs, sum);
+                    } else
+#endif
+                    {
+                        quad_groups<kGc, L>(pq, nb, gx, gs, sum);
+                    }
                     for (int k = 0; k < 4 * kGc; ++k) {
                         store(r0, t0 + 4 * g + k, sum[k]);
                     }
