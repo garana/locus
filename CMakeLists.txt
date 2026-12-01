@@ -302,24 +302,10 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
         target_compile_definitions(locus PUBLIC
             LOCUS_HAS_NEON_DOTPROD_VARIANT=1)
     endif()
-    # The 8-bit matrix multiply (smmla): Q8_0 in llama.cpp's float
-    # order, used only under LOCUS_CPU_FAST on a CPU with i8mm.
-    check_cxx_source_compiles("
-        #include <arm_neon.h>
-        __attribute__((target(\"arch=armv8.2-a+dotprod+i8mm\")))
-        int32x4_t f(int32x4_t a, int8x16_t b, int8x16_t c) {
-            return vmmlaq_s32(a, b, c);
-        }
-        int main() { return 0; }" LOCUS_CC_I8MM_TARGET)
-    if(LOCUS_CC_I8MM_TARGET)
-        list(APPEND LOCUS_SIMD_VARIANTS "neon_i8mm")
-        target_sources(locus PRIVATE src/locus/backend/matvec_neon_i8mm.cpp)
-        target_compile_definitions(locus PUBLIC
-            LOCUS_HAS_NEON_I8MM_VARIANT=1)
-    endif()
-    # sdot by lane on four interleaved rows: Q8_0 in the same float
-    # order as neon_i8mm, used only under LOCUS_CPU_FAST on a CPU with
-    # dotprod and no i8mm.
+    # sdot by lane on four interleaved rows: the block-32 and K-quant
+    # batch kernels over the load-time copies, on any CPU with dotprod.
+    # (smmla on i8mm CPUs measured slower than this on the M2 Pro and
+    # the M4 Max, i#1317, so there is no i8mm variant.)
     check_cxx_source_compiles("
         #include <arm_neon.h>
         __attribute__((target(\"arch=armv8.2-a+dotprod\")))

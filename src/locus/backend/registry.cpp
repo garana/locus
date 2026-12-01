@@ -68,8 +68,8 @@ const std::vector<Backend>& list() {
         // of the weights is hot; else a batch interleaves the rows per
         // token tile and one token takes the one-row kernel above. Q4_0
         // takes the same shape from its copy only (without one, the
-        // kernels above). The i8mm path below, in the same order,
-        // replaces it under LOCUS_CPU_FAST.
+        // kernels above). On i8mm CPUs too: smmla measured slower than
+        // these on the M2 Pro and the M4 Max (i#1317).
         if (f.dotprod) {
             Ops& o = b.back().ops;
             o.matvec_q8k = &neon_dotprod_fast::matvec_neon_q8k;
@@ -81,21 +81,6 @@ const std::vector<Backend>& list() {
                 &neon_dotprod_fast::matvec_q8k_batch_pre_neon;
             o.matvec_q8k_batch_pre_tm =
                 &neon_dotprod_fast::matvec_q8k_batch_pre_tm_neon;
-        }
-#endif
-#if defined(LOCUS_HAS_NEON_I8MM_VARIANT)
-        // Q8_0 through smmla in llama.cpp's float order: opt-in only
-        // (LOCUS_CPU_FAST), since it moves the low bits.
-        if (f.i8mm && cpu_fast()) {
-            Ops& o = b.back().ops;
-            o.matvec_q8k = &neon_i8mm::matvec_neon_q8k;
-            o.matvec_q8k_batch = &neon_i8mm::matvec_batch_neon_q8k;
-            o.packs_block32 = false;  // it reads the rows as stored
-            // Its batch has no split halves: the model calls it whole.
-            o.q8k_batch_size = nullptr;
-            o.q8k_batch_quantize = nullptr;
-            o.matvec_q8k_batch_pre = nullptr;
-            o.matvec_q8k_batch_pre_tm = nullptr;
         }
 #endif
 #endif
