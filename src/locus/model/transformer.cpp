@@ -3514,13 +3514,58 @@ void TransformerModel::moe_ffn_batch(const Layer& lay,
 }
 
 tok::TokenId argmax(std::span<const float> logits) {
-    std::size_t best = 0;
-    for (std::size_t i = 1; i < logits.size(); ++i) {
-        if (logits[i] > logits[best]) {
-            best = i;
+    // The index the plain loop `if (x[i] > x[best]) best = i` gives (the
+    // first of tied maxima, and 0 when x[0] is NaN, which nothing
+    // exceeds), in two passes that vectorize (i#1332: the plain loop's
+    // running index does not, about 0.27 ms a token over Llama's 128256
+    // logits): the max over kL independent lanes, then the first index
+    // holding it.
+    const std::size_t n = logits.size();
+    if (n == 0) {
+        return 0;
+    }
+    const float* x = logits.data();
+    const float x0 = x[0];
+    if (x0 != x0) {
+        return 0;
+    }
+    constexpr std::size_t kL = 16;
+    float lane[kL];
+    for (float& v : lane) {
+        v = x0;
+    }
+    std::size_t i = 0;
+    for (; i + kL <= n; i += kL) {
+        for (std::size_t j = 0; j < kL; ++j) {
+            lane[j] = x[i + j] > lane[j] ? x[i + j] : lane[j];
         }
     }
-    return static_cast<tok::TokenId>(best);
+    float top = x0;
+    for (const float v : lane) {
+        top = v > top ? v : top;
+    }
+    for (; i < n; ++i) {
+        top = x[i] > top ? x[i] : top;
+    }
+    // top is one of the values and not NaN, so some x[k] == top; the
+    // first such k (signed zeros compare equal, as the loop's > treats
+    // them) is the loop's best.
+    std::size_t k = 0;
+    for (; k + kL <= n; k += kL) {
+        bool hit = false;
+        for (std::size_t j = 0; j < kL; ++j) {
+            hit |= x[k + j] == top;
+        }
+        if (hit) {
+            break;
+        }
+    }
+    for (; k < n; ++k) {
+        if (x[k] == top) {
+            return static_cast<tok::TokenId>(k);
+        }
+    }
+    return 0;
 }
 
 }  // namespace locus::model
