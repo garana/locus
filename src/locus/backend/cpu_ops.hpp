@@ -109,6 +109,21 @@ float exp_fast(float x);
  */
 void softmax_fast_inplace(std::span<float> x);
 
+/** One tile's step of an online softmax (softmax_tile). */
+struct SoftmaxTile {
+    float sum;    ///< the sum of the tile's exps
+    float scale;  ///< e^(m_old - m_new): the factor for earlier sums
+};
+
+/**
+ * One tile of an online softmax, in softmax_fast_inplace's lanes and
+ * order: m is the running max (-INFINITY before the first tile); x's
+ * max raises it, and x becomes e^(x - m) with exp_fast.
+ * @returns The tile's sum and the scale (0 on the first tile) by which
+ *     the sums and outputs of earlier tiles must be multiplied.
+ */
+SoftmaxTile softmax_tile(std::span<float> x, float& m);
+
 /**
  * out = silu(gate) * up, elementwise (SwiGLU FFN activation), with
  * exp_fast's polynomial four lanes at a time: within a few ulp of the

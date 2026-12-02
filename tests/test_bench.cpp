@@ -1047,6 +1047,47 @@ TEST_CASE("bench: qwen2.5 prefill attention, 512 tokens", "[.][bench]") {
     SUCCEED();
 }
 
+// i#1349: the FMA build's batched attention (NEON, or AVX2 + FMA) for
+// one layer of Llama 3.2 1B over a 2048-token prompt in the CPU
+// prefill's 64-token chunks. Best of 3.
+TEST_CASE("bench: cpu prefill attention fma", "[.][bench]") {
+    if (!locus::model::attend_fma_cpu()) {
+        SKIP("no FMA build here");
+    }
+    constexpr std::uint32_t heads = 32, kv_heads = 8, hd = 64,
+                            group = heads / kv_heads, chunk = 64,
+                            n_pos = 2048;
+    constexpr std::size_t kv_dim = std::size_t{kv_heads} * hd;
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+    std::vector<float> k(std::size_t{n_pos} * kv_dim),
+        v(std::size_t{n_pos} * kv_dim), q(std::size_t{chunk} * heads * hd),
+        out(std::size_t{chunk} * heads * hd);
+    for (auto* buf : {&k, &v, &q}) {
+        for (auto& x : *buf) {
+            x = d(rng);
+        }
+    }
+    double best = 1e9;
+    for (int rep = 0; rep < 3; ++rep) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (std::uint32_t base = 0; base < n_pos; base += chunk) {
+            locus::model::gqa_attend_batch(
+                q.data(), out.data(), std::size_t{heads} * hd, chunk, base,
+                heads, hd, group, 0.125f,
+                [&](std::uint32_t p) { return k.data() + p * kv_dim; },
+                [&](std::uint32_t p) { return v.data() + p * kv_dim; },
+                locus::model::AttendIsa::kFma);
+        }
+        best = std::min(best, std::chrono::duration<double>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count());
+    }
+    WARN("fma prefill attention, one layer, 2048 positions: "
+         << best * 1e3 << " ms");
+    SUCCEED();
+}
+
 // i#701: the CPU prefill attention proper (scores, softmax, value sums;
 // no projections) for one layer of Llama 3.2 1B (32 query heads, 8 KV
 // heads, head size 64) over a whole prompt, in the 64-token chunks the
