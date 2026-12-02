@@ -1814,11 +1814,15 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
     std::vector<float> up(static_cast<std::size_t>(n) * ff);
     // Batched attention projections (plain llama attention, qwen2's
     // with its biases and NEOX / M-RoPE, or qwen3's with per-head q / k
-    // norms and NEOX rope; F32 cache).
+    // norms and NEOX rope). A non-F32 cache (f16, q8, q4) stores each
+    // row through its codec and attends over the layer's rows decoded
+    // once a chunk (i#1354), as the one-token path decodes them once a
+    // token.
     const bool qwen2 = spec_->qwen2_attention;
     const bool qwen3 = spec_->qwen3_attention;
-    const bool plain =
-        (spec_->plain_attention || qwen2 || qwen3) && !cache.quantized();
+    const bool plain = spec_->plain_attention || qwen2 || qwen3;
+    const bool quant = cache.quantized();
+    std::vector<float> kmat, vmat;  // a quantized cache's decoded rows
     const std::uint32_t hd = hp_.head_dim;
     // q is n_heads * head_dim wide: n_embd for llama and qwen2, wider
     // for qwen3 (Qwen3-0.6B: 16 * 128 against 1024).
@@ -1897,12 +1901,16 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                 const std::uint32_t pos = base + t;
                 const std::span<float> q(qb.data() + std::size_t{t} * q_dim,
                                          q_dim);
-                float* krow = cache.k(seq, l, pos);
-                float* vrow = cache.v(seq, l, pos);
-                std::copy_n(kb.data() + std::size_t{t} * kv_dim, kv_dim,
-                            krow);
-                std::copy_n(vb.data() + std::size_t{t} * kv_dim, kv_dim,
-                            vrow);
+                float* const kt = kb.data() + std::size_t{t} * kv_dim;
+                float* const vt = vb.data() + std::size_t{t} * kv_dim;
+                // An F32 cache takes the rows as they are and RoPE in
+                // place; a quantized one stores them after RoPE (below).
+                float* krow = kt;
+                if (!quant) {
+                    krow = cache.k(seq, l, pos);
+                    std::copy_n(kt, kv_dim, krow);
+                    std::copy_n(vt, kv_dim, cache.v(seq, l, pos));
+                }
                 const std::span<float> k(krow, kv_dim);
                 if (qwen3) {
                     head_norm(q, hp_.n_heads, lay.attn_q_norm);
@@ -1933,22 +1941,43 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                                             hp_.rope_freq_base,
                                             backend::Yarn{});
                 }
+                if (quant) {
+                    cache.store_row(seq, l, pos, false, {kt, kv_dim});
+                    cache.store_row(seq, l, pos, true, {vt, kv_dim});
+                }
             });
             cache.sync_rows(seq, l, base, n);
+            if (quant) {
+                // The layer's rows 0 .. base + n - 1 decoded once, the
+                // chunk's own rows read back through the codec as the
+                // one-token path reads them.
+                const std::uint32_t rows = base + n;
+                kmat.resize(std::size_t{rows} * kv_dim);
+                vmat.resize(kmat.size());
+                for_tokens(rows, [&](std::uint32_t p) {
+                    const std::size_t o = std::size_t{p} * kv_dim;
+                    cache.load_row(seq, l, p, false,
+                                   {kmat.data() + o, kv_dim});
+                    cache.load_row(seq, l, p, true,
+                                   {vmat.data() + o, kv_dim});
+                });
+            }
             // Every row is stored, so all (token, head) pairs attend in
             // one dispatch: on the GPU over the device KV mirror when
-            // there is one (the same bits per token as the decode path),
-            // else on the host.
+            // there is one (the same bits per token as the decode path;
+            // F32 caches only), else on the host.
             if (!device_gqa_attend(op, cache, seq, l, hp_, base, n,
                                    qb.data(), ab.data(), q_dim)) {
                 gqa_attend_batch(
                     qb.data(), ab.data(), q_dim, n, base, hp_.n_heads, hd,
                     group, hp_.kq_scale,
                     [&](std::uint32_t p) -> const float* {
-                        return cache.k(seq, l, p);
+                        return quant ? kmat.data() + std::size_t{p} * kv_dim
+                                     : cache.k(seq, l, p);
                     },
                     [&](std::uint32_t p) -> const float* {
-                        return cache.v(seq, l, p);
+                        return quant ? vmat.data() + std::size_t{p} * kv_dim
+                                     : cache.v(seq, l, p);
                     },
                     attend_isa(op));
             }
