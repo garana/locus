@@ -1,12 +1,12 @@
 #pragma once
 
 #include <algorithm>
-#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -240,6 +240,19 @@ inline bool attend_fma_cpu() {
 inline AttendIsa attend_isa(const backend::Ops& op) {
     return op.attn_fma && attend_fma_cpu() ? AttendIsa::kFma
                                            : AttendIsa::kAuto;
+}
+
+/** An attention call got f16 rows where its build reads f32 only (the
+ *  caller skipped attend_f16_rows): a build error off ARM, where no
+ *  build reads them, and an exception on ARM, so the outputs are never
+ *  left unwritten in silence. */
+template <bool F32Rows>
+[[noreturn]] void f16_rows_unsupported() {
+#if !defined(__aarch64__)
+    static_assert(F32Rows, "f16 rows need the NEON FMA build");
+#endif
+    throw std::logic_error(
+        "f16 KV rows need the NEON FMA attention (attend_f16_rows)");
 }
 
 /** @returns Whether gqa_attend_batch can read an f16 cache's rows as
@@ -672,7 +685,7 @@ void gqa_attend(const float* q, float* out, std::uint32_t n_heads,
             gqa_head<4>(q, out, h, hd, group, pos, kq_scale, krow_at,
                         vrow_at);
         } else {
-            assert(false && "f16 rows need the NEON FMA build");
+            f16_rows_unsupported<f32_rows>();
         }
     };
     const std::size_t t = std::min<std::size_t>(mt_fanout(), n_heads);
@@ -1083,7 +1096,7 @@ void gqa_attend_batch(const float* q, float* out, std::size_t q_stride,
             gqa_kv_block<4>(q, out, q_stride, t0, std::min(n, t0 + block),
                             base, g, hd, group, kq_scale, krow_at, vrow_at);
         } else {
-            assert(false && "f16 rows need the NEON FMA build");
+            f16_rows_unsupported<f32_rows>();
         }
     };
     if (t <= 1) {
