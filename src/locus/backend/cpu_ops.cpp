@@ -1838,6 +1838,47 @@ void softmax_fast_inplace(std::span<float> x) {
 
 void softmax_inplace(std::span<float> x) { softmax_fast_inplace(x); }
 
+SoftmaxTile softmax_tile(std::span<float> x, float& m) {
+    // softmax_fast_inplace's lanes and tree, against the running max.
+    const std::size_t n = x.size();
+    float* v = x.data();
+    V4f mx0 = V4f{} + m, mx1 = mx0;
+    std::size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        mx0 = max_lane(mx0, load4(v + i));
+        mx1 = max_lane(mx1, load4(v + i + 4));
+    }
+    float mn = m;
+    for (std::size_t l = 0; l < 4; ++l) {
+        mn = max_lane(mn, max_lane(mx0[l], mx1[l]));
+    }
+    for (; i < n; ++i) {
+        mn = max_lane(mn, v[i]);
+    }
+    V4f s0 = {}, s1 = {};
+    for (i = 0; i + 8 <= n; i += 8) {
+        const V4f e0 = exp_poly(load4(v + i) - mn);
+        const V4f e1 = exp_poly(load4(v + i + 4) - mn);
+        store4(v + i, e0);
+        store4(v + i + 4, e1);
+        s0 += e0;
+        s1 += e1;
+    }
+    float sum[8];
+    store4(sum, s0);
+    store4(sum + 4, s1);
+    for (std::size_t l = 0; i < n; ++i, ++l) {
+        v[i] = exp_poly(v[i] - mn);
+        sum[l] += v[i];
+    }
+    SoftmaxTile r;
+    r.sum = ((sum[0] + sum[4]) + (sum[1] + sum[5])) +
+            ((sum[2] + sum[6]) + (sum[3] + sum[7]));
+    r.scale = m == -INFINITY ? 0.0f : exp_poly(m - mn);
+    m = mn;
+    return r;
+}
+
 void silu_mul(std::span<const float> gate, std::span<const float> up,
               std::span<float> out) {
     assert(gate.size() == up.size() && gate.size() == out.size());
