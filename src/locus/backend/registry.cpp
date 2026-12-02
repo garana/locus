@@ -63,9 +63,10 @@ const std::vector<Backend>& list() {
 #if defined(LOCUS_HAS_NEON_DOTPROD_FAST_VARIANT)
         // Q8_0 batches by sdot lane on four interleaved rows (i#1076):
         // the block-32 order every CPU kernel now has, so a token gets
-        // the same bits alone or in a batch. Both read the model's
-        // load-time copy where it made one (i#1243), so only one copy
-        // of the weights is hot; else a batch interleaves the rows per
+        // the same bits alone or in a batch (except a Q4_0 prefill with
+        // the asm gemm on; LOCUS_CPU_ASM=0 turns it off). Both read the
+        // model's load-time copy where it made one (i#1243), so only one
+        // copy of the weights is hot; else a batch interleaves the rows per
         // token tile and one token takes the one-row kernel above. Q4_0
         // takes the same shape from its copy only (without one, the
         // kernels above). On i8mm CPUs too: smmla measured slower than

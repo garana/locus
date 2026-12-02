@@ -449,6 +449,50 @@ TEST_CASE("bench: neon dotprod fast load-time copy", "[.][bench]") {
     }
     SUCCEED();
 }
+
+TEST_CASE("bench: neon dotprod fast Q4_0 asm gemm", "[.][bench]") {
+    // i#1334: Llama 3.2 1B's ffn_down (2048 x 8192) as Q4_0 with its
+    // load-time copy, one thread, a 64-token batch quantized once, the
+    // token-major split batch (prefill's path), ns per token: the
+    // intrinsics kernel against llama.cpp's asm gemm, the best of 5.
+    if (!locus::sys::detect().dotprod) {
+        SKIP("CPU has no dotprod");
+    }
+    namespace fast = locus::backend::neon_dotprod_fast;
+    const std::uint32_t rows = 2048, cols = 8192;
+    constexpr std::uint32_t kN = 64;
+    std::mt19937 rng(1334);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> xb(std::size_t{kN} * cols), ob(std::size_t{kN} * rows);
+    for (auto& v : xb) {
+        v = dist(rng);
+    }
+    auto w = make_kquant(rows, cols * 8, 18, 0, -1, 12);
+    const Mat m{locus::gguf::TensorType::kQ4_0, w.data(), rows, cols};
+    locus::backend::PackedBlock32 pk(m);
+    locus::backend::PackedBlock32* const set[] = {&pk};
+    locus::backend::register_packed(set);
+    locus::backend::QuantBatch qb;
+    REQUIRE(fast::q8k_batch_size_neon(m, kN, qb));
+    fast::q8k_batch_quantize_neon(m, xb, 0, kN, qb);
+    for (const bool on : {false, true}) {
+        const bool was = fast::set_q4_0_asm(on);
+        double best = 1e30;
+        for (int r = 0; r < 5; ++r) {
+            const auto t0 = std::chrono::steady_clock::now();
+            REQUIRE(fast::matvec_q8k_batch_pre_tm_neon(m, qb, ob.data(), rows,
+                                                       kN));
+            best = std::min(best, std::chrono::duration<double, std::nano>(
+                                      std::chrono::steady_clock::now() - t0)
+                                          .count() /
+                                      kN);
+        }
+        fast::set_q4_0_asm(was);
+        WARN("Q4_0 " << (on ? "asm" : "intrinsics") << ": batched " << kN
+                     << ": " << best << "ns/token");
+    }
+    SUCCEED();
+}
 #endif
 #endif
 
