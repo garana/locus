@@ -269,12 +269,13 @@ constexpr std::uint32_t kFlashHeads = 32;
  * block per (KV head, tile of QT = kFlashHeads / group queries). K and
  * V are staged in shared memory KT positions at a time, read once for
  * the tile's QT * group query-heads; a thread takes whole (query-head,
- * position) dots, so no shuffle tree; each query-head keeps a running
- * max and sum (online softmax) and its output in registers, so there is
- * no partial buffer and no second pass. A position past a query is
- * masked. Its sums run in another order than gqa_attend_partial's, so a
- * prefill's attention is close to, not bit for bit, a decode's
- * (DESIGN 16).
+ * position) dots; each query-head keeps a running max and sum (online
+ * softmax, its tile max and sum reduced by shuffles over the head's
+ * score lanes in the same pass as the scores) and its output in
+ * registers, so there is no partial buffer and no second pass. A
+ * position past a query is masked. Its sums run in another order than
+ * gqa_attend_partial's, so a prefill's attention is close to, not bit
+ * for bit, a decode's (DESIGN 16).
  *
  * Shared memory: H * (HD + 1) floats of q and KT * (HD + 1) of the K or
  * V tile (rows padded by one float, so lanes on different rows hit
@@ -295,6 +296,10 @@ __global__ void gqa_attend_flash(
     constexpr std::uint32_t KS = HD + 1;  // padded row stride
     constexpr std::uint32_t kPer = kFlashHeads * HD / kAttendThreads;
     constexpr std::uint32_t JG = 4;  // positions a thread scores at once
+    constexpr std::uint32_t GL = KT / JG;  // a query-head's score lanes
+    static_assert(32 % GL == 0, "a head's score lanes sit in one warp");
+    static_assert(kFlashHeads * GL <= kAttendThreads,
+                  "one score item a thread at most");
     extern __shared__ float sh[];
     __shared__ std::size_t rowoff[KT];  // the tile's K row offsets
     const std::uint32_t qt = kFlashHeads / group;
@@ -302,7 +307,6 @@ __global__ void gqa_attend_flash(
     const std::uint32_t kvh = blockIdx.x, q0 = blockIdx.y * qt;
     const std::uint32_t nq = min(qt, n_q - q0);
     const unsigned tid = threadIdx.x, nt = blockDim.x;
-    const unsigned lane = tid % 32, warp = tid / 32, nw = nt / 32;
     float* qs = sh;                    // [h][KS], h = query * group + g
     float* kvs = qs + H * KS;          // [KT][KS]
     float* ps = kvs + KT * KS;         // [h][KT]
@@ -350,57 +354,64 @@ __global__ void gqa_attend_flash(
             kvs[j * KS + d] = j < n ? __ldg(kv + rowoff[j] + d) : 0.0f;
         }
         __syncthreads();
-        // Scores: a thread a query-head and JG positions, so each q
-        // float read serves JG dots.
-        for (std::uint32_t e = tid; e < H * (KT / JG); e += nt) {
-            const std::uint32_t h = e / (KT / JG);
-            const std::uint32_t j0 = (e % (KT / JG)) * JG;
+        // Scores and the online softmax in one pass: thread e takes
+        // query-head e / GL and JG positions, so each q float read
+        // serves JG dots; a head's GL threads are adjacent lanes of one
+        // warp, so its tile max and sum reduce over them by shuffles,
+        // and one lane updates the head's running max, sum and rescale.
+        // Every thread runs it (an idle one scores -INFINITY), so the
+        // shuffles never diverge.
+        {
+            const std::uint32_t e = tid;
+            const bool live = e < H * GL;
+            const std::uint32_t h = live ? e / GL : 0;
+            const std::uint32_t j0 = (e % GL) * JG;
             const std::uint32_t i = h / group;
-            const float* qr = qs + h * KS;
             float d[JG];
 #pragma unroll
             for (std::uint32_t g = 0; g < JG; ++g) {
                 d[g] = 0.0f;
             }
+            if (live) {
+                const float* qr = qs + h * KS;
 #pragma unroll 16
-            for (std::uint32_t x = 0; x < HD; ++x) {
-                const float qv = qr[x];
+                for (std::uint32_t x = 0; x < HD; ++x) {
+                    const float qv = qr[x];
 #pragma unroll
-                for (std::uint32_t g = 0; g < JG; ++g) {
-                    d[g] += qv * kvs[(j0 + g) * KS + x];
+                    for (std::uint32_t g = 0; g < JG; ++g) {
+                        d[g] += qv * kvs[(j0 + g) * KS + x];
+                    }
                 }
             }
+            float mx = -INFINITY;
 #pragma unroll
             for (std::uint32_t g = 0; g < JG; ++g) {
                 const std::uint32_t j = j0 + g;
-                ps[h * KT + j] =
-                    i < nq && j < n && t0 + j <= qpos[q0 + i]
-                        ? d[g] * scale
-                        : -INFINITY;
+                d[g] = live && i < nq && j < n && t0 + j <= qpos[q0 + i]
+                           ? d[g] * scale
+                           : -INFINITY;
+                mx = fmaxf(mx, d[g]);
             }
-        }
-        __syncthreads();
-        // Online softmax: warp w takes query-heads w, w + nw, ...
-        for (std::uint32_t h = warp; h < H; h += nw) {
-            float s = lane < KT ? ps[h * KT + lane] : -INFINITY;
-            float mx = s;
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
+            for (std::uint32_t o = GL / 2; o > 0; o >>= 1) {
                 mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
             }
-            const float m_old = mh[h];
+            const float m_old = live ? mh[h] : -INFINITY;
             const float m_new = fmaxf(m_old, mx);
-            const float p = s == -INFINITY ? 0.0f : expf(s - m_new);
-            float sum = p;
+            float sum = 0.0f;
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
+            for (std::uint32_t g = 0; g < JG; ++g) {
+                const float p = d[g] == -INFINITY ? 0.0f : expf(d[g] - m_new);
+                if (live) {
+                    ps[h * KT + j0 + g] = p;
+                }
+                sum += p;
+            }
+#pragma unroll
+            for (std::uint32_t o = GL / 2; o > 0; o >>= 1) {
                 sum += __shfl_xor_sync(0xffffffffu, sum, o);
             }
-            if (lane < KT) {
-                ps[h * KT + lane] = p;
-            }
-            __syncwarp();
-            if (lane == 0) {
+            if (live && e % GL == 0) {
                 const float r =
                     m_old == -INFINITY ? 0.0f : expf(m_old - m_new);
                 rs[h] = r;
