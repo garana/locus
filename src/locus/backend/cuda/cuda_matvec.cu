@@ -3414,9 +3414,14 @@ class WeightPool {
             }
         }
         void* p = nullptr;
+        // Each failure lowers the budget to what is resident, after
+        // every eviction too, so it ends at the lowest used_ seen and
+        // the page that then fits leaves used_ above it; regrow lifts
+        // it back toward cap_ a pass later. The loop ends on a
+        // cudaMalloc success or when no cold page is left (streams).
         while (!cuda_ok(cudaMalloc(&p, bytes))) {
             budget_ = std::max<std::size_t>(used_, 1);
-            if (used_ + bytes <= budget_ || !evict_cold()) {
+            if (!evict_cold()) {
                 return nullptr;
             }
         }

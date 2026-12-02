@@ -1441,6 +1441,14 @@ TEST_CASE("cuda pool one page short of a cyclic pass keeps its pages",
         SKIP("no CUDA device or non-CUDA build");
     }
     cuda_pool_reset();
+    // Puts back the free-VRAM budget however the case ends, so a failure
+    // here does not leave a small budget for the CUDA cases after it.
+    struct Restore {
+        ~Restore() {
+            cuda_pool_set_budget(0);
+            cuda_pool_reset();
+        }
+    } restore;
     std::mt19937 rng(29);
     std::uniform_int_distribution<int> qd(-127, 127);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -1485,6 +1493,4 @@ TEST_CASE("cuda pool one page short of a cyclic pass keeps its pages",
     CAPTURE(after_first, cuda_pool_uploaded());
     CHECK(cuda_pool_uploaded() == after_first);
     CHECK(cuda_pool_resident().first == n_w - 1);
-    cuda_pool_set_budget(0);  // back to the free-VRAM budget
-    cuda_pool_reset();
 }
