@@ -381,8 +381,10 @@ The areas built after the MVP:
   e8e6c7a) and its ARM Q4_0 4x4 gemm, inline asm unchanged
   (`backend/matvec_neon_dotprod_fast.cpp`, from
   `ggml/src/ggml-cpu/arch/arm/repack.cpp` at llama.cpp a956a85, sha256
-  eb7f06d5...37c2 in the file), under the same MIT notice
-  (`third_party/ggml/LICENSE`).
+  eb7f06d5...37c2 in the file), and its Metal Q8_0 `kernel_mul_mm`,
+  staged in float (`mm_q8_0_port` in `backend/metal/kernels.metal`,
+  from `ggml/src/ggml-metal/kernels/mul_mm.metal` at llama.cpp b12774),
+  under the same MIT notice (`third_party/ggml/LICENSE`).
 - No FetchContent and no network at configure or build time.
 - Optional system dependencies, found at configure time: the Vulkan
   loader and a shader compiler, the CUDA toolkit. On CUDA builds, the

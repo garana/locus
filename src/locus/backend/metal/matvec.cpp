@@ -495,6 +495,20 @@ bool record_matmul(Context& ctx, gguf::TensorType t, std::uint32_t rows,
                      scale,    row_tiles,  1,
                      0};
     const Context::Arg args[] = {{&w, 0}, {&x, 0}, {&out, 0}};
+    // Q8_0 on family 9: llama.cpp's kernel_mul_mm structure, staged in
+    // float (i#1360: Llama 1B Q8_0 prefill 1.0% faster on the M4 Max;
+    // on family 8 it compiles to fewer threads, i#1074).
+    // LOCUS_METAL_MM_PORT=0 keeps mm_tile (tests, benches).
+    static const bool port_on = [] {
+        const char* e = std::getenv("LOCUS_METAL_MM_PORT");
+        return e == nullptr || e[0] != '0';
+    }();
+    if (port_on && t == gguf::TensorType::kQ8_0 && scale == 1.0f &&
+        ctx.apple_family() >= 9) {
+        ctx.dispatch("mm_q8_0_port", args, std::as_bytes(std::span(&p, 1)),
+                     ((rows + 63) / 64) * tok_tiles * 128, 128);
+        return true;
+    }
     const std::uint32_t group = tm == 128 ? 256 : 128;
     const std::string name = tm == 128 ? kernel + "_r128" : kernel;
     ctx.dispatch(name.c_str(), args, std::as_bytes(std::span(&p, 1)),

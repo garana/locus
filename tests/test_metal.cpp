@@ -425,6 +425,8 @@ TEST_CASE("metal matmuls match the CPU matvec per token",
     ::setenv("LOCUS_METAL_MM_TILE", tile, 1);
     CAPTURE(tile);
     // Rows and tokens off both tiles (64 or 128 x 32), strided rows.
+    // Q8_0 on family 9 takes mm_q8_0_port (i#1360) either way; its
+    // mm_tile runs on family 8 and with LOCUS_METAL_MM_PORT=0.
     for (const TensorType ty :
          {TensorType::kQ4_K, TensorType::kQ6_K, TensorType::kQ8_0,
           TensorType::kQ4_0, TensorType::kQ5_0, TensorType::kF32,
