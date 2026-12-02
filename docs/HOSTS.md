@@ -322,7 +322,7 @@ longer prompts (#1320).
 | embeddings, bge-small Q8_0       | default               | 60 tokens in 151 ms (V3D: 974 ms)                                       | #692       |
 | image VAE, FLUX 128 x 128 decode | default               | 16.5 s (V3D: 55.6 s)                                                    | #393       |
 | image DiT (PixArt, FLUX)         | does not fit          | not enough memory in 4 GB                                               | #245       |
-| KV cache, Llama 1B Q4_K_M        | `--kv-type f32`       | prefill 33.7, decode 8.1 (q8: 25.2, 8.3; q4: 23.6, 8.1; f16: 20.6, 7.4) | #1059      |
+| KV cache, Llama 1B Q4_K_M        | `--kv-type f32`       | prefill 54.0 to 54.5; f16, q8 and q4 the same (49.7 to 56.8)            | #1354      |
 | engine core pinning              | not offered           | no gain on 4 cores with 2 engines                                       | #1015      |
 
 - The text rows: main at 2f96456b against llama.cpp a956a85 (a CPU
@@ -340,8 +340,10 @@ longer prompts (#1320).
 - Orpheus 3B as text ran at prefill 2.3 to 2.8 and decode 0.4 to 1.8
   here, against llama.cpp's 18.0 and 3.65 on the same host: not yet
   explained, so it has no row.
-- `--kv-type q8` only to fit a longer context: it keeps the decode
-  speed and costs about 25% of the prefill.
+- `--kv-type q8` only to fit a longer context: since #1354 every cache
+  type prefills at f32's speed (a 2048-token prompt, main 2bb6eb4e, 4
+  threads, 2 rounds, the spread the Pi's noise); the older decode
+  figures (#1059) were q8 8.3, q4 8.1, f16 7.4 against f32's 8.1.
 - The `LOCUS_CPU_FAST=1` Q8_0 row above was measured when the four
   interleaved row `sdot` prefill was opt-in; it is the default now
   (#1076), while decode keeps the one-row kernel, in the same float
