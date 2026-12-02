@@ -107,8 +107,9 @@ void matvec_q8k_batch_pre_neon(const Mat& w, const QuantBatch& b,
  * Q8_0 weights through sdot by lane on four interleaved rows
  * (matvec_neon_dotprod_fast.cpp), in the block-32 order every CPU
  * kernel has (i#1076): the registry takes its batch kernel on any CPU
- * with dotprod. A token gets the same bits alone or batched. Other
- * weight types go to the baseline kernels.
+ * with dotprod. A token gets the same bits alone or batched, except in
+ * a Q4_0 prefill with the asm gemm on (LOCUS_CPU_ASM=0 turns it off).
+ * Other weight types go to the baseline kernels.
  */
 namespace neon_dotprod_fast {
 void matvec_neon_q8k(const Mat& w, std::span<const float> x,
@@ -123,9 +124,6 @@ void q8k_batch_quantize_neon(const Mat& w, std::span<const float> x_batch,
                              QuantBatch& b);
 void matvec_q8k_batch_pre_neon(const Mat& w, const QuantBatch& b,
                                std::span<float> out_batch, std::uint32_t n);
-/** matvec_q8k_batch_pre_neon written token major (Ops::
- *  matvec_q8k_batch_pre_tm): the copy kernels' types and Q8_0; false
- *  for the others. */
 /**
  * Turns llama.cpp's asm Q4_0 gemm (i#1334) on or off for the Q4_0
  * copy's token-major batch (on by default; LOCUS_CPU_ASM=0 starts it
@@ -133,6 +131,9 @@ void matvec_q8k_batch_pre_neon(const Mat& w, const QuantBatch& b,
  * @returns The previous setting (false where it is not built).
  */
 bool set_q4_0_asm(bool on);
+/** matvec_q8k_batch_pre_neon written token major (Ops::
+ *  matvec_q8k_batch_pre_tm): the copy kernels' types and Q8_0; false
+ *  for the others. */
 bool matvec_q8k_batch_pre_tm_neon(const Mat& w, const QuantBatch& b,
                                   float* out, std::size_t ldo,
                                   std::uint32_t n);

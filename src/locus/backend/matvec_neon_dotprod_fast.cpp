@@ -17,7 +17,9 @@
 // vec_dot_block32_q8_0, llama.cpp's repacked one): per block an exact
 // integer dot, times d_w * d_x, then added to the sum, a multiply then
 // an add. So a token gets the same bits alone (the one-row kernels) or
-// in a batch (matvec_batch_neon_q8k here).
+// in a batch (matvec_batch_neon_q8k here), except in a Q4_0 prefill
+// with the asm gemm on, which sums in llama.cpp's fused order
+// (LOCUS_CPU_ASM=0 turns it off).
 //
 // Like matvec_neon_dotprod.cpp, the file keeps the baseline flags and
 // gives only its own functions the dotprod target (a pragma opened
