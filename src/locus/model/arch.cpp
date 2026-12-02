@@ -85,6 +85,22 @@ void llama_attention(const TransformerModel& m,
                   m.rope_factors());
         cache.store_row(seq, l, pos, false, kbuf);
         cache.store_row(seq, l, pos, true, vbuf);
+        // An f16 cache attended as stored where the kernel widens its
+        // halves (i#1356): the same values, no copy of the layer.
+        if (cache.geometry().kv_type == kv::KvType::kF16 &&
+            attend_f16_rows(attend_isa(op), hd)) {
+            gqa_attend(
+                ws.q.data(), ws.out.data(), hp.n_heads, hd, group, pos,
+                hp.kq_scale,
+                [&](std::uint32_t t) {
+                    return cache.half_row(seq, l, t, false);
+                },
+                [&](std::uint32_t t) {
+                    return cache.half_row(seq, l, t, true);
+                },
+                kAttendMinWork, attend_isa(op));
+            return;
+        }
         const std::size_t n = pos + 1;
         kmat.resize(n * kv_dim);
         vmat.resize(n * kv_dim);

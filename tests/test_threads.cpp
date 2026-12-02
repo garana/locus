@@ -11,6 +11,7 @@
 #include "catch_amalgamated.hpp"
 #include "locus/backend/cpu_ops.hpp"
 #include "locus/backend/registry.hpp"
+#include "locus/kv/kv_quant.hpp"
 #include "locus/model/gqa_attend.hpp"
 #include "locus/model/transformer.hpp"
 #include "locus/sys/thread_pool.hpp"
@@ -385,6 +386,77 @@ TEST_CASE("gqa attention FMA build: decode and batch agree", "[threads]") {
                     REQUIRE(dec[i] ==
                             Catch::Approx(ref[i]).epsilon(1e-4).margin(1e-5));
                 }
+            }
+        }
+    }
+}
+
+// i#1356: on the NEON FMA build the batched attention reads an f16
+// cache's rows as stored, widened in registers; the widening is exact,
+// so it must give the bits of the same rows widened to floats first.
+TEST_CASE("gqa attention reads f16 rows as their f32 values",
+          "[threads]") {
+    using locus::model::AttendIsa;
+    if (!locus::model::attend_f16_rows(AttendIsa::kFma, 64)) {
+        SKIP("no f16 rows here (not the NEON FMA build)");
+    }
+    constexpr std::uint32_t heads = 8, group = 4;
+    std::uint32_t s = 17;
+    auto rnd = [&s] {
+        s = s * 1664525u + 1013904223u;
+        return static_cast<float>(s >> 8) / (1u << 24) - 0.5f;
+    };
+    // {head size, query tokens, positions cached before them}
+    const std::uint32_t shapes[][3] = {{64, 13, 40}, {64, 9, 150},
+                                       {128, 7, 70}};
+    for (const auto& [hd, n, base] : shapes) {
+        const std::uint32_t kv = heads / group * hd;
+        const std::uint32_t total = base + n;
+        std::vector<float> q(std::size_t{n} * heads * hd),
+            k(std::size_t{total} * kv), v(std::size_t{total} * kv);
+        for (auto* vec : {&q, &k, &v}) {
+            for (auto& x : *vec) {
+                x = rnd();
+            }
+        }
+        // The halves, and the floats they hold.
+        std::vector<std::uint16_t> k16(k.size()), v16(v.size());
+        locus::kv::kv_quantize_row(k.data(), k.size(), k16.data(),
+                                   locus::kv::KvType::kF16);
+        locus::kv::kv_quantize_row(v.data(), v.size(), v16.data(),
+                                   locus::kv::KvType::kF16);
+        locus::kv::kv_dequantize_row(k16.data(), k.size(), k.data(),
+                                     locus::kv::KvType::kF16);
+        locus::kv::kv_dequantize_row(v16.data(), v.size(), v.data(),
+                                     locus::kv::KvType::kF16);
+        const std::size_t qs = std::size_t{heads} * hd;
+        for (const char* th : {"1", "4"}) {
+            DYNAMIC_SECTION("hd " << hd << " n " << n << " base " << base
+                                  << " threads " << th) {
+                setenv("LOCUS_THREADS", th, 1);
+                std::vector<float> want(q.size(), -1.0f),
+                    got(q.size(), -1.0f);
+                locus::model::gqa_attend_batch(
+                    q.data(), want.data(), qs, n, base, heads, hd, group,
+                    0.25f,
+                    [&](std::uint32_t t) { return k.data() + t * kv; },
+                    [&](std::uint32_t t) { return v.data() + t * kv; },
+                    AttendIsa::kFma);
+                locus::model::gqa_attend_batch(
+                    q.data(), got.data(), qs, n, base, heads, hd, group,
+                    0.25f,
+                    [&](std::uint32_t t) {
+                        return static_cast<const std::uint16_t*>(
+                            k16.data() + t * kv);
+                    },
+                    [&](std::uint32_t t) {
+                        return static_cast<const std::uint16_t*>(
+                            v16.data() + t * kv);
+                    },
+                    AttendIsa::kFma);
+                unsetenv("LOCUS_THREADS");
+                REQUIRE(std::memcmp(got.data(), want.data(),
+                                    want.size() * sizeof(float)) == 0);
             }
         }
     }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cassert>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -188,6 +189,18 @@ class PagedKvCache {
     void load_row(const Seq& seq, std::uint32_t layer,
                   std::uint32_t pos, bool value,
                   std::span<float> dst) const;
+
+    /**
+     * The stored K (value=false) or V (value=true) row at `pos` of a
+     * kF16 cache, as kv_dim IEEE halves, for kernels that widen them
+     * in registers (i#1356). kF16 only.
+     */
+    const std::uint16_t* half_row(const Seq& seq, std::uint32_t layer,
+                                  std::uint32_t pos, bool value) const {
+        assert(geom_.kv_type == KvType::kF16);
+        return reinterpret_cast<const std::uint16_t*>(
+            qrow(seq, layer, pos, value));
+    }
 
     /**
      * A device copy of the F32 pool (i#466), with the same layout, so a
