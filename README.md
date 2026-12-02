@@ -169,8 +169,11 @@ the one-token bits); `LOCUS_CPU_ASM=0` keeps the intrinsics kernel.
 Every CPU softmax (attention, including the image and video models',
 MoE routing and the image encoders) and the SiLU activations take a
 polynomial exp four lanes at a time, within a few ulp of `std::exp`.
-On x86 CPUs with AVX, one-token Q4_K and Q6_K rows take llama.cpp's
-float order (Llama 3.2 1B Q4_K_M decode 9% faster on an i5-2400).
+On ARM the attention takes its softmax per tile of 64 positions
+against a running max, in one pass over the keys and values (decode
+and prefill alike, so they agree). On x86 CPUs with AVX, one-token
+Q4_K and Q6_K rows take llama.cpp's float order (Llama 3.2 1B Q4_K_M
+decode 9% faster on an i5-2400).
 `LOCUS_CPU_FAST=1` opts in to CPU kernels with a different float order
 (on Apple, prefill matmuls of 32 tokens or more through Accelerate's
 `cblas_sgemm` in 2048-token chunks, about 26% faster on a 1680-token

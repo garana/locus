@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -491,6 +492,37 @@ inline void v_run_fma(float* out, const float* att, const float* const* vp,
     }
 }
 
+/**
+ * One tile of the one-pass attention for one query (i#1349): att[0, n)
+ * holds its scores at the tile's positions and becomes their exps
+ * against the running max mx (softmax_tile); the output oh[0, hd) and
+ * the running sum, both relative to the old max, scale to the new one;
+ * then oh += att * the tile's value rows (v_run_fma). Decode and the
+ * batched block both take this step, so they agree.
+ */
+[[gnu::always_inline]] inline void attend_tile_step(
+    float* oh, float* att, const float* const* vp, std::uint32_t n,
+    std::uint32_t hd, float& mx, float& sum) {
+    const backend::SoftmaxTile st = backend::softmax_tile({att, n}, mx);
+    if (st.scale != 1.0f) {
+        for (std::uint32_t i = 0; i < hd; i += 4) {
+            vst1q_f32(oh + i, vmulq_n_f32(vld1q_f32(oh + i), st.scale));
+        }
+    }
+    sum = sum * st.scale + st.sum;
+    v_run_fma(oh, att, vp, n, hd);
+}
+
+/** The one-pass attention's last step: oh[0, hd) times 1 / sum. */
+[[gnu::always_inline]] inline void attend_finish(float* oh,
+                                                 std::uint32_t hd,
+                                                 float sum) {
+    const float inv = 1.0f / sum;
+    for (std::uint32_t i = 0; i < hd; i += 4) {
+        vst1q_f32(oh + i, vmulq_n_f32(vld1q_f32(oh + i), inv));
+    }
+}
+
 /** gqa_head in the FMA build's order (hd a multiple of 8): eight
  *  positions' scores at a time, then one value run. */
 template <class KRow, class VRow>
@@ -528,19 +560,22 @@ void gqa_head_fma(const float* q, float* out, std::uint32_t h,
     for (; t <= pos; ++t) {
         att[t] = tree8(dot_lanes_fma(qh, krow_at(t) + kvh, hd)) * kq_scale;
     }
-    backend::softmax_inplace({att, std::size_t{pos} + 1});
     float* oh = out + static_cast<std::size_t>(h) * hd;
     for (std::uint32_t i = 0; i < hd; ++i) {
         oh[i] = 0.0f;
     }
+    // The softmax and values per tile of kVTile positions, in
+    // gqa_kv_block_flash's order (so decode and batch agree).
+    float mx = -INFINITY, sum = 0.0f;
     const float* vp[kVTile];
     for (std::uint32_t tp = 0; tp <= pos; tp += kVTile) {
         const std::uint32_t m = std::min(kVTile, pos + 1 - tp);
         for (std::uint32_t r = 0; r < m; ++r) {
             vp[r] = vrow_at(tp + r) + kvh;
         }
-        v_run_fma(oh, att + tp, vp, m, hd);
+        attend_tile_step(oh, att + tp, vp, m, hd, mx, sum);
     }
+    attend_finish(oh, hd, sum);
 }
 #endif
 
@@ -821,11 +856,13 @@ template <class KRow, class VRow>
 
 #if defined(__aarch64__)
 /**
- * gqa_kv_block in the NEON FMA build's order (hd a multiple of 8), so
- * each query gets gqa_head_fma's bits: per key row, eight queries'
- * scores at a time (the row loaded once for the eight); then the value
- * runs in tiles of 64 positions, every query of the block over a tile
- * while its value rows stay in L1.
+ * gqa_kv_block in the NEON FMA build's order (hd a multiple of 8), in
+ * one pass over the positions (i#1349), so each query gets
+ * gqa_head_fma's bits: per tile of kVTile positions, the block's scores
+ * into a tile buffer (each key row loaded once for eight queries), then
+ * per query attend_tile_step (the online softmax and the tile's values,
+ * while its value rows are in L1); attend_finish divides by the sum. No
+ * scores buffer over all positions and no separate softmax pass.
  */
 template <class KRow, class VRow>
 void gqa_kv_block_fma(const float* q, float* out, std::size_t q_stride,
@@ -835,83 +872,88 @@ void gqa_kv_block_fma(const float* q, float* out, std::size_t q_stride,
                       const VRow& vrow_at) {
     const std::uint32_t nq = (t1 - t0) * group;
     const std::uint32_t last = base + t1 - 1;  // the furthest position
-    const std::size_t stride = std::size_t{last} + 1;
-    thread_local std::vector<float> att_buf;
-    att_buf.resize(nq * stride);
     const std::size_t kvh = std::size_t{g} * hd;
-    // Query j: token t0 + j / group, head g * group + j % group; its q
-    // row and position looked up once here, not per step.
+    thread_local std::vector<float> att_buf;  // [nq][kVTile]
     thread_local std::vector<const float*> qp_buf;
     thread_local std::vector<std::uint32_t> pos_buf;
+    thread_local std::vector<float> mx_buf, sum_buf;
+    att_buf.resize(std::size_t{nq} * kVTile);
     qp_buf.resize(nq);
     pos_buf.resize(nq);
+    mx_buf.assign(nq, -INFINITY);
+    sum_buf.assign(nq, 0.0f);
     for (std::uint32_t j = 0; j < nq; ++j) {
         qp_buf[j] = q + std::size_t{t0 + j / group} * q_stride +
                     std::size_t{g * group + j % group} * hd;
         pos_buf[j] = base + t0 + j / group;
-    }
-    const float* const* qp = qp_buf.data();
-    std::uint32_t first = 0;  // the first query that sees p
-    for (std::uint32_t p = 0; p <= last; ++p) {
-        const float* k = krow_at(p) + kvh;
-        // The queries that see p are a suffix, which only shrinks as p
-        // grows.
-        while (first < nq && p > pos_buf[first]) {
-            ++first;
-        }
-        std::uint32_t j = first;
-        for (; j + 8 <= nq; j += 8) {
-            const float* const* qj = qp + j;
-            Lanes8x a[8];
-#pragma GCC unroll 8
-            for (int r = 0; r < 8; ++r) {
-                a[r] = Lanes8x{vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
-            }
-            for (std::uint32_t i = 0; i < hd; i += 8) {
-                const float32x4_t k0 = vld1q_f32(k + i);
-                const float32x4_t k1 = vld1q_f32(k + i + 4);
-#pragma GCC unroll 8
-                for (int r = 0; r < 8; ++r) {
-                    a[r].lo = vfmaq_f32(a[r].lo, vld1q_f32(qj[r] + i), k0);
-                    a[r].hi = vfmaq_f32(a[r].hi, vld1q_f32(qj[r] + i + 4), k1);
-                }
-            }
-            float d[8];
-            vst1q_f32(d, vmulq_n_f32(tree8x4(a[0], a[1], a[2], a[3]),
-                                     kq_scale));
-            vst1q_f32(d + 4, vmulq_n_f32(tree8x4(a[4], a[5], a[6], a[7]),
-                                         kq_scale));
-            for (int r = 0; r < 8; ++r) {
-                att_buf[(j + r) * stride + p] = d[r];
-            }
-        }
-        for (; j < nq; ++j) {
-            att_buf[j * stride + p] =
-                tree8(dot_lanes_fma(qp[j], k, hd)) * kq_scale;
-        }
-    }
-    for (std::uint32_t j = 0; j < nq; ++j) {
-        backend::softmax_inplace(
-            {att_buf.data() + j * stride, std::size_t{pos_buf[j]} + 1});
-        float* oh = out + (qp[j] - q);
+        float* oh = out + (qp_buf[j] - q);
         for (std::uint32_t i = 0; i < hd; ++i) {
             oh[i] = 0.0f;
         }
     }
+    const float* const* qp = qp_buf.data();
+    float* const att = att_buf.data();
+    std::uint32_t first = 0;  // the first query that sees p
     const float* vp[kVTile];
     for (std::uint32_t tp = 0; tp <= last; tp += kVTile) {
         const std::uint32_t m = std::min(kVTile, last + 1 - tp);
         for (std::uint32_t r = 0; r < m; ++r) {
-            vp[r] = vrow_at(tp + r) + kvh;
+            const std::uint32_t p = tp + r;
+            const float* k = krow_at(p) + kvh;
+            vp[r] = vrow_at(p) + kvh;
+            // The queries that see p are a suffix, which only shrinks
+            // as p grows.
+            while (first < nq && p > pos_buf[first]) {
+                ++first;
+            }
+            std::uint32_t j = first;
+            for (; j + 8 <= nq; j += 8) {
+                const float* const* qj = qp + j;
+                Lanes8x a[8];
+#pragma GCC unroll 8
+                for (int s = 0; s < 8; ++s) {
+                    a[s] = Lanes8x{vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+                }
+                for (std::uint32_t i = 0; i < hd; i += 8) {
+                    const float32x4_t k0 = vld1q_f32(k + i);
+                    const float32x4_t k1 = vld1q_f32(k + i + 4);
+#pragma GCC unroll 8
+                    for (int s = 0; s < 8; ++s) {
+                        a[s].lo =
+                            vfmaq_f32(a[s].lo, vld1q_f32(qj[s] + i), k0);
+                        a[s].hi =
+                            vfmaq_f32(a[s].hi, vld1q_f32(qj[s] + i + 4), k1);
+                    }
+                }
+                float d[8];
+                vst1q_f32(d, vmulq_n_f32(tree8x4(a[0], a[1], a[2], a[3]),
+                                         kq_scale));
+                vst1q_f32(d + 4, vmulq_n_f32(
+                                     tree8x4(a[4], a[5], a[6], a[7]),
+                                     kq_scale));
+                for (int s = 0; s < 8; ++s) {
+                    att[(j + s) * std::size_t{kVTile} + r] = d[s];
+                }
+            }
+            for (; j < nq; ++j) {
+                att[j * std::size_t{kVTile} + r] =
+                    tree8(dot_lanes_fma(qp[j], k, hd)) * kq_scale;
+            }
         }
+        // Each query that sees the tile: its softmax step over the
+        // positions it sees, then their values.
         for (std::uint32_t j = 0; j < nq; ++j) {
             const std::uint32_t pos = pos_buf[j];
             if (tp > pos) {
                 continue;
             }
-            v_run_fma(out + (qp[j] - q), att_buf.data() + j * stride + tp,
-                      vp, std::min(m, pos + 1 - tp), hd);
+            attend_tile_step(out + (qp[j] - q), att + j * std::size_t{kVTile},
+                             vp, std::min(m, pos + 1 - tp), hd, mx_buf[j],
+                             sum_buf[j]);
         }
+    }
+    for (std::uint32_t j = 0; j < nq; ++j) {
+        attend_finish(out + (qp[j] - q), hd, sum_buf[j]);
     }
 }
 #endif
