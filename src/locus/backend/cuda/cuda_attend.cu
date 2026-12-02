@@ -357,6 +357,35 @@ __global__ void gqa_attend_flash(
         return blocks[t / bt] * block_stride + layer_off +
                std::size_t{t % bt} * kv_dim + std::size_t{kvh} * HD;
     };
+    // The tile's K (extra 0) or V (extra v_off) rows into kvs: 4 floats
+    // a load when every row start is 16-byte aligned (the pool from
+    // cudaMalloc and offsets in whole float4s; HD is a multiple of 32),
+    // else one; the same values either way.
+    const bool ld4 = reinterpret_cast<std::uintptr_t>(kv) % 16 == 0 &&
+                     block_stride % 4 == 0 && layer_off % 4 == 0 &&
+                     v_off % 4 == 0 && kv_dim % 4 == 0;
+    const auto stage = [&](std::size_t extra, std::uint32_t n) {
+        if (ld4) {
+            for (std::uint32_t e = tid; e < KT * HD / 4; e += nt) {
+                const std::uint32_t j = e / (HD / 4), d = (e % (HD / 4)) * 4;
+                const float4 x =
+                    j < n ? __ldg(reinterpret_cast<const float4*>(
+                                kv + rowoff[j] + extra + d))
+                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                float* o = kvs + j * KS + d;
+                o[0] = x.x;
+                o[1] = x.y;
+                o[2] = x.z;
+                o[3] = x.w;
+            }
+        } else {
+            for (std::uint32_t e = tid; e < KT * HD; e += nt) {
+                const std::uint32_t j = e / HD, d = e % HD;
+                kvs[j * KS + d] =
+                    j < n ? __ldg(kv + rowoff[j] + extra + d) : 0.0f;
+            }
+        }
+    };
     for (std::uint32_t t0 = 0; t0 < last; t0 += KT) {
         const std::uint32_t n = min(KT, last - t0);
         __syncthreads();  // the last tile's V, scores and rows are used
@@ -366,10 +395,7 @@ __global__ void gqa_attend_flash(
             rowoff[tid] = tid < n ? row_of(t0 + tid) : 0;
         }
         __syncthreads();
-        for (std::uint32_t e = tid; e < KT * HD; e += nt) {
-            const std::uint32_t j = e / HD, d = e % HD;
-            kvs[j * KS + d] = j < n ? __ldg(kv + rowoff[j] + d) : 0.0f;
-        }
+        stage(0, n);
         __syncthreads();
         // Scores and the online softmax in one pass: thread e takes
         // query-head e / GL and JG positions, so each q float read
@@ -438,11 +464,7 @@ __global__ void gqa_attend_flash(
         }
         __syncthreads();
         // V into the same tile buffer.
-        for (std::uint32_t e = tid; e < KT * HD; e += nt) {
-            const std::uint32_t j = e / HD, d = e % HD;
-            kvs[j * KS + d] =
-                j < n ? __ldg(kv + rowoff[j] + v_off + d) : 0.0f;
-        }
+        stage(v_off, n);
         __syncthreads();
         // O += P V for this thread's HW heads and R columns; per (head,
         // column) the sum runs over j in order, as before.
