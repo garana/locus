@@ -1921,17 +1921,43 @@ TEST_CASE("bench: metal prefill matmuls at Llama 1B's shapes",
         for (const auto& [rows, cols] : shapes) {
             const auto w = random_weights(ty, rows, cols, rows);
             std::vector<float> x(std::size_t{n_tok} * cols, 0.25f);
-            Context::Buffer wb = ctx.upload(w);
+            if (std::getenv("LOCUS_BENCH_RANDX") != nullptr) {
+                std::mt19937 xr(7);
+                std::uniform_real_distribution<float> xd(-1.0f, 1.0f);
+                for (auto& v : x) {
+                    v = xd(xr);
+                }
+            }
+            // i#1074 test: LOCUS_BENCH_WRAP wraps page-aligned host memory
+            // (as ggml's shared buffers and a mapped GGUF), else a driver
+            // allocation.
+            const bool wrapw = std::getenv("LOCUS_BENCH_WRAP") != nullptr;
+            void* host = nullptr;
+            Context::Buffer wb;
+            std::uint64_t w_off = 0;
+            if (wrapw) {
+                const std::size_t pg = 16384;
+                const std::size_t nb = (w.size() + pg - 1) / pg * pg;
+                REQUIRE(posix_memalign(&host, pg, nb) == 0);
+                std::memcpy(host, w.data(), w.size());
+                const Context::Wrapped wr = ctx.wrap(host, w.size());
+                wb = wr.buf;
+                w_off = wr.offset;
+            } else {
+                wb = ctx.upload(w);
+            }
             Context::Buffer xb = ctx.upload(std::as_bytes(std::span(x)));
             std::vector<float> o(std::size_t{n_tok} * rows);
             Context::Buffer ob = ctx.upload(std::as_bytes(std::span(o)));
             const auto run = [&] {
                 std::lock_guard lk(mb::device_mutex());
-                REQUIRE(mb::record_matmul(ctx, ty, rows, cols, n_tok, wb, 0,
-                                          xb, 0, cols, ob, 0, rows, false));
+                REQUIRE(mb::record_matmul(ctx, ty, rows, cols, n_tok, wb,
+                                          w_off, xb, 0, cols, ob, 0, rows,
+                                          false));
             };
             run();  // warm up
-            const int reps = 20;
+            const char* re = std::getenv("LOCUS_BENCH_REPS");
+            const int reps = re != nullptr ? std::atoi(re) : 20;
             const auto t0 = std::chrono::steady_clock::now();
             if (std::getenv("LOCUS_BENCH_ONE_BATCH") != nullptr) {
                 // i#1074 test: the 20 runs in one command buffer, as
@@ -1944,7 +1970,7 @@ TEST_CASE("bench: metal prefill matmuls at Llama 1B's shapes",
                         ctx.overlap_next();  // no barrier before it
                     }
                     REQUIRE(mb::record_matmul(ctx, ty, rows, cols, n_tok, wb,
-                                              0, xb, 0, cols, ob, 0, rows,
+                                              w_off, xb, 0, cols, ob, 0, rows,
                                               false));
                 }
                 ctx.end_batch();
@@ -1962,6 +1988,7 @@ TEST_CASE("bench: metal prefill matmuls at Llama 1B's shapes",
                                       << 2.0 * rows * cols * n_tok / s / 1e12
                                       << " TFLOP/s");
             ctx.free(wb);
+            std::free(host);
             ctx.free(xb);
             ctx.free(ob);
         }

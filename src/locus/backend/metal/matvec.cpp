@@ -509,7 +509,10 @@ bool record_matmul(Context& ctx, gguf::TensorType t, std::uint32_t rows,
     // the rest through mm_*_ll. LOCUS_METAL_MM_LLF=0 keeps mm_*_ll.
     // Test path (i#1074): LOCUS_METAL_MM_GG=1 sends Q8_0 to mm_q8_0_gg,
     // llama.cpp's kernel_mul_mm ported, for timing against mm_tile.
-    static const bool gg_on = std::getenv("LOCUS_METAL_MM_GG") != nullptr;
+    static const bool gg_on = [] {
+        const char* e = std::getenv("LOCUS_METAL_MM_GG");
+        return e != nullptr && e[0] != '0';
+    }();
     if (gg_on && t == gguf::TensorType::kQ8_0 && !accumulate &&
         scale == 1.0f) {
         const std::uint32_t rt = (rows + 63) / 64;
