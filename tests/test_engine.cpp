@@ -110,6 +110,36 @@ TEST_CASE("batched prefill matches per-token prefill (engine)",
     REQUIRE(run(true) == run(false));
 }
 
+// i#1354: with an f16, q8 or q4 cache the batched prefill stores its
+// rows through the codec and attends over them decoded, as the one-token
+// path does, so the tokens are the same as per-token prefill's.
+TEST_CASE("batched prefill matches per-token prefill on a quantized cache",
+          "[engine][e2e]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    REQUIRE(model.supports_batch());
+    const auto prompt =
+        tok.encode("Once upon a time, there was a little girl", true);
+    for (const auto kv : {locus::kv::KvType::kF16, locus::kv::KvType::kQ8,
+                          locus::kv::KvType::kQ4}) {
+        CAPTURE(static_cast<int>(kv));
+        auto run = [&](bool batched) {
+            Engine::Config cfg;
+            cfg.batched_prefill = batched;
+            cfg.kv_type = kv;
+            Engine engine(model, tok.eos_id(), cfg);
+            auto id = engine.submit(prompt, 24);
+            engine.run_to_completion();
+            return engine.get(id)->generated;
+        };
+        REQUIRE(run(true) == run(false));
+    }
+}
+
 TEST_CASE("batched decode matches the per-sequence scheduler",
           "[engine][e2e]") {
     if (!std::filesystem::exists(model_path())) {
