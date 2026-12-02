@@ -713,6 +713,18 @@ void add_scaled_two(__m128i s0, __m128i s1, int c0, int c1, __m128i& lo,
     hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(s0, s1), scv));
 }
 
+/** Adds c0 * s0 + c1 * s1 (8 int16 per-lane sums each, signed scales)
+ *  folded into the 4 int32 lanes of acc: lane i takes lanes 2 i and
+ *  2 i + 1 of each, by one madd per sum, exactly (|s| < 2^15, |c| <=
+ *  128). Two steps fewer than add_scaled_two (no unpacks), in another
+ *  lane grouping (i#1244). */
+void add_scaled_four(__m128i s0, int c0, __m128i s1, int c1, __m128i& acc) {
+    acc = _mm_add_epi32(
+        acc, _mm_add_epi32(
+                 _mm_madd_epi16(s0, _mm_set1_epi16(static_cast<short>(c0))),
+                 _mm_madd_epi16(s1, _mm_set1_epi16(static_cast<short>(c1)))));
+}
+
 /** Unpacks a Q4_K / Q5_K block's 12 packed scale bytes (at blk + 4)
  *  as scalar vec_dot_q4_k_q8_k does: afterwards the bytes of utmp[0..1]
  *  are the eight 6-bit scales and those of utmp[2..3] the eight mins. */
@@ -924,8 +936,11 @@ void q6_k_offsets_sse4(const std::int8_t* qs, std::size_t nb,
     }
 }
 
-/** SSE4 Q6_K x Q8_K: fills aux32[8] exactly as scalar
- *  vec_dot_q6_k_q8_k does (no min term). Q6_K values are signed
+/** SSE4 Q6_K x Q8_K: fills aux32[0..3] (aux32[4..7] zero; no min
+ *  term), each group's int16 sums folded into 4 int32 lanes by one madd
+ *  by its scale (add_scaled_four, i#1244), as row_q6_k_q8k_sse4_xt
+ *  does: the scalar kernel's integer total in another f32 grouping.
+ *  Q6_K values are signed
  *  (raw6-32), so maddubs (unsigned x signed) needs the offset trick
  *  per lane: sum((raw6-32)*q8) = sum(raw6*q8) - 32*sum(q8). raw6 (the
  *  ql-nibble | qh-2bit code, [0,63]) is reconstructed in-register,
@@ -941,7 +956,7 @@ void q6_k_q8k_aux32_sse4(const std::byte* blk, const std::int8_t* q8il,
     const __m128i u1 = _mm_set1_epi8(1);
     const __m128i m3 = _mm_set1_epi8(3);
     const __m128i lo4 = _mm_set1_epi8(0x0f);
-    __m128i acc_lo = _mm_setzero_si128(), acc_hi = _mm_setzero_si128();
+    __m128i acc = _mm_setzero_si128();
     // Group j's 16 raw codes, as q6_k_raw6_sse4 lays them out, built in
     // a register: in each 128-weight half n, ql[h..h+15] low nibbles
     // with qh bits 0-1 are group 8n + h / 16, ql[32 + h..] low nibbles
@@ -977,7 +992,7 @@ void q6_k_q8k_aux32_sse4(const std::byte* blk, const std::int8_t* q8il,
                              _mm_slli_epi16(
                                  _mm_and_si128(_mm_srli_epi16(qhv, 2), m3), 4)),
                 j + 2);
-            add_scaled_two(s0, s2, sc[j], sc[j + 2], acc_lo, acc_hi);
+            add_scaled_four(s0, sc[j], s2, sc[j + 2], acc);
             const __m128i s4 = group(
                 _mm_or_si128(_mm_and_si128(_mm_srli_epi16(qlA, 4), lo4),
                              _mm_slli_epi16(
@@ -988,11 +1003,12 @@ void q6_k_q8k_aux32_sse4(const std::byte* blk, const std::int8_t* q8il,
                              _mm_slli_epi16(
                                  _mm_and_si128(_mm_srli_epi16(qhv, 6), m3), 4)),
                 j + 6);
-            add_scaled_two(s4, s6, sc[j + 4], sc[j + 6], acc_lo, acc_hi);
+            add_scaled_four(s4, sc[j + 4], s6, sc[j + 6], acc);
         }
     }
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(aux32), acc_lo);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(aux32 + 4), acc_hi);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(aux32), acc);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(aux32 + 4),
+                     _mm_setzero_si128());
 }
 
 /**
@@ -1440,13 +1456,13 @@ float row_k_q8k_sse4_t(const std::byte* row, const Q8kAct& a,
         const auto* v = reinterpret_cast<const __m128i*>(aux32);
         s_lo = _mm_add_ps(s_lo,
                           _mm_mul_ps(d, _mm_cvtepi32_ps(_mm_load_si128(v))));
-        if constexpr (kType != T::kQ4_K) {
+        if constexpr (kType != T::kQ4_K && kType != T::kQ6_K) {
             s_hi = _mm_add_ps(
                 s_hi, _mm_mul_ps(d, _mm_cvtepi32_ps(_mm_load_si128(v + 1))));
         }
     }
-    // Q4_K has 4 lanes (q4_k_q8k_aux32_sse4), the others 8.
-    constexpr int kLanes = kType == T::kQ4_K ? 4 : 8;
+    // Q4_K and Q6_K have 4 lanes (their aux32 helpers), the others 8.
+    constexpr int kLanes = kType == T::kQ4_K || kType == T::kQ6_K ? 4 : 8;
     alignas(16) float sums[8];
     _mm_store_ps(sums, s_lo);
     _mm_store_ps(sums + 4, s_hi);
@@ -1823,16 +1839,15 @@ void row_q6_k_q8k_sse4_xt(const std::byte* row, const Q8kAct* a,
     for (int t = 0; t < kT; ++t) {
         have_off = have_off && a[t].q6off != nullptr;
     }
-    float sums[kT][8] = {};
+    float sums[kT][4] = {};
     for (std::size_t b = 0; b < nb; ++b) {
         const std::byte* blk = row + b * 210;
         const auto* sc = reinterpret_cast<const std::int8_t*>(blk + 192);
         alignas(16) std::uint8_t aux[256];
         q6_k_raw6_sse4(blk, aux);
-        __m128i acc_lo[kT], acc_hi[kT];
+        __m128i acc[kT];
         for (int t = 0; t < kT; ++t) {
-            acc_lo[t] = _mm_setzero_si128();
-            acc_hi[t] = _mm_setzero_si128();
+            acc[t] = _mm_setzero_si128();
         }
         // Group j's 8 per-lane int16 sums of (raw6 - 32) * q8 for token t.
         const auto group = [&](__m128i rv, int t, int j) {
@@ -1845,9 +1860,9 @@ void row_q6_k_q8k_sse4_xt(const std::byte* row, const Q8kAct* a,
                     : _mm_slli_epi16(_mm_maddubs_epi16(u1, qv), 5);
             return _mm_sub_epi16(_mm_maddubs_epi16(rv, qv), off);
         };
-        // Two groups a step, scaled by one madd (add_scaled_two: |s| <=
-        // 2 * 32 * 128, |scale| <= 128, so exact): the same int32 sums
-        // as one group at a time.
+        // Two groups a step, each folded into 4 int32 lanes by one madd
+        // by its scale (add_scaled_four, exact): the one-token kernel's
+        // lanes (i#1244).
         for (int j = 0; j < 16; j += 2) {
             const __m128i rv0 = _mm_shuffle_epi8(
                 _mm_load_si128(reinterpret_cast<const __m128i*>(aux + j * 16)),
@@ -1857,24 +1872,23 @@ void row_q6_k_q8k_sse4_xt(const std::byte* row, const Q8kAct* a,
                     reinterpret_cast<const __m128i*>(aux + (j + 1) * 16)),
                 il);
             for (int t = 0; t < kT; ++t) {
-                add_scaled_two(group(rv0, t, j), group(rv1, t, j + 1), sc[j],
-                               sc[j + 1], acc_lo[t], acc_hi[t]);
+                add_scaled_four(group(rv0, t, j), sc[j], group(rv1, t, j + 1),
+                                sc[j + 1], acc[t]);
             }
         }
         const float bd = f16_to_f32(load_u16(blk + 208));
         for (int t = 0; t < kT; ++t) {
-            alignas(16) std::int32_t aux32[8];
-            _mm_store_si128(reinterpret_cast<__m128i*>(aux32), acc_lo[t]);
-            _mm_store_si128(reinterpret_cast<__m128i*>(aux32 + 4), acc_hi[t]);
+            alignas(16) std::int32_t aux32[4];
+            _mm_store_si128(reinterpret_cast<__m128i*>(aux32), acc[t]);
             const float d = bd * a[t].d[b];
-            for (int l = 0; l < 8; ++l) {
+            for (int l = 0; l < 4; ++l) {
                 sums[t][l] += d * static_cast<float>(aux32[l]);
             }
         }
     }
     for (int t = 0; t < kT; ++t) {
         float sumf = 0.0f;
-        for (int l = 0; l < 8; ++l) {
+        for (int l = 0; l < 4; ++l) {
             sumf += sums[t][l];
         }
         out[t] = sumf;
