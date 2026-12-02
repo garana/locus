@@ -163,7 +163,9 @@ Q4_0, IQ4_NL, Q5_0, Q4_K and Q6_K weights once at load (llama.cpp's
 Q5_0 too, four Q4_K rows with their 6-bit scales decoded, four Q6_K
 rows), about the size of those weights in anonymous memory, unless
 they are streamed or with the copy would pass 3/4 of RAM;
-`LOCUS_CPU_REPACK=0` keeps the rows as stored.
+`LOCUS_CPU_REPACK=0` keeps the rows as stored. A Q4_0 prefill there
+takes llama.cpp's hand-written asm gemm (its fused float order, so not
+the one-token bits); `LOCUS_CPU_ASM=0` keeps the intrinsics kernel.
 Every CPU softmax (attention, including the image and video models',
 MoE routing and the image encoders) and the SiLU activations take a
 polynomial exp four lanes at a time, within a few ulp of `std::exp`.
