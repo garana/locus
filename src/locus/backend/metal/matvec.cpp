@@ -503,9 +503,19 @@ bool record_matmul(Context& ctx, gguf::TensorType t, std::uint32_t rows,
         const char* e = std::getenv("LOCUS_METAL_MM_PORT");
         return e == nullptr || e[0] != '0';
     }();
-    if (port_on && t == gguf::TensorType::kQ8_0 && scale == 1.0f &&
+    // LOCUS_METAL_MM_PORT_K=1: Q4_K and Q6_K too (being measured).
+    static const bool port_k = [] {
+        const char* e = std::getenv("LOCUS_METAL_MM_PORT_K");
+        return e != nullptr && e[0] == '1';
+    }();
+    const char* port = t == gguf::TensorType::kQ8_0 ? "mm_q8_0_port"
+                       : !port_k                    ? nullptr
+                       : t == gguf::TensorType::kQ4_K ? "mm_q4_k_port"
+                       : t == gguf::TensorType::kQ6_K ? "mm_q6_k_port"
+                                                      : nullptr;
+    if (port_on && port != nullptr && scale == 1.0f &&
         ctx.apple_family() >= 9) {
-        ctx.dispatch("mm_q8_0_port", args, std::as_bytes(std::span(&p, 1)),
+        ctx.dispatch(port, args, std::as_bytes(std::span(&p, 1)),
                      ((rows + 63) / 64) * tok_tiles * 128, 128);
         return true;
     }

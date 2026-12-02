@@ -1752,21 +1752,15 @@ MM_KERNEL(mm_bf16, MmLoadBF16)
 // / tok_tiles (llama.cpp's grid order). 12 KB: A (64 x 32) and B
 // (32 x 32), the output stage (64 x 32) in the same memory. On the M4
 // Max, Llama 1B Q8_0 prefill 1.0% faster than mm_tile.
-struct MmQ8_0Block {
-    half d;
-    char qs[32];
-};
-
-kernel void mm_q8_0_port(device const uchar* wbase [[buffer(0)]],
-                         device const float* xbase [[buffer(1)]],
-                         device float* ybase [[buffer(2)]],
-                         constant MmParams& p [[buffer(3)]],
-                         uint tgi [[threadgroup_position_in_grid]],
-                         ushort tiitg [[thread_index_in_threadgroup]],
-                         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+// The weights come through mm_tile's loader L (16 weights of a row at
+// k0 + ah), so any type with one can take this structure (i#1360:
+// LOCUS_METAL_MM_PORT_K=1 sends Q4_K and Q6_K too, being measured).
+template <typename L>
+inline void mm_port(device const uchar* wbase, device const float* xbase,
+                    device float* ybase, constant MmParams& p, uint tgi,
+                    ushort tiitg, ushort sgitg, threadgroup float* temp) {
     constexpr short NR0 = 64, NR1 = 32, NK = 32;
     constexpr short NL0 = NK / 16, NL1 = NK / 8;
-    threadgroup float temp[NR0 * NK + NR1 * NK];
     threadgroup float* sa = temp;
     threadgroup float* sb = sa + NR0 * NK;
     const uint tok_tiles = (p.n_tok + NR1 - 1) / NR1;
@@ -1782,10 +1776,8 @@ kernel void mm_q8_0_port(device const uchar* wbase [[buffer(0)]],
     const short lr1 = (short(tiitg) / NL1) < nr1 ? (short(tiitg) / NL1)
                                                  : short(nr1 - 1);
     const short il0 = short(tiitg) % NL0;
-    short il = il0;
-    const ulong nb01 = ulong(p.cols / 32) * 34;
-    device const MmQ8_0Block* x =
-        (device const MmQ8_0Block*)(wbase + p.w_off + nb01 * (r0 + lr0));
+    device const uchar* wrow =
+        wbase + p.w_off + L::row_bytes(p.cols) * ulong(r0 + lr0);
     const short iy = 8 * (short(tiitg) % NL1);
     device const float* y =
         xbase + p.x_off + ulong(r1 + lr1) * p.x_stride + iy;
@@ -1810,15 +1802,8 @@ kernel void mm_q8_0_port(device const uchar* wbase [[buffer(0)]],
     }
     for (uint loop_k = 0; loop_k < p.cols; loop_k += NK) {
         // This thread's 16 weights of its row, dequantized.
-        float4x4 temp_a;
-        {
-            device const packed_char4* qs =
-                (device const packed_char4*)x->qs;
-            const float d = x->d;
-            for (int i = 0; i < 4; ++i) {
-                temp_a[i] = float4(char4(qs[4 * il + i])) * d;
-            }
-        }
+        float va[16];
+        L::load(wrow, loop_k, 16 * il0, va);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma clang loop unroll(full)
         for (short i = 0; i < 16; i++) {
@@ -1827,7 +1812,7 @@ kernel void mm_q8_0_port(device const uchar* wbase [[buffer(0)]],
             const short lx = (short(tiitg) / NL0) % 8;
             const short ly = i % 8;
             const short ib = 8 * sx + sy;
-            *(sa + 64 * ib + 8 * ly + lx) = temp_a[i / 4][i % 4];
+            *(sa + 64 * ib + 8 * ly + lx) = va[i];
         }
         {
             const short sx = short(tiitg) % NL1;
@@ -1842,8 +1827,6 @@ kernel void mm_q8_0_port(device const uchar* wbase [[buffer(0)]],
             dst[0] = float4(src[0]);
             dst[1] = float4(src[1]);
         }
-        il = (il + 2 < 2) ? il + 2 : il % 2;
-        x = (il < 2) ? x + 1 : x;
         y += NK;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         threadgroup const float* lsma = sa + 4 * 64 * (sgitg % 2);
@@ -1898,6 +1881,21 @@ kernel void mm_q8_0_port(device const uchar* wbase [[buffer(0)]],
         }
     }
 }
+
+#define MM_PORT_KERNEL(name, loader)                                     \
+    kernel void name(device const uchar* wbase [[buffer(0)]],           \
+                     device const float* xbase [[buffer(1)]],           \
+                     device float* ybase [[buffer(2)]],                 \
+                     constant MmParams& p [[buffer(3)]],                \
+                     uint tgi [[threadgroup_position_in_grid]],         \
+                     ushort tiitg [[thread_index_in_threadgroup]],      \
+                     ushort sgitg [[simdgroup_index_in_threadgroup]]) { \
+        threadgroup float temp[64 * 32 + 32 * 32];                      \
+        mm_port<loader>(wbase, xbase, ybase, p, tgi, tiitg, sgitg, temp); \
+    }
+MM_PORT_KERNEL(mm_q8_0_port, MmLoadQ8_0)
+MM_PORT_KERNEL(mm_q4_k_port, MmLoadQ4K)
+MM_PORT_KERNEL(mm_q6_k_port, MmLoadQ6K)
 
 // mm_tile 128 rows tall (i#1074): 128 weight rows x 32 tokens, a
 // threadgroup of 256 (8 simdgroups), so each staged token tile serves
