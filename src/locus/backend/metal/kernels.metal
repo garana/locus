@@ -1898,6 +1898,133 @@ kernel void mm_q8_0_gg(device const uchar* wbase [[buffer(0)]],
     }
 }
 
+// Test kernel (i#1074): mm_q8_0_gg with A and B staged in float, not
+// half (main's mm_tile precision), to tell its structure's gain from
+// the half staging's. 12 KB: sa (64 x 32) and sb (32 x 32) in float;
+// the output stage (64 x 32) fits in it.
+kernel void mm_q8_0_ggf(device const uchar* wbase [[buffer(0)]],
+                        device const float* xbase [[buffer(1)]],
+                        device float* ybase [[buffer(2)]],
+                        constant MmParams& p [[buffer(3)]],
+                        uint tgi [[threadgroup_position_in_grid]],
+                        ushort tiitg [[thread_index_in_threadgroup]],
+                        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short NR0 = 64, NR1 = 32, NK = 32;
+    constexpr short NL0 = NK / 16, NL1 = NK / 8;
+    threadgroup float temp[NR0 * NK + NR1 * NK];
+    threadgroup float* sa = temp;
+    threadgroup float* sb = sa + NR0 * NK;
+    const uint tok_tiles = (p.n_tok + NR1 - 1) / NR1;
+    const int r0 = (tgi / tok_tiles) * NR0;
+    const int r1 = (tgi % tok_tiles) * NR1;
+    const short nr0 = (int(p.rows) - r0 < NR0) ? short(int(p.rows) - r0) : NR0;
+    const short nr1 =
+        (int(p.n_tok) - r1 < NR1) ? short(int(p.n_tok) - r1) : NR1;
+    const short lr0 = (short(tiitg) / NL0) < nr0 ? (short(tiitg) / NL0)
+                                                 : short(nr0 - 1);
+    const short lr1 = (short(tiitg) / NL1) < nr1 ? (short(tiitg) / NL1)
+                                                 : short(nr1 - 1);
+    const short il0 = short(tiitg) % NL0;
+    short il = il0;
+    const ulong nb01 = ulong(p.cols / 32) * 34;
+    device const GgBlockQ8_0* x =
+        (device const GgBlockQ8_0*)(wbase + p.w_off + nb01 * (r0 + lr0));
+    const short iy = 8 * (short(tiitg) % NL1);
+    device const float* y =
+        xbase + p.x_off + ulong(r1 + lr1) * p.x_stride + iy;
+
+    simdgroup_float8x8 ma[4];
+    simdgroup_float8x8 mb[2];
+    simdgroup_float8x8 mc[8];
+    for (short i = 0; i < 8; i++) {
+        mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    }
+    for (uint loop_k = 0; loop_k < p.cols; loop_k += NK) {
+        float4x4 temp_a;
+        {
+            device const packed_char4* qs =
+                (device const packed_char4*)x->qs;
+            const float d = x->d;
+            for (int i = 0; i < 4; ++i) {
+                temp_a[i] = float4(char4(qs[4 * il + i])) * d;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+        for (short i = 0; i < 16; i++) {
+            const short sx = 2 * il0 + i / 8;
+            const short sy = (short(tiitg) / NL0) / 8;
+            const short lx = (short(tiitg) / NL0) % 8;
+            const short ly = i % 8;
+            const short ib = 8 * sx + sy;
+            *(sa + 64 * ib + 8 * ly + lx) = temp_a[i / 4][i % 4];
+        }
+        {
+            const short sx = short(tiitg) % NL1;
+            const short sy = (short(tiitg) / NL1) / 8;
+            const short ly = (short(tiitg) / NL1) % 8;
+            const short ib = 4 * sx + sy;
+            *(threadgroup float2x4*)(sb + 64 * ib + 8 * ly) =
+                *((device const float2x4*)y);
+        }
+        il = (il + 2 < 2) ? il + 2 : il % 2;
+        x = (il < 2) ? x + 1 : x;
+        y += NK;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup const float* lsma = sa + 4 * 64 * (sgitg % 2);
+        threadgroup const float* lsmb = sb + 2 * 64 * (sgitg / 2);
+#pragma clang loop unroll(full)
+        for (short ik = 0; ik < NK / 8; ik++) {
+            simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+            for (short i = 0; i < 4; i++) {
+                simdgroup_load(ma[i], lsma + 64 * i, 8, 0, false);
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+            for (short i = 0; i < 2; i++) {
+                simdgroup_load(mb[i], lsmb + 64 * i, 8, 0, false);
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+            for (short i = 0; i < 8; i++) {
+                simdgroup_multiply_accumulate(mc[i], mb[i / 4], ma[i % 4],
+                                              mc[i]);
+            }
+            lsma += 8 * 64;
+            lsmb += 4 * 64;
+        }
+    }
+    device float* yo = ybase + p.out_off;
+    if (r0 + NR0 <= int(p.rows) && r1 + NR1 <= int(p.n_tok)) {
+        device float* C = yo + (r0 + 32 * (sgitg & 1)) +
+                          ulong(r1 + 16 * (sgitg >> 1)) * p.out_stride;
+        for (short i = 0; i < 8; i++) {
+            simdgroup_store(mc[i],
+                            C + 8 * (i % 4) + ulong(8 * p.out_stride) * (i / 4),
+                            p.out_stride, 0, false);
+        }
+    } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* temp_str =
+            temp + 32 * (sgitg & 1) + (16 * (sgitg >> 1)) * NR0;
+        for (short i = 0; i < 8; i++) {
+            simdgroup_store(mc[i], temp_str + 8 * (i % 4) + 8 * NR0 * (i / 4),
+                            NR0, 0, false);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg == 0) {
+            for (int j = tiitg; j < nr1; j += NR1) {
+                device float* D = yo + r0 + ulong(r1 + j) * p.out_stride;
+                threadgroup float* Cs = temp + j * NR0;
+                for (int i = 0; i < nr0; i++) {
+                    D[i] = Cs[i];
+                }
+            }
+        }
+    }
+}
+
 MM_LLF_KERNEL(mm_q4_k, MmLoadQ4K)
 MM_LLF_KERNEL(mm_q6_k, MmLoadQ6K)
 MM_LLF_KERNEL(mm_q8_0, MmLoadQ8_0)
