@@ -127,16 +127,21 @@ TEST_CASE("batched prefill matches per-token prefill on a quantized cache",
     for (const auto kv : {locus::kv::KvType::kF16, locus::kv::KvType::kQ8,
                           locus::kv::KvType::kQ4}) {
         CAPTURE(static_cast<int>(kv));
-        auto run = [&](bool batched) {
+        // budget 0: the prompt in one chunk; 4: chunks of 4 tokens, so a
+        // later chunk attends over rows earlier chunks stored.
+        auto run = [&](bool batched, std::uint32_t budget) {
             Engine::Config cfg;
             cfg.batched_prefill = batched;
             cfg.kv_type = kv;
+            cfg.prefill_budget = budget;
             Engine engine(model, tok.eos_id(), cfg);
             auto id = engine.submit(prompt, 24);
             engine.run_to_completion();
             return engine.get(id)->generated;
         };
-        REQUIRE(run(true) == run(false));
+        const auto want = run(false, 0);
+        REQUIRE(run(true, 0) == want);
+        REQUIRE(run(true, 4) == want);
     }
 }
 
