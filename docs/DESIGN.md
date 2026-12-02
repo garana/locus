@@ -383,7 +383,8 @@ The areas built after the MVP:
   `ggml/src/ggml-cpu/arch/arm/repack.cpp` at llama.cpp a956a85, sha256
   eb7f06d5...37c2 in the file), and its Metal Q8_0 `kernel_mul_mm`,
   staged in float (`mm_q8_0_port` in `backend/metal/kernels.metal`,
-  from `ggml/src/ggml-metal/kernels/mul_mm.metal` at llama.cpp b12774),
+  from `ggml/src/ggml-metal/kernels/mul_mm.metal` at llama.cpp b12774,
+  sha256 627a0b9c...c0bc in the file),
   under the same MIT notice (`third_party/ggml/LICENSE`).
 - No FetchContent and no network at configure or build time.
 - Optional system dependencies, found at configure time: the Vulkan

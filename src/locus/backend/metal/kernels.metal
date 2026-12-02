@@ -1742,8 +1742,10 @@ MM_KERNEL(mm_bf16, MmLoadBF16)
 
 // The Q8_0 prefill matmul on Apple family 9 (i#1360): llama.cpp's
 // kernel_mul_mm for Q8_0 x f32 (ggml/src/ggml-metal/kernels/mul_mm.metal
-// at llama.cpp b12774, MIT, Copyright (c) 2023-2026 The ggml authors:
-// see third_party/ggml/LICENSE), ported by m2 (i#1074), with A and B
+// at llama.cpp b12774, commit 17152752, that file's sha256
+// 627a0b9c50b4f334dc55e6a6a3006751d94fd873e889d6c9c562b58e0419c0bc;
+// MIT, Copyright (c) 2023-2026 The ggml authors:
+// see third_party/ggml/LICENSE), ported in i#1074, with A and B
 // staged in float as mm_tile does (llama.cpp stages them in half before
 // M5), and MmParams' accumulate. 64 rows x 32 tokens a threadgroup of
 // 128; threadgroup tgi takes token tile tgi % tok_tiles of row tile tgi
@@ -1832,8 +1834,13 @@ kernel void mm_q8_0_port(device const uchar* wbase [[buffer(0)]],
             const short sy = (short(tiitg) / NL1) / 8;
             const short ly = (short(tiitg) / NL1) % 8;
             const short ib = 4 * sx + sy;
-            *(threadgroup float2x4*)(sb + 64 * ib + 8 * ly) =
-                *((device const float2x4*)y);
+            // packed: a token row's offset need not be 16-byte aligned
+            // (as mm_tile reads it).
+            device const packed_float4* src = (device const packed_float4*)y;
+            threadgroup float4* dst =
+                (threadgroup float4*)(sb + 64 * ib + 8 * ly);
+            dst[0] = float4(src[0]);
+            dst[1] = float4(src[1]);
         }
         il = (il + 2 < 2) ? il + 2 : il % 2;
         x = (il < 2) ? x + 1 : x;
