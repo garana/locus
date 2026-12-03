@@ -1202,7 +1202,7 @@ void TransformerModel::attend_plain_batch(
     // An f16 cache (forward_batch_decode lets one in only where the
     // attention reads its halves as stored, i#1356): RoPE on the batch's
     // own K rows, then each stored through the codec.
-    const bool f16 = cache.quantized();
+    const bool f16 = cache.geometry().kv_type == kv::KvType::kF16;
     for (std::uint32_t t = 0; t < n; ++t) {
         const kv::PagedKvCache::Seq& s = *seqs[t];
         const std::span<float> q(b.q.data() + std::size_t{t} * E, E);
