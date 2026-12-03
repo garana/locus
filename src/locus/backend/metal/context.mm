@@ -306,7 +306,8 @@ void Context::abandon_batch() noexcept {
 
 void Context::dispatch(std::string_view name, std::span<const Arg> args,
                        std::span<const std::byte> params,
-                       std::uint32_t threads, std::uint32_t group) {
+                       std::uint32_t threads, std::uint32_t group,
+                       std::uint32_t tg_mem) {
     const auto it = impl_->kernels.find(std::string(name));
     if (it == impl_->kernels.end()) {
         throw std::invalid_argument("metal: no kernel " + std::string(name));
@@ -347,6 +348,9 @@ void Context::dispatch(std::string_view name, std::span<const Arg> args,
         }
         if (!params.empty()) {
             [enc setBytes:params.data() length:params.size() atIndex:i];
+        }
+        if (tg_mem != 0) {
+            [enc setThreadgroupMemoryLength:tg_mem atIndex:0];
         }
         [enc dispatchThreadgroups:MTLSizeMake((threads + group - 1) / group,
                                               1, 1)

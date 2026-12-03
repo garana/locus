@@ -101,8 +101,11 @@ still uses Accelerate for its CPU prefill. tok/s:
 | qwen2.5-0.5b-instruct-q8_0 | decode 128              | 187.7  | 191.7           | 0.98x | 154.8      | 176.2         | 0.88x |
 | qwen2.5-0.5b-instruct-q8_0 | prefill 2048 (2123 tok) | 3690.0 | 5264.1          | 0.70x | 722.0      | 652.1         | 1.11x |
 
-Metal prefill is the gap (#1074): the prefill matmuls run at about
-3.7 TFLOP/s against llama.cpp's about 4.8.
+Metal prefill is the gap (#1074): the float-staged prefill matmuls run
+at about 3.7 TFLOP/s against llama.cpp's about 4.8. Q8_0 now takes a
+half-staged one at llama.cpp's rate (#1379: 1.58 against 1.60 ms at
+2048 x 2048 x 983 tokens; Llama 1B Q8_0 prefill 1837 -> 2024 tok/s);
+the K-quants still take the float tile.
 
 ## Apple M4 Max
 

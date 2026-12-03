@@ -489,6 +489,98 @@ TEST_CASE("metal matmuls match the CPU matvec per token",
     ctx.free(none);
 }
 
+// i#1379: the default Q8_0 prefill matmul (LOCUS_METAL_MM_TILE unset),
+// staged in half, against the CPU matvec per token: rows and tokens off
+// its 64 x 32 tile, strided rows, plain and accumulated. Half staging
+// rounds each activation and weight to 11 bits, so each output is held
+// to 4e-3 of the RMS of its token's outputs (about 2e-3 seen), not to
+// the float tiles' 1e-4.
+TEST_CASE("metal half-staged Q8_0 matmul tracks the CPU matvec",
+          "[metal]") {
+    if (!Context::usable()) {
+        SKIP("no Metal device");
+    }
+    namespace mb = locus::backend::metal;
+    Context& ctx = Context::get();
+    std::mt19937 rng(23);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    struct EnvGuard {
+        std::string old;
+        bool had = false;
+        EnvGuard() {
+            if (const char* e = std::getenv("LOCUS_METAL_MM_TILE")) {
+                old = e;
+                had = true;
+                ::unsetenv("LOCUS_METAL_MM_TILE");
+            }
+        }
+        ~EnvGuard() {
+            if (had) {
+                ::setenv("LOCUS_METAL_MM_TILE", old.c_str(), 1);
+            }
+        }
+    } guard;
+    const TensorType ty = TensorType::kQ8_0;
+    for (const auto& [rows, cols, n_tok] :
+         {std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>{200, 512,
+                                                                  37},
+          {64, 256, 1}, {1027, 3072, 70}, {128, 2048, 64}}) {
+        CAPTURE(rows, cols, n_tok);
+        const auto w = random_weights(ty, rows, cols, rows);
+        const locus::backend::Mat m{ty, w.data(), rows, cols};
+        const std::uint32_t xs = cols + 8, os = rows + 4;
+        std::vector<float> x(std::size_t{n_tok} * xs);
+        for (auto& v : x) {
+            v = dist(rng);
+        }
+        std::vector<float> init(std::size_t{n_tok} * os);
+        for (auto& v : init) {
+            v = dist(rng);
+        }
+        Context::Buffer wb = ctx.upload(w);
+        Context::Buffer xb = ctx.upload(std::as_bytes(std::span(x)));
+        for (const bool acc : {false, true}) {
+            CAPTURE(acc);
+            Context::Buffer ob = ctx.upload(std::as_bytes(std::span(init)));
+            {
+                std::lock_guard lk(mb::device_mutex());
+                REQUIRE(mb::record_matmul(ctx, ty, rows, cols, n_tok, wb, 0,
+                                          xb, 0, xs, ob, 0, os, acc));
+            }
+            const auto* got = static_cast<const float*>(ob.data);
+            std::vector<float> want(rows);
+            double worst = 0.0;
+            for (std::uint32_t t = 0; t < n_tok; ++t) {
+                locus::backend::matvec(
+                    m, {x.data() + std::size_t{t} * xs, cols}, want);
+                double ss = 0.0;
+                for (const float v : want) {
+                    ss += double(v) * v;
+                }
+                const double rms = std::sqrt(ss / rows);
+                for (std::uint32_t r = 0; r < rows; ++r) {
+                    const float base =
+                        acc ? init[std::size_t{t} * os + r] : 0.0f;
+                    const double err = std::abs(
+                        double(got[std::size_t{t} * os + r]) -
+                        (double(base) + want[r]));
+                    worst = std::max(worst, err / rms);
+                }
+                // Past the rows, the stride's padding is untouched.
+                for (std::uint32_t r = rows; r < os; ++r) {
+                    REQUIRE(got[std::size_t{t} * os + r] ==
+                            init[std::size_t{t} * os + r]);
+                }
+            }
+            CAPTURE(worst);
+            CHECK(worst <= 4e-3);
+            ctx.free(ob);
+        }
+        ctx.free(wb);
+        ctx.free(xb);
+    }
+}
+
 // i#1191: the 8-token-wide matmul against the CPU matvec per column,
 // at 1 to 13 columns (tails of the 8-wide tile), rows off the 64-row
 // tile, strided columns, plain and accumulated.
@@ -1003,9 +1095,20 @@ TEST_CASE("metal matvec_batch matches the CPU batch, row-major",
         }
         locus::backend::matvec_batch_scalar(m, x, want, n);
         mb::matvec_batch(m, x, got, n);
+        // Q8_0 takes the half-staged matmul (i#1379): within 4e-3 of
+        // the outputs' RMS, as its own test holds.
+        double ss = 0.0;
+        for (const float v : want) {
+            ss += double(v) * v;
+        }
+        const double tol = 4e-3 * std::sqrt(ss / double(want.size()));
         for (std::size_t i = 0; i < want.size(); ++i) {
-            REQUIRE(got[i] ==
-                    Catch::Approx(want[i]).margin(1e-3).epsilon(1e-4));
+            if (t == TensorType::kQ8_0) {
+                REQUIRE(std::abs(double(got[i]) - want[i]) <= tol);
+            } else {
+                REQUIRE(got[i] ==
+                        Catch::Approx(want[i]).margin(1e-3).epsilon(1e-4));
+            }
         }
     }
     const auto& ops = mb::image_ops();
@@ -1370,9 +1473,21 @@ TEST_CASE("metal::Seq ops match CPU references", "[metal]") {
             std::vector<float> want(rows);
             for (std::uint32_t t = 0; t < n; ++t) {
                 locus::backend::matvec(w, {x.data() + at(t, 0), d}, want);
+                // Q8_0 takes the half-staged matmul (i#1379): within
+                // 4e-3 of the token's output RMS, as its own test holds.
+                double ss = 0.0;
+                for (const float v : want) {
+                    ss += double(v) * v;
+                }
+                const double tol = 4e-3 * std::sqrt(ss / rows);
                 for (std::uint32_t r = 0; r < rows; ++r) {
-                    REQUIRE(near(got[4 + std::size_t{t} * (rows + 4) + r],
-                                 want[r] + b[r]));
+                    const float g = got[4 + std::size_t{t} * (rows + 4) + r];
+                    if (ty == TensorType::kQ8_0) {
+                        REQUIRE(std::abs(double(g) - (want[r] + b[r])) <=
+                                tol);
+                    } else {
+                        REQUIRE(near(g, want[r] + b[r]));
+                    }
                 }
             }
         }
