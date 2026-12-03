@@ -1159,8 +1159,8 @@ TEST_CASE("matvec_batch_sse4_q8k matches the per-token and scalar q8k "
             }
         }
     };
-    // 8 blocks (2048 columns): the token tile is 48, so n = 50 spans two
-    // tiles.
+    // 8 blocks (2048 columns): the token tile is 48, so n = 50 and 51
+    // span two tiles, the second a tail of 2 and of 3 tokens.
     for (TensorType t : {TensorType::kQ2_K, TensorType::kQ3_K,
                          TensorType::kQ4_K, TensorType::kQ5_K,
                          TensorType::kQ6_K}) {
@@ -1170,6 +1170,7 @@ TEST_CASE("matvec_batch_sse4_q8k matches the per-token and scalar q8k "
             w.insert(w.end(), row.begin(), row.end());
         }
         check(Mat{t, w.data(), rows, 8 * 256}, 50);
+        check(Mat{t, w.data(), rows, 8 * 256}, 51);
     }
     // Block-32 weights, 25 blocks a row (the odd tail block runs): Q8_0
     // takes the SSE4 kernel, Q4_0 and IQ4_NL the nibble-decoding one,
@@ -1189,7 +1190,9 @@ TEST_CASE("matvec_batch_sse4_q8k matches the per-token and scalar q8k "
             const std::uint16_t d = f32_to_f16(scale_d(rng));
             std::memcpy(w.data() + bl * bytes, &d, 2);
         }
+        // Tails of 3, 2 and 1 tokens after the four-token steps.
         check(Mat{t, w.data(), rows, 800}, 7);
+        check(Mat{t, w.data(), rows, 800}, 6);
         std::vector<std::byte> w2(std::size_t{rows} * 44 * bytes);
         for (auto& by : w2) {
             by = static_cast<std::byte>(byte_d(rng));
