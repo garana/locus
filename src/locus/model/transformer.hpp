@@ -728,6 +728,13 @@ class TransformerModel {
      * (every CPU/CUDA backend + arch; Vulkan opts out). */
     bool supports_batch() const;
 
+    /** @returns Whether the CPU attention can read an f16 KV cache's
+     * rows as stored for this model (i#1365): GQA attention (plain,
+     * qwen2 or qwen3), head size a multiple of 8, K / V rows of
+     * n_kv_heads * head_dim floats, a multiple of kv::kKvBlock. The
+     * backend decides the rest (attend_f16_rows). */
+    bool f16_kv_rows() const;
+
     /** @returns true when forward_batch_decode runs: every
      * supports_batch() backend, plus Vulkan, which runs the step
      * through its multi-sequence forward (forward_embeddings). */

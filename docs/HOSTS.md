@@ -274,7 +274,8 @@ on a Raspberry Pi 5 (BCM2712, 4 Cortex-A76 at 2.4 GHz), 4 GB RAM,
 V3D 7.1 (Mesa 24.2.8, Vulkan 1.2); Debian 12, GCC 12.
 
 Automatic: `neon` (it uses its dotprod kernels on this CPU).
-Recommended: no flags; leave `--kv-type` at f32 and `--engines` at 1.
+Recommended: no flags; leave `--kv-type` at its default (f16 for a GQA
+model, #1365) and `--engines` at 1.
 
 Against llama.cpp (a956a85, CPU build, `-ngl 0`, 4 threads;
 2026-12-01, started from 56 C, 70 C at the end, not throttled), main
