@@ -174,10 +174,10 @@ against a running max, in one pass over the keys and values (decode
 and prefill alike, so they agree), and reads an f16 cache as stored,
 widened in registers: half the reads, so after a 2048-token prompt
 Llama 3.2 1B decodes 1.3 to 1.4 times faster with `--kv-type f16`
-than with f32 on a Pi 5 (muse_spark's own attention loop still copies
-it to f32 on decode). On x86 CPUs with AVX, one-token
-Q4_K and Q6_K rows take llama.cpp's float order (Llama 3.2 1B Q4_K_M
-decode 9% faster on an i5-2400).
+(the tools' default there for a GQA model) than with f32 on a Pi 5
+(muse_spark's own attention loop still copies it to f32 on decode). On
+x86 CPUs with AVX, one-token Q4_K and Q6_K rows take llama.cpp's float
+order (Llama 3.2 1B Q4_K_M decode 9% faster on an i5-2400).
 `LOCUS_CPU_FAST=1` opts in to CPU kernels with a different float order
 (on Apple, prefill matmuls of 32 tokens or more through Accelerate's
 `cblas_sgemm` in 2048-token chunks, about 26% faster on a 1680-token

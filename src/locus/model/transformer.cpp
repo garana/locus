@@ -1509,6 +1509,14 @@ void TransformerModel::embed(std::span<const tok::TokenId> tokens,
     std::copy_n(ws.xb.data(), hp_.n_embd, out.data());
 }
 
+bool TransformerModel::f16_kv_rows() const {
+    const std::uint32_t kvd = spec_->kv_dim(hp_);
+    return (spec_->plain_attention || spec_->qwen2_attention ||
+            spec_->qwen3_attention) &&
+           hp_.head_dim % 8 == 0 && kvd == hp_.n_kv_heads * hp_.head_dim &&
+           kvd % kv::kKvBlock == 0;
+}
+
 bool TransformerModel::supports_batch() const {
     // forward_batch batches the FFN through op.matvec and reuses
     // the per-token attention, so every CPU/CUDA arch (llama /

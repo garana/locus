@@ -15,6 +15,7 @@
 #include "locus/gguf/gguf.hpp"
 #include "locus/kv/kv_quant.hpp"
 #include "locus/model/arch.hpp"
+#include "locus/model/transformer.hpp"
 #include "locus/pipeline/net.hpp"
 #include "locus/sys/features.hpp"
 
@@ -323,7 +324,8 @@ inline constexpr const char* kCommonHelp =
     "                   to the engine its longest prefix last went to\n"
     "                   (unless that one is busier)\n"
     "  --kv-type T      KV cache precision: f32 (the default, but on\n"
-    "                   Metal on an M3 or later), f16 (half the cache\n"
+    "                   Metal on an M3 or later and on the ARM CPU\n"
+    "                   backend for GQA models), f16 (half the cache\n"
     "                   and attention reads; the default there), q8, q4\n"
     "  --prefix-cache-dir DIR  keep evicted prompt-prefix KV in DIR and\n"
     "                   read it back on a later match, also after a\n"
@@ -608,25 +610,38 @@ struct BackendArgs {
 /**
  * The KV cache type without --kv-type (i#1245): f16 on Metal from Apple
  * family 9 (the M4 Max: decode at 2101 positions +5% Q8_0, +6.5%
- * Q4_K_M), f32 below it (the M2 Pro, family 8: -4% to +2%) and on
- * other backends.
+ * Q4_K_M), f32 below it (the M2 Pro, family 8: -4% to +2%). On the
+ * neon backend f16 for a model whose attention reads the stored halves
+ * (TransformerModel::f16_kv_rows), i#1365: decode level at 29 tokens,
+ * up to 1.35 times f32's at 2120 (M2 Pro CPU; 1.3 to 1.4 times on a
+ * Pi 5 at 2048), prefill the same or faster. f32 elsewhere.
  * @param backend The backend picked for the model.
  * @param apple_family The Metal GPU's Apple family (0 if none).
+ * @param f16_kv_rows The model's f16_kv_rows().
  * @returns The KV type.
  */
 inline locus::kv::KvType default_kv_type(std::string_view backend,
-                                         int apple_family) {
-    return backend == "metal" && apple_family >= 9 ? locus::kv::KvType::kF16
-                                                   : locus::kv::KvType::kF32;
+                                         int apple_family,
+                                         bool f16_kv_rows = false) {
+    if (backend == "metal" && apple_family >= 9) {
+        return locus::kv::KvType::kF16;
+    }
+    if (backend == "neon" && f16_kv_rows) {
+        return locus::kv::KvType::kF16;
+    }
+    return locus::kv::KvType::kF32;
 }
 
-/** default_kv_type for the backend picked, reading the Metal GPU's
- *  family when it is Metal. */
-inline locus::kv::KvType default_kv_type(std::string_view backend) {
+/** default_kv_type for the backend picked and the model, reading the
+ *  Metal GPU's family when it is Metal. */
+inline locus::kv::KvType default_kv_type(
+    std::string_view backend, const locus::model::TransformerModel& model) {
     return default_kv_type(
-        backend, backend == "metal"
-                     ? locus::backend::metal::Context::get().apple_family()
-                     : 0);
+        backend,
+        backend == "metal"
+            ? locus::backend::metal::Context::get().apple_family()
+            : 0,
+        model.f16_kv_rows());
 }
 
 /**

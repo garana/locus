@@ -85,8 +85,11 @@ Correctness first, then CPU throughput, then GPU.
   q8 and q4 run the per-op path there. f16 (K and V rounded to halves
   as written, read back as float; half the attention's reads) is the
   tools' default from Apple family 9 (i#1245: decode at 2k positions 5
-  to 7% faster on the M4 Max); below it (the M2 Pro: -4% to +2%) and
-  on the other backends f32 is.
+  to 7% faster on the M4 Max), and on the neon backend for a GQA model
+  whose attention reads the stored halves (i#1365: decode level at 29
+  tokens, 1.25 to 1.35 times f32's at 2k on the M2 Pro's CPU, 1.3 to
+  1.4 times on a Pi 5; prefill the same or faster); below family 9 on
+  Metal (the M2 Pro: -4% to +2%) and on the other backends f32 is.
 
 ### 4.2 Scheduler (continuous batching)
 
