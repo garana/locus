@@ -20,9 +20,9 @@ using backend::Ops;
 /**
  * One token's GQA attention (gqa_attend) at position pos over rows t0
  * .. pos of layer l of a quantized cache, whose rows at pos are stored:
- * an f16 cache read as stored where the kernel widens it (i#1356), else
- * those rows decoded to f32 once. Both give the same values, so the
- * same bits.
+ * read as stored where the kernel decodes them in registers (f16,
+ * i#1356; q8 / q4, i#1368), else those rows decoded to f32 once. Both
+ * give the same values, so the same bits.
  */
 void attend_quantized(const kv::PagedKvCache& cache,
                       const kv::PagedKvCache::Seq& seq, std::uint32_t l,
@@ -31,18 +31,44 @@ void attend_quantized(const kv::PagedKvCache& cache,
     const std::uint32_t hd = hp.head_dim;
     const std::uint32_t group = hp.n_heads / hp.n_kv_heads;
     const std::uint32_t n = pos + 1 - t0;
-    if (cache.geometry().kv_type == kv::KvType::kF16 &&
-        attend_f16_rows(isa, hd)) {
-        gqa_attend(
-            q, out, hp.n_heads, hd, group, n - 1, hp.kq_scale,
-            [&](std::uint32_t t) {
-                return cache.half_row(seq, l, t0 + t, false);
-            },
-            [&](std::uint32_t t) {
-                return cache.half_row(seq, l, t0 + t, true);
-            },
-            kAttendMinWork, isa);
-        return;
+    const kv::KvType type = cache.geometry().kv_type;
+    if (attend_f16_rows(isa, hd)) {
+        const auto run = [&](const auto& krow, const auto& vrow) {
+            gqa_attend(q, out, hp.n_heads, hd, group, n - 1, hp.kq_scale,
+                       krow, vrow, kAttendMinWork, isa);
+        };
+        switch (type) {
+            case kv::KvType::kF16:
+                run([&](std::uint32_t t) {
+                        return cache.half_row(seq, l, t0 + t, false);
+                    },
+                    [&](std::uint32_t t) {
+                        return cache.half_row(seq, l, t0 + t, true);
+                    });
+                return;
+            case kv::KvType::kQ8:
+                run([&](std::uint32_t t) {
+                        return KvQ8Row{
+                            cache.quant_row(seq, l, t0 + t, false), 0};
+                    },
+                    [&](std::uint32_t t) {
+                        return KvQ8Row{
+                            cache.quant_row(seq, l, t0 + t, true), 0};
+                    });
+                return;
+            case kv::KvType::kQ4:
+                run([&](std::uint32_t t) {
+                        return KvQ4Row{
+                            cache.quant_row(seq, l, t0 + t, false), 0};
+                    },
+                    [&](std::uint32_t t) {
+                        return KvQ4Row{
+                            cache.quant_row(seq, l, t0 + t, true), 0};
+                    });
+                return;
+            case kv::KvType::kF32:
+                break;
+        }
     }
     const std::size_t kv_dim = std::size_t{hp.n_kv_heads} * hd;
     std::vector<float> kmat(n * kv_dim), vmat(n * kv_dim);

@@ -24,6 +24,12 @@ enum class KvType : std::uint8_t {
 /** Elements per quantization block (both Q8 and Q4). */
 inline constexpr std::size_t kKvBlock = 32;
 
+/** Q8 block bytes: f16 scale + 32 int8. */
+inline constexpr std::size_t kQ8Block = 2 + kKvBlock;  // 34
+/** Q4 block bytes: f16 scale + 32 packed nibbles (16 bytes); element
+ *  j < 16 is byte j's low nibble, j >= 16 byte j - 16's high one. */
+inline constexpr std::size_t kQ4Block = 2 + kKvBlock / 2;  // 18
+
 /**
  * @returns Bytes one row of `n` elements occupies in `type`. `n`
  *     must be a multiple of kKvBlock for the quantized types.

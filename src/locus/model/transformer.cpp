@@ -1857,12 +1857,10 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
     const bool quant = cache.quantized();
     std::vector<float> kmat, vmat;  // a quantized cache's decoded rows
     const std::uint32_t hd = hp_.head_dim;
-    // An f16 cache's rows attended as stored where the kernel widens
-    // them (i#1356); else every non-f32 cache is decoded into kmat /
-    // vmat a chunk.
-    const bool f16_rows =
-        cache.geometry().kv_type == kv::KvType::kF16 &&
-        attend_f16_rows(attend_isa(op), hd);
+    // A non-f32 cache's rows attended as stored where the kernel
+    // decodes them in registers (f16, i#1356; q8 / q4, i#1368); else
+    // they are decoded into kmat / vmat a chunk.
+    const bool stored_rows = quant && attend_f16_rows(attend_isa(op), hd);
     // q is n_heads * head_dim wide: n_embd for llama and qwen2, wider
     // for qwen3 (Qwen3-0.6B: 16 * 128 against 1024).
     const std::size_t q_dim = std::size_t{hp_.n_heads} * hd;
@@ -1986,7 +1984,7 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                 }
             });
             cache.sync_rows(seq, l, base, n);
-            if (quant && !f16_rows) {
+            if (quant && !stored_rows) {
                 // The layer's rows 0 .. base + n - 1 decoded once, the
                 // chunk's own rows read back through the codec as the
                 // one-token path reads them.
@@ -2005,20 +2003,47 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
             // one dispatch: on the GPU over the device KV mirror when
             // there is one (the same bits per token as the decode path;
             // F32 caches only), else on the host.
-            if (f16_rows) {
-                // An f16 cache read as stored, widened in the kernel
-                // (i#1356): the same values as its decoded rows, half
-                // the bytes, and no whole-layer copy.
-                gqa_attend_batch(
-                    qb.data(), ab.data(), q_dim, n, base, hp_.n_heads, hd,
-                    group, hp_.kq_scale,
-                    [&](std::uint32_t p) {
-                        return cache.half_row(seq, l, p, false);
-                    },
-                    [&](std::uint32_t p) {
-                        return cache.half_row(seq, l, p, true);
-                    },
-                    attend_isa(op));
+            if (stored_rows) {
+                // The cache read as stored, decoded in the kernel: the
+                // same values as its decoded rows, fewer bytes, and no
+                // whole-layer copy.
+                const auto run = [&](const auto& krow, const auto& vrow) {
+                    gqa_attend_batch(qb.data(), ab.data(), q_dim, n, base,
+                                     hp_.n_heads, hd, group, hp_.kq_scale,
+                                     krow, vrow, attend_isa(op));
+                };
+                switch (cache.geometry().kv_type) {
+                    case kv::KvType::kF16:
+                        run([&](std::uint32_t p) {
+                                return cache.half_row(seq, l, p, false);
+                            },
+                            [&](std::uint32_t p) {
+                                return cache.half_row(seq, l, p, true);
+                            });
+                        break;
+                    case kv::KvType::kQ8:
+                        run([&](std::uint32_t p) {
+                                return KvQ8Row{
+                                    cache.quant_row(seq, l, p, false), 0};
+                            },
+                            [&](std::uint32_t p) {
+                                return KvQ8Row{
+                                    cache.quant_row(seq, l, p, true), 0};
+                            });
+                        break;
+                    case kv::KvType::kQ4:
+                        run([&](std::uint32_t p) {
+                                return KvQ4Row{
+                                    cache.quant_row(seq, l, p, false), 0};
+                            },
+                            [&](std::uint32_t p) {
+                                return KvQ4Row{
+                                    cache.quant_row(seq, l, p, true), 0};
+                            });
+                        break;
+                    case kv::KvType::kF32:
+                        break;
+                }
             } else if (!device_gqa_attend(op, cache, seq, l, hp_, base, n,
                                           qb.data(), ab.data(), q_dim)) {
                 gqa_attend_batch(
