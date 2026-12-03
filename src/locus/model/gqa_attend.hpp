@@ -19,6 +19,7 @@
 
 #include "locus/backend/cpu_ops.hpp"
 #include "locus/backend/registry.hpp"
+#include "locus/kv/kv_quant.hpp"
 #include "locus/kv/paged_cache.hpp"
 #include "locus/model/transformer.hpp"
 #include "locus/sys/thread_pool.hpp"
@@ -251,9 +252,29 @@ inline AttendIsa attend_isa(const backend::Ops& op) {
         "f16 KV rows need the NEON FMA attention (attend_f16_rows)");
 }
 
-/** @returns Whether gqa_attend_batch can read an f16 cache's rows as
- *  they are stored (std::uint16_t halves, widened in registers;
- *  i#1356): the NEON FMA build, hd a multiple of 8. */
+/** Elements per q8 / q4 block of a KV row. */
+inline constexpr std::uint32_t kKvRowBlock = kv::kKvBlock;
+
+/** A q8 KV cache row as a pointer (i#1368): its stored bytes and an
+ *  element offset, which + moves; kv_ld4 decodes 4 elements. */
+struct KvQ8Row {
+    static constexpr std::size_t kBlockBytes = kv::kQ8Block;
+    const std::uint8_t* row;
+    std::size_t off;
+    KvQ8Row operator+(std::size_t n) const { return {row, off + n}; }
+};
+
+/** A q4 KV cache row as a pointer, as KvQ8Row. */
+struct KvQ4Row {
+    static constexpr std::size_t kBlockBytes = kv::kQ4Block;
+    const std::uint8_t* row;
+    std::size_t off;
+    KvQ4Row operator+(std::size_t n) const { return {row, off + n}; }
+};
+
+/** @returns Whether the attention can read a non-f32 cache's rows as
+ *  they are stored (f16 halves, i#1356; q8 / q4 blocks, i#1368),
+ *  decoded in registers: the NEON FMA build, hd a multiple of 8. */
 inline bool attend_f16_rows(AttendIsa isa, std::uint32_t hd) {
 #if defined(__aarch64__)
     return isa == AttendIsa::kFma && hd % 8 == 0;
@@ -463,17 +484,57 @@ struct Lanes8x {
     return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(p)));
 }
 
-/** The element of a row callback's rows: float, or std::uint16_t for an
- *  f16 cache's halves (the NEON FMA build only). */
+/** Four elements of a q8 / q4 cache row (i#1368): the block's f16
+ *  scale widened, then each quant (q8: int8; q4: nibble minus 8) as a
+ *  float times it, the one multiply kv_dequantize_row does, so the same
+ *  values. The 4 never cross a block (offsets are multiples of 4). */
+[[gnu::always_inline]] inline float32x4_t kv_ld4(KvQ8Row p) {
+    const std::uint8_t* blk =
+        p.row + (p.off / kKvRowBlock) * KvQ8Row::kBlockBytes;
+    std::uint16_t h;
+    std::memcpy(&h, blk, 2);
+    const float d = vgetq_lane_f32(
+        vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(h))), 0);
+    std::int32_t q4;
+    std::memcpy(&q4, blk + 2 + p.off % kKvRowBlock, 4);
+    const int16x8_t q16 = vmovl_s8(vreinterpret_s8_s32(vdup_n_s32(q4)));
+    return vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16))), d);
+}
+[[gnu::always_inline]] inline float32x4_t kv_ld4(KvQ4Row p) {
+    const std::uint8_t* blk =
+        p.row + (p.off / kKvRowBlock) * KvQ4Row::kBlockBytes;
+    std::uint16_t h;
+    std::memcpy(&h, blk, 2);
+    const float d = vgetq_lane_f32(
+        vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(h))), 0);
+    // Element j < 16 is the low nibble of byte j, j >= 16 the high
+    // nibble of byte j - 16.
+    const std::uint32_t j = p.off % kKvRowBlock;
+    std::uint32_t b4;
+    std::memcpy(&b4, blk + 2 + j % (kKvRowBlock / 2), 4);
+    uint8x8_t nib = vreinterpret_u8_u32(vdup_n_u32(b4));
+    nib = j < kKvRowBlock / 2 ? vand_u8(nib, vdup_n_u8(0x0F))
+                              : vshr_n_u8(nib, 4);
+    const int16x8_t q16 = vsubq_s16(
+        vreinterpretq_s16_u16(vmovl_u8(nib)), vdupq_n_s16(8));
+    return vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16))), d);
+}
+
+/** A row callback's row pointer: const float*, const std::uint16_t*
+ *  (an f16 cache), or KvQ8Row / KvQ4Row (the NEON FMA build only). */
 template <class Row>
-using kv_elem_t = std::remove_cv_t<std::remove_pointer_t<
-    std::invoke_result_t<const Row&, std::uint32_t>>>;
+using kv_ptr_t = std::invoke_result_t<const Row&, std::uint32_t>;
+
+/** Whether a row pointer is a q8 / q4 row, which the batched block
+ *  decodes once a tile (i#1368) rather than at every read. */
+template <class P>
+inline constexpr bool kv_row_decoded_v =
+    std::is_same_v<P, KvQ8Row> || std::is_same_v<P, KvQ4Row>;
 
 /** @returns One score's lanes: q against k over hd elements (hd a
  *  multiple of 8). */
-template <class E>
-[[gnu::always_inline]] inline Lanes8x dot_lanes_fma(const float* q,
-                                                    const E* k,
+template <class P>
+[[gnu::always_inline]] inline Lanes8x dot_lanes_fma(const float* q, P k,
                                                     std::uint32_t hd) {
     Lanes8x a{vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
     for (std::uint32_t i = 0; i < hd; i += 8) {
@@ -489,10 +550,9 @@ inline constexpr std::uint32_t kVTile = 64;
 /** out[c .. c + 4 NV) += att[t] * vp[t][c ..] for t in [0, n), each
  *  element one FMA chain in position order; NV fixed, so the
  *  accumulators stay in registers. */
-template <int NV, class E>
+template <int NV, class P>
 [[gnu::always_inline]] inline void v_chunk_fma(float* out, const float* att,
-                                               const E* const* vp,
-                                               std::uint32_t n,
+                                               const P* vp, std::uint32_t n,
                                                std::uint32_t c) {
     float32x4_t o[NV];
 #pragma GCC unroll 16
@@ -501,7 +561,7 @@ template <int NV, class E>
     }
     for (std::uint32_t t = 0; t < n; ++t) {
         const float a = att[t];
-        const E* v = vp[t] + c;
+        const P v = vp[t] + c;
 #pragma GCC unroll 16
         for (int k = 0; k < NV; ++k) {
             o[k] = vfmaq_n_f32(o[k], kv_ld4(v + 4 * k), a);
@@ -515,8 +575,8 @@ template <int NV, class E>
 
 /** out[0 .. hd) += att[t] * vp[t][0 .. hd) for t in [0, n), 64 floats
  *  of out at a time in registers (hd a multiple of 8). */
-template <class E>
-inline void v_run_fma(float* out, const float* att, const E* const* vp,
+template <class P>
+inline void v_run_fma(float* out, const float* att, const P* vp,
                       std::uint32_t n, std::uint32_t hd) {
     std::uint32_t c = 0;
     for (; c + 64 <= hd; c += 64) {
@@ -542,9 +602,9 @@ inline void v_run_fma(float* out, const float* att, const E* const* vp,
  * then oh += att * the tile's value rows (v_run_fma). Decode and the
  * batched block both take this step, so they agree.
  */
-template <class E>
+template <class P>
 [[gnu::always_inline]] inline void attend_tile_step(
-    float* oh, float* att, const E* const* vp, std::uint32_t n,
+    float* oh, float* att, const P* vp, std::uint32_t n,
     std::uint32_t hd, float& mx, float& sum) {
     const backend::SoftmaxTile st = backend::softmax_tile({att, n}, mx);
     if (st.scale != 1.0f) {
@@ -579,7 +639,7 @@ void gqa_head_fma(const float* q, float* out, std::uint32_t h,
     const std::size_t kvh = static_cast<std::size_t>(h / group) * hd;
     std::uint32_t t = 0;
     for (; t + 8 <= pos + 1; t += 8) {
-        const kv_elem_t<KRow>* k[8];
+        kv_ptr_t<KRow> k[8];
         Lanes8x a[8];
 #pragma GCC unroll 8
         for (int r = 0; r < 8; ++r) {
@@ -610,7 +670,7 @@ void gqa_head_fma(const float* q, float* out, std::uint32_t h,
     // The softmax and values per tile of kVTile positions, in
     // gqa_kv_block_flash's order (so decode and batch agree).
     float mx = -INFINITY, sum = 0.0f;
-    const kv_elem_t<VRow>* vp[kVTile];
+    kv_ptr_t<VRow> vp[kVTile];
     for (std::uint32_t tp = 0; tp <= pos; tp += kVTile) {
         const std::uint32_t m = std::min(kVTile, pos + 1 - tp);
         for (std::uint32_t r = 0; r < m; ++r) {
@@ -950,13 +1010,41 @@ void gqa_kv_block_fma(const float* q, float* out, std::size_t q_stride,
     const float* const* qp = qp_buf.data();
     float* const att = att_buf.data();
     std::uint32_t first = 0;  // the first query that sees p
-    const kv_elem_t<VRow>* vp[kVTile];
+    // q8 / q4 rows (i#1368) are decoded once a tile into kt / vt, this KV
+    // head's slice only, and read as floats: a block's queries would
+    // decode each element again otherwise. The same values, so the
+    // same bits; f32 and f16 rows are read in place.
+    constexpr bool tile_decode = kv_row_decoded_v<kv_ptr_t<KRow>>;
+    using KP = std::conditional_t<tile_decode, const float*,
+                                  kv_ptr_t<KRow>>;
+    using VP = std::conditional_t<tile_decode, const float*,
+                                  kv_ptr_t<VRow>>;
+    thread_local std::vector<float> kt_buf, vt_buf;
+    if constexpr (tile_decode) {
+        kt_buf.resize(std::size_t{kVTile} * hd);
+        vt_buf.resize(kt_buf.size());
+    }
+    VP vp[kVTile];
     for (std::uint32_t tp = 0; tp <= last; tp += kVTile) {
         const std::uint32_t m = std::min(kVTile, last + 1 - tp);
         for (std::uint32_t r = 0; r < m; ++r) {
             const std::uint32_t p = tp + r;
-            const kv_elem_t<KRow>* k = krow_at(p) + kvh;
-            vp[r] = vrow_at(p) + kvh;
+            KP k;
+            if constexpr (tile_decode) {
+                float* const kd = kt_buf.data() + std::size_t{r} * hd;
+                float* const vd = vt_buf.data() + std::size_t{r} * hd;
+                const auto ks = krow_at(p) + kvh;
+                const auto vs = vrow_at(p) + kvh;
+                for (std::uint32_t i = 0; i < hd; i += 4) {
+                    vst1q_f32(kd + i, kv_ld4(ks + i));
+                    vst1q_f32(vd + i, kv_ld4(vs + i));
+                }
+                k = kd;
+                vp[r] = vd;
+            } else {
+                k = krow_at(p) + kvh;
+                vp[r] = vrow_at(p) + kvh;
+            }
             // The queries that see p are a suffix, which only shrinks
             // as p grows.
             while (first < nq && p > pos_buf[first]) {
