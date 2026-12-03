@@ -158,12 +158,17 @@ TEST_CASE("batched decode matches the per-sequence scheduler",
     const std::vector<std::string> prompts = {
         "Once upon a time", "The little dog", "One day, Tom",
         "Once upon a time"};
+    // An f32 cache, and an f16 one: on NEON the batched step attends
+    // over its halves as stored (i#1369).
+    const auto kv = GENERATE(locus::kv::KvType::kF32, locus::kv::KvType::kF16);
+    CAPTURE(static_cast<int>(kv));
     auto run = [&](bool batched, std::uint32_t n_blocks,
                    std::uint32_t headroom) {
         Engine::Config cfg;
         cfg.batched_decode = batched;
         cfg.n_blocks = n_blocks;
         cfg.decode_headroom = headroom;
+        cfg.kv_type = kv;
         Engine engine(model, tok.eos_id(), cfg);
         std::vector<std::uint64_t> ids;
         for (const auto& p : prompts) {
