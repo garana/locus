@@ -17,6 +17,52 @@ using namespace load_util;
 using backend::Mat;
 using backend::Ops;
 
+/**
+ * One token's GQA attention (gqa_attend) at position pos over rows t0
+ * .. pos of layer l of a quantized cache, whose rows at pos are stored:
+ * an f16 cache read as stored where the kernel widens it (i#1356), else
+ * those rows decoded to f32 once. Both give the same values, so the
+ * same bits.
+ */
+void attend_quantized(const kv::PagedKvCache& cache,
+                      const kv::PagedKvCache::Seq& seq, std::uint32_t l,
+                      std::uint32_t t0, std::uint32_t pos, const float* q,
+                      float* out, const Hparams& hp, AttendIsa isa) {
+    const std::uint32_t hd = hp.head_dim;
+    const std::uint32_t group = hp.n_heads / hp.n_kv_heads;
+    const std::uint32_t n = pos + 1 - t0;
+    if (cache.geometry().kv_type == kv::KvType::kF16 &&
+        attend_f16_rows(isa, hd)) {
+        gqa_attend(
+            q, out, hp.n_heads, hd, group, n - 1, hp.kq_scale,
+            [&](std::uint32_t t) {
+                return cache.half_row(seq, l, t0 + t, false);
+            },
+            [&](std::uint32_t t) {
+                return cache.half_row(seq, l, t0 + t, true);
+            },
+            kAttendMinWork, isa);
+        return;
+    }
+    const std::size_t kv_dim = std::size_t{hp.n_kv_heads} * hd;
+    std::vector<float> kmat(n * kv_dim), vmat(n * kv_dim);
+    for (std::uint32_t t = 0; t < n; ++t) {
+        cache.load_row(seq, l, t0 + t, false,
+                       {kmat.data() + t * kv_dim, kv_dim});
+        cache.load_row(seq, l, t0 + t, true,
+                       {vmat.data() + t * kv_dim, kv_dim});
+    }
+    gqa_attend(
+        q, out, hp.n_heads, hd, group, n - 1, hp.kq_scale,
+        [&](std::uint32_t t) -> const float* {
+            return kmat.data() + t * kv_dim;
+        },
+        [&](std::uint32_t t) -> const float* {
+            return vmat.data() + t * kv_dim;
+        },
+        kAttendMinWork, isa);
+}
+
 
 // ----------------------------------------------------------------
 // llama (dense or Mixtral-style MoE, GQA attention)
@@ -66,13 +112,8 @@ void llama_attention(const TransformerModel& m,
     const std::uint32_t group = hp.n_heads / hp.n_kv_heads;
 
     // Quantized KV (DESIGN.md R14): compute this position's K/V into
-    // scratch, store it quantized, and dequant the layer's past rows
-    // into a transient matrix so the attention math below is
-    // arithmetically identical to the F32 zero-copy path.
-    std::vector<float> kmat, vmat;
-    const float* kbase = nullptr;
-    const float* vbase = nullptr;
-    std::size_t k_stride = kv_dim;
+    // scratch, store it quantized, and attend over the stored rows
+    // (attend_quantized), with the F32 zero-copy path's arithmetic.
     if (cache.quantized()) {
         std::vector<float> kbuf(kv_dim), vbuf(kv_dim);
         const MatvecJob qkv[] = {{lay.wq, ws.xb, ws.q},
@@ -85,61 +126,32 @@ void llama_attention(const TransformerModel& m,
                   m.rope_factors());
         cache.store_row(seq, l, pos, false, kbuf);
         cache.store_row(seq, l, pos, true, vbuf);
-        // An f16 cache attended as stored where the kernel widens its
-        // halves (i#1356): the same values, no copy of the layer.
-        if (cache.geometry().kv_type == kv::KvType::kF16 &&
-            attend_f16_rows(attend_isa(op), hd)) {
-            gqa_attend(
-                ws.q.data(), ws.out.data(), hp.n_heads, hd, group, pos,
-                hp.kq_scale,
-                [&](std::uint32_t t) {
-                    return cache.half_row(seq, l, t, false);
-                },
-                [&](std::uint32_t t) {
-                    return cache.half_row(seq, l, t, true);
-                },
-                kAttendMinWork, attend_isa(op));
-            return;
-        }
-        const std::size_t n = pos + 1;
-        kmat.resize(n * kv_dim);
-        vmat.resize(n * kv_dim);
-        for (std::uint32_t t = 0; t <= pos; ++t) {
-            cache.load_row(seq, l, t, false,
-                           {kmat.data() + t * kv_dim, kv_dim});
-            cache.load_row(seq, l, t, true,
-                           {vmat.data() + t * kv_dim, kv_dim});
-        }
-        kbase = kmat.data();
-        vbase = vmat.data();
-    } else {
-        float* krow = cache.k(seq, l, pos);
-        float* vrow = cache.v(seq, l, pos);
-        const MatvecJob qkv[] = {{lay.wq, ws.xb, ws.q},
-                                 {lay.wk, ws.xb, {krow, kv_dim}},
-                                 {lay.wv, ws.xb, {vrow, kv_dim}}};
-        matvec_mt_group(op, qkv);
-        rope_norm(ws.q, hp.n_heads, hd, pos, hp.rope_freq_base,
-                  m.rope_factors());
-        rope_norm({krow, kv_dim}, hp.n_kv_heads, hd, pos,
-                  hp.rope_freq_base, m.rope_factors());
-        // With a device KV mirror (CUDA, i#466) the attention runs on
-        // the GPU over it; the host pool stays the source of truth.
-        cache.sync_rows(seq, l, pos, 1);
-        if (device_gqa_attend(op, cache, seq, l, hp, pos, 1, ws.q.data(),
-                              ws.out.data(), ws.q.size())) {
-            return;
-        }
+        attend_quantized(cache, seq, l, 0, pos, ws.q.data(), ws.out.data(),
+                         hp, attend_isa(op));
+        return;
     }
-    // In F32 mode rows live in the cache with a fixed per-position
-    // stride; a lambda hides the two layouts from the head loops.
+    float* krow = cache.k(seq, l, pos);
+    float* vrow = cache.v(seq, l, pos);
+    const MatvecJob qkv[] = {{lay.wq, ws.xb, ws.q},
+                             {lay.wk, ws.xb, {krow, kv_dim}},
+                             {lay.wv, ws.xb, {vrow, kv_dim}}};
+    matvec_mt_group(op, qkv);
+    rope_norm(ws.q, hp.n_heads, hd, pos, hp.rope_freq_base,
+              m.rope_factors());
+    rope_norm({krow, kv_dim}, hp.n_kv_heads, hd, pos, hp.rope_freq_base,
+              m.rope_factors());
+    // With a device KV mirror (CUDA, i#466) the attention runs on the
+    // GPU over it; the host pool stays the source of truth.
+    cache.sync_rows(seq, l, pos, 1);
+    if (device_gqa_attend(op, cache, seq, l, hp, pos, 1, ws.q.data(),
+                          ws.out.data(), ws.q.size())) {
+        return;
+    }
     auto krow_at = [&](std::uint32_t t) -> const float* {
-        return kbase ? kbase + static_cast<std::size_t>(t) * k_stride
-                     : cache.k(seq, l, t);
+        return cache.k(seq, l, t);
     };
     auto vrow_at = [&](std::uint32_t t) -> const float* {
-        return vbase ? vbase + static_cast<std::size_t>(t) * k_stride
-                     : cache.v(seq, l, t);
+        return cache.v(seq, l, t);
     };
 
     gqa_attend(ws.q.data(), ws.out.data(), hp.n_heads, hd, group, pos,
@@ -740,10 +752,6 @@ void qwen2moe_attention(const TransformerModel& m,
              lay.wq_bias);
     rope(ws.q, hp.n_heads);
 
-    std::vector<float> kmat, vmat;
-    const float* kbase = nullptr;
-    const float* vbase = nullptr;
-    std::size_t k_stride = kv_dim;
     if (cache.quantized()) {
         std::vector<float> kbuf(kv_dim), vbuf(kv_dim);
         matvec_mt(op, lay.wk, ws.xb, kbuf);
@@ -753,36 +761,25 @@ void qwen2moe_attention(const TransformerModel& m,
         rope(kbuf, hp.n_kv_heads);
         cache.store_row(seq, l, pos, false, kbuf);
         cache.store_row(seq, l, pos, true, vbuf);
-        const std::size_t n = pos + 1;
-        kmat.resize(n * kv_dim);
-        vmat.resize(n * kv_dim);
-        for (std::uint32_t t = 0; t <= pos; ++t) {
-            cache.load_row(seq, l, t, false,
-                           {kmat.data() + t * kv_dim, kv_dim});
-            cache.load_row(seq, l, t, true,
-                           {vmat.data() + t * kv_dim, kv_dim});
-        }
-        kbase = kmat.data();
-        vbase = vmat.data();
-    } else {
-        float* krow = cache.k(seq, l, pos);
-        float* vrow = cache.v(seq, l, pos);
-        matvec_mt(op, lay.wk, ws.xb, {krow, kv_dim});
-        matvec_mt(op, lay.wv, ws.xb, {vrow, kv_dim});
-        add_bias({krow, kv_dim}, lay.wk_bias);
-        add_bias({vrow, kv_dim}, lay.wv_bias);
-        rope({krow, kv_dim}, hp.n_kv_heads);
-        // The device KV mirror (CUDA, i#1196) follows the host rows: a
-        // later GPU step reads it.
-        cache.sync_rows(seq, l, pos, 1);
+        attend_quantized(cache, seq, l, 0, pos, ws.q.data(), ws.out.data(),
+                         hp, attend_isa(op));
+        return;
     }
+    float* krow = cache.k(seq, l, pos);
+    float* vrow = cache.v(seq, l, pos);
+    matvec_mt(op, lay.wk, ws.xb, {krow, kv_dim});
+    matvec_mt(op, lay.wv, ws.xb, {vrow, kv_dim});
+    add_bias({krow, kv_dim}, lay.wk_bias);
+    add_bias({vrow, kv_dim}, lay.wv_bias);
+    rope({krow, kv_dim}, hp.n_kv_heads);
+    // The device KV mirror (CUDA, i#1196) follows the host rows: a later
+    // GPU step reads it.
+    cache.sync_rows(seq, l, pos, 1);
     auto krow_at = [&](std::uint32_t t) -> const float* {
-        return kbase ? kbase + static_cast<std::size_t>(t) * k_stride
-                     : cache.k(seq, l, t);
+        return cache.k(seq, l, t);
     };
     auto vrow_at = [&](std::uint32_t t) -> const float* {
-        return vbase ? vbase + static_cast<std::size_t>(t) * k_stride
-                     : cache.v(seq, l, t);
+        return cache.v(seq, l, t);
     };
 
     gqa_attend(ws.q.data(), ws.out.data(), hp.n_heads, hd, group, pos,
@@ -867,9 +864,6 @@ void qwen3moe_attention(const TransformerModel& m,
     head_norm(q, hp.n_heads, lay.attn_q_norm);
     rope_neox_yarn(q, hp.n_heads, hd, pos, hp.rope_freq_base, Yarn{});
 
-    std::vector<float> kmat, vmat;
-    const float* kbase = nullptr;
-    const float* vbase = nullptr;
     if (cache.quantized()) {
         std::vector<float> kbuf(kv_dim), vbuf(kv_dim);
         matvec_mt(op, lay.wk, ws.xb, kbuf);
@@ -879,33 +873,22 @@ void qwen3moe_attention(const TransformerModel& m,
                        hp.rope_freq_base, Yarn{});
         cache.store_row(seq, l, pos, false, kbuf);
         cache.store_row(seq, l, pos, true, vbuf);
-        const std::size_t n = pos + 1;
-        kmat.resize(n * kv_dim);
-        vmat.resize(n * kv_dim);
-        for (std::uint32_t t = 0; t <= pos; ++t) {
-            cache.load_row(seq, l, t, false,
-                           {kmat.data() + t * kv_dim, kv_dim});
-            cache.load_row(seq, l, t, true,
-                           {vmat.data() + t * kv_dim, kv_dim});
-        }
-        kbase = kmat.data();
-        vbase = vmat.data();
-    } else {
-        float* krow = cache.k(seq, l, pos);
-        float* vrow = cache.v(seq, l, pos);
-        matvec_mt(op, lay.wk, ws.xb, {krow, kv_dim});
-        matvec_mt(op, lay.wv, ws.xb, {vrow, kv_dim});
-        head_norm({krow, kv_dim}, hp.n_kv_heads, lay.attn_k_norm);
-        rope_neox_yarn({krow, kv_dim}, hp.n_kv_heads, hd, pos,
-                       hp.rope_freq_base, Yarn{});
+        attend_quantized(cache, seq, l, 0, pos, q.data(), ws.out.data(), hp,
+                         attend_isa(op));
+        return;
     }
+    float* krow = cache.k(seq, l, pos);
+    float* vrow = cache.v(seq, l, pos);
+    matvec_mt(op, lay.wk, ws.xb, {krow, kv_dim});
+    matvec_mt(op, lay.wv, ws.xb, {vrow, kv_dim});
+    head_norm({krow, kv_dim}, hp.n_kv_heads, lay.attn_k_norm);
+    rope_neox_yarn({krow, kv_dim}, hp.n_kv_heads, hd, pos,
+                   hp.rope_freq_base, Yarn{});
     auto krow_at = [&](std::uint32_t t) -> const float* {
-        return kbase ? kbase + static_cast<std::size_t>(t) * kv_dim
-                     : cache.k(seq, l, t);
+        return cache.k(seq, l, t);
     };
     auto vrow_at = [&](std::uint32_t t) -> const float* {
-        return vbase ? vbase + static_cast<std::size_t>(t) * kv_dim
-                     : cache.v(seq, l, t);
+        return cache.v(seq, l, t);
     };
 
     gqa_attend(q.data(), ws.out.data(), hp.n_heads, hd, group, pos,
@@ -988,42 +971,26 @@ void dbrx_attention(const TransformerModel& m,
     const float* ksrc = qkv.data() + q_dim;
     const float* vsrc = qkv.data() + q_dim + kv_dim;
 
-    std::vector<float> kmat, vmat;
-    const float* kbase = nullptr;
-    const float* vbase = nullptr;
-    const std::size_t k_stride = kv_dim;
     if (cache.quantized()) {
         std::vector<float> kbuf(ksrc, ksrc + kv_dim);
         std::vector<float> vbuf(vsrc, vsrc + kv_dim);
         rope_neox_yarn(kbuf, hp.n_kv_heads, hd, pos, rb, Yarn{});
         cache.store_row(seq, l, pos, false, kbuf);
         cache.store_row(seq, l, pos, true, vbuf);
-        const std::size_t n = pos + 1;
-        kmat.resize(n * kv_dim);
-        vmat.resize(n * kv_dim);
-        for (std::uint32_t t = 0; t <= pos; ++t) {
-            cache.load_row(seq, l, t, false,
-                           {kmat.data() + t * kv_dim, kv_dim});
-            cache.load_row(seq, l, t, true,
-                           {vmat.data() + t * kv_dim, kv_dim});
-        }
-        kbase = kmat.data();
-        vbase = vmat.data();
-    } else {
-        float* krow = cache.k(seq, l, pos);
-        float* vrow = cache.v(seq, l, pos);
-        std::copy(ksrc, ksrc + kv_dim, krow);
-        std::copy(vsrc, vsrc + kv_dim, vrow);
-        rope_neox_yarn({krow, kv_dim}, hp.n_kv_heads, hd, pos, rb,
-                       Yarn{});
+        attend_quantized(cache, seq, l, 0, pos, ws.q.data(), ws.out.data(),
+                         hp, attend_isa(op));
+        return;
     }
+    float* krow = cache.k(seq, l, pos);
+    float* vrow = cache.v(seq, l, pos);
+    std::copy(ksrc, ksrc + kv_dim, krow);
+    std::copy(vsrc, vsrc + kv_dim, vrow);
+    rope_neox_yarn({krow, kv_dim}, hp.n_kv_heads, hd, pos, rb, Yarn{});
     auto krow_at = [&](std::uint32_t t) -> const float* {
-        return kbase ? kbase + static_cast<std::size_t>(t) * k_stride
-                     : cache.k(seq, l, t);
+        return cache.k(seq, l, t);
     };
     auto vrow_at = [&](std::uint32_t t) -> const float* {
-        return vbase ? vbase + static_cast<std::size_t>(t) * k_stride
-                     : cache.v(seq, l, t);
+        return cache.v(seq, l, t);
     };
 
     gqa_attend(ws.q.data(), ws.out.data(), hp.n_heads, hd, group, pos,
@@ -1412,7 +1379,6 @@ void kolibri1_attend(const TransformerModel& m,
     using namespace locus::backend;
     const Hparams& hp = m.hparams();
     const std::uint32_t hd = hp.head_dim;
-    const std::size_t kv_dim = std::size_t{hp.n_kv_heads} * hd;
     const std::uint32_t group = hp.n_heads / hp.n_kv_heads;
     const bool swa = hp.swa_layers[l];
     auto head_norm = [&](std::span<float> x, std::uint32_t heads,
@@ -1436,42 +1402,26 @@ void kolibri1_attend(const TransformerModel& m,
     // window.
     const std::uint32_t t0 =
         swa && pos + 1 > hp.swa_window ? pos + 1 - hp.swa_window : 0;
-    const std::uint32_t n = pos + 1 - t0;
-    std::vector<float> kmat, vmat;
-    const float* kbase = nullptr;
-    const float* vbase = nullptr;
+    // The shared GQA attention (heads across the thread pool) over the
+    // window's positions t0 .. pos (i#662).
     if (cache.quantized()) {
         cache.store_row(seq, l, pos, false, kbuf);
         cache.store_row(seq, l, pos, true, vbuf);
-        kmat.resize(n * kv_dim);
-        vmat.resize(n * kv_dim);
-        for (std::uint32_t t = t0; t <= pos; ++t) {
-            cache.load_row(seq, l, t, false,
-                           {kmat.data() + (t - t0) * kv_dim, kv_dim});
-            cache.load_row(seq, l, t, true,
-                           {vmat.data() + (t - t0) * kv_dim, kv_dim});
-        }
-        kbase = kmat.data();
-        vbase = vmat.data();
-    } else {
-        std::copy(kbuf.begin(), kbuf.end(), cache.k(seq, l, pos));
-        std::copy(vbuf.begin(), vbuf.end(), cache.v(seq, l, pos));
+        attend_quantized(cache, seq, l, t0, pos, q.data(), out, hp,
+                         attend_isa(m.ops()));
+        return;
     }
-    auto krow_at = [&](std::uint32_t t) -> const float* {
-        return kbase ? kbase + std::size_t{t - t0} * kv_dim
-                     : cache.k(seq, l, t);
-    };
-    auto vrow_at = [&](std::uint32_t t) -> const float* {
-        return vbase ? vbase + std::size_t{t - t0} * kv_dim
-                     : cache.v(seq, l, t);
-    };
-    // The shared GQA attention (heads across the thread pool) over the
-    // window's n positions, t0 .. pos (i#662).
+    std::copy(kbuf.begin(), kbuf.end(), cache.k(seq, l, pos));
+    std::copy(vbuf.begin(), vbuf.end(), cache.v(seq, l, pos));
     gqa_attend(
-        q.data(), out, hp.n_heads, hd, group, n - 1, hp.kq_scale,
-        [&](std::uint32_t t) { return krow_at(t0 + t); },
-        [&](std::uint32_t t) { return vrow_at(t0 + t); }, kAttendMinWork,
-        attend_isa(m.ops()));
+        q.data(), out, hp.n_heads, hd, group, pos - t0, hp.kq_scale,
+        [&](std::uint32_t t) -> const float* {
+            return cache.k(seq, l, t0 + t);
+        },
+        [&](std::uint32_t t) -> const float* {
+            return cache.v(seq, l, t0 + t);
+        },
+        kAttendMinWork, attend_isa(m.ops()));
 }
 
 /**
