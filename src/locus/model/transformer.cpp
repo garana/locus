@@ -1199,21 +1199,46 @@ void TransformerModel::attend_plain_batch(
     matvec_batch(op, lay.wq, b.xbf, b.q, n);
     matvec_batch(op, lay.wk, b.xbf, b.k, n);
     matvec_batch(op, lay.wv, b.xbf, b.v, n);
+    // An f16 cache (forward_batch_decode lets one in only where the
+    // attention reads its halves as stored, i#1356): RoPE on the batch's
+    // own K rows, then each stored through the codec.
+    const bool f16 = cache.geometry().kv_type == kv::KvType::kF16;
     for (std::uint32_t t = 0; t < n; ++t) {
         const kv::PagedKvCache::Seq& s = *seqs[t];
         const std::span<float> q(b.q.data() + std::size_t{t} * E, E);
-        float* krow = cache.k(s, l, pos[t]);
-        float* vrow = cache.v(s, l, pos[t]);
-        std::copy_n(b.k.data() + std::size_t{t} * kv_dim, kv_dim, krow);
-        std::copy_n(b.v.data() + std::size_t{t} * kv_dim, kv_dim, vrow);
+        float* const kt = b.k.data() + std::size_t{t} * kv_dim;
+        float* const vt = b.v.data() + std::size_t{t} * kv_dim;
+        float* krow = kt;
+        if (!f16) {
+            krow = cache.k(s, l, pos[t]);
+            std::copy_n(kt, kv_dim, krow);
+            std::copy_n(vt, kv_dim, cache.v(s, l, pos[t]));
+        }
         backend::rope_norm(q, hp_.n_heads, hd, pos[t], hp_.rope_freq_base,
                            rope_factors());
         backend::rope_norm({krow, kv_dim}, hp_.n_kv_heads, hd, pos[t],
                            hp_.rope_freq_base, rope_factors());
-        cache.sync_rows(s, l, pos[t], 1);
+        if (f16) {
+            cache.store_row(s, l, pos[t], false, {kt, kv_dim});
+            cache.store_row(s, l, pos[t], true, {vt, kv_dim});
+        } else {
+            cache.sync_rows(s, l, pos[t], 1);
+        }
     }
-    if (!device_gqa_attend_seqs(op, cache, seqs, l, hp_, pos, b.q.data(),
-                                b.xb2.data(), E)) {
+    if (f16) {
+        // The same values as the one-token path's f16 attention.
+        for (std::uint32_t t = 0; t < n; ++t) {
+            const kv::PagedKvCache::Seq& s = *seqs[t];
+            gqa_attend(
+                b.q.data() + std::size_t{t} * E,
+                b.xb2.data() + std::size_t{t} * E, hp_.n_heads, hd, group,
+                pos[t], hp_.kq_scale,
+                [&](std::uint32_t p) { return cache.half_row(s, l, p, false); },
+                [&](std::uint32_t p) { return cache.half_row(s, l, p, true); },
+                kAttendMinWork, attend_isa(op));
+        }
+    } else if (!device_gqa_attend_seqs(op, cache, seqs, l, hp_, pos,
+                                       b.q.data(), b.xb2.data(), E)) {
         for (std::uint32_t t = 0; t < n; ++t) {
             const kv::PagedKvCache::Seq& s = *seqs[t];
             gqa_attend(
@@ -2211,8 +2236,13 @@ void TransformerModel::forward_batch_decode(
     BatchBufs b(n, E, hp_.n_ff);
     // Plain llama attention, F32 cache: the projections as batched
     // matvecs over the sequences, as forward_batch does for one, and
-    // the GPU attends all the sequences in one launch.
-    const bool plain = spec_->plain_attention && !cache.quantized();
+    // the GPU attends all the sequences in one launch. An f16 cache too
+    // where the CPU attention reads its rows as stored (i#1356).
+    const bool plain =
+        spec_->plain_attention &&
+        (!cache.quantized() ||
+         (cache.geometry().kv_type == kv::KvType::kF16 &&
+          attend_f16_rows(attend_isa(op), hp_.head_dim)));
     if (plain) {
         b.q.resize(b.x.size());
         b.k.resize(std::size_t{n} * hp_.n_kv_heads * hp_.head_dim);
