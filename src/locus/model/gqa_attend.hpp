@@ -525,10 +525,12 @@ struct Lanes8x {
 template <class Row>
 using kv_ptr_t = std::invoke_result_t<const Row&, std::uint32_t>;
 
-/** Whether a row pointer is a q8 / q4 row, which the batched block
- *  decodes once a tile (i#1368) rather than at every read. */
+/** Whether a row pointer is an f16, q8 or q4 row, which the batched
+ *  block decodes once a tile (i#1368, i#1376) rather than at every read:
+ *  a block's queries would widen each element again. */
 template <class P>
 inline constexpr bool kv_row_decoded_v =
+    std::is_same_v<P, const std::uint16_t*> ||
     std::is_same_v<P, KvQ8Row> || std::is_same_v<P, KvQ4Row>;
 
 /** @returns One score's lanes: q against k over hd elements (hd a
@@ -1010,10 +1012,10 @@ void gqa_kv_block_fma(const float* q, float* out, std::size_t q_stride,
     const float* const* qp = qp_buf.data();
     float* const att = att_buf.data();
     std::uint32_t first = 0;  // the first query that sees p
-    // q8 / q4 rows (i#1368) are decoded once a tile into kt / vt, this KV
-    // head's slice only, and read as floats: a block's queries would
-    // decode each element again otherwise. The same values, so the
-    // same bits; f32 and f16 rows are read in place.
+    // f16, q8 and q4 rows (i#1368, i#1376) are decoded once a tile into
+    // kt / vt, this KV head's slice only, and read as floats: a block's
+    // queries would decode each element again otherwise. The same
+    // values, so the same bits; f32 rows are read in place.
     constexpr bool tile_decode = kv_row_decoded_v<kv_ptr_t<KRow>>;
     using KP = std::conditional_t<tile_decode, const float*,
                                   kv_ptr_t<KRow>>;
