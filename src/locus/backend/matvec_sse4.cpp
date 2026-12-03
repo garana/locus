@@ -2728,8 +2728,8 @@ void matvec_q8k_batch_pre_sse4(const Mat& w, const QuantBatch& b,
     const Q8Path path = q8_path(w.type, cols);
     // Each weight row is dotted with a tile of tokens while it stays in
     // cache, the tile sized so its quantized activations stay in L2
-    // (about 96 KB). Every (row, token) runs the per-token kernel, so
-    // the bits match it.
+    // (about 96 KB). Up to four tokens share each decoded block; a lone
+    // last token runs the one-token kernel.
     const std::uint32_t tile = static_cast<std::uint32_t>(
         std::max<std::size_t>(1, (std::size_t{96} << 10) / cols));
     const std::size_t row_bytes = mat_row_bytes(w);
@@ -2748,21 +2748,28 @@ void matvec_q8k_batch_pre_sse4(const Mat& w, const QuantBatch& b,
                 const std::byte* row = w.data + r * row_bytes;
                 float* o = out_batch.data() + std::size_t{r} * n;
                 std::uint32_t t = t0;
-                for (; t + 4 <= t1; t += 4) {
+                // Four tokens a decoded block; a tail of 2 or 3 (an MoE
+                // expert's few tokens) repeats its last token to make
+                // four, each lane being one token's own dot.
+                for (; t + 2 <= t1; t += 4) {
+                    const std::uint32_t m = std::min<std::uint32_t>(4, t1 - t);
                     const float* d4[4];
                     const std::int8_t* q4[4];
-                    for (int k = 0; k < 4; ++k) {
-                        d4[k] = xd.data() + (t + k) * nb;
-                        q4[k] = xq.data() + (t + k) * cols;
+                    for (std::uint32_t k = 0; k < 4; ++k) {
+                        const std::uint32_t tk = t + std::min(k, m - 1);
+                        d4[k] = xd.data() + tk * nb;
+                        q4[k] = xq.data() + tk * cols;
                     }
+                    float o4[4];
                     if (q5) {
-                        row_block32_xt4_sse4(row, d4, q4, nb, DecQ5_0{},
-                                             o + t);
+                        row_block32_xt4_sse4(row, d4, q4, nb, DecQ5_0{}, o4);
                     } else {
                         row_block32_xt4_sse4(row, d4, q4, nb,
-                                             DecNib32{iq4nl}, o + t);
+                                             DecNib32{iq4nl}, o4);
                     }
+                    std::copy_n(o4, m, o + t);
                 }
+                t = std::min(t, t1);
                 for (; t < t1; ++t) {
                     o[t] = q5 ? row_q5_0_q8_0_sse4(row, xd.data() + t * nb,
                                                    xq.data() + t * cols, nb)
@@ -2785,16 +2792,23 @@ void matvec_q8k_batch_pre_sse4(const Mat& w, const QuantBatch& b,
                 const std::byte* row = w.data + r * row_bytes;
                 float* o = out_batch.data() + std::size_t{r} * n;
                 std::uint32_t t = t0;
-                constexpr int kT = 4;  // four tokens per widened block
-                for (; t + kT <= t1; t += kT) {
+                // Four tokens per widened block; a tail of 2 or 3
+                // repeats its last token, as the block-32 types above.
+                constexpr std::uint32_t kT = 4;
+                for (; t + 2 <= t1; t += kT) {
+                    const std::uint32_t m = std::min(kT, t1 - t);
                     const float* d4[kT];
                     const std::int8_t* q4[kT];
-                    for (int k = 0; k < kT; ++k) {
-                        d4[k] = xd.data() + (t + k) * nb;
-                        q4[k] = xq.data() + (t + k) * cols;
+                    for (std::uint32_t k = 0; k < kT; ++k) {
+                        const std::uint32_t tk = t + std::min(k, m - 1);
+                        d4[k] = xd.data() + tk * nb;
+                        q4[k] = xq.data() + tk * cols;
                     }
-                    row_q8_0_q8_0_sse4_xt<kT>(row, d4, q4, nb, o + t);
+                    float o4[kT];
+                    row_q8_0_q8_0_sse4_xt<kT>(row, d4, q4, nb, o4);
+                    std::copy_n(o4, m, o + t);
                 }
+                t = std::min(t, t1);
                 for (; t < t1; ++t) {
                     o[t] = row_q8_0_q8_0_sse4(row, xd.data() + t * nb,
                                               xq.data() + t * cols, nb);
@@ -2827,6 +2841,25 @@ void matvec_q8k_batch_pre_sse4(const Mat& w, const QuantBatch& b,
                     } else {
                         row_q6_k_q8k_sse4_xt<kT>(row, a4, nb, o + t);
                     }
+                }
+                // A tail of 2 or 3 tokens (an MoE expert's few) also
+                // decodes each block once.
+                if (t1 - t == 3) {
+                    const Q8kAct a3[3] = {act(t), act(t + 1), act(t + 2)};
+                    if (q4k) {
+                        row_q4_k_q8k_sse4_xt<3>(row, a3, nb, o + t);
+                    } else {
+                        row_q6_k_q8k_sse4_xt<3>(row, a3, nb, o + t);
+                    }
+                    t += 3;
+                } else if (t1 - t == 2) {
+                    const Q8kAct a2[2] = {act(t), act(t + 1)};
+                    if (q4k) {
+                        row_q4_k_q8k_sse4_xt<2>(row, a2, nb, o + t);
+                    } else {
+                        row_q6_k_q8k_sse4_xt<2>(row, a2, nb, o + t);
+                    }
+                    t += 2;
                 }
             }
             if (path == Q8Path::kIQ1 || path == Q8Path::kIQ2 ||
