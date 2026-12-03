@@ -105,7 +105,8 @@ Metal prefill is the gap (#1074): the float-staged prefill matmuls run
 at about 3.7 TFLOP/s against llama.cpp's about 4.8. Q8_0 now takes a
 half-staged one at llama.cpp's rate (#1379: 1.58 against 1.60 ms at
 2048 x 2048 x 983 tokens; Llama 1B Q8_0 prefill 1837 -> 2024 tok/s);
-the K-quants still take the float tile.
+Q4_K, Q6_K, Q4_0 and Q5_0 take the same structure through their
+loaders.
 
 ## Apple M4 Max
 
