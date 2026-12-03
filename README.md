@@ -280,70 +280,94 @@ from the repo root.
     locus-server model.gguf 8080
     locus-run model.gguf "Once upon a time" 32
 
-The server listens on 127.0.0.1; `--host ADDR` picks an address and
-`--host '*'` every interface. `--auth-helper PATH` makes every request
-but `/health` need a key the helper allows (`locus-auth-helper` is a
-reference one). `--event-loop` serves every connection from one I/O
-thread with the handlers on a job pool, so idle and slow clients hold
-no thread (a thread a connection otherwise), and nor does a
-generation waiting on the engine. Client sockets have TCP keepalive
-on (`--tcp-keepalive 30,10,3` by default), so a client whose host
-died is found in about a minute and its generation stops; on Linux
-the same bound applies to unacknowledged data, so a stream to it
-ends as fast.
-locus-server speaks plain HTTP. For HTTPS, `ops/haproxy/run.sh` runs
-HAProxy in front of it: TLS ends there, with the certificate and key
-in `LOCUS_TLS_CRT` and `LOCUS_TLS_KEY`, on `LOCUS_TLS_BIND`, and
-requests go on to locus-server on loopback. Every client then comes
-from 127.0.0.1, so `--max-conns-per-ip` stays at 0 there. HAProxy 3.0
-and later read the key in place; for older ones the script writes a
-private, temporary combined PEM. With `LOCUS_TLS_CLIENT_CA` set, every
-client must present a certificate that CA signed (mutual TLS), and
-`LOCUS_TLS_CLIENT_CRL` adds the CA's revocation list; off by default.
-`locus-server --help`
-lists the options and environment
-variables;
-`--capabilities` lists the architectures, backends, weight formats
-and tokenizers of the build. Speech needs `--audio-decoder
-<snac.gguf>`, image generation `--image-decoder <vq16.gguf>` (Janus)
-or `--image-model <dir>` (PixArt: a directory with the GGUFs from
-`scripts/text/convert-t5-encoder.py`, `scripts/image/convert-pixart.py`
-and `scripts/image/convert-sd-vae.py`; FLUX.1: the GGUFs from
-`scripts/image/convert-flux.py` and `scripts/text/convert-t5-encoder.py`,
-plus `--lora-dir <dir>` for LoRAs from `scripts/image/convert-lora.py`).
-Video needs `--video-model <dir>` (the GGUFs from
-`scripts/video/convert-ltxv.py` and `scripts/text/convert-t5-encoder.py`)
-and an ffmpeg on PATH or at `--ffmpeg <path>`. A dedicated embedding model
-for `/v1/embeddings` needs `--embedding-model <bert.gguf>`; task
-prefixes such as "query: " are the client's job. `/v1/rerank` needs
-`--rerank-model <reranker.gguf>`, made from a transformers XLM-R
-reranker by `scripts/text/convert-xlmr-reranker.py`. `/v1/classify` and
-image inputs to `/v1/embeddings` need `--image-classifier <cnn.gguf>`,
-a ResNet-50 or Inception-v3 from `scripts/image/convert-cnn.py`.
-`--guard-model <llama-guard-3.gguf>` checks every chat and completion
-request with Llama Guard 3 before the chat model sees it; a flagged
-request gets a 400 (docs/CLIENTS.md), and `--guard-categories S1,S9`
-picks the categories that reject (default: all). More guards come from
-a repeatable `--guard kind=llama-guard,model=P[,name=N][,labels=S1:S9]`,
-or `--guard kind=qwen3-guard,model=P[,labels=Violent:PII]` for
-Qwen3Guard-Gen (Apache-2.0, ungated; its category names as labels;
-`controversial=allow` lets its Controversial verdict through, which
-rejects by default whatever `labels=` names), or
-`--guard kind=prompt-guard,model=P,labels=INJECTION@0.9[,threshold=T]`
-for a DeBERTa classifier such as Prompt Guard (from
-`scripts/text/convert-deberta.py`; its labels from the model, each
-with an optional threshold, 0.5 by default), or `kind=classifier` the
-same way for a BERT, XLM-R or nomic-bert sequence classifier (from
-`scripts/text/convert-bert-classifier.py`; a llama.cpp conversion of
-a BERT classifier lacks its pooler and is refused), or
-`kind=linear-head,model=HEAD,embedding=EMBED` for a linear head on an
-embedding model, trained from labeled examples by
-`scripts/text/train-linear-head.py` on vectors from `locus-embed` (the
-safe stand-in for a SetFit head, which is a pickle); `max_windows=`
-raises a classifier's window cap (64); they run in order and any one
-can reject. Guards run on the chat model's worker, between
-its steps; each llama-guard or qwen3-guard guard holds its own KV
-pool (`--ctx`, else 4096 positions).
+`locus-server --help` lists the options and environment variables;
+`--capabilities` lists the architectures, backends, weight formats and
+tokenizers of the build.
+
+Network:
+
+- The server listens on 127.0.0.1; `--host ADDR` picks an address and
+  `--host '*'` every interface.
+- `--auth-helper PATH` makes every request but `/health` need a key the
+  helper allows (`locus-auth-helper` is a reference one).
+- `--event-loop` serves every connection from one I/O thread with the
+  handlers on a job pool, so idle and slow clients hold no thread (a
+  thread a connection otherwise), and nor does a generation waiting on
+  the engine.
+- Client sockets have TCP keepalive on (`--tcp-keepalive 30,10,3` by
+  default), so a client whose host died is found in about a minute and
+  its generation stops; on Linux the same bound applies to
+  unacknowledged data, so a stream to it ends as fast.
+
+HTTPS: locus-server speaks plain HTTP; `ops/haproxy/run.sh` runs
+HAProxy in front of it.
+
+- TLS ends there, with the certificate and key in `LOCUS_TLS_CRT` and
+  `LOCUS_TLS_KEY`, on `LOCUS_TLS_BIND`; requests go on to locus-server
+  on loopback.
+- Every client then comes from 127.0.0.1, so `--max-conns-per-ip` stays
+  at 0 there.
+- HAProxy 3.0 and later read the key in place; for older ones the
+  script writes a private, temporary combined PEM.
+- With `LOCUS_TLS_CLIENT_CA` set, every client must present a
+  certificate that CA signed (mutual TLS), and `LOCUS_TLS_CLIENT_CRL`
+  adds the CA's revocation list; off by default.
+
+Models beside the chat model:
+
+- Speech: `--audio-decoder <snac.gguf>`.
+- Image generation: `--image-decoder <vq16.gguf>` (Janus) or
+  `--image-model <dir>`:
+  - PixArt: a directory with the GGUFs from
+    `scripts/text/convert-t5-encoder.py`,
+    `scripts/image/convert-pixart.py` and
+    `scripts/image/convert-sd-vae.py`;
+  - FLUX.1: the GGUFs from `scripts/image/convert-flux.py` and
+    `scripts/text/convert-t5-encoder.py`, plus `--lora-dir <dir>` for
+    LoRAs from `scripts/image/convert-lora.py`.
+- Video: `--video-model <dir>` (the GGUFs from
+  `scripts/video/convert-ltxv.py` and
+  `scripts/text/convert-t5-encoder.py`) and an ffmpeg on PATH or at
+  `--ffmpeg <path>`.
+- Embeddings: a dedicated model for `/v1/embeddings` needs
+  `--embedding-model <bert.gguf>`; task prefixes such as "query: " are
+  the client's job.
+- Rerank: `/v1/rerank` needs `--rerank-model <reranker.gguf>`, made
+  from a transformers XLM-R reranker by
+  `scripts/text/convert-xlmr-reranker.py`.
+- Classification: `/v1/classify` and image inputs to `/v1/embeddings`
+  need `--image-classifier <cnn.gguf>`, a ResNet-50 or Inception-v3
+  from `scripts/image/convert-cnn.py`.
+
+Guards check every chat and completion request before the chat model
+sees it; a flagged request gets a 400 (docs/CLIENTS.md):
+
+- `--guard-model <llama-guard-3.gguf>` runs Llama Guard 3;
+  `--guard-categories S1,S9` picks the categories that reject (default:
+  all).
+- More guards come from a repeatable `--guard`:
+  - `kind=llama-guard,model=P[,name=N][,labels=S1:S9]`;
+  - `kind=qwen3-guard,model=P[,labels=Violent:PII]` for Qwen3Guard-Gen
+    (Apache-2.0, ungated; its category names as labels);
+    `controversial=allow` lets its Controversial verdict through,
+    which rejects by default whatever `labels=` names;
+  - `kind=prompt-guard,model=P,labels=INJECTION@0.9[,threshold=T]` for
+    a DeBERTa classifier such as Prompt Guard (from
+    `scripts/text/convert-deberta.py`; its labels from the model, each
+    with an optional threshold, 0.5 by default);
+  - `kind=classifier`, the same way, for a BERT, XLM-R or nomic-bert
+    sequence classifier (from
+    `scripts/text/convert-bert-classifier.py`; a llama.cpp conversion
+    of a BERT classifier lacks its pooler and is refused);
+  - `kind=linear-head,model=HEAD,embedding=EMBED` for a linear head on
+    an embedding model, trained from labeled examples by
+    `scripts/text/train-linear-head.py` on vectors from `locus-embed`
+    (the safe stand-in for a SetFit head, which is a pickle).
+- `max_windows=` raises a classifier's window cap (64).
+- They run in order and any one can reject. Guards run on the chat
+  model's worker, between its steps; each llama-guard or qwen3-guard
+  guard holds its own KV pool (`--ctx`, else 4096 positions).
+
 A converter whose input lies in a Hugging Face cache snapshot records
 the repository and commit (`general.source.url`,
 `general.source.revision`; `scripts/hf_source.py`, tested by
