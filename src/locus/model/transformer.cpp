@@ -1203,14 +1203,14 @@ void TransformerModel::attend_plain_batch(
     // attention reads its rows as stored: f16, q8 or q4, i#1356 /
     // i#1374): RoPE on the batch's own K rows, then each stored through
     // the codec.
-    const bool f16 = cache.quantized();
+    const bool stored = cache.quantized();
     for (std::uint32_t t = 0; t < n; ++t) {
         const kv::PagedKvCache::Seq& s = *seqs[t];
         const std::span<float> q(b.q.data() + std::size_t{t} * E, E);
         float* const kt = b.k.data() + std::size_t{t} * kv_dim;
         float* const vt = b.v.data() + std::size_t{t} * kv_dim;
         float* krow = kt;
-        if (!f16) {
+        if (!stored) {
             krow = cache.k(s, l, pos[t]);
             std::copy_n(kt, kv_dim, krow);
             std::copy_n(vt, kv_dim, cache.v(s, l, pos[t]));
@@ -1219,14 +1219,14 @@ void TransformerModel::attend_plain_batch(
                            rope_factors());
         backend::rope_norm({krow, kv_dim}, hp_.n_kv_heads, hd, pos[t],
                            hp_.rope_freq_base, rope_factors());
-        if (f16) {
+        if (stored) {
             cache.store_row(s, l, pos[t], false, {kt, kv_dim});
             cache.store_row(s, l, pos[t], true, {vt, kv_dim});
         } else {
             cache.sync_rows(s, l, pos[t], 1);
         }
     }
-    if (f16) {
+    if (stored) {
         // The rows as stored, by type, as the one-token path reads them
         // (attend_quantized), so the same values and bits.
         for (std::uint32_t t = 0; t < n; ++t) {
