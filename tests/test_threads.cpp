@@ -462,6 +462,95 @@ TEST_CASE("gqa attention reads f16 rows as their f32 values",
     }
 }
 
+// i#1368: on the NEON FMA build the attention reads a q8 / q4 cache's
+// rows as stored, decoding 4 elements at a time with the codec's one
+// multiply, so it must give the bits of the same rows decoded first.
+TEST_CASE("gqa attention reads q8 / q4 rows as their decoded values",
+          "[threads]") {
+    using locus::kv::KvType;
+    using locus::model::AttendIsa;
+    if (!locus::model::attend_f16_rows(AttendIsa::kFma, 64)) {
+        SKIP("no stored rows here (not the NEON FMA build)");
+    }
+    constexpr std::uint32_t heads = 8, group = 4;
+    std::uint32_t s = 19;
+    auto rnd = [&s] {
+        s = s * 1664525u + 1013904223u;
+        return static_cast<float>(s >> 8) / (1u << 24) - 0.5f;
+    };
+    // {head size, query tokens, positions cached before them}
+    const std::uint32_t shapes[][3] = {{64, 13, 40}, {64, 9, 150},
+                                       {128, 7, 70}};
+    for (const KvType type : {KvType::kQ8, KvType::kQ4}) {
+        for (const auto& [hd, n, base] : shapes) {
+            const std::uint32_t kv = heads / group * hd;
+            const std::uint32_t total = base + n;
+            const std::size_t rb = locus::kv::kv_row_bytes(kv, type);
+            std::vector<float> q(std::size_t{n} * heads * hd),
+                k(std::size_t{total} * kv), v(std::size_t{total} * kv);
+            for (auto* vec : {&q, &k, &v}) {
+                for (auto& x : *vec) {
+                    x = rnd();
+                }
+            }
+            // The stored rows, and the floats they decode to.
+            std::vector<std::uint8_t> kq(total * rb), vq(total * rb);
+            for (std::uint32_t t = 0; t < total; ++t) {
+                locus::kv::kv_quantize_row(k.data() + t * kv, kv,
+                                           kq.data() + t * rb, type);
+                locus::kv::kv_quantize_row(v.data() + t * kv, kv,
+                                           vq.data() + t * rb, type);
+                locus::kv::kv_dequantize_row(kq.data() + t * rb, kv,
+                                             k.data() + t * kv, type);
+                locus::kv::kv_dequantize_row(vq.data() + t * rb, kv,
+                                             v.data() + t * kv, type);
+            }
+            const std::size_t qs = std::size_t{heads} * hd;
+            DYNAMIC_SECTION((type == KvType::kQ8 ? "q8" : "q4")
+                            << " hd " << hd << " n " << n << " base "
+                            << base) {
+                std::vector<float> want(q.size(), -1.0f),
+                    got(q.size(), -1.0f);
+                locus::model::gqa_attend_batch(
+                    q.data(), want.data(), qs, n, base, heads, hd, group,
+                    0.25f,
+                    [&](std::uint32_t t) { return k.data() + t * kv; },
+                    [&](std::uint32_t t) { return v.data() + t * kv; },
+                    AttendIsa::kFma);
+                const auto row = [&](const std::vector<std::uint8_t>& b,
+                                     std::uint32_t t) {
+                    return b.data() + std::size_t{t} * rb;
+                };
+                if (type == KvType::kQ8) {
+                    locus::model::gqa_attend_batch(
+                        q.data(), got.data(), qs, n, base, heads, hd,
+                        group, 0.25f,
+                        [&](std::uint32_t t) {
+                            return locus::model::KvQ8Row{row(kq, t), 0};
+                        },
+                        [&](std::uint32_t t) {
+                            return locus::model::KvQ8Row{row(vq, t), 0};
+                        },
+                        AttendIsa::kFma);
+                } else {
+                    locus::model::gqa_attend_batch(
+                        q.data(), got.data(), qs, n, base, heads, hd,
+                        group, 0.25f,
+                        [&](std::uint32_t t) {
+                            return locus::model::KvQ4Row{row(kq, t), 0};
+                        },
+                        [&](std::uint32_t t) {
+                            return locus::model::KvQ4Row{row(vq, t), 0};
+                        },
+                        AttendIsa::kFma);
+                }
+                REQUIRE(std::memcmp(got.data(), want.data(),
+                                    want.size() * sizeof(float)) == 0);
+            }
+        }
+    }
+}
+
 // i#45: a Scope makes a pool of its own the calling thread's current
 // one, so every loop that thread runs fans out there; it nests, and
 // other threads keep the process-wide pool.

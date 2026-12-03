@@ -13,11 +13,6 @@ namespace {
 using backend::f16_to_f32;
 using backend::f32_to_f16;
 
-/** Q8 block: f16 scale + 32 int8. */
-constexpr std::size_t kQ8Block = 2 + kKvBlock;       // 34
-/** Q4 block: f16 scale + 32 packed nibbles (16 bytes). */
-constexpr std::size_t kQ4Block = 2 + kKvBlock / 2;   // 18
-
 void store_u16(void* p, std::uint16_t v) {
     std::memcpy(p, &v, sizeof v);
 }

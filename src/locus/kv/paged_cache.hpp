@@ -203,6 +203,19 @@ class PagedKvCache {
     }
 
     /**
+     * The stored K (value=false) or V (value=true) row at `pos` of a
+     * kQ8 or kQ4 cache: kv_dim / kKvBlock blocks of kQ8Block or
+     * kQ4Block bytes, for kernels that decode them in registers
+     * (i#1368). kQ8 / kQ4 only.
+     */
+    const std::uint8_t* quant_row(const Seq& seq, std::uint32_t layer,
+                                  std::uint32_t pos, bool value) const {
+        assert(geom_.kv_type == KvType::kQ8 ||
+               geom_.kv_type == KvType::kQ4);
+        return qrow(seq, layer, pos, value);
+    }
+
+    /**
      * A device copy of the F32 pool (i#466), with the same layout, so a
      * row's float offset is the same on both sides. The host pool stays
      * the source of truth; the device copy is only as fresh as the
