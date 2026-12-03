@@ -1199,10 +1199,11 @@ void TransformerModel::attend_plain_batch(
     matvec_batch(op, lay.wq, b.xbf, b.q, n);
     matvec_batch(op, lay.wk, b.xbf, b.k, n);
     matvec_batch(op, lay.wv, b.xbf, b.v, n);
-    // An f16 cache (forward_batch_decode lets one in only where the
-    // attention reads its halves as stored, i#1356): RoPE on the batch's
-    // own K rows, then each stored through the codec.
-    const bool f16 = cache.geometry().kv_type == kv::KvType::kF16;
+    // A non-f32 cache (forward_batch_decode lets one in only where the
+    // attention reads its rows as stored: f16, q8 or q4, i#1356 /
+    // i#1374): RoPE on the batch's own K rows, then each stored through
+    // the codec.
+    const bool f16 = cache.quantized();
     for (std::uint32_t t = 0; t < n; ++t) {
         const kv::PagedKvCache::Seq& s = *seqs[t];
         const std::span<float> q(b.q.data() + std::size_t{t} * E, E);
@@ -1226,16 +1227,48 @@ void TransformerModel::attend_plain_batch(
         }
     }
     if (f16) {
-        // The same values as the one-token path's f16 attention.
+        // The rows as stored, by type, as the one-token path reads them
+        // (attend_quantized), so the same values and bits.
         for (std::uint32_t t = 0; t < n; ++t) {
             const kv::PagedKvCache::Seq& s = *seqs[t];
-            gqa_attend(
-                b.q.data() + std::size_t{t} * E,
-                b.xb2.data() + std::size_t{t} * E, hp_.n_heads, hd, group,
-                pos[t], hp_.kq_scale,
-                [&](std::uint32_t p) { return cache.half_row(s, l, p, false); },
-                [&](std::uint32_t p) { return cache.half_row(s, l, p, true); },
-                kAttendMinWork, attend_isa(op));
+            const auto run = [&](const auto& krow, const auto& vrow) {
+                gqa_attend(b.q.data() + std::size_t{t} * E,
+                           b.xb2.data() + std::size_t{t} * E, hp_.n_heads,
+                           hd, group, pos[t], hp_.kq_scale, krow, vrow,
+                           kAttendMinWork, attend_isa(op));
+            };
+            switch (cache.geometry().kv_type) {
+                case kv::KvType::kF16:
+                    run([&](std::uint32_t p) {
+                            return cache.half_row(s, l, p, false);
+                        },
+                        [&](std::uint32_t p) {
+                            return cache.half_row(s, l, p, true);
+                        });
+                    break;
+                case kv::KvType::kQ8:
+                    run([&](std::uint32_t p) {
+                            return KvQ8Row{cache.quant_row(s, l, p, false),
+                                           0};
+                        },
+                        [&](std::uint32_t p) {
+                            return KvQ8Row{cache.quant_row(s, l, p, true),
+                                           0};
+                        });
+                    break;
+                case kv::KvType::kQ4:
+                    run([&](std::uint32_t p) {
+                            return KvQ4Row{cache.quant_row(s, l, p, false),
+                                           0};
+                        },
+                        [&](std::uint32_t p) {
+                            return KvQ4Row{cache.quant_row(s, l, p, true),
+                                           0};
+                        });
+                    break;
+                case kv::KvType::kF32:
+                    break;
+            }
         }
     } else if (!device_gqa_attend_seqs(op, cache, seqs, l, hp_, pos,
                                        b.q.data(), b.xb2.data(), E)) {
@@ -2261,13 +2294,13 @@ void TransformerModel::forward_batch_decode(
     BatchBufs b(n, E, hp_.n_ff);
     // Plain llama attention, F32 cache: the projections as batched
     // matvecs over the sequences, as forward_batch does for one, and
-    // the GPU attends all the sequences in one launch. An f16 cache too
-    // where the CPU attention reads its rows as stored (i#1356).
+    // the GPU attends all the sequences in one launch. An f16, q8 or q4
+    // cache too where the CPU attention reads its rows as stored
+    // (i#1356, i#1374).
     const bool plain =
         spec_->plain_attention &&
         (!cache.quantized() ||
-         (cache.geometry().kv_type == kv::KvType::kF16 &&
-          attend_f16_rows(attend_isa(op), hp_.head_dim)));
+         attend_f16_rows(attend_isa(op), hp_.head_dim));
     if (plain) {
         b.q.resize(b.x.size());
         b.k.resize(std::size_t{n} * hp_.n_kv_heads * hp_.head_dim);
