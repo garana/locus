@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <string>
 
 #include "locus/sys/features.hpp"
 #include "locus/sys/perf_counters.hpp"
+#include "locus/sys/thread_name.hpp"
 
 namespace locus::sys {
 
@@ -143,6 +145,7 @@ void ThreadPool::drain(std::uint64_t gen) {
 }
 
 void ThreadPool::worker(std::size_t index) {
+    set_thread_name(("locus-pool" + std::to_string(index)).c_str());
     // A loop nested in one of this pool's tasks stays on this pool
     // (i#45): an executor's workers must not reach the global one.
     t_current = this;

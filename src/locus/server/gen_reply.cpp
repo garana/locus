@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "locus/http/loop_connection.hpp"
+#include "locus/sys/thread_name.hpp"
 
 namespace locus::server {
 
@@ -162,6 +163,7 @@ void GenPump::arm(Entry& e) {
 }
 
 void GenPump::run() {
+    sys::set_thread_name("locus-genpump");
     std::unordered_map<std::uint64_t, std::unique_ptr<Entry>> live;
     std::vector<std::uint64_t> ids;
     std::unique_lock<std::mutex> lk(mu_);
