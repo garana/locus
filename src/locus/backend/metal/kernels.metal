@@ -1740,6 +1740,170 @@ MM_KERNEL(mm_f32, MmLoadF32)
 MM_KERNEL(mm_f16, MmLoadF16)
 MM_KERNEL(mm_bf16, MmLoadBF16)
 
+// The Q8_0 prefill matmul (i#1379): llama.cpp's kernel_mul_mm for Q8_0
+// x f32 (ggml/src/ggml-metal/kernels/mul_mm.metal at llama.cpp b12774,
+// commit 17152752, that file's sha256
+// 627a0b9c50b4f334dc55e6a6a3006751d94fd873e889d6c9c562b58e0419c0bc;
+// MIT, Copyright (c) 2023-2026 The ggml authors: see
+// third_party/ggml/LICENSE), ported in i#1074, with A and B staged in
+// half as llama.cpp does before the M5 (the owner's choice: outputs
+// within about 2e-3 of their RMS, against 1e-5 staged in float), plus
+// MmParams' accumulate. 64 rows x 32 tokens a threadgroup of 128;
+// threadgroup tgi takes token tile tgi % tok_tiles of row tile tgi /
+// tok_tiles. Its 8 KB (A 64 x 32 and B 32 x 32 in half, then the 64 x
+// 32 float output stage) come at dispatch, not as a static array: on
+// the M2 (family 8) a static one compiled to 704 threads, this to 896,
+// llama.cpp's, and 1.58 against 1.85 ms at 2048 x 2048 x 983.
+struct MmQ8_0Block {
+    half d;
+    char qs[32];
+};
+
+kernel void mm_q8_0_half(device const uchar* wbase [[buffer(0)]],
+                         device const float* xbase [[buffer(1)]],
+                         device float* ybase [[buffer(2)]],
+                         constant MmParams& p [[buffer(3)]],
+                         threadgroup char* shmem [[threadgroup(0)]],
+                         uint tgi [[threadgroup_position_in_grid]],
+                         ushort tiitg [[thread_index_in_threadgroup]],
+                         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short NR0 = 64, NR1 = 32, NK = 32;
+    constexpr short NL0 = NK / 16, NL1 = NK / 8;
+    threadgroup float* temp = (threadgroup float*)shmem;
+    threadgroup half* sa = (threadgroup half*)shmem;
+    threadgroup half* sb = sa + NR0 * NK;
+    const uint tok_tiles = (p.n_tok + NR1 - 1) / NR1;
+    const int r0 = (tgi / tok_tiles) * NR0;
+    const int r1 = (tgi % tok_tiles) * NR1;
+    const short nr0 = (int(p.rows) - r0 < NR0) ? short(int(p.rows) - r0) : NR0;
+    const short nr1 =
+        (int(p.n_tok) - r1 < NR1) ? short(int(p.n_tok) - r1) : NR1;
+    // A thread past the last row or token loads the last one instead:
+    // the loop has no bounds branches, those sums are never stored.
+    const short lr0 = (short(tiitg) / NL0) < nr0 ? (short(tiitg) / NL0)
+                                                 : short(nr0 - 1);
+    const short lr1 = (short(tiitg) / NL1) < nr1 ? (short(tiitg) / NL1)
+                                                 : short(nr1 - 1);
+    const short il0 = short(tiitg) % NL0;
+    short il = il0;
+    const ulong nb01 = ulong(p.cols / 32) * 34;
+    device const MmQ8_0Block* x =
+        (device const MmQ8_0Block*)(wbase + p.w_off + nb01 * (r0 + lr0));
+    const short iy = 8 * (short(tiitg) % NL1);
+    device const float* y =
+        xbase + p.x_off + ulong(r1 + lr1) * p.x_stride + iy;
+    device float* yo = ybase + p.out_off;
+    const bool full = r0 + NR0 <= int(p.rows) && r1 + NR1 <= int(p.n_tok);
+    // A full tile is stored straight into the output; adding to it
+    // starts the sums from what is there.
+    device float* C = yo + (r0 + 32 * (sgitg & 1)) +
+                      ulong(r1 + 16 * (sgitg >> 1)) * p.out_stride;
+
+    simdgroup_half8x8 ma[4];
+    simdgroup_half8x8 mb[2];
+    simdgroup_float8x8 mc[8];
+    for (short i = 0; i < 8; i++) {
+        if (full && p.accumulate != 0) {
+            simdgroup_load(mc[i],
+                           C + 8 * (i % 4) + ulong(8 * p.out_stride) * (i / 4),
+                           p.out_stride, 0, false);
+        } else {
+            mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
+        }
+    }
+    for (uint loop_k = 0; loop_k < p.cols; loop_k += NK) {
+        // This thread's 16 weights of its row, dequantized, as halves.
+        half4x4 temp_a;
+        {
+            device const packed_char4* qs =
+                (device const packed_char4*)x->qs;
+            const float d = x->d;
+            float4x4 reg_f;
+            for (int i = 0; i < 4; ++i) {
+                reg_f[i] = float4(char4(qs[4 * il + i])) * d;
+            }
+            temp_a = (half4x4)reg_f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+        for (short i = 0; i < 16; i++) {
+            const short sx = 2 * il0 + i / 8;
+            const short sy = (short(tiitg) / NL0) / 8;
+            const short lx = (short(tiitg) / NL0) % 8;
+            const short ly = i % 8;
+            const short ib = 8 * sx + sy;
+            *(sa + 64 * ib + 8 * ly + lx) = temp_a[i / 4][i % 4];
+        }
+        {
+            const short sx = short(tiitg) % NL1;
+            const short sy = (short(tiitg) / NL1) / 8;
+            const short ly = (short(tiitg) / NL1) % 8;
+            const short ib = 4 * sx + sy;
+            // packed: a token row's offset need not be 16-byte aligned
+            // (as mm_tile reads it).
+            device const packed_float4* src = (device const packed_float4*)y;
+            threadgroup half4* dst =
+                (threadgroup half4*)(sb + 64 * ib + 8 * ly);
+            dst[0] = half4(float4(src[0]));
+            dst[1] = half4(float4(src[1]));
+        }
+        il = (il + 2 < 2) ? il + 2 : il % 2;
+        x = (il < 2) ? x + 1 : x;
+        y += NK;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup const half* lsma = sa + 4 * 64 * (sgitg % 2);
+        threadgroup const half* lsmb = sb + 2 * 64 * (sgitg / 2);
+#pragma clang loop unroll(full)
+        for (short ik = 0; ik < NK / 8; ik++) {
+            simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+            for (short i = 0; i < 4; i++) {
+                simdgroup_load(ma[i], lsma + 64 * i, 8, 0, false);
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+            for (short i = 0; i < 2; i++) {
+                simdgroup_load(mb[i], lsmb + 64 * i, 8, 0, false);
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+            for (short i = 0; i < 8; i++) {
+                simdgroup_multiply_accumulate(mc[i], mb[i / 4], ma[i % 4],
+                                              mc[i]);
+            }
+            lsma += 8 * 64;
+            lsmb += 4 * 64;
+        }
+    }
+    if (full) {
+        for (short i = 0; i < 8; i++) {
+            simdgroup_store(mc[i],
+                            C + 8 * (i % 4) + ulong(8 * p.out_stride) * (i / 4),
+                            p.out_stride, 0, false);
+        }
+        return;
+    }
+    // A partial tile: through threadgroup memory, then the rows and
+    // tokens inside the matrix.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* temp_str =
+        temp + 32 * (sgitg & 1) + (16 * (sgitg >> 1)) * NR0;
+    for (short i = 0; i < 8; i++) {
+        simdgroup_store(mc[i], temp_str + 8 * (i % 4) + 8 * NR0 * (i / 4),
+                        NR0, 0, false);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0) {
+        for (int j = tiitg; j < nr1; j += NR1) {
+            device float* D = yo + r0 + ulong(r1 + j) * p.out_stride;
+            threadgroup float* Cs = temp + j * NR0;
+            for (int i = 0; i < nr0; i++) {
+                D[i] = p.accumulate != 0 ? D[i] + Cs[i] : Cs[i];
+            }
+        }
+    }
+}
+
 // mm_tile 128 rows tall (i#1074): 128 weight rows x 32 tokens, a
 // threadgroup of 256 (8 simdgroups), so each staged token tile serves
 // 128 rows instead of 64. On the M2 (Apple family 8) it runs Llama 1B's

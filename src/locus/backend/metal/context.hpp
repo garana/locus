@@ -147,13 +147,15 @@ class Context {
      * or, without one, submitted alone and waited for. Buffers bind
      * in order at indices 0, 1, ... (or at their Arg::index), then
      * `params` (if any) as a constant block after the in-order ones.
+     * @param tg_mem Bytes of runtime-sized threadgroup memory at
+     *     [[threadgroup(0)]] (0: none).
      * @throws std::invalid_argument for an unknown kernel or a group
      *     size past the kernel's limit; std::runtime_error when the
      *     command buffer fails.
      */
     void dispatch(std::string_view name, std::span<const Arg> args,
                   std::span<const std::byte> params, std::uint32_t threads,
-                  std::uint32_t group);
+                  std::uint32_t group, std::uint32_t tg_mem = 0);
 
   private:
     struct Impl;
