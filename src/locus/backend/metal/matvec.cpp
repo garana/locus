@@ -495,6 +495,17 @@ bool record_matmul(Context& ctx, gguf::TensorType t, std::uint32_t rows,
                      scale,    row_tiles,  1,
                      0};
     const Context::Arg args[] = {{&w, 0}, {&x, 0}, {&out, 0}};
+    // Q8_0 on both families (i#1379): llama.cpp's structure staged in
+    // half, 8 KB of runtime-sized threadgroup memory (M2 Pro, Llama 1B
+    // Q8_0 prefill 10.2% faster than the float tile). LOCUS_METAL_MM_TILE
+    // keeps the float tile (tests, benches; read each call, so a test
+    // can switch). It does not scale.
+    const bool tile_set = std::getenv("LOCUS_METAL_MM_TILE") != nullptr;
+    if (!tile_set && t == gguf::TensorType::kQ8_0 && scale == 1.0f) {
+        ctx.dispatch("mm_q8_0_half", args, std::as_bytes(std::span(&p, 1)),
+                     ((rows + 63) / 64) * tok_tiles * 128, 128, 8192);
+        return true;
+    }
     const std::uint32_t group = tm == 128 ? 256 : 128;
     const std::string name = tm == 128 ? kernel + "_r128" : kernel;
     ctx.dispatch(name.c_str(), args, std::as_bytes(std::span(&p, 1)),
