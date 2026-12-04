@@ -1751,22 +1751,22 @@ MM_KERNEL(mm_bf16, MmLoadBF16)
 // MmParams' accumulate. 64 rows x 32 tokens a threadgroup of 128;
 // threadgroup tgi takes token tile tgi % tok_tiles of row tile tgi /
 // tok_tiles. Its 8 KB (A 64 x 32 and B 32 x 32 in half, then the 64 x
-// 32 float output stage) come at dispatch, not as a static array: on
-// the M2 (family 8) a static one compiled to 704 threads, this to 896,
-// llama.cpp's, and 1.58 against 1.85 ms at 2048 x 2048 x 983.
+// 32 float output stage) come at dispatch, not as a static array (on
+// the M2, family 8, a static one compiled to 704 threads). ACC is
+// MmParams' accumulate, fixed at compile time (i#1385): loading the
+// output into the sums costs registers, so on the M2 the kernel with
+// it compiles to 832 threads and the one without to 896, llama.cpp's.
 struct MmQ8_0Block {
     half d;
     char qs[32];
 };
 
-kernel void mm_q8_0_half(device const uchar* wbase [[buffer(0)]],
-                         device const float* xbase [[buffer(1)]],
-                         device float* ybase [[buffer(2)]],
-                         constant MmParams& p [[buffer(3)]],
-                         threadgroup char* shmem [[threadgroup(0)]],
-                         uint tgi [[threadgroup_position_in_grid]],
-                         ushort tiitg [[thread_index_in_threadgroup]],
-                         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+template <bool ACC>
+inline void mm_q8_0_half_impl(device const uchar* wbase,
+                              device const float* xbase,
+                              device float* ybase, constant MmParams& p,
+                              threadgroup char* shmem, uint tgi,
+                              ushort tiitg, ushort sgitg) {
     constexpr short NR0 = 64, NR1 = 32, NK = 32;
     constexpr short NL0 = NK / 16, NL1 = NK / 8;
     threadgroup float* temp = (threadgroup float*)shmem;
@@ -1803,7 +1803,7 @@ kernel void mm_q8_0_half(device const uchar* wbase [[buffer(0)]],
     simdgroup_half8x8 mb[2];
     simdgroup_float8x8 mc[8];
     for (short i = 0; i < 8; i++) {
-        if (full && p.accumulate != 0) {
+        if (ACC && full) {
             simdgroup_load(mc[i],
                            C + 8 * (i % 4) + ulong(8 * p.out_stride) * (i / 4),
                            p.out_stride, 0, false);
@@ -1898,17 +1898,44 @@ kernel void mm_q8_0_half(device const uchar* wbase [[buffer(0)]],
             device float* D = yo + r0 + ulong(r1 + j) * p.out_stride;
             threadgroup float* Cs = temp + j * NR0;
             for (int i = 0; i < nr0; i++) {
-                D[i] = p.accumulate != 0 ? D[i] + Cs[i] : Cs[i];
+                D[i] = ACC ? D[i] + Cs[i] : Cs[i];
             }
         }
     }
 }
 
+// Each half matmul twice: NAME adds onto the output, NAME_st stores.
+#define MM_HALF_PAIR(name, impl, ...)                                    \
+    kernel void name(device const uchar* wbase [[buffer(0)]],           \
+                     device const float* xbase [[buffer(1)]],           \
+                     device float* ybase [[buffer(2)]],                 \
+                     constant MmParams& p [[buffer(3)]],                \
+                     threadgroup char* shmem [[threadgroup(0)]],        \
+                     uint tgi [[threadgroup_position_in_grid]],         \
+                     ushort tiitg [[thread_index_in_threadgroup]],      \
+                     ushort sgitg [[simdgroup_index_in_threadgroup]]) { \
+        impl<__VA_ARGS__ true>(wbase, xbase, ybase, p, shmem, tgi,      \
+                               tiitg, sgitg);                           \
+    }                                                                   \
+    kernel void name##_st(device const uchar* wbase [[buffer(0)]],      \
+                          device const float* xbase [[buffer(1)]],      \
+                          device float* ybase [[buffer(2)]],            \
+                          constant MmParams& p [[buffer(3)]],           \
+                          threadgroup char* shmem [[threadgroup(0)]],   \
+                          uint tgi [[threadgroup_position_in_grid]],    \
+                          ushort tiitg [[thread_index_in_threadgroup]], \
+                          ushort sgitg                                  \
+                          [[simdgroup_index_in_threadgroup]]) {         \
+        impl<__VA_ARGS__ false>(wbase, xbase, ybase, p, shmem, tgi,     \
+                                tiitg, sgitg);                          \
+    }
+MM_HALF_PAIR(mm_q8_0_half, mm_q8_0_half_impl, )
+
 // mm_q8_0_half for the other types with an mm_tile loader L (i#1379:
 // Q4_K, Q6_K, Q4_0, Q5_0): each thread's 16 weights of its row at k0 +
 // 16 il0 through L::load, then the same staging in half, the same
 // runtime-sized 8 KB and the same stores.
-template <typename L>
+template <typename L, bool ACC>
 inline void mm_half(device const uchar* wbase, device const float* xbase,
                     device float* ybase, constant MmParams& p,
                     threadgroup char* shmem, uint tgi, ushort tiitg,
@@ -1945,7 +1972,7 @@ inline void mm_half(device const uchar* wbase, device const float* xbase,
     simdgroup_half8x8 mb[2];
     simdgroup_float8x8 mc[8];
     for (short i = 0; i < 8; i++) {
-        if (full && p.accumulate != 0) {
+        if (ACC && full) {
             simdgroup_load(mc[i],
                            C + 8 * (i % 4) + ulong(8 * p.out_stride) * (i / 4),
                            p.out_stride, 0, false);
@@ -2024,27 +2051,16 @@ inline void mm_half(device const uchar* wbase, device const float* xbase,
             device float* D = yo + r0 + ulong(r1 + j) * p.out_stride;
             threadgroup float* Cs = temp + j * NR0;
             for (int i = 0; i < nr0; i++) {
-                D[i] = p.accumulate != 0 ? D[i] + Cs[i] : Cs[i];
+                D[i] = ACC ? D[i] + Cs[i] : Cs[i];
             }
         }
     }
 }
 
-#define MM_HALF_KERNEL(name, loader)                                     \
-    kernel void name(device const uchar* wbase [[buffer(0)]],           \
-                     device const float* xbase [[buffer(1)]],           \
-                     device float* ybase [[buffer(2)]],                 \
-                     constant MmParams& p [[buffer(3)]],                \
-                     threadgroup char* shmem [[threadgroup(0)]],        \
-                     uint tgi [[threadgroup_position_in_grid]],         \
-                     ushort tiitg [[thread_index_in_threadgroup]],      \
-                     ushort sgitg [[simdgroup_index_in_threadgroup]]) { \
-        mm_half<loader>(wbase, xbase, ybase, p, shmem, tgi, tiitg, sgitg); \
-    }
-MM_HALF_KERNEL(mm_q4_k_half, MmLoadQ4K)
-MM_HALF_KERNEL(mm_q6_k_half, MmLoadQ6K)
-MM_HALF_KERNEL(mm_q4_0_half, MmLoadQ4_0)
-MM_HALF_KERNEL(mm_q5_0_half, MmLoadQ5_0)
+MM_HALF_PAIR(mm_q4_k_half, mm_half, MmLoadQ4K, )
+MM_HALF_PAIR(mm_q6_k_half, mm_half, MmLoadQ6K, )
+MM_HALF_PAIR(mm_q4_0_half, mm_half, MmLoadQ4_0, )
+MM_HALF_PAIR(mm_q5_0_half, mm_half, MmLoadQ5_0, )
 
 // mm_tile 128 rows tall (i#1074): 128 weight rows x 32 tokens, a
 // threadgroup of 256 (8 simdgroups), so each staged token tile serves
