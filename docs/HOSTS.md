@@ -186,7 +186,9 @@ columns are main 5443ecf5 (2026-11-27, 2101 and 2123 tokens), before
 | qwen2.5-0.5b-instruct-q8_0 | decode 128            | 372.6   | 368.3           | 1.01x | 271.3      | 309.5         | 0.88x |
 | qwen2.5-0.5b-instruct-q8_0 | prefill 2048          | 10718.4 | 11213.7         | 0.96x | 847.3      | 838.4         | 1.01x |
 
-Metal prefill was at 0.79x to 0.91x of llama.cpp's at main 5443ecf5.
+Metal prefill was at 0.79x to 0.91x of llama.cpp's at main 5443ecf5,
+and 1.07x at Q8_0 2048, where llama.cpp's own run dipped 30% below
+its 512 row.
 
 ## Intel Core i5-2400 with an NVIDIA GTX 750 Ti
 
