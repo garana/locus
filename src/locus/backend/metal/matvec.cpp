@@ -516,7 +516,11 @@ bool record_matmul(Context& ctx, gguf::TensorType t, std::uint32_t rows,
                        : t == TT::kQ5_0 ? "mm_q5_0_half"
                                         : nullptr;
     if (!tile_set && half != nullptr && scale == 1.0f) {
-        ctx.dispatch(half, args, std::as_bytes(std::span(&p, 1)),
+        // A matmul that stores takes the _st kernel, built without the
+        // accumulate path (i#1385: 896 threads against 832 on the M2).
+        const std::string name =
+            accumulate ? std::string(half) : std::string(half) + "_st";
+        ctx.dispatch(name, args, std::as_bytes(std::span(&p, 1)),
                      ((rows + 63) / 64) * tok_tiles * 128, 128, 8192);
         return true;
     }
