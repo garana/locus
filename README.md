@@ -262,6 +262,14 @@ UD-IQ1_S, 203 GB, streamed on a 32 GB machine) and Moonlight-16B-A3B
     cmake --build build -j
     ./build/tests/locus_tests
 
+The build keeps frame pointers, so a sampling profiler (Linux perf, an
+eBPF profiler) walks the stack cheaply (#1381: within the noise, at
+most about 2%, on the M2 Pro's CPU); `-DLOCUS_FRAME_POINTERS=OFF` drops
+them. `-DLOCUS_DEBUG_INFO=ON` adds `-g` at the same optimization level,
+so a profile shows file and line for the code that runs. The threads
+carry names (`locus-pool3`, `locus-engine`, `locus-http`, ...), which
+perf, `top -H` and debuggers show.
+
 A CUDA toolkit, when found, builds the cuda backend for sm_50;
 `-DLOCUS_CUDA_ARCHITECTURES="50;61"` adds Pascal code, whose int8 dots
 take `__dp4a`.

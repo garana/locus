@@ -17,6 +17,7 @@
 #include <thread>
 
 #include "locus/pipeline/net.hpp"
+#include "locus/sys/thread_name.hpp"
 
 namespace locus::http {
 
@@ -443,6 +444,7 @@ void Server::stop() {
 }
 
 void Server::worker_loop() {
+    sys::set_thread_name("locus-http");
     // Consumers of the acceptor's handoff queue. A worker blocks here
     // for the whole lifetime of the connection it picks up (including a
     // full generation for an inference request); the single acceptor
@@ -705,6 +707,7 @@ void Server::close_conn(int fd, const std::string& peer_ip) {
 }
 
 void Server::acceptor_loop() {
+    sys::set_thread_name("locus-accept");
     // ONE poll covers accepting, shutdown, and classification, so no
     // single peer can hold the acceptor: a connection is peeked only
     // once it HAS data, and one that never sends just occupies a slot

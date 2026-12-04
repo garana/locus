@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -14,7 +15,10 @@
 #include "locus/kv/kv_quant.hpp"
 #include "locus/model/gqa_attend.hpp"
 #include "locus/model/transformer.hpp"
+#include "locus/sys/thread_name.hpp"
 #include "locus/sys/thread_pool.hpp"
+
+#include <pthread.h>
 
 using locus::sys::ThreadPool;
 
@@ -627,4 +631,22 @@ TEST_CASE("dot_f32_8 sums in its fixed lane order", "[threads]") {
     REQUIRE(locus::model::dot_f32_8(a.data(), b.data(), n) == want);
     REQUIRE(locus::model::dot_f32_8(a.data(), b.data(), 3) ==
             (a[0] * b[0] + a[1] * b[1]) + a[2] * b[2]);
+}
+
+// i#1381: a thread names itself for profilers; a name past 15
+// characters is cut to 15 (Linux's limit), not refused.
+TEST_CASE("set_thread_name names the calling thread", "[threads]") {
+    const auto name_of = [](const char* want) {
+        std::string got;
+        std::thread t([&] {
+            locus::sys::set_thread_name(want);
+            char buf[64] = {};
+            pthread_getname_np(pthread_self(), buf, sizeof(buf));
+            got = buf;
+        });
+        t.join();
+        return got;
+    };
+    REQUIRE(name_of("locus-test") == "locus-test");
+    REQUIRE(name_of("locus-a-very-long-name") == "locus-a-very-lo");
 }
