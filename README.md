@@ -172,9 +172,10 @@ polynomial exp four lanes at a time, within a few ulp of `std::exp`.
 On ARM the attention takes its softmax per tile of 64 positions
 against a running max, in one pass over the keys and values (decode
 and prefill alike, so they agree), and reads an f16 cache as stored,
-widened in registers: half the reads, so after a 2048-token prompt
-Llama 3.2 1B decodes 1.3 to 1.4 times faster with `--kv-type f16`
-(the tools' default there for a GQA model) than with f32 on a Pi 5
+widened in registers (once a tile in the prefill): half the reads, so
+after a 2048-token prompt Llama 3.2 1B decodes 1.3 to 1.4 times faster
+and prefills 1.08 to 1.15 times faster with `--kv-type f16` (the
+tools' default there for a GQA model) than with f32 on a Pi 5
 (muse_spark's own attention loop still copies it to f32 on decode). A
 q8 or q4 cache is read as stored too, its blocks decoded in registers
 (once a tile in the prefill), with no f32 copy of the layer: on a Pi 5
