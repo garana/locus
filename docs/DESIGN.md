@@ -385,7 +385,8 @@ The areas built after the MVP:
   (`backend/matvec_neon_dotprod_fast.cpp`, from
   `ggml/src/ggml-cpu/arch/arm/repack.cpp` at llama.cpp a956a85, sha256
   eb7f06d5...37c2 in the file), and its Metal Q8_0 `kernel_mul_mm`,
-  staged in half (`mm_q8_0_half` in `backend/metal/kernels.metal`, from
+  staged in half (`mm_q8_0_half`, and `mm_half` with mm_tile's loaders
+  for Q4_K, Q6_K, Q4_0 and Q5_0, in `backend/metal/kernels.metal`, from
   `ggml/src/ggml-metal/kernels/mul_mm.metal` at llama.cpp b12774,
   sha256 627a0b9c...c0bc in the file), under the same MIT notice
   (`third_party/ggml/LICENSE`).

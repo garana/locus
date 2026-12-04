@@ -489,14 +489,21 @@ TEST_CASE("metal matmuls match the CPU matvec per token",
     ctx.free(none);
 }
 
-// i#1379: the default Q8_0 prefill matmul (LOCUS_METAL_MM_TILE unset),
-// staged in half, against the CPU matvec per token: rows and tokens off
-// its 64 x 32 tile, strided rows, plain and accumulated. Half staging
-// rounds each activation and weight to 11 bits, so each output is held
-// to 4e-3 of the RMS of its token's outputs (about 2e-3 seen), not to
-// the float tiles' 1e-4.
-TEST_CASE("metal half-staged Q8_0 matmul tracks the CPU matvec",
-          "[metal]") {
+/** @returns Whether the default prefill matmul stages type t's A and B
+ *  in half (i#1379): then its outputs are held to 4e-3 of their RMS. */
+bool half_staged(TensorType t) {
+    return t == TensorType::kQ8_0 || t == TensorType::kQ4_K ||
+           t == TensorType::kQ6_K || t == TensorType::kQ4_0 ||
+           t == TensorType::kQ5_0;
+}
+
+// i#1379: the default prefill matmuls (LOCUS_METAL_MM_TILE unset) of
+// the half-staged types, against the CPU matvec per token: rows and
+// tokens off the 64 x 32 tile, strided rows, plain and accumulated. Half
+// staging rounds each activation and weight to 11 bits, so each output
+// is held to 4e-3 of the RMS of its token's outputs (about 2e-3 seen),
+// not to the float tiles' 1e-4.
+TEST_CASE("metal half-staged matmuls track the CPU matvec", "[metal]") {
     if (!Context::usable()) {
         SKIP("no Metal device");
     }
@@ -520,7 +527,10 @@ TEST_CASE("metal half-staged Q8_0 matmul tracks the CPU matvec",
             }
         }
     } guard;
-    const TensorType ty = TensorType::kQ8_0;
+    const TensorType ty =
+        GENERATE(TensorType::kQ8_0, TensorType::kQ4_K, TensorType::kQ6_K,
+                 TensorType::kQ4_0, TensorType::kQ5_0);
+    CAPTURE(static_cast<int>(ty));
     for (const auto& [rows, cols, n_tok] :
          {std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>{200, 512,
                                                                   37},
@@ -834,7 +844,9 @@ TEST_CASE("metal batched prefill tracks the CPU", "[metal][e2e]") {
                 worst = std::max(worst, std::abs(a[r] - b[r]));
                 scale = std::max(scale, std::abs(b[r]));
             }
-            CHECK(worst <= 0.01f * scale);
+            // 3% of the logits' scale: the half-staged matmuls (i#1379)
+            // put Qwen3-Coder 30B's within 1.4% (M4 Max); 1% before.
+            CHECK(worst <= 0.03f * scale);
         };
         const auto cpu = prefill(locus::backend::best_backend().name,
                                  false);
@@ -1095,15 +1107,15 @@ TEST_CASE("metal matvec_batch matches the CPU batch, row-major",
         }
         locus::backend::matvec_batch_scalar(m, x, want, n);
         mb::matvec_batch(m, x, got, n);
-        // Q8_0 takes the half-staged matmul (i#1379): within 4e-3 of
-        // the outputs' RMS, as its own test holds.
+        // The half-staged types (i#1379): within 4e-3 of the outputs'
+        // RMS, as their own test holds.
         double ss = 0.0;
         for (const float v : want) {
             ss += double(v) * v;
         }
         const double tol = 4e-3 * std::sqrt(ss / double(want.size()));
         for (std::size_t i = 0; i < want.size(); ++i) {
-            if (t == TensorType::kQ8_0) {
+            if (half_staged(t)) {
                 REQUIRE(std::abs(double(got[i]) - want[i]) <= tol);
             } else {
                 REQUIRE(got[i] ==
@@ -1473,8 +1485,8 @@ TEST_CASE("metal::Seq ops match CPU references", "[metal]") {
             std::vector<float> want(rows);
             for (std::uint32_t t = 0; t < n; ++t) {
                 locus::backend::matvec(w, {x.data() + at(t, 0), d}, want);
-                // Q8_0 takes the half-staged matmul (i#1379): within
-                // 4e-3 of the token's output RMS, as its own test holds.
+                // The half-staged types (i#1379): within 4e-3 of the
+                // token's output RMS, as their own test holds.
                 double ss = 0.0;
                 for (const float v : want) {
                     ss += double(v) * v;
@@ -1482,7 +1494,7 @@ TEST_CASE("metal::Seq ops match CPU references", "[metal]") {
                 const double tol = 4e-3 * std::sqrt(ss / rows);
                 for (std::uint32_t r = 0; r < rows; ++r) {
                     const float g = got[4 + std::size_t{t} * (rows + 4) + r];
-                    if (ty == TensorType::kQ8_0) {
+                    if (half_staged(ty)) {
                         REQUIRE(std::abs(double(g) - (want[r] + b[r])) <=
                                 tol);
                     } else {

@@ -501,8 +501,22 @@ bool record_matmul(Context& ctx, gguf::TensorType t, std::uint32_t rows,
     // keeps the float tile (tests, benches; read each call, so a test
     // can switch). It does not scale.
     const bool tile_set = std::getenv("LOCUS_METAL_MM_TILE") != nullptr;
-    if (!tile_set && t == gguf::TensorType::kQ8_0 && scale == 1.0f) {
-        ctx.dispatch("mm_q8_0_half", args, std::as_bytes(std::span(&p, 1)),
+    // Q4_K, Q6_K, Q4_0 and Q5_0 too, through their mm_tile loaders
+    // (i#1379). LOCUS_METAL_MM_HALF_K=0 keeps their float tile.
+    static const bool half_k = [] {
+        const char* e = std::getenv("LOCUS_METAL_MM_HALF_K");
+        return e == nullptr || e[0] != '0';
+    }();
+    using TT = gguf::TensorType;
+    const char* half = t == TT::kQ8_0 ? "mm_q8_0_half"
+                       : !half_k      ? nullptr
+                       : t == TT::kQ4_K ? "mm_q4_k_half"
+                       : t == TT::kQ6_K ? "mm_q6_k_half"
+                       : t == TT::kQ4_0 ? "mm_q4_0_half"
+                       : t == TT::kQ5_0 ? "mm_q5_0_half"
+                                        : nullptr;
+    if (!tile_set && half != nullptr && scale == 1.0f) {
+        ctx.dispatch(half, args, std::as_bytes(std::span(&p, 1)),
                      ((rows + 63) / 64) * tok_tiles * 128, 128, 8192);
         return true;
     }
