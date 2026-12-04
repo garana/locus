@@ -169,8 +169,7 @@ cost above.
   12.8 s.
 
 Against llama.cpp (Homebrew, ggml 1.1.1). The Metal columns are main
-1f99a6ec (2026-12-04, after the half-staged prefill matmuls of #1380,
-#1384 and #1386; prefill 2048 is 2117 tokens, Qwen 2148). The CPU
+1f99a6ec (2026-12-04; prefill 2048 is 2117 tokens, Qwen 2148). The CPU
 columns are main 5443ecf5 (2026-11-27, 2101 and 2123 tokens), before
 #1232's block-32 change (its Q8_0 prefill gain is not in them);
 `llama-bench -ngl 0` uses Accelerate for its CPU prefill. tok/s:
@@ -178,7 +177,7 @@ columns are main 5443ecf5 (2026-11-27, 2101 and 2123 tokens), before
 | model                      | phase                 | Metal   | llama.cpp Metal | share | CPU (neon) | llama.cpp CPU | share |
 |----------------------------|-----------------------|---------|-----------------|-------|------------|---------------|-------|
 | llama-3.2-1b-q8_0          | prefill 512 (501 tok) | 4923.7  | 5218.6          | 0.94x | 520.5      | 925.4         | 0.56x |
-| llama-3.2-1b-q8_0          | decode 128            | 234.6   | 231.1           | 1.01x | 139.1      | 164.2         | 0.85x |
+| llama-3.2-1b-q8_0          | decode 128            | 234.6   | 231.1           | 1.02x | 139.1      | 164.2         | 0.85x |
 | llama-3.2-1b-q8_0          | prefill 2048          | 4588.3  | 4952.8          | 0.93x | 393.7      | 510.5         | 0.77x |
 | llama-3.2-1b-q4_k_m        | prefill 512 (501 tok) | 4688.2  | 5005.5          | 0.94x | 550.7      | 387.1         | 1.42x |
 | llama-3.2-1b-q4_k_m        | decode 128            | 312.0   | 319.5           | 0.98x | 172.7      | 177.8         | 0.97x |
@@ -187,8 +186,7 @@ columns are main 5443ecf5 (2026-11-27, 2101 and 2123 tokens), before
 | qwen2.5-0.5b-instruct-q8_0 | decode 128            | 372.6   | 368.3           | 1.01x | 271.3      | 309.5         | 0.88x |
 | qwen2.5-0.5b-instruct-q8_0 | prefill 2048          | 10718.4 | 11213.7         | 0.96x | 847.3      | 838.4         | 1.01x |
 
-Metal prefill was at 0.79x to 0.91x of llama.cpp's before those three
-PRs (main 5443ecf5).
+Metal prefill was at 0.79x to 0.91x of llama.cpp's at main 5443ecf5.
 
 ## Intel Core i5-2400 with an NVIDIA GTX 750 Ti
 
