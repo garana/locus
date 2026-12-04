@@ -1,5 +1,7 @@
 #include "locus/pipeline/stage_executor.hpp"
 
+#include "locus/sys/thread_name.hpp"
+
 #include <unistd.h>
 
 #include <exception>
@@ -58,6 +60,7 @@ void StageExecutor::drain(std::vector<Completion>& out) {
 }
 
 void StageExecutor::run() {
+    sys::set_thread_name("locus-stage");
     // This thread runs every step of the stage: bind it first (e.g. to
     // the GPU the stage's KV cache lives on, i#573).
     stage_.run_thread_init();

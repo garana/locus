@@ -24,6 +24,27 @@ endif()
 # Explicit FMA intrinsics in the SIMD kernels are not affected.
 add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>")
 
+# Profiling (i#1381): frame pointers in every function, so a sampling
+# profiler (Linux perf, an eBPF profiler) walks the stack cheaply;
+# LOCUS_FRAME_POINTERS=OFF drops them. LOCUS_DEBUG_INFO=ON adds -g at
+# the same optimization level (the same code, file and line in the
+# profile), for profiling hosts.
+option(LOCUS_FRAME_POINTERS "Keep frame pointers for profilers" ON)
+option(LOCUS_DEBUG_INFO "Add debug info (-g) to the build" OFF)
+if(LOCUS_FRAME_POINTERS)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>")
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag(-mno-omit-leaf-frame-pointer
+                            LOCUS_HAS_LEAF_FRAME_POINTER)
+    if(LOCUS_HAS_LEAF_FRAME_POINTER)
+        add_compile_options(
+            "$<$<COMPILE_LANGUAGE:CXX>:-mno-omit-leaf-frame-pointer>")
+    endif()
+endif()
+if(LOCUS_DEBUG_INFO)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-g>")
+endif()
+
 add_library(locus
     src/locus/backend/cpu_ops.cpp
     src/locus/backend/matvec_avx2.cpp
@@ -156,6 +177,7 @@ add_library(locus
     src/locus/sys/mmap_file.cpp
     src/locus/sys/poller.cpp
     src/locus/sys/sha256.cpp
+    src/locus/sys/thread_name.cpp
     src/locus/sys/thread_pool.cpp
     src/locus/sys/perf_counters.cpp
     src/locus/sys/histogram.cpp

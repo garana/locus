@@ -1,5 +1,7 @@
 #include "locus/pipeline/resolver.hpp"
 
+#include "locus/sys/thread_name.hpp"
+
 #include <arpa/inet.h>
 #include <arpa/nameser.h>
 #include <netdb.h>
@@ -264,6 +266,7 @@ std::size_t Resolver::cached_count() {
 }
 
 void Resolver::run() {
+    sys::set_thread_name("locus-resolver");
     for (;;) {
         std::unique_lock<std::mutex> lk(mu_);
         // Wake on stop, or every second to check for due refreshes. The

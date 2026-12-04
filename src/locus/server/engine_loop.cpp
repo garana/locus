@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "locus/sys/perf_counters.hpp"
+#include "locus/sys/thread_name.hpp"
 
 namespace locus::server {
 
@@ -248,6 +249,7 @@ void EngineLoop::run_on_worker(std::function<void()> fn) {
 }
 
 void EngineLoop::run() {
+    sys::set_thread_name("locus-engine");
     // The engine worker drives the forward pass and runs the inline
     // matvec slice, so register its cache counters for /metrics too (the
     // pool workers cover the fan-out). No-op unless perf is available.

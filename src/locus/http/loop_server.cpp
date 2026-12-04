@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "locus/pipeline/net.hpp"
+#include "locus/sys/thread_name.hpp"
 
 namespace locus::http {
 
@@ -151,6 +152,7 @@ void LoopServer::stop() {
 }
 
 void LoopServer::io_loop() {
+    sys::set_thread_name("locus-http-io");
     sys::Poller poller;
     poller.add(listen_fd_);
     poller.add(wake_r_);
@@ -389,6 +391,7 @@ void LoopServer::dispatch(const Request& req,
 }
 
 void LoopServer::worker_loop() {
+    sys::set_thread_name("locus-http");
     for (;;) {
         Job job;
         {
