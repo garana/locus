@@ -168,25 +168,27 @@ cost above.
   image, warm, denoise 7.7 s against 11.3 s, whole image 9.4 s against
   12.8 s.
 
-Against llama.cpp (Homebrew, ggml 1.1.1; 2026-11-27), main 5443ecf5,
-so the CPU rows are before #1232's block-32 change (its Q8_0 prefill
-gain is not in them); `llama-bench -ngl 0` uses Accelerate for its CPU
-prefill. tok/s:
+Against llama.cpp (Homebrew, ggml 1.1.1). The Metal columns are main
+1f99a6ec (2026-12-04; prefill 2048 is 2117 tokens, Qwen 2148). The CPU
+columns are main 5443ecf5 (2026-11-27, 2101 and 2123 tokens), before
+#1232's block-32 change (its Q8_0 prefill gain is not in them);
+`llama-bench -ngl 0` uses Accelerate for its CPU prefill. tok/s:
 
-| model                      | phase                   | Metal   | llama.cpp Metal | share | CPU (neon) | llama.cpp CPU | share |
-|----------------------------|-------------------------|---------|-----------------|-------|------------|---------------|-------|
-| llama-3.2-1b-q8_0          | prefill 512 (501 tok)   | 4315.5  | 5311.9          | 0.81x | 520.5      | 925.4         | 0.56x |
-| llama-3.2-1b-q8_0          | decode 128              | 206.7   | 211.3           | 0.98x | 139.1      | 164.2         | 0.85x |
-| llama-3.2-1b-q8_0          | prefill 2048 (2101 tok) | 3946.1  | 3704.9          | 1.07x | 393.7      | 510.5         | 0.77x |
-| llama-3.2-1b-q4_k_m        | prefill 512 (501 tok)   | 4118.0  | 5098.4          | 0.81x | 550.7      | 387.1         | 1.42x |
-| llama-3.2-1b-q4_k_m        | decode 128              | 269.9   | 288.1           | 0.94x | 172.7      | 177.8         | 0.97x |
-| llama-3.2-1b-q4_k_m        | prefill 2048 (2101 tok) | 3877.6  | 4245.0          | 0.91x | 413.5      | 286.0         | 1.45x |
-| qwen2.5-0.5b-instruct-q8_0 | prefill 512 (501 tok)   | 10061.8 | 12743.0         | 0.79x | 1119.7     | 1762.7        | 0.64x |
-| qwen2.5-0.5b-instruct-q8_0 | decode 128              | 312.6   | 337.5           | 0.93x | 271.3      | 309.5         | 0.88x |
-| qwen2.5-0.5b-instruct-q8_0 | prefill 2048 (2123 tok) | 8889.9  | 10755.4         | 0.83x | 847.3      | 838.4         | 1.01x |
+| model                      | phase                 | Metal   | llama.cpp Metal | share | CPU (neon) | llama.cpp CPU | share |
+|----------------------------|-----------------------|---------|-----------------|-------|------------|---------------|-------|
+| llama-3.2-1b-q8_0          | prefill 512 (501 tok) | 4923.7  | 5218.6          | 0.94x | 520.5      | 925.4         | 0.56x |
+| llama-3.2-1b-q8_0          | decode 128            | 234.6   | 231.1           | 1.02x | 139.1      | 164.2         | 0.85x |
+| llama-3.2-1b-q8_0          | prefill 2048          | 4588.3  | 4952.8          | 0.93x | 393.7      | 510.5         | 0.77x |
+| llama-3.2-1b-q4_k_m        | prefill 512 (501 tok) | 4688.2  | 5005.5          | 0.94x | 550.7      | 387.1         | 1.42x |
+| llama-3.2-1b-q4_k_m        | decode 128            | 312.0   | 319.5           | 0.98x | 172.7      | 177.8         | 0.97x |
+| llama-3.2-1b-q4_k_m        | prefill 2048          | 4410.2  | 4759.3          | 0.93x | 413.5      | 286.0         | 1.45x |
+| qwen2.5-0.5b-instruct-q8_0 | prefill 512 (501 tok) | 11798.1 | 12266.9         | 0.96x | 1119.7     | 1762.7        | 0.64x |
+| qwen2.5-0.5b-instruct-q8_0 | decode 128            | 372.6   | 368.3           | 1.01x | 271.3      | 309.5         | 0.88x |
+| qwen2.5-0.5b-instruct-q8_0 | prefill 2048          | 10718.4 | 11213.7         | 0.96x | 847.3      | 838.4         | 1.01x |
 
-llama.cpp's Q8_0 prefill at 2048 is below its own 512 row here, so
-that 1.07x is its dip, not a locus gain.
+Metal prefill was at 0.79x to 0.91x of llama.cpp's at main 5443ecf5,
+and 1.07x at Q8_0 2048, where llama.cpp's own run dipped 30% below
+its 512 row.
 
 ## Intel Core i5-2400 with an NVIDIA GTX 750 Ti
 
