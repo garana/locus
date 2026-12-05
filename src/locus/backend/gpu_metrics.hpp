@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 
 namespace locus::backend {
 
@@ -47,7 +48,7 @@ struct KernelCount {
  *     the same address for the life of the process, so a backend looks
  *     it up once and keeps the pointer.
  */
-KernelCount& kernel_count(GpuApi a, const std::string& name);
+KernelCount& kernel_count(GpuApi a, std::string_view name);
 
 /**
  * Calls fn(name, count) for each kernel counter of API a, in name

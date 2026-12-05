@@ -1,5 +1,6 @@
 #include "locus/backend/gpu_metrics.hpp"
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -39,7 +40,7 @@ namespace {
  *  from a static destructor at exit. */
 struct KernelRegistry {
     std::mutex mu;
-    std::map<std::string, std::unique_ptr<KernelCount>>
+    std::map<std::string, std::unique_ptr<KernelCount>, std::less<>>
         by_api[static_cast<int>(GpuApi::kCount)];
 };
 
@@ -50,14 +51,16 @@ KernelRegistry& registry() {
 
 }  // namespace
 
-KernelCount& kernel_count(GpuApi a, const std::string& name) {
+KernelCount& kernel_count(GpuApi a, std::string_view name) {
     KernelRegistry& r = registry();
     std::lock_guard lk(r.mu);
-    auto& slot = r.by_api[static_cast<int>(a)][name];
-    if (slot == nullptr) {
-        slot = std::make_unique<KernelCount>();
+    auto& m = r.by_api[static_cast<int>(a)];
+    auto it = m.find(name);
+    if (it == m.end()) {
+        it = m.emplace(std::string(name), std::make_unique<KernelCount>())
+                 .first;
     }
-    return *slot;
+    return *it->second;
 }
 
 void for_each_kernel_count(
