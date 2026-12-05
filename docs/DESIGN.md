@@ -1172,14 +1172,19 @@ guarding the default path.
   one submit, so its time goes to `stage="device"`; CUDA works per op,
   so a stage's time includes its wait for the device. Each GPU API
   the process used adds, with an `api` label: `locus_gpu_submits_total`
-  (Vulkan batches, or CUDA synchronizing calls),
-  `locus_gpu_dispatches_total` (Vulkan kernels),
+  (Vulkan and Metal batches, or CUDA synchronizing calls),
+  `locus_gpu_dispatches_total` (Vulkan and Metal kernels),
+  `locus_gpu_kernel_dispatches_total{phase,kernel}` (Metal kernels by
+  name and forward phase: prefill, decode, verify),
   `locus_gpu_record_seconds_total` (Vulkan batch begin to submit),
   `locus_gpu_wait_seconds_total` (submit until the device is done),
   `locus_gpu_device_seconds_total` (GPU timestamps on a random 1 in 16
   Vulkan batches, scaled by 16; every batch under `LOCUS_VK_PROFILE`;
   an estimate that needs many batches, so a short request may miss its
-  prefill), `locus_gpu_device_samples_total` (the batches timed),
+  prefill; on Metal every command buffer's GPUStartTime to GPUEndTime,
+  which adds no GPU work), `locus_gpu_device_phase_seconds_total{phase}`
+  (Metal's device time by forward phase),
+  `locus_gpu_device_samples_total` (the batches timed),
   `locus_gpu_device_stage_seconds_total{stage}` (Vulkan device time
   per forward stage, the same stages as the host series, from a
   timestamp at each stage's end on 1 timed batch in 4, scaled by 64
@@ -1194,7 +1199,13 @@ guarding the default path.
   compute encoder: on every batch it cost about 0.5% of decode speed,
   and stage marks on every timed batch about 1.3%. A stage timestamp
   there needs a barrier before it, or it does not wait for the
-  kernels before it and the time lands in the wrong stage.
+  kernels before it and the time lands in the wrong stage. Metal gives
+  no time per kernel at this cost: Apple GPUs sample timestamps only
+  at encoder boundaries, and a batch is one concurrent encoder, so
+  timing each kernel means running them one after another
+  (`LOCUS_METAL_PROFILE=1`, a bench switch). The Metal counters cost
+  nothing measurable (M2 Pro, Llama 1B Q8_0: prefill 2069.9 against
+  2067.9 tok/s, decode 98.6 against 98.8).
   `locus_fallbacks_total{from,to,reason}` counts work a GPU path
   handed to a slower one: `to="per_op"` (Vulkan's whole-model forward
   declined, so the host steps each layer), `per_token` (batched
