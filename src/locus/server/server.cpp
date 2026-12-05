@@ -701,14 +701,36 @@ void render_gpu_metrics(MetricsText& mt) {
         }
     };
     counter("locus_gpu_submits_total",
-            "Command batches (vulkan) or synchronizing calls (cuda).",
+            "Command batches (vulkan, metal) or synchronizing calls (cuda).",
             [&](const backend::GpuMetrics& gm) {
                 return static_cast<double>(gm.submits.load(kRelaxed));
             });
-    counter("locus_gpu_dispatches_total", "Kernels recorded (vulkan).",
+    counter("locus_gpu_dispatches_total", "Kernels recorded (vulkan, metal).",
             [&](const backend::GpuMetrics& gm) {
                 return static_cast<double>(gm.dispatches.load(kRelaxed));
             });
+    // Dispatches by kernel and forward phase (metal, i#1381); only the
+    // (kernel, phase) pairs that ran are listed.
+    mt.family("locus_gpu_kernel_dispatches_total",
+              "Kernels recorded, by kernel name and forward phase (metal).",
+              "counter");
+    for (const GpuApi a : used) {
+        backend::for_each_kernel_count(
+            a, [&](const std::string& name, const backend::KernelCount& c) {
+                for (std::size_t p = 0; p < backend::kGpuPhaseSlots; ++p) {
+                    const std::uint64_t n = c.n[p].load(kRelaxed);
+                    if (n == 0) continue;
+                    mt.value("locus_gpu_kernel_dispatches_total",
+                             api(a) + "," +
+                                 MetricsText::label(
+                                     "phase",
+                                     model::run_phase_name(
+                                         static_cast<model::RunPhase>(p))) +
+                                 "," + MetricsText::label("kernel", name),
+                             static_cast<double>(n));
+                }
+            });
+    }
     counter("locus_gpu_record_seconds_total",
             "Host time recording batches, begin to submit (vulkan).",
             [&](const backend::GpuMetrics& gm) {
@@ -720,11 +742,28 @@ void render_gpu_metrics(MetricsText& mt) {
                 return secs(gm.wait_ns.load(kRelaxed));
             });
     counter("locus_gpu_device_seconds_total",
-            "Device time by GPU timestamps, estimated from sampled batches "
-            "(vulkan).",
+            "Device time by GPU timestamps: estimated from sampled batches "
+            "(vulkan), every batch (metal).",
             [&](const backend::GpuMetrics& gm) {
                 return secs(gm.device_ns.load(kRelaxed));
             });
+    // Device time by forward phase (metal, every batch); only phases
+    // with time are listed.
+    mt.family("locus_gpu_device_phase_seconds_total",
+              "Device time by forward phase (metal).", "counter");
+    for (const GpuApi a : used) {
+        const backend::GpuMetrics& gm = backend::gpu_metrics(a);
+        for (std::size_t p = 0; p < backend::kGpuPhaseSlots; ++p) {
+            const std::uint64_t ns = gm.phase_ns[p].load(kRelaxed);
+            if (ns == 0) continue;
+            mt.value("locus_gpu_device_phase_seconds_total",
+                     api(a) + "," +
+                         MetricsText::label(
+                             "phase", model::run_phase_name(
+                                          static_cast<model::RunPhase>(p))),
+                     secs(ns));
+        }
+    }
     // Device time by forward stage (vulkan); "other" is the time outside
     // a marked stage. Only stages with time are listed.
     mt.family("locus_gpu_device_stage_seconds_total",
@@ -751,7 +790,7 @@ void render_gpu_metrics(MetricsText& mt) {
         }
     }
     counter("locus_gpu_device_samples_total",
-            "Batches timed for the device time estimate (vulkan).",
+            "Batches timed for the device time (vulkan, metal).",
             [&](const backend::GpuMetrics& gm) {
                 return static_cast<double>(gm.device_samples.load(kRelaxed));
             });
@@ -760,10 +799,16 @@ void render_gpu_metrics(MetricsText& mt) {
             [&](const backend::GpuMetrics& gm) {
                 return static_cast<double>(gm.stage_samples.load(kRelaxed));
             });
+    // An API that tracks no memory (metal) is left out, not shown as 0.
     mt.family("locus_gpu_memory_bytes",
               "Device memory this process holds, per kind.", "gauge");
     for (const GpuApi a : used) {
         const backend::GpuMetrics& gm = backend::gpu_metrics(a);
+        bool holds = false;
+        for (int k = 0; k < static_cast<int>(MemKind::kCount); ++k) {
+            holds = holds || gm.held(static_cast<MemKind>(k)) != 0;
+        }
+        if (!holds) continue;
         for (int k = 0; k < static_cast<int>(MemKind::kCount); ++k) {
             const auto kind = static_cast<MemKind>(k);
             mt.value("locus_gpu_memory_bytes",
