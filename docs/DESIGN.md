@@ -1204,8 +1204,8 @@ guarding the default path.
   at encoder boundaries, and a batch is one concurrent encoder, so
   timing each kernel means running them one after another
   (`LOCUS_METAL_PROFILE=1`, a bench switch). The Metal counters cost
-  nothing measurable (M2 Pro, Llama 1B Q8_0: prefill 2069.9 against
-  2067.9 tok/s, decode 98.6 against 98.8).
+  nothing measurable (M2 Pro, Llama 1B Q8_0: prefill 2068.6 against
+  2068.5 tok/s, decode 98.6 against 98.5).
   `locus_fallbacks_total{from,to,reason}` counts work a GPU path
   handed to a slower one: `to="per_op"` (Vulkan's whole-model forward
   declined, so the host steps each layer), `per_token` (batched

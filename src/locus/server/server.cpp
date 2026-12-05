@@ -799,10 +799,16 @@ void render_gpu_metrics(MetricsText& mt) {
             [&](const backend::GpuMetrics& gm) {
                 return static_cast<double>(gm.stage_samples.load(kRelaxed));
             });
+    // An API that tracks no memory (metal) is left out, not shown as 0.
     mt.family("locus_gpu_memory_bytes",
               "Device memory this process holds, per kind.", "gauge");
     for (const GpuApi a : used) {
         const backend::GpuMetrics& gm = backend::gpu_metrics(a);
+        bool holds = false;
+        for (int k = 0; k < static_cast<int>(MemKind::kCount); ++k) {
+            holds = holds || gm.held(static_cast<MemKind>(k)) != 0;
+        }
+        if (!holds) continue;
         for (int k = 0; k < static_cast<int>(MemKind::kCount); ++k) {
             const auto kind = static_cast<MemKind>(k);
             mt.value("locus_gpu_memory_bytes",
