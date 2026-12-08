@@ -26,9 +26,9 @@ reads the safetensors headers and tensor bytes itself. Tensors are
 written one at a time (the tensor table first, then each tensor's data
 as it is converted), so a 21 GB Q8_0 transformer is never held in RAM.
 
-Run it only in the hash-locked venv, offline:
+Run it only in the hash-locked venv (scripts/pyenv), offline:
 
-    .local-dev/vl-env/run-offline.sh scripts/image/convert-qwen-image.py \\
+    scripts/pyenv/run-offline.sh vl scripts/image/convert-qwen-image.py \\
         --model Qwen-Image-Edit --dit-out qwen-image-edit-q8_0.gguf \\
         --dit-type q8_0 --vae-out qwen-image-vae.gguf
 

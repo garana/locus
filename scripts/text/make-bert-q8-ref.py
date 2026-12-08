@@ -14,7 +14,7 @@ For a reranker (pooling_type 4, i#503) --texts is a rerank golden
 (scripts/text/make-rerank-golden.py) and the output holds its queries with
 the float64 scores.
 
-Needs gguf 0.19.0 and torch 2.5.1 (the golden venv) and llama.cpp's
+Needs gguf 0.19.0 and torch 2.5.1 (the lora venv, scripts/pyenv) and llama.cpp's
 llama-tokenize (build 12110, commit cd959bae9):
 
     python3 -I scripts/text/make-bert-q8-ref.py \\

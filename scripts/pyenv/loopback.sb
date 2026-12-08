@@ -1,0 +1,10 @@
+(version 1)
+; Client SDK runs: everything allowed except the network, but for
+; loopback, so the SDK and its helper binaries reach only a local
+; locus-server and cannot phone home or fetch code.
+(allow default)
+(deny network*)
+(allow network* (local unix))
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-bind (local ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))

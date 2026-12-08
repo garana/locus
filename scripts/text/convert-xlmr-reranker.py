@@ -15,7 +15,7 @@ pad_token_id + 1) are dropped, and the matrices are Q8_0 (F32 with
 --f32); norms, biases, positions, token types and the classifier stay
 F32.
 
-Needs gguf 0.19.0, safetensors 0.4.5 and numpy (the golden venv):
+Needs gguf 0.19.0, safetensors 0.4.5 and numpy (the lora venv, scripts/pyenv):
 
     python3 -I scripts/text/convert-xlmr-reranker.py \\
         --model DIR/bge-reranker-v2-m3 \\

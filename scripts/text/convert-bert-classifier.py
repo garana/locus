@@ -3,7 +3,7 @@
 BertForSequenceClassification, such as unitary/toxic-bert) to a GGUF
 of arch "bert" in llama.cpp's layout, for locus's encoder classifiers
 (i#1157). Needs only safetensors, numpy and gguf (no transformers),
-so it runs in the offline venv.
+so it runs in the offline venv (scripts/pyenv, vl).
 
 The layout is what llama.cpp's converter writes for BERT
 (conversion/bert.py at b1b770d90), which locus's BertEncoder already
@@ -38,7 +38,7 @@ matrices and token_embd are Q8_0 (F32 with --f32); norms, biases,
 positions, token types and the classifier stay F32. Any config this
 does not handle is refused rather than converted wrong.
 
-    .local-dev/vl-env/run-offline.sh scripts/text/convert-bert-classifier.py \\
+    scripts/pyenv/run-offline.sh vl scripts/text/convert-bert-classifier.py \\
         --model SNAPSHOT_DIR --out tests/models/toxic-bert-q8_0.gguf
 """
 import argparse
