@@ -49,4 +49,6 @@ release's checksums file.
 3. In Grafana, a `grafana-pyroscope-datasource` pointing at the
    server; a flame graph panel or Explore, then Profiles, shows them.
 
-Alloy needs a kernel with BTF (`/sys/kernel/btf/vmlinux`).
+The tested host's kernel has BTF (`/sys/kernel/btf/vmlinux`); whether
+Alloy's eBPF profiler runs on a kernel without it (the Raspberry Pi
+kernel) is not tested yet.

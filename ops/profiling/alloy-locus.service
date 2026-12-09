@@ -19,7 +19,8 @@ ExecStart=/usr/local/bin/alloy run \
     /etc/alloy-locus/locus.alloy
 Restart=on-failure
 RestartSec=10
-# A cap, so the profiler never takes memory a model needs.
+# A cap, so the profiler never takes memory a model needs; lower it on
+# a small host (300M on a 4 GB board that runs other services).
 MemoryMax=512M
 
 [Install]
