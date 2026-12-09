@@ -22,9 +22,15 @@ Alloy 1.22.0 and Pyroscope 2.4.4 on Linux 6.8 (x86-64).
 
 ## Cost
 
-Llama 3.2 1B Q4_K_M on an i5-2400 (`--backend sse4`), a 2058-token
-prompt and 64 decoded tokens, Alloy on and stopped, 4 rounds: prefill
-median 39.1 tok/s against 40.05 (about 2.4% slower), decode no slower.
+Llama 3.2 1B Q4_K_M, a prompt of about 2100 tokens and 64 decoded
+tokens, Alloy running against stopped, medians in tok/s:
+
+| host                   | rounds | prefill on / off     | decode on / off |
+|------------------------|--------|----------------------|-----------------|
+| i5-2400, `sse4`        | 4      | 39.1 / 40.05 (-2.4%) | 9.85 / 9.4      |
+| Raspberry Pi 5, `neon` | 5      | 57.7 / 58.8 (-1.9%)  | 7.1 / 7.1       |
+
+Prefill is about 2% slower, decode no slower.
 
 ## Setup
 
@@ -45,10 +51,17 @@ release's checksums file.
    `locus.alloy` as `/etc/alloy-locus/locus.alloy`, owned by root;
    the unit as `/etc/systemd/system/alloy-locus.service` with
    `PYROSCOPE_URL` set to the server; then
-   `systemctl enable --now alloy-locus`.
+   `systemctl enable --now alloy-locus`. Give the server by IP
+   address: Alloy does not resolve mDNS names (`host.local`).
 3. In Grafana, a `grafana-pyroscope-datasource` pointing at the
    server; a flame graph panel or Explore, then Profiles, shows them.
 
-The tested host's kernel has BTF (`/sys/kernel/btf/vmlinux`); whether
-Alloy's eBPF profiler runs on a kernel without it (the Raspberry Pi
-kernel) is not tested yet.
+BTF (`/sys/kernel/btf/vmlinux`) is not needed: on the Raspberry Pi
+kernel, which has none, the profiler logs that it uses binary analysis
+and loads.
+
+On a small host, cap Alloy's memory below the unit's 512M. Where the
+kernel boots with the memory cgroup off (the Raspberry Pi's default,
+`cgroup_disable=memory`), `MemoryMax` caps nothing: use
+`Environment=GOMEMLIMIT=250MiB` and `OOMScoreAdjust=1000` instead, so
+Alloy is the first process the kernel ends when memory runs out.
