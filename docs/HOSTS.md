@@ -85,28 +85,27 @@ M4 Max below). Several Q8_0 clients still do 4 to 9% better on
 - PixArt's VAE decode, 128 x 128: CPU 27.2 s, Vulkan 3.09 s, Metal's
   convs 2.83 s (#1055). The server takes Vulkan for it today (#1057).
 
-Against llama.cpp (Homebrew, ggml 1.1.1; 2026-11-27, on AC power):
-Metal on main 5443ecf5, the CPU on main 6e13558f; `llama-bench -ngl 0`
-still uses Accelerate for its CPU prefill. tok/s:
+Against llama.cpp (Homebrew, ggml 1.1.1, build 12977; 2026-12-09, on
+AC power): main db4995c4; `llama-bench -ngl 0` still uses Accelerate
+for its CPU prefill. tok/s:
 
 | model                      | phase                   | Metal  | llama.cpp Metal | share | CPU (neon) | llama.cpp CPU | share |
 |----------------------------|-------------------------|--------|-----------------|-------|------------|---------------|-------|
-| llama-3.2-1b-q8_0          | prefill 512 (501 tok)   | 1764.8 | 2557.1          | 0.69x | 451.0      | 668.7         | 0.67x |
-| llama-3.2-1b-q8_0          | decode 128              | 105.9  | 120.0           | 0.88x | 70.5       | 81.8          | 0.86x |
-| llama-3.2-1b-q8_0          | prefill 2048 (2101 tok) | 1642.0 | 2352.9          | 0.70x | 323.9      | 355.0         | 0.91x |
-| llama-3.2-1b-q4_k_m        | prefill 512 (501 tok)   | 1608.4 | 2280.4          | 0.71x | 377.6      | 258.3         | 1.46x |
-| llama-3.2-1b-q4_k_m        | decode 128              | 155.9  | 171.0           | 0.91x | 102.2      | 107.0         | 0.96x |
-| llama-3.2-1b-q4_k_m        | prefill 2048 (2101 tok) | 1505.4 | 1913.6          | 0.79x | 274.9      | 206.3         | 1.33x |
-| qwen2.5-0.5b-instruct-q8_0 | prefill 512 (501 tok)   | 4210.8 | 5949.4          | 0.71x | 1072.4     | 1243.7        | 0.86x |
-| qwen2.5-0.5b-instruct-q8_0 | decode 128              | 187.7  | 191.7           | 0.98x | 154.8      | 176.2         | 0.88x |
-| qwen2.5-0.5b-instruct-q8_0 | prefill 2048 (2123 tok) | 3690.0 | 5264.1          | 0.70x | 722.0      | 652.1         | 1.11x |
+| llama-3.2-1b-q8_0          | prefill 512 (501 tok)   | 2305.5 | 2544.9          | 0.91x | 718.5      | 679.8         | 1.06x |
+| llama-3.2-1b-q8_0          | decode 128              | 108.0  | 120.1           | 0.90x | 79.7       | 83.8          | 0.95x |
+| llama-3.2-1b-q8_0          | prefill 2048 (2117 tok) | 2069.9 | 2349.9          | 0.88x | 509.1      | 400.4         | 1.27x |
+| llama-3.2-1b-q4_k_m        | prefill 512 (501 tok)   | 2080.7 | 2287.7          | 0.91x | 631.3      | 252.5         | 2.50x |
+| llama-3.2-1b-q4_k_m        | decode 128              | 160.7  | 169.2           | 0.95x | 115.6      | 104.1         | 1.11x |
+| llama-3.2-1b-q4_k_m        | prefill 2048 (2117 tok) | 1875.4 | 1889.6          | 0.99x | 469.9      | 204.2         | 2.30x |
+| qwen2.5-0.5b-instruct-q8_0 | prefill 512 (501 tok)   | 5465.7 | 5982.9          | 0.91x | 1599.9     | 1220.2        | 1.31x |
+| qwen2.5-0.5b-instruct-q8_0 | decode 128              | 187.6  | 190.3           | 0.99x | 170.1      | 177.6         | 0.96x |
+| qwen2.5-0.5b-instruct-q8_0 | prefill 2048 (2148 tok) | 4699.6 | 5276.3          | 0.89x | 1136.4     | 646.1         | 1.76x |
 
-Metal prefill is the gap (#1074): the float-staged prefill matmuls run
-at about 3.7 TFLOP/s against llama.cpp's about 4.8. Q8_0 now takes a
-half-staged one at llama.cpp's rate (#1379: 1.58 against 1.60 ms at
-2048 x 2048 x 983 tokens; Llama 1B Q8_0 prefill 1837 -> 2024 tok/s);
-Q4_K, Q6_K, Q4_0 and Q5_0 take the same structure through their
-loaders.
+The prefill matmuls stage their tiles in half precision, as llama.cpp's
+do (#1380, #1384), with a store kernel apart from the accumulating one,
+whose pipeline on this family allows 896 threads against 832 (#1386).
+Metal prefill is at 0.88x to 0.99x of llama.cpp's; Q8_0 prefill trails
+by 9 to 12% (#1074).
 
 ## Apple M4 Max
 
