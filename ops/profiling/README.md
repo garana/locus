@@ -3,7 +3,8 @@
 Grafana Alloy samples the CPU stacks of locus processes by eBPF and
 pushes them to a Pyroscope server; Grafana shows them as flame graphs.
 Only processes named `locus-*` or `locus_*` are sampled. Tested with
-Alloy 1.22.0 and Pyroscope 2.4.4 on Linux 6.8 (x86-64).
+Alloy 1.22.0 and Pyroscope 2.4.4 on Linux 6.8 (x86-64) and Linux 6.12
+(arm64, the Raspberry Pi kernel).
 
 - `locus.alloy`: the Alloy configuration.
 - `alloy-locus.service`: a systemd unit that runs it as root.
