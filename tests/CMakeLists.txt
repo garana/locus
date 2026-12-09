@@ -28,6 +28,7 @@ add_executable(locus_tests
     test_expert_cache.cpp
     test_expert_metrics.cpp
     test_gpu_metrics.cpp
+    test_gpu_profile.cpp
     test_fallbacks.cpp
     test_gguf.cpp
     test_paged_cache.cpp

@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -30,6 +31,7 @@
 #include "locus/http/loop_server.hpp"
 #include "locus/backend/fallbacks.hpp"
 #include "locus/backend/gpu_metrics.hpp"
+#include "locus/backend/gpu_profile.hpp"
 #include "locus/backend/metal/context.hpp"
 #include "locus/backend/metal/matvec.hpp"
 #include "locus/backend/registry.hpp"
@@ -2248,6 +2250,9 @@ OpenAiServer::Route OpenAiServer::route_of(const std::string& method,
         if (path == "/health") {
             return Route::kHealth;
         }
+        if (path == "/debug/pprof/gpu") {
+            return Route::kGpuProfile;
+        }
         if (path == "/v1/models") {
             return Route::kModels;
         }
@@ -2345,7 +2350,8 @@ int OpenAiServer::build_and_start(const std::string& host, int port) {
     // Every route route_of serves; anything else counts as "other".
     http_metrics_ = std::make_shared<http::HttpMetrics>(
         std::vector<std::string>{
-            opt_.metrics_path, "/health", "/v1/models", "/v1/models/",
+            opt_.metrics_path, "/health", "/debug/pprof/gpu", "/v1/models",
+            "/v1/models/",
             "/v1/completions", "/v1/chat/completions", "/v1/messages",
             "/v1/responses", "/v1/embeddings", "/v1/rerank", "/rerank",
             "/v1/classify", "/v1/audio/speech",
@@ -5133,10 +5139,44 @@ void OpenAiServer::install_routes() {
         res.set_content(R"({"allow":true})", "application/json");
     };
 
+    // GPU time by phase, layer and kernel, as a pprof profile of the
+    // last ?seconds=N seconds (default 15), for Alloy's pyroscope.scrape
+    // (i#1395). Empty unless LOCUS_GPU_PROFILE=1. Auth as /metrics.
+    auto handle_gpu_profile = [](const http::Request& req,
+                                 http::ServerResponse& res) {
+        std::uint32_t seconds = 15;
+        std::string_view q(req.query);
+        while (!q.empty()) {
+            const std::size_t amp = q.find('&');
+            const std::string_view kv = q.substr(0, amp);
+            if (kv.rfind("seconds=", 0) == 0) {
+                std::uint32_t v = 0;
+                const std::string_view num = kv.substr(8);
+                const auto r =
+                    std::from_chars(num.data(), num.data() + num.size(), v);
+                if (r.ec == std::errc() && r.ptr == num.data() + num.size()) {
+                    seconds = v;
+                }
+            }
+            if (amp == std::string_view::npos) break;
+            q.remove_prefix(amp + 1);
+        }
+        const std::int64_t unix_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count();
+        res.set_content(
+            backend::gpu_profile_pprof(backend::gpu_profile(),
+                                       backend::gpu_profile_now_ns(),
+                                       seconds, unix_ns),
+            "application/octet-stream");
+    };
+
     // One dispatch handler over all routes (route_of is the single home
     // for routing, shared with the auth head stage below).
     route_handler_ = [this, handle_health, handle_models,
-                      handle_model_by_id, handle_metrics, handle,
+                      handle_model_by_id, handle_metrics, handle_gpu_profile,
+                      handle,
                       handle_messages, handle_responses, handle_embeddings,
                       handle_rerank, handle_classify, handle_audio,
                       handle_images, handle_edits, handle_videos,
@@ -5174,6 +5214,7 @@ void OpenAiServer::install_routes() {
             case Route::kModels:      handle_models(req, res); break;
             case Route::kModelById:   handle_model_by_id(req, res); break;
             case Route::kMetrics:     handle_metrics(req, res); break;
+            case Route::kGpuProfile:  handle_gpu_profile(req, res); break;
             case Route::kCompletions: handle(req, res, ctx, false); break;
             case Route::kChat:        handle(req, res, ctx, true); break;
             case Route::kMessages:    handle_messages(req, res, ctx); break;

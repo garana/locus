@@ -55,6 +55,7 @@ add_library(locus
     src/locus/backend/cuda_stub.cpp
     src/locus/backend/fallbacks.cpp
     src/locus/backend/gpu_metrics.cpp
+    src/locus/backend/gpu_profile.cpp
     src/locus/backend/metal/attention.cpp
     src/locus/backend/metal/conv.cpp
     src/locus/backend/metal/kv_pool.cpp
@@ -176,6 +177,7 @@ add_library(locus
     src/locus/sys/child_fds.cpp
     src/locus/sys/mmap_file.cpp
     src/locus/sys/poller.cpp
+    src/locus/sys/pprof.cpp
     src/locus/sys/sha256.cpp
     src/locus/sys/thread_name.cpp
     src/locus/sys/thread_pool.cpp
