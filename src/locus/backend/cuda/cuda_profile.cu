@@ -102,7 +102,9 @@ Device& device_locked(State& s) {
 }
 
 /** Records a reference event on the default stream when the last one
- *  is a second old; the first is time zero. */
+ *  is a second old; the first is time zero. The legacy default stream
+ *  orders against blocking streams; the prefetch stream is created
+ *  cudaStreamNonBlocking, so a reference never waits on its copies. */
 void maybe_ref(Device& d, std::uint64_t now) {
     if (!d.refs.empty() && now - d.last_ref_ns < kRefEveryNs) {
         return;
@@ -282,6 +284,9 @@ ProfScope::ProfScope(std::string_view name, std::string_view detail,
         return;
     }
     start_ = e;
+    // The reference recorded before start_, kept now: by the end
+    // another thread may have recorded a newer one, after start_.
+    ref_seq_ = d.refs.back().seq;
 }
 
 ProfScope::~ProfScope() {
@@ -301,7 +306,7 @@ ProfScope::~ProfScope() {
         d.free_events.push_back(start_);
         return;
     }
-    d.pending.push_back({start_, e, d.refs.back().seq, name_});
+    d.pending.push_back({start_, e, ref_seq_, name_});
     const std::uint64_t now = gpu_profile_now_ns();
     if (d.pending.size() >= kPollPending ||
         now - st.last_poll_ns >= kPollEveryNs) {

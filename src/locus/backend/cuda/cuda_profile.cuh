@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
 #include <string_view>
 
 namespace locus::backend::cuda_detail {
@@ -37,6 +38,7 @@ class ProfScope {
   private:
     cudaEvent_t start_ = nullptr;
     cudaStream_t stream_ = nullptr;
+    std::uint64_t ref_seq_ = 0;  // the reference before start_
     bool counted_ = false;  // took the default stream's depth
     char name_[64] = {};
 };
