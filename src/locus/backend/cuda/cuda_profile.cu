@@ -7,6 +7,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,9 @@ struct Device {
     std::uint64_t last_ref_ns = 0;
     std::deque<Pair> pending;
     std::vector<cudaEvent_t> free_events;
+    // The references of the scopes still open: not pending yet, so
+    // trim_refs must keep these as well.
+    std::multiset<std::uint64_t> open_refs;
     // host ns = GPU ns + offset. A pair is seen complete no earlier than
     // it ended, so each sighting gives an upper bound on the offset; the
     // smallest over the current and previous epochs is the estimate.
@@ -148,12 +152,15 @@ void resolve_refs(Device& d) {
     }
 }
 
-/** Frees the references no pending pair needs, keeping the newest one
- *  that is placed. */
+/** Frees the references no pending pair or open scope needs, keeping
+ *  the newest one that is placed. */
 void trim_refs(Device& d) {
     std::uint64_t need = d.next_ref_seq;
     for (const Pair& p : d.pending) {
         need = std::min(need, p.ref_seq);
+    }
+    if (!d.open_refs.empty()) {
+        need = std::min(need, *d.open_refs.begin());
     }
     while (d.refs.size() > 1 && d.refs[1].known && d.refs[1].seq <= need) {
         d.free_events.push_back(d.refs.front().ev);
@@ -199,6 +206,16 @@ void poll_locked(State& s, std::uint64_t now) {
         std::vector<Done> done;
         for (auto it = d.pending.begin(); it != d.pending.end();) {
             const Ref* r = find_ref(d, it->ref_seq);
+            if (r == nullptr && !d.refs.empty() &&
+                it->ref_seq < d.refs.front().seq) {
+                // Its reference is gone (it should not be: open scopes
+                // keep theirs); drop the pair rather than keep it
+                // forever.
+                d.free_events.push_back(it->a);
+                d.free_events.push_back(it->b);
+                it = d.pending.erase(it);
+                continue;
+            }
             if (r == nullptr || !r->known) {
                 ++it;
                 continue;
@@ -287,6 +304,7 @@ ProfScope::ProfScope(std::string_view name, std::string_view detail,
     // The reference recorded before start_, kept now: by the end
     // another thread may have recorded a newer one, after start_.
     ref_seq_ = d.refs.back().seq;
+    d.open_refs.insert(ref_seq_);
 }
 
 ProfScope::~ProfScope() {
@@ -299,6 +317,10 @@ ProfScope::~ProfScope() {
     State& st = state();
     std::lock_guard<std::mutex> lock(st.mu);
     Device& d = device_locked(st);
+    const auto open = d.open_refs.find(ref_seq_);
+    if (open != d.open_refs.end()) {
+        d.open_refs.erase(open);  // one instance: others may share it
+    }
     cudaEvent_t e = take_event(d);
     if (e == nullptr || cudaEventRecord(e, stream_) != cudaSuccess) {
         cudaGetLastError();
@@ -324,3 +346,25 @@ void prof_poll() {
 }
 
 }  // namespace locus::backend::cuda_detail
+
+namespace locus::backend {
+
+void* cuda_prof_open(const char* name) {
+    return new cuda_detail::ProfScope(name);
+}
+
+void cuda_prof_close(void* scope) {
+    delete static_cast<cuda_detail::ProfScope*>(scope);
+}
+
+std::size_t cuda_prof_pending() {
+    auto& st = cuda_detail::state();
+    std::lock_guard<std::mutex> lock(st.mu);
+    std::size_t n = 0;
+    for (const auto& [dev, d] : st.devices) {
+        n += d.pending.size();
+    }
+    return n;
+}
+
+}  // namespace locus::backend

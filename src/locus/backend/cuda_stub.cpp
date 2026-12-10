@@ -88,6 +88,9 @@ bool cuda_dev_kv_scatter(const float*, const float*, std::uint32_t,
     return false;
 }
 bool cuda_dev_finish() { return false; }
+void* cuda_prof_open(const char*) { return nullptr; }
+void cuda_prof_close(void*) {}
+std::size_t cuda_prof_pending() { return 0; }
 
 void matvec_batch_cuda(const Mat& w, std::span<const float> x_batch,
                        std::span<float> out_batch, std::uint32_t n) {

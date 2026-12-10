@@ -4,8 +4,10 @@
 #include <string_view>
 #include <vector>
 
+#include <chrono>
 #include <cstring>
 #include <random>
+#include <thread>
 
 #include "catch_amalgamated.hpp"
 #include "locus/backend/cpu_ops.hpp"
@@ -269,6 +271,38 @@ TEST_CASE("cuda matvecs report their GPU time to the recorder",
     REQUIRE(matvec > 0);
     REQUIRE(busy <= t1 - t0);  // never more than the wall time
     REQUIRE(p.late_ns() == 0);
+}
+
+TEST_CASE("a cuda scope open across a newer reference still reports",
+          "[gpu_profile][cuda]") {
+    using namespace locus::backend;
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    GpuProfile p(0);
+    GpuProfile* const prev = set_gpu_profile(&p);
+    // A scope stays open on this thread while another thread, a second
+    // later, records a newer reference, has it placed and trimmed (the
+    // finish syncs and polls). The open scope's reference must survive
+    // that, and its pair must be read back, not kept forever.
+    void* outer = cuda_prof_open("outer");
+    std::thread([] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        cuda_prof_close(cuda_prof_open("other"));
+        REQUIRE(cuda_dev_finish());
+    }).join();
+    cuda_prof_close(outer);
+    REQUIRE(cuda_dev_finish());
+    REQUIRE(cuda_prof_pending() == 0);
+    set_gpu_profile(prev);
+
+    const auto win =
+        p.window(gpu_profile_now_ns() + 2 * kSec, GpuProfile::kSeconds);
+    bool outer_seen = false;
+    for (const auto& [stack, ns] : win) {
+        if (stack.find(";outer") != std::string::npos) outer_seen = true;
+    }
+    REQUIRE(outer_seen);
 }
 
 TEST_CASE("gpu_profile_pprof is an empty profile without a recorder",
