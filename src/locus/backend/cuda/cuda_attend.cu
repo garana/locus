@@ -5,6 +5,7 @@
 // kernels do not take returns false and the host attends.
 
 #include "locus/backend/cuda/cuda_common.cuh"
+#include "locus/backend/cuda/cuda_profile.cuh"
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
 
@@ -747,6 +748,7 @@ bool cuda_kv_attend(const KvAttend& a) {
         a.n_heads % a.n_kv_heads != 0) {
         return false;
     }
+    const ProfScope prof(a.n_q > 1 ? "attend_prefill" : "attend");
     const std::uint32_t group = a.n_heads / a.n_kv_heads;
     // Each query's position and the start of its sequence's block table:
     // one sequence (base + i, 0) or several (q_pos, q_table). The same

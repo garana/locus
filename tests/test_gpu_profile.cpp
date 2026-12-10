@@ -4,8 +4,13 @@
 #include <string_view>
 #include <vector>
 
+#include <cstring>
+#include <random>
+
 #include "catch_amalgamated.hpp"
+#include "locus/backend/cpu_ops.hpp"
 #include "locus/backend/gpu_profile.hpp"
+#include "locus/backend/variants.hpp"
 #include "locus/sys/pprof.hpp"
 
 using locus::backend::GpuProfile;
@@ -214,6 +219,56 @@ TEST_CASE("encode_pprof writes a profile go tool pprof can read",
     // "gpu0" is one location shared by both samples.
     const auto locs2 = packed(parse(samples[1]).at(0).bytes);
     REQUIRE(locs2.back() == locs.back());
+}
+
+TEST_CASE("cuda matvecs report their GPU time to the recorder",
+          "[gpu_profile][cuda]") {
+    using namespace locus::backend;
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    // A Q8_0 matrix big enough for measurable kernels.
+    std::mt19937 rng(7);
+    std::uniform_int_distribution<int> qd(-127, 127);
+    std::uniform_real_distribution<float> xd(-1.0f, 1.0f);
+    const std::uint32_t rows = 1024, cols = 1024;
+    std::vector<std::byte> w(std::size_t{rows} * (cols / 32) * 34);
+    for (std::size_t bl = 0; bl < w.size() / 34; ++bl) {
+        const std::uint16_t d = f32_to_f16(0.02f);
+        std::memcpy(w.data() + bl * 34, &d, 2);
+        for (int i = 0; i < 32; ++i) {
+            w[bl * 34 + 2 + i] =
+                static_cast<std::byte>(static_cast<std::int8_t>(qd(rng)));
+        }
+    }
+    std::vector<float> x(cols), out(rows);
+    for (auto& v : x) v = xd(rng);
+    const Mat m{locus::gguf::TensorType::kQ8_0, w.data(), rows, cols};
+    matvec_cuda(m, x, out);  // the weights uploaded before timing
+
+    GpuProfile p(0);  // a second is summed as soon as it is over
+    GpuProfile* const prev = set_gpu_profile(&p);
+    const std::uint64_t t0 = gpu_profile_now_ns();
+    for (int i = 0; i < 50; ++i) {
+        matvec_cuda(m, x, out);
+    }
+    const std::uint64_t t1 = gpu_profile_now_ns();
+    set_gpu_profile(prev);
+
+    // Every second up to two seconds from now, closed.
+    const auto win = p.window(t1 + 2 * kSec, GpuProfile::kSeconds);
+    std::uint64_t matvec = 0, busy = 0;
+    for (const auto& [stack, ns] : win) {
+        REQUIRE(stack.rfind("cuda", 0) == 0);  // the device frame first
+        if (stack.find(";idle") == std::string::npos) busy += ns;
+        if (stack.find(";prefill;matvec q8_0") != std::string::npos) {
+            matvec += ns;
+        }
+    }
+    INFO("busy " << busy << " ns over " << (t1 - t0) << " ns");
+    REQUIRE(matvec > 0);
+    REQUIRE(busy <= t1 - t0);  // never more than the wall time
+    REQUIRE(p.late_ns() == 0);
 }
 
 TEST_CASE("gpu_profile_pprof is an empty profile without a recorder",

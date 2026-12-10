@@ -37,8 +37,9 @@ OpenAI and Anthropic HTTP APIs, with a small, vendored dependency set.
 - **API:** `/v1/completions`, `/v1/chat/completions`, `/v1/messages`,
   `/v1/responses` (stateless), `/v1/embeddings`, `/v1/rerank`,
   `/v1/classify`, `/v1/models`, `/metrics`, `/health`,
-  `/debug/pprof/gpu` (GPU time as a pprof profile, under
-  `LOCUS_GPU_PROFILE=1`; no backend reports into it yet, #1394). Each reply
+  `/debug/pprof/gpu` (GPU time by phase and kernel as a pprof profile,
+  under `LOCUS_GPU_PROFILE=1`; CUDA reports into it, Vulkan and Metal
+  to come, #1394; decode about 2% slower while on). Each reply
   names the model that ran, its version and quantization (`X-Model`,
   `X-Model-Files`; docs/CLIENTS.md).
 - **Embedding models:** GGUFs of arch `bert` (BERT with WordPiece, or

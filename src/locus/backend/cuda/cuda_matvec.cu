@@ -7,6 +7,7 @@
 // source quantized bytes); other types delegate to scalar.
 
 #include "locus/backend/cuda/cuda_common.cuh"
+#include "locus/backend/cuda/cuda_profile.cuh"
 #include "locus/backend/fallbacks.hpp"
 #include "locus/backend/gpu_metrics.hpp"
 #include "locus/backend/registry.hpp"
@@ -3175,13 +3176,19 @@ class WeightPool {
             return;  // no room now; matvec will demand-load it
         }
         cudaEvent_t ev = nullptr;
+        bool queued = false;
         if (stream_ != nullptr &&
             cuda_ok(cudaEventCreateWithFlags(
-                &ev, cudaEventDisableTiming)) &&
-            cuda_ok(cudaMemcpyAsync(dptr, host, bytes,
-                                    cudaMemcpyHostToDevice,
-                                    stream_)) &&
-            cuda_ok(cudaEventRecord(ev, stream_))) {
+                &ev, cudaEventDisableTiming))) {
+            // The copy stream: timed on its own, so a copy that runs
+            // beside a kernel shares that time with it (i#1394).
+            const ProfScope prof("prefetch", {}, stream_);
+            queued = cuda_ok(cudaMemcpyAsync(dptr, host, bytes,
+                                             cudaMemcpyHostToDevice,
+                                             stream_)) &&
+                     cuda_ok(cudaEventRecord(ev, stream_));
+        }
+        if (queued) {
             upload_bytes_ += bytes;
             prefetches_++;
             table_.emplace(host, Page{dptr, bytes, now, 0, ev, true});
@@ -4180,6 +4187,7 @@ bool cuda_quantize_q8_0_act(std::span<const float> x, float* d,
         return false;
     }
     ensure_device();
+    const ProfScope prof("quantize_q8_0");
     ScratchLease s;
     const std::size_t bytes = x.size() * sizeof(float);
     void* dx = s.get(0, bytes);
@@ -4681,9 +4689,17 @@ void matvec_cuda_q8k(const Mat& w, std::span<const float> x,
             default:
                 break;  // k-quants + ternary need no tables
         }
-        if (bytes > 0 && tables_ok &&
-            run_matvec_q8k(w, x, out, bytes, t)) {
-            return;
+        if (bytes > 0 && tables_ok) {
+            bool done = false;
+            {
+                const ProfScope prof("matvec_q8k",
+                                     gguf::tensor_type_name(w.type));
+                done = run_matvec_q8k(w, x, out, bytes, t);
+            }
+            prof_poll();  // the result came back: earlier work is done
+            if (done) {
+                return;
+            }
         }
     }
     matvec_q8k(w, x, out);  // other types / failure: scalar Q8_K
@@ -4738,7 +4754,12 @@ void matvec_cuda(const Mat& w, std::span<const float> x,
         // if any upload failed we fall back to scalar for that call.
         CudaTables t;
         if (tables_for(w.type, t)) {
-            done = run_matvec(w, x, out, bytes, kind_for(w.type), t);
+            {
+                const ProfScope prof("matvec",
+                                     gguf::tensor_type_name(w.type));
+                done = run_matvec(w, x, out, bytes, kind_for(w.type), t);
+            }
+            prof_poll();  // the result came back: earlier work is done
             if (!done) {
                 static Fallback& f = fallback(
                     "cuda", "cpu", "device error or out of memory");
@@ -5118,8 +5139,10 @@ bool cuda_dev_upload(float* d, const float* h, std::size_t n) {
 }
 
 bool cuda_dev_download(float* h, const float* d, std::size_t n) {
-    return cuda_ok(
+    const bool ok = cuda_ok(
         cudaMemcpy(h, d, n * sizeof(float), cudaMemcpyDeviceToHost));
+    prof_poll();  // a blocking copy: the work before it is done
+    return ok;
 }
 
 const float* cuda_dev_const(const float* h, std::size_t n) {
@@ -5138,6 +5161,7 @@ bool cuda_dev_matvec(const Mat& w, const float* dx, float* dout) {
     if (bytes == 0 || !tables_for(w.type, t)) {
         return false;
     }
+    const ProfScope prof("matvec", gguf::tensor_type_name(w.type));
     const void* dw = dev_weight(w, bytes);
     if (dw == nullptr) {
         return false;  // no device room even for this call: the host
@@ -5148,6 +5172,7 @@ bool cuda_dev_matvec(const Mat& w, const float* dx, float* dout) {
 
 bool cuda_dev_matvec_batch(const Mat& w, const float* dx, float* dout,
                            std::uint32_t n, float* scratch) {
+    const ProfScope prof("matvec_batch", gguf::tensor_type_name(w.type));
     bool tables_ok = false;
     const std::int8_t* kv = batch_tables(w.type, tables_ok);
     if (n == 1 || !has_batch_kernel(w.type) || !tables_ok) {
@@ -5188,6 +5213,7 @@ bool cuda_dev_matvec_batch(const Mat& w, const float* dx, float* dout,
 
 bool cuda_dev_rmsnorm(const float* dx, const float* dw, float eps,
                       float* dout, std::uint32_t n, std::uint32_t tokens) {
+    const ProfScope prof("rmsnorm");
     dev_rmsnorm_kernel<<<tokens, 256>>>(dx, dw, eps, dout, n);
     return cuda_ok(cudaGetLastError());
 }
@@ -5195,6 +5221,7 @@ bool cuda_dev_rmsnorm(const float* dx, const float* dw, float eps,
 bool cuda_dev_rope(float* dx, const float* dcs, std::uint32_t n_heads,
                    std::uint32_t hd, std::size_t stride,
                    std::uint32_t tokens, bool neox) {
+    const ProfScope prof("rope");
     const std::size_t work = std::size_t{n_heads} * (hd / 2);
     dev_rope_kernel<<<dim3(blocks_for(work), tokens), 256>>>(
         dx, dcs, n_heads, hd, stride, neox);
@@ -5203,17 +5230,20 @@ bool cuda_dev_rope(float* dx, const float* dcs, std::uint32_t n_heads,
 
 bool cuda_dev_add_rows(float* dx, const float* db, std::size_t width,
                        std::uint32_t tokens) {
+    const ProfScope prof("add_rows");
     dev_add_rows_kernel<<<dim3(blocks_for(width), tokens), 256>>>(dx, db,
                                                                  width);
     return cuda_ok(cudaGetLastError());
 }
 
 bool cuda_dev_silu_mul(float* dg, const float* du, std::size_t n) {
+    const ProfScope prof("silu_mul");
     dev_silu_mul_kernel<<<blocks_for(n), 256>>>(dg, du, n);
     return cuda_ok(cudaGetLastError());
 }
 
 bool cuda_dev_add(float* dx, const float* dy, std::size_t n) {
+    const ProfScope prof("add");
     dev_add_kernel<<<blocks_for(n), 256>>>(dx, dy, n);
     return cuda_ok(cudaGetLastError());
 }
@@ -5238,6 +5268,7 @@ bool cuda_dev_kv_scatter(const float* dk, const float* dv,
                          const std::uint64_t* drows, std::size_t layer_off,
                          std::size_t v_off, float* mirror, float* stage,
                          std::size_t stage_stride, std::size_t stage_off) {
+    const ProfScope prof("kv_scatter");
     dev_kv_scatter_kernel<<<dim3(blocks_for(kv_dim), n), 256>>>(
         dk, dv, kv_dim, drows, layer_off, v_off, mirror, stage,
         stage_stride, stage_off);
@@ -5246,6 +5277,7 @@ bool cuda_dev_kv_scatter(const float* dk, const float* dv,
 
 bool cuda_dev_finish() {
     const bool ok = sync_counted();
+    prof_poll();  // after the sync: every span of the step is done
     for (const void* p : dev_pins()) {
         pool().release(p);
     }
