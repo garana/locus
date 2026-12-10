@@ -10,7 +10,7 @@ and each label's highest score over the windows.
 Tested on unitary/toxic-bert at commit 4d6c22e (model.safetensors
 sha256 2c272885...4f6ad09; multi_label_classification):
 
-    .local-dev/vl-env/run-offline.sh make-classifier-golden.py \\
+    scripts/pyenv/run-offline.sh vl make-classifier-golden.py \\
         --hf SNAPSHOT_DIR --out toxic_bert_hf.json
 """
 import argparse

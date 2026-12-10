@@ -1,0 +1,8 @@
+(version 1)
+; Golden runs: everything allowed except the network, so a package or a
+; model file that tries to phone home or fetch code fails instead.
+(allow default)
+(deny network*)
+; Unix sockets on the local machine are not network (torch uses them
+; for its shared-memory manager).
+(allow network* (local unix))

@@ -40,9 +40,9 @@ The weights come from model.safetensors (never a pickle). The
 matrices are Q8_0 (F32 with --f32); norms, biases, the relative
 embeddings and the classifier stay F32.
 
-Needs gguf, safetensors and numpy (the offline venv):
+Needs gguf, safetensors and numpy (the offline vl venv, scripts/pyenv):
 
-    .local-dev/vl-env/run-offline.sh scripts/text/convert-deberta.py \\
+    scripts/pyenv/run-offline.sh vl scripts/text/convert-deberta.py \\
         --model SNAPSHOT_DIR \\
         --out tests/models/deberta-v3-base-injection-q8_0.gguf
 """

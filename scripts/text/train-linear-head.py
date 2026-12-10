@@ -17,7 +17,7 @@ logistic regression, in a GGUF.
 2. Fit and write the head (offline venv; torch and gguf, no
    scikit-learn):
 
-       .local-dev/vl-env/run-offline.sh scripts/text/train-linear-head.py \\
+       scripts/pyenv/run-offline.sh vl scripts/text/train-linear-head.py \\
            --embeddings embedded.jsonl --embedding-model EMBED.gguf \\
            --out head.gguf
 

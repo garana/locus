@@ -17,9 +17,9 @@ The weights come from model.safetensors (never a pickle). Tested on
 protectai/deberta-v3-base-prompt-injection-v2 at commit 90c9989
 (model.safetensors sha256 6521cb8d...af0e424):
 
-    .local-dev/vl-env/run-offline.sh scripts/text/make-deberta-golden.py \\
+    scripts/pyenv/run-offline.sh vl scripts/text/make-deberta-golden.py \\
         --hf SNAPSHOT_DIR --out tests/golden/deberta_injection_hf.json
-    .local-dev/vl-env/run-offline.sh scripts/text/make-deberta-golden.py \\
+    scripts/pyenv/run-offline.sh vl scripts/text/make-deberta-golden.py \\
         --hf SNAPSHOT_DIR \\
         --gguf tests/models/deberta-v3-base-injection-q8_0.gguf \\
         --out tests/golden/deberta_injection_q8ref.json
