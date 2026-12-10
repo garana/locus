@@ -1,10 +1,15 @@
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "catch_amalgamated.hpp"
 #include "locus/backend/gpu_metrics.hpp"
+#include "locus/backend/metal/context.hpp"
 #include "locus/backend/vulkan/context.hpp"
+#include "locus/model/expert_metrics.hpp"
 
 using locus::backend::GpuApi;
 using locus::backend::GpuMetrics;
@@ -150,4 +155,88 @@ TEST_CASE("vulkan stage marks split the device time", "[metrics][vulkan]") {
     REQUIRE(parts > 0);
     REQUIRE(device - parts <= 4 * ratio);
     REQUIRE(parts - device <= 4 * ratio);
+}
+
+// A kernel's counter is made once and keeps its address, and the walk
+// lists each API's own kernels in name order.
+TEST_CASE("gpu kernel counters are stable and listed by api", "[metrics]") {
+    using locus::backend::KernelCount;
+    REQUIRE(std::string(locus::backend::gpu_api_name(GpuApi::kMetal)) ==
+            "metal");
+    KernelCount& b = locus::backend::kernel_count(GpuApi::kCuda, "zz_b");
+    KernelCount& a = locus::backend::kernel_count(GpuApi::kCuda, "zz_a");
+    REQUIRE(&locus::backend::kernel_count(GpuApi::kCuda, "zz_b") == &b);
+    REQUIRE(&locus::backend::kernel_count(GpuApi::kVulkan, "zz_b") != &b);
+    const std::uint64_t b0 = b.n[1].load();
+    b.n[1].fetch_add(3);
+    std::vector<std::string> names;
+    std::uint64_t seen = 0;
+    locus::backend::for_each_kernel_count(
+        GpuApi::kCuda, [&](const std::string& name, const KernelCount& c) {
+            names.push_back(name);
+            if (name == "zz_b") seen = c.n[1].load();
+        });
+    REQUIRE(seen == b0 + 3);
+    REQUIRE(std::is_sorted(names.begin(), names.end()));
+    REQUIRE(std::find(names.begin(), names.end(), "zz_a") != names.end());
+    (void)a;
+}
+
+// Every Metal command buffer adds a submit, its host wait and its GPU
+// time, in all and for the thread's phase; each dispatch adds one to
+// the total and to its kernel's count for that phase (i#1381).
+TEST_CASE("metal batches feed the gpu metrics by phase and kernel",
+          "[metrics][metal]") {
+    using locus::backend::metal::Context;
+    using locus::model::RunPhase;
+    if (!Context::usable()) {
+        SKIP("no Metal device");
+    }
+    Context& ctx = Context::get();
+    GpuMetrics& gm = gpu_metrics(GpuApi::kMetal);
+    const auto& count = locus::backend::kernel_count(GpuApi::kMetal,
+                                                     "add_f32");
+    constexpr std::uint32_t n = 1u << 20;
+    auto a = ctx.alloc(std::size_t{n} * sizeof(float));
+    auto out = ctx.alloc(std::size_t{n} * sizeof(float));
+    const Context::Arg args[] = {{&a, 0}, {&a, 0}, {&out, 0}};
+    const std::uint32_t params = n;
+    const auto params_bytes = std::as_bytes(std::span(&params, 1));
+    constexpr auto kDecode = static_cast<std::size_t>(RunPhase::kDecode);
+    constexpr auto kPrefill = static_cast<std::size_t>(RunPhase::kPrefill);
+
+    const std::uint64_t submits0 = gm.submits.load();
+    const std::uint64_t dispatches0 = gm.dispatches.load();
+    const std::uint64_t samples0 = gm.device_samples.load();
+    const std::uint64_t device0 = gm.device_ns.load();
+    const std::uint64_t wait0 = gm.wait_ns.load();
+    const std::uint64_t decode0 = gm.phase_ns[kDecode].load();
+    const std::uint64_t prefill0 = gm.phase_ns[kPrefill].load();
+    const std::uint64_t kdecode0 = count.n[kDecode].load();
+    const std::uint64_t kprefill0 = count.n[kPrefill].load();
+    {
+        const locus::model::RunPhaseScope scope(RunPhase::kDecode);
+        ctx.begin_batch();
+        for (int i = 0; i < 4; ++i) {
+            ctx.dispatch("add_f32", args, params_bytes, n, 256);
+        }
+        ctx.end_batch();
+    }
+    ctx.free(a);
+    ctx.free(out);
+    const std::uint64_t submits = gm.submits.load() - submits0;
+    INFO(submits << " submits (more under LOCUS_METAL_PROFILE=1)");
+    REQUIRE(submits >= 1);
+    REQUIRE(gm.device_samples.load() - samples0 == submits);
+    REQUIRE(gm.dispatches.load() - dispatches0 == 4);
+    REQUIRE(count.n[kDecode].load() - kdecode0 == 4);
+    REQUIRE(count.n[kPrefill].load() == kprefill0);
+    REQUIRE(gm.wait_ns.load() > wait0);
+    const std::uint64_t device = gm.device_ns.load() - device0;
+    REQUIRE(device > 0);
+    // Only this thread's batches ran in the meantime, all in decode.
+    REQUIRE(gm.phase_ns[kDecode].load() - decode0 == device);
+    REQUIRE(gm.phase_ns[kPrefill].load() == prefill0);
+    // The GPU time sits inside the host's wait for it.
+    REQUIRE(device <= gm.wait_ns.load() - wait0);
 }

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,8 +18,10 @@
 #include <utility>
 #include <vector>
 
+#include "locus/backend/gpu_metrics.hpp"
 // kKernelParts: kernels.metal, embedded by CMake in pieces.
 #include "locus/backend/metal/kernels_src.hpp"
+#include "locus/model/expert_metrics.hpp"
 
 namespace locus::backend::metal {
 
@@ -36,7 +39,13 @@ struct Context::Impl {
     id<MTLCommandQueue> queue = nil;
     std::string name;
     int apple_family = 0;
-    std::unordered_map<std::string, id<MTLComputePipelineState>> kernels;
+    // A pipeline and its dispatch counter in locus_gpu_kernel_dispatches
+    // (looked up once, here, so a dispatch only adds one).
+    struct Kernel {
+        id<MTLComputePipelineState> pso = nil;
+        KernelCount* count = nullptr;
+    };
+    std::unordered_map<std::string, Kernel> kernels;
     // The open batch (nil when none).
     id<MTLCommandBuffer> batch = nil;
     id<MTLComputeCommandEncoder> enc = nil;
@@ -48,13 +57,44 @@ struct Context::Impl {
 
 namespace {
 
+/** @returns This thread's forward phase, as a GpuMetrics phase slot. */
+std::size_t phase_slot() {
+    static_assert(static_cast<std::size_t>(model::RunPhase::kVerify) <
+                  kGpuPhaseSlots);
+    return static_cast<std::size_t>(model::run_phase());
+}
+
+/**
+ * Commits cb, waits for it, and adds it to the GPU counters (i#1381):
+ * one submit, the host wait, and its GPU time (GPUStartTime to
+ * GPUEndTime, which Metal fills in at no cost to the GPU) in all and
+ * for this thread's phase. Batches never overlap (each is waited for
+ * here before the next is made), so the times add up to busy time.
+ */
 void finish(id<MTLCommandBuffer> cb, std::string_view what) {
+    const auto t0 = std::chrono::steady_clock::now();
     [cb commit];
     [cb waitUntilCompleted];
+    const auto wait = std::chrono::steady_clock::now() - t0;
     if ([cb status] != MTLCommandBufferStatusCompleted) {
         throw std::runtime_error("metal: " + std::string(what) + ": " +
                                  ns_error([cb error]));
     }
+    constexpr auto kRelaxed = std::memory_order_relaxed;
+    GpuMetrics& gm = gpu_metrics(GpuApi::kMetal);
+    gm.submits.fetch_add(1, kRelaxed);
+    gm.wait_ns.fetch_add(
+        static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(wait)
+                .count()),
+        kRelaxed);
+    const double sec = [cb GPUEndTime] - [cb GPUStartTime];
+    if (sec > 0) {
+        const auto ns = static_cast<std::uint64_t>(sec * 1e9);
+        gm.device_ns.fetch_add(ns, kRelaxed);
+        gm.phase_ns[phase_slot()].fetch_add(ns, kRelaxed);
+    }
+    gm.device_samples.fetch_add(1, kRelaxed);
 }
 
 /**
@@ -177,7 +217,10 @@ Context& Context::get() {
                         "metal: pipeline " + std::string([fname UTF8String]) +
                         ": " + ns_error(err));
                 }
-                impl->kernels.emplace([fname UTF8String], pso);
+                const std::string kname = [fname UTF8String];
+                impl->kernels.emplace(
+                    kname, Impl::Kernel{pso, &kernel_count(GpuApi::kMetal,
+                                                           kname)});
             }
             // Leaked on purpose: the context lives for the whole
             // process, and no static destructor runs after Metal's own
@@ -312,7 +355,7 @@ void Context::dispatch(std::string_view name, std::span<const Arg> args,
     if (it == impl_->kernels.end()) {
         throw std::invalid_argument("metal: no kernel " + std::string(name));
     }
-    id<MTLComputePipelineState> pso = it->second;
+    id<MTLComputePipelineState> pso = it->second.pso;
     if (group == 0 || group > [pso maxTotalThreadsPerThreadgroup]) {
         throw std::invalid_argument(
             "metal: group of " + std::to_string(group) + " for " +
@@ -322,6 +365,10 @@ void Context::dispatch(std::string_view name, std::span<const Arg> args,
     if (threads == 0) {
         return;
     }
+    it->second.count->n[phase_slot()].fetch_add(1,
+                                                std::memory_order_relaxed);
+    gpu_metrics(GpuApi::kMetal).dispatches.fetch_add(
+        1, std::memory_order_relaxed);
     @autoreleasepool {
         const bool alone = impl_->batch == nil;
         id<MTLCommandBuffer> cb =
