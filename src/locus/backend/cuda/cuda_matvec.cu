@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -3035,6 +3036,11 @@ std::atomic<bool> g_gemm_tight{false};
 #ifdef LOCUS_HAS_CUBLAS
 std::mutex g_cublas_mu;
 std::unordered_map<int, cublasHandle_t> g_cublas;
+/** Shared by launch_gemm while it holds a handle, unique to free one:
+ *  a model on another thread (two models, or --engines N on one device)
+ *  may run a GEMM when a tight model's expect() frees the handle. Never
+ *  taken under the pool's lock, since launch_gemm takes that inside. */
+std::shared_mutex g_cublas_use;
 
 /**
  * @returns The current device's cuBLAS handle, made once under a lock
@@ -3057,6 +3063,7 @@ cublasHandle_t device_cublas() {
 void release_device_cublas() {
     int dev = 0;
     cudaGetDevice(&dev);
+    std::unique_lock<std::shared_mutex> use(g_cublas_use);
     std::lock_guard<std::mutex> lk(g_cublas_mu);
     if (auto it = g_cublas.find(dev); it != g_cublas.end()) {
         if (it->second != nullptr) {
@@ -3305,23 +3312,28 @@ class WeightPool {
      * head every step. When the card holds the weights and kScratchFloor
      * besides, the budget rises to them. LOCUS_GPU_POOL_MB still rules.
      */
-    void expect(std::size_t weight_bytes) {
+    /** @returns true when the fit turned tight (g_gemm_tight set): the
+     *  caller frees the cuBLAS handle, outside this lock. */
+    bool expect(std::size_t weight_bytes) {
         std::lock_guard<std::mutex> lk(mu_);
         bind_check_locked();
         if (weight_bytes == expect_) {
-            return;
+            return false;
         }
         expect_ = weight_bytes;
+        // The flag follows the model now expected: a smaller one loaded
+        // after a tight one gets the GEMM back.
+        g_gemm_tight.store(false, std::memory_order_relaxed);
         if (budget_ == 0) {
             init_budget();
         }
         if (std::getenv("LOCUS_GPU_POOL_MB") != nullptr ||
             weight_bytes <= budget_) {
-            return;
+            return false;
         }
         std::size_t free_b = 0, total_b = 0;
         if (!cuda_ok(cudaMemGetInfo(&free_b, &total_b))) {
-            return;
+            return false;
         }
         // Room for pages: what they hold now plus what is free, less the
         // scratch floor.
@@ -3335,11 +3347,10 @@ class WeightPool {
             // tok/s with the GEMM, 138 without). The tile kernels run.
             if (room - weight_bytes < kScratchFloor + kGemmSpare) {
                 g_gemm_tight.store(true, std::memory_order_relaxed);
-#ifdef LOCUS_HAS_CUBLAS
-                release_device_cublas();
-#endif
+                return true;
             }
         }
+        return false;
     }
 
     /**
@@ -4209,6 +4220,10 @@ bool launch_gemm(gguf::TensorType type, const std::uint8_t* w,
                  std::uint32_t cols, std::uint32_t n) {
 #ifdef LOCUS_HAS_CUBLAS
     const std::size_t bytes = std::size_t{rows} * cols * sizeof(float);
+    // Held to the end, so a tight model's expect() on another thread
+    // does not free the handle under this call; taken before the flag
+    // check, so a call after that release sees the flag.
+    std::shared_lock<std::shared_mutex> use(g_cublas_use);
     if (!cuda_prefill_gemm_on() ||
         g_gemm_tight.load(std::memory_order_relaxed) || n < kGemmMinTokens ||
         bytes > kGemmMaxBytes ||
@@ -4764,7 +4779,17 @@ std::size_t cuda_pool_budget() {
 
 void cuda_pool_expect(std::size_t weight_bytes) {
     ensure_device();
-    pool().expect(weight_bytes);
+    if (pool().expect(weight_bytes)) {
+        // Its workspace and a scratch squeezed the forward's buffers:
+        // keeping the handle left Llama 1B Q8_0 at 39 tok/s prefill.
+#ifdef LOCUS_HAS_CUBLAS
+        release_device_cublas();
+#endif
+    }
+}
+
+bool cuda_gemm_tight() {
+    return g_gemm_tight.load(std::memory_order_relaxed);
 }
 
 void matvec_batch_cuda(const Mat& w, std::span<const float> x_batch,

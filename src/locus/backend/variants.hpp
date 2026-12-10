@@ -682,6 +682,13 @@ std::size_t cuda_pool_budget();
 void cuda_pool_expect(std::size_t weight_bytes);
 
 /**
+ * @returns Whether the expected weights fit so tightly that the prefill
+ *     GEMM is off and its cuBLAS handle freed (i#1407); false on
+ *     non-CUDA builds.
+ */
+bool cuda_gemm_tight();
+
+/**
  * @returns Whether CUDA prefill chunks of 32 tokens or more run as a
  *     dequantize plus cuBLAS GEMM (i#1200): a build with cuBLAS, and
  *     LOCUS_CUDA_GEMM not 0; false on non-CUDA builds.

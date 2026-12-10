@@ -1431,13 +1431,10 @@ TEST_CASE("cuda device matvec of a weight the pool cannot hold keeps "
     }
 }
 
-// i#1290: a model read in the same order every step, one page larger
-// than the pool. LRU would evict the next page needed and miss on every
-// page; the pool keeps its resident set and streams the one that does
-// not fit, so after the first pass it uploads nothing into its pages.
 // i#1407: a model a little over the 80% budget, on a card that holds it
 // and the scratch floor, gets a budget that covers it; one the card
-// cannot hold keeps the 80% budget.
+// cannot hold keeps the 80% budget. A fit too tight for the prefill GEMM
+// turns it off, and a smaller model expected after turns it back on.
 TEST_CASE("cuda pool budget rises to the expected weights that fit",
           "[backend][cuda]") {
     if (!cuda_backend_usable()) {
@@ -1467,8 +1464,24 @@ TEST_CASE("cuda pool budget rises to the expected weights that fit",
     const std::size_t b80b = cuda_pool_budget();
     cuda_pool_expect(b80b * 4);  // far more than the card: unchanged
     REQUIRE(cuda_pool_budget() == b80b);
+    REQUIRE_FALSE(cuda_gemm_tight());
+    // Free VRAM is about b80b * 5 / 4 (the budget is 80% of it): weights
+    // that leave the floor and 64 MB beside them fit too tightly for the
+    // GEMM, which wants the floor and 128 MB.
+    const std::size_t tight = b80b / 4 * 5 - floor - (std::size_t{64} << 20);
+    if (tight > b80b) {
+        cuda_pool_expect(tight);
+        CHECK(cuda_pool_budget() == tight);
+        CHECK(cuda_gemm_tight());
+        cuda_pool_expect(b80b / 2);  // a smaller model: the GEMM is back
+        CHECK_FALSE(cuda_gemm_tight());
+    }
 }
 
+// i#1290: a model read in the same order every step, one page larger
+// than the pool. LRU would evict the next page needed and miss on every
+// page; the pool keeps its resident set and streams the one that does
+// not fit, so after the first pass it uploads nothing into its pages.
 TEST_CASE("cuda pool one page short of a cyclic pass keeps its pages",
           "[backend]") {
     if (!cuda_backend_usable()) {

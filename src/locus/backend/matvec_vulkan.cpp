@@ -2322,6 +2322,7 @@ const Ops& vulkan_image_ops() {
                          .prefetch = nullptr,
                          .evict = nullptr,
                          .pool_budget = nullptr,
+                         .pool_expect = nullptr,
                          .mt_safe = false};
     return ops;
 }
