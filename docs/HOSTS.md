@@ -39,19 +39,19 @@ on MoltenVK.
 
 Recommended: `--backend metal` for text, the default since #1042
 (metal for the models its forward takes, else vulkan). Images and
-video take the GPU through Vulkan by themselves. Its KV cache stays
-f32 by default: f16 (`--kv-type f16`, the M4's default, #1245) is no
-gain on this GPU family. Decode tok/s after the prompt, main 6e13558f,
-f32 against f16, 3 rounds:
+video take the GPU through Vulkan by themselves. Its KV cache is f16
+by default (#1400; `--kv-type f32` for the old one): the prefill's
+attention reads half the bytes. Main db4995c4, 128 tokens out, medians
+of 3 rounds, tok/s:
 
-| model, prompt         | f32               | f16               |
-|-----------------------|-------------------|-------------------|
-| Llama 1B Q8_0, 501    | 105.6 105.7 105.7 | 105.1 104.9 105.2 |
-| Llama 1B Q8_0, 2101   | 94.3 82.9 93.8    | 94.8 92.4 94.3    |
-| Llama 1B Q4_K_M, 501  | 153.9 155.5 155.8 | 152.3 155.0 153.9 |
-| Llama 1B Q4_K_M, 2101 | 131.1 129.0 129.7 | 131.6 133.6 133.0 |
-| Qwen2.5 Q8_0, 501     | 184.6 186.8 183.6 | 183.1 184.6 183.5 |
-| Qwen2.5 Q8_0, 2123    | 163.5 161.3 164.1 | 159.2 144.4 154.5 |
+| model, prompt          | prefill f32 | prefill f16 | decode f32 | decode f16 |
+|------------------------|-------------|-------------|------------|------------|
+| Llama 1B Q8_0, 501     | 2303.0      | 2321.9      | 107.3      | 106.2      |
+| Llama 1B Q8_0, 2117    | 2064.1      | 2124.3      | 99.2       | 100.4      |
+| Llama 1B Q4_K_M, 501   | 2075.9      | 2088.6      | 160.9      | 160.5      |
+| Llama 1B Q4_K_M, 2117  | 1863.3      | 1896.2      | 142.3      | 144.7      |
+| Qwen2.5 Q8_0, 501      | 5446.8      | 5522.4      | 189.2      | 192.7      |
+| Qwen2.5 Q8_0, 2148     | 4681.8      | 4888.8      | 182.7      | 182.1      |
 
 Concurrent clients
 decode together since #1184; locus-server, Llama 1B, 128 tokens a

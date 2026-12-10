@@ -324,7 +324,7 @@ inline constexpr const char* kCommonHelp =
     "                   to the engine its longest prefix last went to\n"
     "                   (unless that one is busier)\n"
     "  --kv-type T      KV cache precision: f32 (the default, but on\n"
-    "                   Metal on an M3 or later and on the ARM CPU\n"
+    "                   Metal on an M2 or later and on the ARM CPU\n"
     "                   backend for GQA models), f16 (half the cache\n"
     "                   and attention reads; the default there), q8, q4\n"
     "  --prefix-cache-dir DIR  keep evicted prompt-prefix KV in DIR and\n"
@@ -609,8 +609,9 @@ struct BackendArgs {
 
 /**
  * The KV cache type without --kv-type (i#1245): f16 on Metal from Apple
- * family 9 (the M4 Max: decode at 2101 positions +5% Q8_0, +6.5%
- * Q4_K_M), f32 below it (the M2 Pro, family 8: -4% to +2%). On the
+ * family 8 (the M4 Max: decode at 2101 positions +5% Q8_0, +6.5%
+ * Q4_K_M; the M2 Pro, i#1400: prefill +0.6% to +4.4%, decode level),
+ * f32 below it (the M1, not measured). On the
  * neon backend f16 for a model whose attention reads the stored halves
  * (TransformerModel::f16_kv_rows), i#1365: decode level at 29 tokens,
  * up to 1.35 times f32's at 2120 (M2 Pro CPU; 1.3 to 1.4 times on a
@@ -623,7 +624,7 @@ struct BackendArgs {
 inline locus::kv::KvType default_kv_type(std::string_view backend,
                                          int apple_family,
                                          bool f16_kv_rows = false) {
-    if (backend == "metal" && apple_family >= 9) {
+    if (backend == "metal" && apple_family >= 8) {
         return locus::kv::KvType::kF16;
     }
     if (backend == "neon" && f16_kv_rows) {
