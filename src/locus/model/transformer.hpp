@@ -698,6 +698,8 @@ class TransformerModel {
      *     more positions must already be ensured on seq.
      * @param logits Out; n_vocab floats for the LAST token, or
      *     n * n_vocab (one per position, in order) when all_logits.
+     *     Empty (all_logits and hidden_only false): no head, for a
+     *     prompt chunk before its last, whose logits nobody reads.
      * @param all_logits Emit every position's logits (speculative
      *     verify) instead of only the last (prefill).
      * @param embd Empty, or one entry per token: nullptr to embed the

@@ -1767,6 +1767,18 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
         throw std::invalid_argument(
             "forward_batch: seq capacity not ensured");
     }
+    // Empty logits: no head (a prompt chunk before its last, i#1404; on
+    // a Pi 5, Llama 3.2 1B Q4_0's 2048-token prefill ran its 215 MB head
+    // once a 64-token chunk, and skipping all but the last is 8.7%
+    // faster). The GPU forwards below write the head regardless, so
+    // they get a scratch row; the CPU forward skips it at the end.
+    std::vector<float> head_scratch;
+    const bool no_head = logits.empty() && !all_logits && !hidden_only;
+    if (no_head && (backend_->name == "cuda" || backend_->name == "vulkan" ||
+                    backend_->name == "metal")) {
+        head_scratch.resize(hp_.n_vocab);
+        logits = head_scratch;
+    }
     StageLap lap(stage_metrics_.get());
     if (backend_->name == "cuda") {
         // Plain llama on CUDA: the whole chunk on the GPU (i#517), input
@@ -2175,7 +2187,7 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
         // Speculative verify needs every position's logits; amortize the
         // head over all n positions (i#52).
         project_head_batch(op, x, xbf, logits, n);
-    } else {
+    } else if (!logits.empty()) {
         const std::size_t last = static_cast<std::size_t>(n - 1) * E;
         apply_norm({x.data() + last, E}, out_norm_, hp_.rms_eps, ws.xb);
         matvec_mt(op, out_w_, ws.xb, logits);
