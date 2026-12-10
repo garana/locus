@@ -2348,28 +2348,50 @@ TEST_CASE("neon dotprod fast Q4_0 asm gemm stays within tolerance of the "
             for (auto& v : x) {
                 v = ud(rng);
             }
+            // The batch sized with the asm gemm on (whatever
+            // LOCUS_CPU_ASM says), so it makes room for the packed
+            // groups; the setting comes back at the scope's end.
+            struct AsmOn {
+                bool was = neon_dotprod_fast::set_q4_0_asm(true);
+                ~AsmOn() { neon_dotprod_fast::set_q4_0_asm(was); }
+            } const asm_on;
             locus::backend::QuantBatch qb;
             REQUIRE(neon_dotprod_fast::q8k_batch_size_neon(m, n, qb));
             neon_dotprod_fast::q8k_batch_quantize_neon(m, x, 0, n, qb);
-            const auto run = [&](bool on) {
+            const auto run = [&](bool on,
+                                 const locus::backend::QuantBatch& q) {
                 const bool was = neon_dotprod_fast::set_q4_0_asm(on);
                 std::vector<float> o(std::size_t{n} * rows, -1.0f);
                 REQUIRE(neon_dotprod_fast::matvec_q8k_batch_pre_tm_neon(
-                    locus::backend::mat_rows(m, 0, 8), qb, o.data(), rows,
+                    locus::backend::mat_rows(m, 0, 8), q, o.data(), rows,
                     n));
                 REQUIRE(neon_dotprod_fast::matvec_q8k_batch_pre_tm_neon(
-                    locus::backend::mat_rows(m, 8, rows - 8), qb,
+                    locus::backend::mat_rows(m, 8, rows - 8), q,
                     o.data() + 8, rows, n));
                 neon_dotprod_fast::set_q4_0_asm(was);
                 return o;
             };
-            const std::vector<float> ref = run(false);
-            const std::vector<float> got = run(true);
+            const std::vector<float> ref = run(false, qb);
+            const std::vector<float> got = run(true, qb);
             for (std::size_t i = 0; i < ref.size(); ++i) {
                 INFO("element " << i);
                 REQUIRE(got[i] == Catch::Approx(ref[i])
                                       .epsilon(1e-4)
                                       .margin(1e-3));
+            }
+            // i#1320: quantized whole, every 4-token group was packed
+            // once into qb.x4 for both row slices (got read it); cut at
+            // 5, the group across the cut is missing, so each slice
+            // packs for itself: the same bytes, so the same bits.
+            REQUIRE(qb.x4_groups == n / 4);
+            REQUIRE(qb.x4_packed == n / 4);
+            if (n >= 8) {
+                locus::backend::QuantBatch cut5;
+                REQUIRE(neon_dotprod_fast::q8k_batch_size_neon(m, n, cut5));
+                neon_dotprod_fast::q8k_batch_quantize_neon(m, x, 0, 5, cut5);
+                neon_dotprod_fast::q8k_batch_quantize_neon(m, x, 5, n, cut5);
+                REQUIRE(cut5.x4_packed == n / 4 - 1);
+                REQUIRE(run(true, cut5) == got);
             }
         }
     }

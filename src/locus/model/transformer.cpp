@@ -2650,14 +2650,20 @@ void matvec_batch(const backend::Ops& op, const Mat& w,
             if (tslices <= 1) {
                 op.q8k_batch_quantize(w, x_batch, 0, n, qb);
             } else {
+                // Token cuts on multiples of 4, so a backend that packs
+                // 4-token groups as it quantizes finds each group in
+                // one slice (i#1320); each token's quants do not depend
+                // on its slice.
+                const auto cut = [&](std::size_t i) {
+                    return i >= tslices
+                               ? n
+                               : static_cast<std::uint32_t>(n * i / tslices) &
+                                     ~3u;
+                };
                 sys::ThreadPool::instance().parallel_for(
                     tslices, [&](std::size_t i) {
-                        op.q8k_batch_quantize(
-                            w, x_batch,
-                            static_cast<std::uint32_t>(n * i / tslices),
-                            static_cast<std::uint32_t>(n * (i + 1) /
-                                                       tslices),
-                            qb);
+                        op.q8k_batch_quantize(w, x_batch, cut(i),
+                                              cut(i + 1), qb);
                     });
             }
             for_row_slices(

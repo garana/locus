@@ -174,13 +174,19 @@ struct Mat {
  * (Ops::q8k_batch_size / q8k_batch_quantize / matvec_q8k_batch_pre,
  * i#1198). The backend that sizes it owns the layout: per token, the
  * block scales in d, the int8 quants in qs, and for the K-quants the
- * 16-wide sums in bsums and Q6_K's offset terms in q6off.
+ * 16-wide sums in bsums and Q6_K's offset terms in q6off. For the ARM
+ * Q4_0 asm gemm, x4 holds the x4_groups whole 4-token groups packed
+ * once for every row slice (i#1320); x4_packed counts the groups the
+ * quantize calls wrote, so a slice uses x4 only when all are there.
  */
 struct QuantBatch {
     std::vector<float> d;
     std::vector<std::int8_t> qs;
     std::vector<std::int16_t> bsums;
     std::vector<std::int16_t> q6off;
+    std::vector<std::byte> x4;
+    std::uint32_t x4_groups = 0;
+    std::uint32_t x4_packed = 0;
     std::uint32_t n = 0;
 };
 

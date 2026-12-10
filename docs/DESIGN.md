@@ -1518,7 +1518,12 @@ times each signed quant; the exact dot is the sdot sum over 16), else
 the one-row and four-token kernels; its prefill (the token-major split
 batch) takes llama.cpp's asm gemm on whole 4-token groups and quads,
 16 tokens' sums held in registers, in its fused order (#1334;
-`LOCUS_CPU_ASM=0` keeps the intrinsics kernel). IQ4_NL keeps that
+`LOCUS_CPU_ASM=0` keeps the intrinsics kernel). Its activations are
+packed once per matmul as the tokens are quantized (token slices cut on
+multiples of 4), and every row slice reads that one copy: a copy per
+slice filled the Pi 5's 2 MB L3, and the gemm took 18% more cycles on
+4 threads than on 1 (llama.cpp's 2%); with one copy, Llama 3.2 1B Q4_0
+prefill is 7.6% faster (#1398). IQ4_NL keeps that
 layout without the xor and maps its nibbles through its table
 (`vqtbl1q_s8`); Q5_0
 too, with its high bits rearranged in 16 more bytes (the source's
