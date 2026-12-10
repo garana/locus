@@ -143,7 +143,7 @@ TEST_CASE("forward_batch with input embeddings equals per-position forward",
 // forwards). The cache must come out the same: the next chunk's logits
 // equal those after a first chunk that wrote its logits (bit for bit on
 // the CPU backends).
-TEST_CASE("forward_batch with empty logits skips the head, not the "
+TEST_CASE("forward_batch with empty logits skips the head but not the "
           "chunk",
           "[model][batch]") {
     if (!std::filesystem::exists(stories_path())) {
