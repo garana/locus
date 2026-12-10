@@ -1435,6 +1435,40 @@ TEST_CASE("cuda device matvec of a weight the pool cannot hold keeps "
 // than the pool. LRU would evict the next page needed and miss on every
 // page; the pool keeps its resident set and streams the one that does
 // not fit, so after the first pass it uploads nothing into its pages.
+// i#1407: a model a little over the 80% budget, on a card that holds it
+// and the scratch floor, gets a budget that covers it; one the card
+// cannot hold keeps the 80% budget.
+TEST_CASE("cuda pool budget rises to the expected weights that fit",
+          "[backend][cuda]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    struct Restore {
+        ~Restore() {
+            cuda_pool_set_budget(0);
+            cuda_pool_reset();
+        }
+    } restore;
+    cuda_pool_reset();
+    cuda_pool_set_budget(0);  // about 80% of the free VRAM
+    const std::size_t b80 = cuda_pool_budget();
+    const std::size_t floor = std::size_t{128} << 20;
+    const std::size_t more = b80 + b80 / 20;  // 5% over the budget
+    // The card holds `more` and the floor when a quarter of the budget
+    // (its 20% of free, about) is at least the 5% plus the floor.
+    if (b80 / 4 < b80 / 20 + floor) {
+        SKIP("too little free VRAM for the case");
+    }
+    cuda_pool_expect(b80 / 2);  // under the budget: no change
+    REQUIRE(cuda_pool_budget() == b80);
+    cuda_pool_expect(more);  // over it, and the card holds it
+    REQUIRE(cuda_pool_budget() == more);
+    cuda_pool_set_budget(0);
+    const std::size_t b80b = cuda_pool_budget();
+    cuda_pool_expect(b80b * 4);  // far more than the card: unchanged
+    REQUIRE(cuda_pool_budget() == b80b);
+}
+
 TEST_CASE("cuda pool one page short of a cyclic pass keeps its pages",
           "[backend]") {
     if (!cuda_backend_usable()) {

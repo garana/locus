@@ -666,10 +666,20 @@ void cuda_evict(const Mat& w);
 
 /**
  * @returns The CUDA weight pool's byte budget (Ops.pool_budget):
- *     LOCUS_GPU_POOL_MB, else about 80% of free VRAM; 0 on non-CUDA
- *     builds.
+ *     LOCUS_GPU_POOL_MB, else about 80% of free VRAM, raised to the
+ *     expected weights (cuda_pool_expect) when the card holds them and
+ *     a scratch floor; 0 on non-CUDA builds.
  */
 std::size_t cuda_pool_budget();
+
+/**
+ * Tells the CUDA weight pool the model's weight bytes (Ops.pool_expect,
+ * i#1407): the budget rises to them when the free VRAM holds them plus
+ * a scratch floor (not when LOCUS_GPU_POOL_MB sets it), and the prefill
+ * GEMM grows its scratch only when the expected weights not uploaded yet
+ * still fit. No-op on non-CUDA builds.
+ */
+void cuda_pool_expect(std::size_t weight_bytes);
 
 /**
  * @returns Whether CUDA prefill chunks of 32 tokens or more run as a

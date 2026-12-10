@@ -186,7 +186,8 @@ const std::vector<Backend>& list() {
                       .kv_attend = &cuda_kv_attend,
                       .prefetch = &cuda_prefetch,
                       .evict = &cuda_evict,
-                      .pool_budget = &cuda_pool_budget}});
+                      .pool_budget = &cuda_pool_budget,
+                      .pool_expect = &cuda_pool_expect}});
         // Metal (#10): plain llama models run their whole token on the
         // GPU (TransformerModel::metal_forward, i#866) over a KV pool
         // in a shared Metal buffer; everything else runs this build's
