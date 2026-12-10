@@ -4835,7 +4835,14 @@ void matvec_batch_cuda(const Mat& w, std::span<const float> x_batch,
     }
     if (batch_type) {
         const std::size_t bytes = device_weight_bytes(w);
-        if (run_batch_sliced(w, x_batch, out_batch, bytes, n)) {
+        bool done = false;
+        {
+            const ProfScope prof("matvec_batch",
+                                 gguf::tensor_type_name(w.type));
+            done = run_batch_sliced(w, x_batch, out_batch, bytes, n);
+        }
+        prof_poll();  // the results came back: earlier work is done
+        if (done) {
             return;
         }
         static Fallback& f = fallback("cuda", "per_token",
