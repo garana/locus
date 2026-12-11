@@ -1489,30 +1489,66 @@ void matvec_batch_neon_q8k(const Mat& w, std::span<const float> x_batch,
 }
 
 bool q8k_batch_size_neon(const Mat& w, std::uint32_t n, QuantBatch& b) {
+    b.x4_groups = 0;
+    b.x4_packed = 0;
     if (!takes(w)) {
-        return base::q8k_batch_size_neon(w, n, b);
+        if (!base::q8k_batch_size_neon(w, n, b)) {
+            return false;
+        }
+    } else {
+        b.n = n;
+        b.d.resize(std::size_t{w.cols} / 32 * n);
+        b.qs.resize(std::size_t{w.cols} * n);
+        b.bsums.clear();
+        b.q6off.clear();
     }
-    b.n = n;
-    b.d.resize(std::size_t{w.cols} / 32 * n);
-    b.qs.resize(std::size_t{w.cols} * n);
-    b.bsums.clear();
-    b.q6off.clear();
+#if defined(LOCUS_HAS_Q4_0_ASM_GEMM)
+    // Q4_0 that will take the asm gemm (sized by the base kernels: per
+    // token, its scales at d + t * nb and quants at qs + t * cols): room
+    // for its activations packed once, shared by every row slice
+    // (i#1320).
+    if (w.type == gguf::TensorType::kQ4_0 && n >= 4 &&
+        q4_0_asm_flag().load(std::memory_order_relaxed) &&
+        find_packed(w) != nullptr) {
+        b.x4_groups = n / 4;
+        b.x4.resize(std::size_t{b.x4_groups} * (w.cols / 32) *
+                    kQ8_0x4Block);
+    }
+#endif
     return true;
 }
 
 void q8k_batch_quantize_neon(const Mat& w, std::span<const float> x_batch,
                              std::uint32_t t0, std::uint32_t t1,
                              QuantBatch& b) {
+    const std::size_t nb = w.cols / 32;
     if (!takes(w)) {
         base::q8k_batch_quantize_neon(w, x_batch, t0, t1, b);
-        return;
+    } else {
+        for (std::uint32_t t = t0; t < t1; ++t) {
+            quantize_activation_q8_0_neon(
+                x_batch.subspan(std::size_t{t} * w.cols, w.cols),
+                b.d.data() + t * nb, b.qs.data() + std::size_t{t} * w.cols);
+        }
     }
-    const std::size_t nb = w.cols / 32;
-    for (std::uint32_t t = t0; t < t1; ++t) {
-        quantize_activation_q8_0_neon(
-            x_batch.subspan(std::size_t{t} * w.cols, w.cols),
-            b.d.data() + t * nb, b.qs.data() + std::size_t{t} * w.cols);
+#if defined(LOCUS_HAS_Q4_0_ASM_GEMM)
+    // The 4-token groups wholly in [t0, t1), packed for the asm gemm
+    // (i#1320). A group cut by the range's ends is left out and counted
+    // missing, so the gemm then packs for itself.
+    if (b.x4_groups > 0) {
+        const std::uint32_t g0 = (t0 + 3) / 4;
+        const std::uint32_t g1 = std::min(t1 / 4, b.x4_groups);
+        if (g1 > g0) {
+            pack_q8_0x4(b.d.data() + std::size_t{4} * g0 * nb,
+                        b.qs.data() + std::size_t{4} * g0 * w.cols, nb,
+                        w.cols, g1 - g0,
+                        b.x4.data() + std::size_t{g0} * nb * kQ8_0x4Block);
+            // Callers may quantize disjoint ranges at once.
+            std::atomic_ref<std::uint32_t>(b.x4_packed)
+                .fetch_add(g1 - g0, std::memory_order_relaxed);
+        }
     }
+#endif
 }
 
 void matvec_q8k_batch_pre_neon(const Mat& w, const QuantBatch& b,
@@ -1566,12 +1602,20 @@ bool matvec_q8k_batch_pre_tm_neon(const Mat& w, const QuantBatch& b,
             const std::size_t nb = w.cols / 32;
             const std::uint32_t groups = n / 4, nt = 4 * groups;
             const std::uint32_t rows4 = w.rows & ~std::uint32_t{3};
-            thread_local std::vector<std::byte> act;
-            act.resize(std::size_t{groups} * nb * kQ8_0x4Block);
-            pack_q8_0x4(b.d.data(), b.qs.data(), nb, w.cols, groups,
-                        act.data());
+            // The activations packed once by the quantize calls, shared
+            // by every row slice (i#1320: a copy each, 4 copies of a
+            // big chunk filled the Pi 5's L3, and the gemm took 18% more
+            // cycles on 4 threads than on 1); else packed here.
+            const std::byte* xa = b.x4.data();
+            if (b.x4_groups != groups || b.x4_packed != groups) {
+                thread_local std::vector<std::byte> act;
+                act.resize(std::size_t{groups} * nb * kQ8_0x4Block);
+                pack_q8_0x4(b.d.data(), b.qs.data(), nb, w.cols, groups,
+                            act.data());
+                xa = act.data();
+            }
             gemm_q4_0_4x4_asm(static_cast<std::int64_t>(nb), out, ldo, pk,
-                              act.data(), nt, rows4);
+                              xa, nt, rows4);
             const float* d = b.d.data();
             const std::int8_t* q = b.qs.data();
             if (nt < n) {

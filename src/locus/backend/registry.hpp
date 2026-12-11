@@ -115,7 +115,9 @@ struct Ops {
      * slice. q8k_batch_size sizes a QuantBatch for n tokens of w's type
      * and width (false: not split for this type; use
      * matvec_q8k_batch); q8k_batch_quantize fills its tokens
-     * [t0, t1), which callers may run concurrently on disjoint ranges;
+     * [t0, t1), which callers may run concurrently on disjoint ranges
+     * (cut on multiples of 4, the ARM Q4_0 asm gemm's packed groups
+     * are all made there, once; any cut still gives the same bits);
      * matvec_q8k_batch_pre dots w's rows (a row slice of the matrix it
      * was sized for) against all n tokens, in matvec_q8k_batch's
      * output layout and bits.
