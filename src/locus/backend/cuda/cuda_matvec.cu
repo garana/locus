@@ -1216,6 +1216,8 @@ __global__ void matvec_q4_k_warp_kernel(const std::uint8_t* w,
     const std::uint32_t j = lane / 8;
     const std::uint32_t c = 4 * (lane % 8);
     float acc = 0.0f;
+    // 4 blocks' loads in flight a lane; the same order (i#1417: 36.5 ->
+    // 37.2 tok/s on Llama 1B Q4_K_M, GTX 750 Ti).
 #pragma unroll 4
     for (std::uint32_t b = 0; b < nsb; ++b) {
         float vlo[4], vhi[4];
