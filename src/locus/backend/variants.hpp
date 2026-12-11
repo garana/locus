@@ -688,6 +688,11 @@ void cuda_pool_expect(std::size_t weight_bytes);
  */
 bool cuda_gemm_tight();
 
+/** Sets cuda_gemm_tight (a test seam: the disk prefix key holds it,
+ *  i#1410); the cuBLAS handle is left as it is. No-op on non-CUDA
+ *  builds. */
+void cuda_set_gemm_tight(bool on);
+
 /**
  * @returns Whether CUDA prefill chunks of 32 tokens or more run as a
  *     dequantize plus cuBLAS GEMM (i#1200): a build with cuBLAS, and

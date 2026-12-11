@@ -113,6 +113,14 @@ DiskKey disk_key_for(const gguf::GgufFile& g, const std::string& path,
     } else if (be == "cuda") {
         const std::string dev = backend::cuda_device_name();
         o = fnv(o, dev.data(), dev.size());
+        // Two choices CUDA makes from the free VRAM at load, each with
+        // its own sum order (i#1410): the whole-model forward or the
+        // per-op path, and the prefill GEMM or the tile kernels. The
+        // first settles the second (the pool's expect), so it is asked
+        // first.
+        o = fnv(o, m.cuda_forward_on());
+        o = fnv(o, backend::cuda_prefill_gemm_on() &&
+                       !backend::cuda_gemm_tight());
     }
     o = fnv(o, hp.n_ctx);
     o = fnv(o, hp.rope_freq_base);

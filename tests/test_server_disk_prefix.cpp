@@ -193,6 +193,31 @@ TEST_CASE("the disk prefix key follows the model file and its settings",
         REQUIRE(vk_on.overrides != vk_off.overrides);
     }
 
+    // On CUDA, the choices made from the free VRAM at load (i#1410):
+    // the prefill GEMM or the tile kernels. The key asks the model
+    // first, which settles them as its first forward would; asking
+    // again for the same model leaves them.
+    if (locus::backend::cuda_backend_usable()) {
+        model.use_backend(*locus::backend::find_backend("cuda"));
+        const auto cu = locus::engine::disk_key_for(
+            g, model_path(), model, locus::kv::KvType::kF32, bb2);
+        const bool tight = locus::backend::cuda_gemm_tight();
+        const auto cu_same = locus::engine::disk_key_for(
+            g, model_path(), model, locus::kv::KvType::kF32, bb2);
+        locus::backend::cuda_set_gemm_tight(!tight);
+        const auto cu_flipped = locus::engine::disk_key_for(
+            g, model_path(), model, locus::kv::KvType::kF32, bb2);
+        locus::backend::cuda_set_gemm_tight(tight);
+        model.use_backend(*locus::backend::find_backend(name));
+        REQUIRE(cu.backend.starts_with("cuda:"));
+        REQUIRE(cu_same.overrides == cu.overrides);
+        if (locus::backend::cuda_prefill_gemm_on()) {
+            REQUIRE(cu_flipped.overrides != cu.overrides);
+        } else {
+            REQUIRE(cu_flipped.overrides == cu.overrides);  // GEMM off
+        }
+    }
+
     // A copy of the file with another mtime is another model.
     const fs::path copy = fs::temp_directory_path() /
                           ("locus-dpk-" + std::to_string(::getpid()) +
