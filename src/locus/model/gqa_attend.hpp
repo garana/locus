@@ -1029,9 +1029,12 @@ void gqa_kv_block_fma(const float* q, float* out, std::size_t q_stride,
     VP vp[kVTile];
     for (std::uint32_t tp = 0; tp <= last; tp += kVTile) {
         const std::uint32_t m = std::min(kVTile, last + 1 - tp);
+        // The tile's key and value rows, and per position the first query
+        // that sees it.
+        KP kr[kVTile];
+        std::uint32_t fr[kVTile];
         for (std::uint32_t r = 0; r < m; ++r) {
             const std::uint32_t p = tp + r;
-            KP k;
             if constexpr (tile_decode) {
                 float* const kd = kt_buf.data() + std::size_t{r} * hd;
                 float* const vd = vt_buf.data() + std::size_t{r} * hd;
@@ -1041,10 +1044,10 @@ void gqa_kv_block_fma(const float* q, float* out, std::size_t q_stride,
                     vst1q_f32(kd + i, kv_ld4(ks + i));
                     vst1q_f32(vd + i, kv_ld4(vs + i));
                 }
-                k = kd;
+                kr[r] = kd;
                 vp[r] = vd;
             } else {
-                k = krow_at(p) + kvh;
+                kr[r] = krow_at(p) + kvh;
                 vp[r] = vrow_at(p) + kvh;
             }
             // The queries that see p are a suffix, which only shrinks
@@ -1052,7 +1055,65 @@ void gqa_kv_block_fma(const float* q, float* out, std::size_t q_stride,
             while (first < nq && p > pos_buf[first]) {
                 ++first;
             }
-            std::uint32_t j = first;
+            fr[r] = first;
+        }
+        // Scores two positions at a time for 4 queries (i#1413): each q
+        // and k load feeds two FMAs (8 queries x 1 position loaded about
+        // as many vectors as it multiplied). Per (query, position) the
+        // same lanes and tree, so the same bits. A query that does not
+        // see the second position gets a score there that nothing reads:
+        // its softmax step stops at its own position.
+        std::uint32_t r = 0;
+        for (; r + 2 <= m; r += 2) {
+            const KP ka = kr[r];
+            const KP kb = kr[r + 1];
+            std::uint32_t j = fr[r];
+            for (; j + 4 <= nq; j += 4) {
+                const float* const* qj = qp + j;
+                Lanes8x a[4];
+                Lanes8x b[4];
+#pragma GCC unroll 4
+                for (int s = 0; s < 4; ++s) {
+                    a[s] = Lanes8x{vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+                    b[s] = a[s];
+                }
+                for (std::uint32_t i = 0; i < hd; i += 8) {
+                    const float32x4_t ka0 = kv_ld4(ka + i);
+                    const float32x4_t ka1 = kv_ld4(ka + i + 4);
+                    const float32x4_t kb0 = kv_ld4(kb + i);
+                    const float32x4_t kb1 = kv_ld4(kb + i + 4);
+#pragma GCC unroll 4
+                    for (int s = 0; s < 4; ++s) {
+                        const float32x4_t q0 = vld1q_f32(qj[s] + i);
+                        const float32x4_t q1 = vld1q_f32(qj[s] + i + 4);
+                        a[s].lo = vfmaq_f32(a[s].lo, q0, ka0);
+                        a[s].hi = vfmaq_f32(a[s].hi, q1, ka1);
+                        b[s].lo = vfmaq_f32(b[s].lo, q0, kb0);
+                        b[s].hi = vfmaq_f32(b[s].hi, q1, kb1);
+                    }
+                }
+                float da[4];
+                float db[4];
+                vst1q_f32(da, vmulq_n_f32(tree8x4(a[0], a[1], a[2], a[3]),
+                                          kq_scale));
+                vst1q_f32(db, vmulq_n_f32(tree8x4(b[0], b[1], b[2], b[3]),
+                                          kq_scale));
+                for (int s = 0; s < 4; ++s) {
+                    att[(j + s) * std::size_t{kVTile} + r] = da[s];
+                    att[(j + s) * std::size_t{kVTile} + r + 1] = db[s];
+                }
+            }
+            for (; j < nq; ++j) {
+                att[j * std::size_t{kVTile} + r] =
+                    tree8(dot_lanes_fma(qp[j], ka, hd)) * kq_scale;
+                att[j * std::size_t{kVTile} + r + 1] =
+                    tree8(dot_lanes_fma(qp[j], kb, hd)) * kq_scale;
+            }
+        }
+        // An odd last position: 8 queries at a time, as before.
+        for (; r < m; ++r) {
+            const KP k = kr[r];
+            std::uint32_t j = fr[r];
             for (; j + 8 <= nq; j += 8) {
                 const float* const* qj = qp + j;
                 Lanes8x a[8];
