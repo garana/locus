@@ -26,6 +26,7 @@
 
 #include "catch_amalgamated.hpp"
 #include "locus/backend/cpu_ops.hpp"
+#include "locus/backend/gpu_profile.hpp"
 #include "locus/backend/metal/attention.hpp"
 #include "locus/backend/metal/context.hpp"
 #include "locus/backend/metal/conv.hpp"
@@ -159,6 +160,65 @@ TEST_CASE("metal add_f32 matches the CPU", "[metal]") {
     ctx.free(ba);
     ctx.free(bb);
     ctx.free(out);
+}
+
+// i#1426: while gpu_profile() records, each finished command buffer
+// reports its GPU span: a dispatch run alone under its kernel's name, a
+// batch as "batch", under the Metal device's frame. The spans fall in
+// the wall time around them (host time converted to the steady clock).
+TEST_CASE("metal command buffers report their GPU time to the recorder",
+          "[metal][gpu_profile]") {
+    if (!Context::usable()) {
+        SKIP("no Metal device");
+    }
+    using locus::backend::GpuProfile;
+    Context& ctx = Context::get();
+    constexpr std::uint32_t n = 1 << 20;
+    std::vector<float> a(n, 1.0f), b(n, 2.0f);
+    Context::Buffer ba = ctx.upload(std::as_bytes(std::span(a)));
+    Context::Buffer bb = ctx.upload(std::as_bytes(std::span(b)));
+    Context::Buffer out = ctx.alloc(n * sizeof(float));
+    const Context::Arg args[] = {{&ba, 0}, {&bb, 0}, {&out, 0}};
+
+    GpuProfile p(0);  // a second is summed as soon as it is over
+    GpuProfile* const prev = locus::backend::set_gpu_profile(&p);
+    const std::uint64_t t0 = locus::backend::gpu_profile_now_ns();
+    for (int i = 0; i < 4; ++i) {
+        ctx.dispatch("add_f32", args, bytes_of(n), n, 64);
+    }
+    ctx.begin_batch();
+    for (int i = 0; i < 4; ++i) {
+        ctx.dispatch("add_f32", args, bytes_of(n), n, 64);
+    }
+    ctx.end_batch();
+    const std::uint64_t t1 = locus::backend::gpu_profile_now_ns();
+    locus::backend::set_gpu_profile(prev);
+    ctx.free(ba);
+    ctx.free(bb);
+    ctx.free(out);
+
+    const std::string dev = "metal " + ctx.device_name() + ";";
+    // The 5 seconds up to t1: a span placed on the wrong clock (Metal's
+    // host time is tens of seconds behind the steady one after a sleep)
+    // would fall outside, and alone and batch would read 0.
+    const auto win = p.window(t1 + 2'000'000'000, 5);
+    std::uint64_t alone = 0, batch = 0, busy = 0;
+    for (const auto& [stack, ns] : win) {
+        INFO("stack " << stack);
+        REQUIRE(stack.rfind(dev, 0) == 0);  // the device frame first
+        if (stack.ends_with(";idle")) {
+            continue;
+        }
+        busy += ns;
+        if (stack.ends_with(";add_f32")) alone += ns;
+        if (stack.ends_with(";batch")) batch += ns;
+    }
+    INFO("busy " << busy << " ns over " << (t1 - t0) << " ns");
+    CHECK(alone > 0);
+    CHECK(batch > 0);
+    CHECK(busy == alone + batch);
+    CHECK(busy <= t1 - t0);  // inside the wall time, so the clocks agree
+    CHECK(p.late_ns() == 0);
 }
 
 namespace {

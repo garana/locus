@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 
 #include <algorithm>
 #include <atomic>
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "locus/backend/gpu_metrics.hpp"
+#include "locus/backend/gpu_profile.hpp"
 // kKernelParts: kernels.metal, embedded by CMake in pieces.
 #include "locus/backend/metal/kernels_src.hpp"
 #include "locus/model/expert_metrics.hpp"
@@ -65,13 +67,34 @@ std::size_t phase_slot() {
 }
 
 /**
+ * @returns The offset, in ns, from Metal's host time (mach absolute
+ * time, the base of GPUStartTime and GPUEndTime) to the steady clock of
+ * gpu_profile_now_ns(). The two differ by the time the machine slept
+ * (46 s on a 31-day-up M2 Pro), so it is read again for each span.
+ */
+double host_to_steady_ns() {
+    static const mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t t{};
+        mach_timebase_info(&t);
+        return t;
+    }();
+    const double host_ns = static_cast<double>(mach_absolute_time()) *
+                           tb.numer / tb.denom;
+    return static_cast<double>(gpu_profile_now_ns()) - host_ns;
+}
+
+/**
  * Commits cb, waits for it, and adds it to the GPU counters (i#1381):
  * one submit, the host wait, and its GPU time (GPUStartTime to
  * GPUEndTime, which Metal fills in at no cost to the GPU) in all and
  * for this thread's phase. Batches never overlap (each is waited for
  * here before the next is made), so the times add up to busy time.
+ * While gpu_profile() records (i#1426), the same span goes to it as
+ * "metal <device>;<phase>;<what>": "batch" for a batch, the kernel's
+ * name for a dispatch run alone.
  */
-void finish(id<MTLCommandBuffer> cb, std::string_view what) {
+void finish(id<MTLCommandBuffer> cb, std::string_view what,
+            const std::string& device) {
     const auto t0 = std::chrono::steady_clock::now();
     [cb commit];
     [cb waitUntilCompleted];
@@ -88,11 +111,22 @@ void finish(id<MTLCommandBuffer> cb, std::string_view what) {
             std::chrono::duration_cast<std::chrono::nanoseconds>(wait)
                 .count()),
         kRelaxed);
-    const double sec = [cb GPUEndTime] - [cb GPUStartTime];
+    const double t_start = [cb GPUStartTime];
+    const double t_end = [cb GPUEndTime];
+    const double sec = t_end - t_start;
     if (sec > 0) {
         const auto ns = static_cast<std::uint64_t>(sec * 1e9);
         gm.device_ns.fetch_add(ns, kRelaxed);
         gm.phase_ns[phase_slot()].fetch_add(ns, kRelaxed);
+        if (GpuProfile* gp = gpu_profile()) {
+            const double off = host_to_steady_ns();
+            std::string stack(model::run_phase_name(model::run_phase()));
+            stack += ';';
+            stack += what;
+            gp->add("metal " + device, stack,
+                    static_cast<std::uint64_t>(t_start * 1e9 + off),
+                    static_cast<std::uint64_t>(t_end * 1e9 + off));
+        }
     }
     gm.device_samples.fetch_add(1, kRelaxed);
 }
@@ -333,7 +367,7 @@ void Context::end_batch() {
     impl_->enc = nil;
     impl_->batch = nil;
     @autoreleasepool {
-        finish(cb, "batch");
+        finish(cb, "batch", impl_->name);
     }
 }
 
@@ -404,14 +438,14 @@ void Context::dispatch(std::string_view name, std::span<const Arg> args,
             threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
         if (alone) {
             [enc endEncoding];
-            finish(cb, name);
+            finish(cb, name, impl_->name);
             if (Profile* pr = Profile::get()) {
                 pr->add(name, [cb GPUEndTime] - [cb GPUStartTime]);
             }
         } else if (Profile* pr = Profile::get()) {
             // Run this dispatch alone, then reopen the batch.
             [enc endEncoding];
-            finish(cb, name);
+            finish(cb, name, impl_->name);
             pr->add(name, [cb GPUEndTime] - [cb GPUStartTime]);
             impl_->batch = [impl_->queue commandBuffer];
             impl_->enc = [impl_->batch
