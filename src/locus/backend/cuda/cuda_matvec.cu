@@ -4792,6 +4792,10 @@ bool cuda_gemm_tight() {
     return g_gemm_tight.load(std::memory_order_relaxed);
 }
 
+void cuda_set_gemm_tight(bool on) {
+    g_gemm_tight.store(on, std::memory_order_relaxed);
+}
+
 void matvec_batch_cuda(const Mat& w, std::span<const float> x_batch,
                        std::span<float> out_batch, std::uint32_t n) {
     ensure_device();

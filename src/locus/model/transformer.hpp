@@ -305,6 +305,13 @@ class TransformerModel {
      *  token at a time, so they match the per-token forward. */
     bool metal_forward_supported() const;
 
+    /** @returns Whether the CUDA whole-model forward takes this model
+     *  (cuda_forward_supported). Asking settles the weight pool's
+     *  budget and the prefill GEMM's switch from the free VRAM
+     *  (Ops::pool_expect), as the first forward would; the disk prefix
+     *  key asks at startup (i#1410). */
+    bool cuda_forward_on() const { return cuda_forward_supported(); }
+
     /** @returns Why metal_forward does not take this model on its
      *  backend ("" when it does): the gate's first failing condition,
      *  e.g. "qwen2vl's M-RoPE" (the boot line names it, i#867). */
