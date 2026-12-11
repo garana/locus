@@ -8,6 +8,7 @@
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
 
+#include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -17,14 +18,133 @@
 #include <cstdlib>
 #include <mutex>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace locus::backend {
 
 using namespace cuda_detail;
 
+namespace {
+
+/**
+ * A mirror reserved with the CUDA virtual memory API (i#1411): its
+ * address range is fixed at alloc, and granules (2 MB) are backed as the
+ * cache commits the blocks in them, so a short sequence holds only its
+ * own blocks and leaves the rest of the card to the weights and the
+ * prefill GEMM.
+ */
+struct Reserved {
+    CUmemAllocationProp prop{};
+    std::size_t size = 0;  // bytes reserved, a multiple of gran
+    std::size_t gran = 0;
+    std::size_t backed = 0;
+    std::vector<CUmemGenericAllocationHandle> handles;
+    std::vector<char> mapped;
+};
+
+std::mutex g_res_mu;
+
+/** Reserved mirrors by base address; never destroyed, so a cache freed
+ *  during static teardown still finds its entry. */
+std::unordered_map<CUdeviceptr, Reserved>& reserved() {
+    static auto* m = new std::unordered_map<CUdeviceptr, Reserved>;
+    return *m;
+}
+
+bool cu_ok(CUresult r) { return r == CUDA_SUCCESS; }
+
+/**
+ * Fills `prop` and `gran` for device `dev` when its mirrors grow:
+ * the device supports virtual memory management and LOCUS_CUDA_KV_GROW
+ * is not 0 (0: one cudaMalloc of the whole pool, as before i#1411).
+ */
+bool grow_on(int dev, CUmemAllocationProp& prop, std::size_t& gran) {
+    static const bool off = [] {
+        const char* e = std::getenv("LOCUS_CUDA_KV_GROW");
+        return e != nullptr && std::string_view(e) == "0";
+    }();
+    CUdevice cu = 0;
+    int vmm = 0;
+    if (off || !cu_ok(cuDeviceGet(&cu, dev)) ||
+        !cu_ok(cuDeviceGetAttribute(
+            &vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
+            cu)) ||
+        vmm == 0) {
+        return false;
+    }
+    prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = cu;
+    return cu_ok(cuMemGetAllocationGranularity(
+               &gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM)) &&
+           gran > 0;
+}
+
+/** Backs granule g of `r` at `base`, zeroed. On a full device it frees
+ *  the GEMM's room first (free_vram_for_kv), then gives up. */
+bool map_granule(Reserved& r, CUdeviceptr base, std::size_t g) {
+    CUmemGenericAllocationHandle h = 0;
+    CUresult e = cuMemCreate(&h, r.gran, &r.prop, 0);
+    for (int step = 0; e == CUDA_ERROR_OUT_OF_MEMORY && step < 2; ++step) {
+        if (free_vram_for_kv(step)) {
+            e = cuMemCreate(&h, r.gran, &r.prop, 0);
+        }
+    }
+    if (!cu_ok(e)) {
+        return false;
+    }
+    const CUdeviceptr at = base + g * r.gran;
+    if (!cu_ok(cuMemMap(at, r.gran, 0, h, 0))) {
+        cuMemRelease(h);
+        return false;
+    }
+    CUmemAccessDesc acc{};
+    acc.location = r.prop.location;
+    acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    // Zeroed, so a row read before its first store is 0, not garbage.
+    if (!cu_ok(cuMemSetAccess(at, r.gran, &acc, 1)) ||
+        !cuda_ok(cudaMemset(reinterpret_cast<void*>(at), 0, r.gran))) {
+        cuMemUnmap(at, r.gran);
+        cuMemRelease(h);
+        return false;
+    }
+    r.handles[g] = h;
+    r.mapped[g] = 1;
+    r.backed += r.gran;
+    return true;
+}
+
+}  // namespace
+
 void* cuda_kv_mirror_alloc(std::size_t n_floats) {
     ensure_device();
+    int dev = 0;
+    cudaGetDevice(&dev);
+    // The runtime's context, current for the driver calls below. The
+    // virtual memory calls take the device from their arguments, so a
+    // later commit on a thread with no context of its own works too
+    // (the CUDA growth test commits from a fresh thread).
+    cudaFree(nullptr);
+    CUmemAllocationProp prop{};
+    std::size_t gran = 0;
+    if (n_floats != 0 && grow_on(dev, prop, gran)) {
+        const std::size_t bytes = n_floats * sizeof(float);
+        const std::size_t size = (bytes + gran - 1) / gran * gran;
+        CUdeviceptr base = 0;
+        if (cu_ok(cuMemAddressReserve(&base, size, 0, 0, 0))) {
+            Reserved r;
+            r.prop = prop;
+            r.size = size;
+            r.gran = gran;
+            r.handles.assign(size / gran, 0);
+            r.mapped.assign(size / gran, 0);
+            std::lock_guard<std::mutex> lk(g_res_mu);
+            reserved().emplace(base, std::move(r));
+            return reinterpret_cast<void*>(base);
+        }
+    }
     void* p = nullptr;
     if (n_floats == 0 ||
         !cuda_ok(cudaMalloc(&p, n_floats * sizeof(float)))) {
@@ -38,23 +158,97 @@ void* cuda_kv_mirror_alloc(std::size_t n_floats) {
     return p;
 }
 
+namespace {
+
+/** Whether floats [off, off + n) of mirror `dev` are backed: always for
+ *  a mirror allocated whole. A copy into a reserved range with no
+ *  memory behind it would fault the GPU, so store and load refuse it. */
+bool backed_range(const void* dev, std::size_t off, std::size_t n) {
+    std::lock_guard<std::mutex> lk(g_res_mu);
+    const auto it = reserved().find(reinterpret_cast<CUdeviceptr>(dev));
+    if (it == reserved().end()) {
+        return true;
+    }
+    const Reserved& r = it->second;
+    const std::size_t b0 = off * sizeof(float);
+    const std::size_t b1 = (off + n) * sizeof(float);
+    if (b1 > r.size) {
+        return false;
+    }
+    for (std::size_t g = b0 / r.gran; g * r.gran < b1; ++g) {
+        if (r.mapped[g] == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
 bool cuda_kv_mirror_store(void* dev, std::size_t off, const float* src,
                           std::size_t n) {
     ensure_device();
-    return cuda_ok(cudaMemcpy(static_cast<float*>(dev) + off, src,
+    return backed_range(dev, off, n) &&
+           cuda_ok(cudaMemcpy(static_cast<float*>(dev) + off, src,
                               n * sizeof(float), cudaMemcpyHostToDevice));
 }
 
 bool cuda_kv_mirror_load(const void* dev, std::size_t off, float* dst,
                          std::size_t n) {
     ensure_device();
-    return cuda_ok(cudaMemcpy(dst, static_cast<const float*>(dev) + off,
+    return backed_range(dev, off, n) &&
+           cuda_ok(cudaMemcpy(dst, static_cast<const float*>(dev) + off,
                               n * sizeof(float), cudaMemcpyDeviceToHost));
 }
 
 void cuda_kv_mirror_free(void* dev) {
     ensure_device();
+    {
+        std::lock_guard<std::mutex> lk(g_res_mu);
+        const auto base = reinterpret_cast<CUdeviceptr>(dev);
+        if (auto it = reserved().find(base); it != reserved().end()) {
+            Reserved& r = it->second;
+            cudaDeviceSynchronize();  // no kernel still reads it
+            for (std::size_t g = 0; g < r.mapped.size(); ++g) {
+                if (r.mapped[g] != 0) {
+                    cuMemUnmap(base + g * r.gran, r.gran);
+                    cuMemRelease(r.handles[g]);
+                }
+            }
+            cuMemAddressFree(base, r.size);
+            reserved().erase(it);
+            return;
+        }
+    }
     cudaFree(dev);
+}
+
+bool cuda_kv_mirror_commit(void* dev, std::size_t off, std::size_t n) {
+    ensure_device();
+    std::lock_guard<std::mutex> lk(g_res_mu);
+    const auto base = reinterpret_cast<CUdeviceptr>(dev);
+    auto it = reserved().find(base);
+    if (it == reserved().end()) {
+        return true;  // allocated whole
+    }
+    Reserved& r = it->second;
+    const std::size_t b0 = off * sizeof(float);
+    const std::size_t b1 = (off + n) * sizeof(float);
+    if (b1 > r.size) {
+        return false;
+    }
+    for (std::size_t g = b0 / r.gran; g * r.gran < b1; ++g) {
+        if (r.mapped[g] == 0 && !map_granule(r, base, g)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::size_t cuda_kv_mirror_backed(const void* dev) {
+    std::lock_guard<std::mutex> lk(g_res_mu);
+    const auto it = reserved().find(reinterpret_cast<CUdeviceptr>(dev));
+    return it == reserved().end() ? SIZE_MAX : it->second.backed;
 }
 
 namespace {

@@ -232,6 +232,13 @@ class PagedKvCache {
                       std::size_t n) = nullptr;
         /** Frees `dev`; called when the cache drops the mirror. */
         void (*release)(void* dev) = nullptr;
+        /**
+         * Optional: backs floats [off, off + n) of `dev` (zeroed) before
+         * first use, for a mirror that reserves its range and fills it
+         * as blocks are allocated (i#1411). @returns false when the
+         * device cannot; the cache then drops the mirror.
+         */
+        bool (*commit)(void* dev, std::size_t off, std::size_t n) = nullptr;
     };
 
     /**
@@ -311,6 +318,10 @@ class PagedKvCache {
      *  layer) to the mirror, K then V; drops the mirror on error. */
     void push_rows(BlockId b, std::uint32_t rel, std::uint32_t in_block,
                    std::uint32_t n);
+    /** Backs the mirror up to block `id` (Mirror::commit) before the
+     *  block is used; drops the mirror when the device cannot. Blocks
+     *  are handed out from id 0 up, so the backed part only grows. */
+    void commit_block(BlockId id);
 
     Geometry geom_;
     BlockAllocator alloc_;
@@ -340,6 +351,10 @@ class PagedKvCache {
     /** Mirror::store of the attached mirror. */
     bool (*mirror_store_)(void*, std::size_t, const float*,
                           std::size_t) = nullptr;
+    /** Mirror::commit of the attached mirror (null: backed whole). */
+    bool (*mirror_commit_)(void*, std::size_t, std::size_t) = nullptr;
+    /** Blocks [0, this) of the mirror are backed. */
+    std::uint32_t mirror_backed_ = 0;
 };
 
 }  // namespace locus::kv

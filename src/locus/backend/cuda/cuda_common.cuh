@@ -26,6 +26,15 @@ bool cuda_ok(cudaError_t e);
 void ensure_device();
 
 /**
+ * Makes room on the current device for the KV mirror, which comes
+ * before the prefill GEMM (i#1411): step 0 frees the idle GEMM scratch
+ * (slot 0 of the idle scratch sets), step 1 also turns the GEMM off and
+ * frees its cuBLAS handle. @returns false when step has nothing left to
+ * free (the caller gives up).
+ */
+bool free_vram_for_kv(int step);
+
+/**
  * cudaDeviceSynchronize after a launch, charging the wait to the CUDA
  * metrics (i#285): one submit and the host time until the device is
  * done. A call may launch more than one kernel, so dispatches stays 0.

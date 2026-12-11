@@ -676,7 +676,10 @@ if(CUDAToolkit_FOUND)
     target_compile_definitions(locus PRIVATE LOCUS_HAS_CUDA=1)
     target_compile_options(locus PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:-Wno-deprecated-gpu-targets>)
-    target_link_libraries(locus PRIVATE CUDA::cudart)
+    # The driver API (libcuda, which the runtime loads anyway) for the KV
+    # mirror's virtual memory: reserved whole, backed as blocks fill
+    # (i#1411).
+    target_link_libraries(locus PRIVATE CUDA::cudart CUDA::cuda_driver)
     message(STATUS
         "locus CUDA: found (${CUDAToolkit_VERSION}), "
         "architectures ${LOCUS_CUDA_ARCHITECTURES}")

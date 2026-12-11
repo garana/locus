@@ -715,9 +715,26 @@ bool cuda_quantize_q8_0_act(std::span<const float> x, float* d,
  * Device mirror of a host F32 KV pool (Ops.kv_mirror_*, i#466).
  * cuda_kv_mirror_alloc returns `n_floats` zeroed device floats, outside
  * the weight pool's budget, or nullptr when they do not fit (and always
- * on non-CUDA builds).
+ * on non-CUDA builds). On a device with virtual memory management it
+ * reserves the range and backs none of it: cuda_kv_mirror_commit backs
+ * each part before use (i#1411).
  */
 void* cuda_kv_mirror_alloc(std::size_t n_floats);
+
+/**
+ * Backs floats [off, off + n) of mirror `dev` with zeroed device memory
+ * where not backed yet (Ops.kv_mirror_commit, i#1411). When the device
+ * is full, frees the prefill GEMM's idle scratch, then turns the GEMM
+ * off and frees its cuBLAS handle, before it gives up: the KV mirror
+ * comes before the GEMM.
+ * @returns false when the device cannot back them; true for a mirror
+ *     allocated whole.
+ */
+bool cuda_kv_mirror_commit(void* dev, std::size_t off, std::size_t n);
+
+/** @returns The bytes of mirror `dev` backed so far (a test seam);
+ *  SIZE_MAX for a mirror allocated whole. */
+std::size_t cuda_kv_mirror_backed(const void* dev);
 
 /**
  * Copies n floats from host `src` to mirror `dev` at float offset

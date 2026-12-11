@@ -177,6 +177,14 @@ struct Ops {
     /** Frees a kv_mirror_alloc allocation. */
     void (*kv_mirror_free)(void* dev) = nullptr;
     /**
+     * Backs floats [off, off + n) of mirror `dev` with device memory,
+     * zeroed (i#1411: the mirror reserves its range and backs blocks as
+     * the cache allocates them; nullptr or a fully backed mirror: no-op).
+     * @returns false when the device cannot back them.
+     */
+    bool (*kv_mirror_commit)(void* dev, std::size_t off,
+                             std::size_t n) = nullptr;
+    /**
      * Optional attention over a kv_mirror_alloc mirror (nullptr: the
      * host attends). Each (query, KV head) pair is computed the same way
      * whatever n_q is, so prefill and decode give the same bits.
