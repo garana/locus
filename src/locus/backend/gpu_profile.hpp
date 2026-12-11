@@ -102,9 +102,16 @@ class GpuProfile {
 };
 
 /** @returns The process's recorder, or null unless the environment has
- *  LOCUS_GPU_PROFILE=1 (read once). Backends time kernels only when it
- *  is set. */
+ *  LOCUS_GPU_PROFILE=1 (read once) or set_gpu_profile installed one.
+ *  Backends time kernels only while it is set. */
 GpuProfile* gpu_profile();
+
+/**
+ * Installs a recorder in place of the process's one (tests).
+ * @param p The recorder, or null to stop recording.
+ * @returns The one it replaces.
+ */
+GpuProfile* set_gpu_profile(GpuProfile* p);
 
 /** @returns Steady-clock nanoseconds, the time base of every span. */
 std::uint64_t gpu_profile_now_ns();

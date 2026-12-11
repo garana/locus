@@ -5,6 +5,7 @@
 // to the scalar reference in cpu_ops.cpp.
 
 #include "locus/backend/cuda/cuda_common.cuh"
+#include "locus/backend/cuda/cuda_profile.cuh"
 #include "locus/backend/fallbacks.hpp"
 #include "locus/backend/variants.hpp"
 
@@ -154,6 +155,7 @@ bool run_conv1d_dev(bool transpose, std::span<const float> in,
         stride == 0) {
         return false;  // stride 0 would divide by zero below / on device
     }
+    const ProfScope prof(transpose ? "conv1d_transpose" : "conv1d");
     const std::uint32_t icg = in_ch / groups;   // in-channels per group
     const std::uint32_t ocg = out_ch / groups;  // out-channels per group
     // Spans must match the layout the kernel indexes; a short weight or
@@ -207,6 +209,7 @@ bool run_conv1d_dev(bool transpose, std::span<const float> in,
 bool run_snake1d_dev(std::span<float> x, std::uint32_t ch,
                      std::uint32_t len, std::span<const float> alpha,
                      float eps) {
+    const ProfScope prof("snake1d");
     if (x.size() != static_cast<std::size_t>(ch) * len ||
         alpha.size() != ch) {
         return false;
@@ -303,6 +306,7 @@ bool run_conv2d_dev(std::span<const float> in, std::uint32_t in_ch,
                     std::span<const float> bias, std::uint32_t stride,
                     std::uint32_t pad, std::uint32_t groups,
                     std::span<float> out) {
+    const ProfScope prof("conv2d");
     const std::uint32_t icg = in_ch / groups;   // in-channels per group
     const std::uint32_t ocg = out_ch / groups;  // out-channels per group
     const std::uint32_t out_h = conv1d_out_len(in_h, kh, stride, 1, pad);

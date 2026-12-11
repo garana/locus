@@ -1,6 +1,7 @@
 #include "locus/backend/gpu_profile.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -193,13 +194,25 @@ std::uint64_t GpuProfile::late_ns() const {
     return late_ns_;
 }
 
-GpuProfile* gpu_profile() {
-    static GpuProfile* const p = [] {
+namespace {
+
+std::atomic<GpuProfile*>& current_profile() {
+    static std::atomic<GpuProfile*> p{[] {
         const char* e = std::getenv("LOCUS_GPU_PROFILE");
         return e != nullptr && std::strcmp(e, "1") == 0 ? new GpuProfile()
                                                         : nullptr;
-    }();
+    }()};
     return p;
+}
+
+}  // namespace
+
+GpuProfile* gpu_profile() {
+    return current_profile().load(std::memory_order_acquire);
+}
+
+GpuProfile* set_gpu_profile(GpuProfile* p) {
+    return current_profile().exchange(p, std::memory_order_acq_rel);
 }
 
 std::string gpu_profile_pprof(GpuProfile* p, std::uint64_t now_ns,

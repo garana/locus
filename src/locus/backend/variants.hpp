@@ -839,6 +839,13 @@ bool cuda_dev_kv_scatter(const float* dk, const float* dv,
  *  a CUDA error. */
 bool cuda_dev_finish();
 
+/** GPU profile test hooks (i#1402): opens a CUDA timing scope on the
+ *  default stream (null without CUDA); closes it. */
+void* cuda_prof_open(const char* name);
+void cuda_prof_close(void* scope);
+/** @returns The timed CUDA pairs not read back yet (0 without CUDA). */
+std::size_t cuda_prof_pending();
+
 /**
  * CUDA 1D convolution (F32), the device half of the conv1d scalar
  * reference (generative-media codec decoders). Same contract and

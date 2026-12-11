@@ -667,7 +667,8 @@ if(CUDAToolkit_FOUND)
     target_sources(locus PRIVATE
         src/locus/backend/cuda/cuda_attend.cu
         src/locus/backend/cuda/cuda_conv.cu
-        src/locus/backend/cuda/cuda_matvec.cu)
+        src/locus/backend/cuda/cuda_matvec.cu
+        src/locus/backend/cuda/cuda_profile.cu)
     # The GPU targets: sm_50 by default (any card JITs its compute_50
     # PTX); "61" or "50;61" builds Pascal code too, whose int8 dots take
     # __dp4a (dot4_i8 in cuda_matvec.cu).
