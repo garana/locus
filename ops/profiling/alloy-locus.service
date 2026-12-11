@@ -11,6 +11,9 @@ After=network-online.target
 User=root
 # The Pyroscope server that stores the profiles.
 Environment=PYROSCOPE_URL=http://127.0.0.1:4040
+# The locus-server whose GPU time is pulled (it runs with
+# LOCUS_GPU_PROFILE=1); a scrape of a server that is not up only logs.
+Environment=LOCUS_SERVER_ADDR=127.0.0.1:8080
 # Alloy's own web page stays on loopback.
 ExecStart=/usr/local/bin/alloy run \
     --server.http.listen-addr=127.0.0.1:12345 \
