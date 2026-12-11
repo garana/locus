@@ -187,12 +187,14 @@ TEST_CASE("metal command buffers report their GPU time to the recorder",
     // wrong clock (Metal's host time is tens of seconds behind the
     // steady one after a sleep) falls outside and reads 0.
     struct Sums {
-        std::uint64_t kernel = 0, batch = 0, busy = 0;
+        std::uint64_t kernel = 0, batch = 0, busy = 0, silu = 0;
     };
+    const Context::Arg silu_args[] = {{&out, 0}, {&ba, 0}};
     // batches 0: the dispatches run alone; else that many batches of
-    // them, the first timed when time_first.
+    // them, the first timed when time_first. Dispatches from silu_from
+    // on run silu_mul instead of add_f32 (a second kernel to find).
     const auto run = [&](int batches, bool time_first, int dispatches,
-                         std::uint32_t len) {
+                         std::uint32_t len, int silu_from = -1) {
         GpuProfile p(0);  // a second is summed as soon as it is over
         GpuProfile* const prev = locus::backend::set_gpu_profile(&p);
         const std::uint64_t t0 = locus::backend::gpu_profile_now_ns();
@@ -204,7 +206,12 @@ TEST_CASE("metal command buffers report their GPU time to the recorder",
                 ctx.begin_batch();
             }
             for (int i = 0; i < dispatches; ++i) {
-                ctx.dispatch("add_f32", args, bytes_of(len), len, 64);
+                if (silu_from >= 0 && i >= silu_from) {
+                    ctx.dispatch("silu_mul", silu_args, bytes_of(len), len,
+                                 64);
+                } else {
+                    ctx.dispatch("add_f32", args, bytes_of(len), len, 64);
+                }
             }
             if (batches > 0) {
                 ctx.end_batch();
@@ -223,9 +230,10 @@ TEST_CASE("metal command buffers report their GPU time to the recorder",
             s.busy += ns;
             if (stack.ends_with(";add_f32")) s.kernel += ns;
             if (stack.ends_with(";batch")) s.batch += ns;
+            if (stack.ends_with(";silu_mul")) s.silu += ns;
         }
         INFO("busy " << s.busy << " ns over " << (t1 - t0) << " ns");
-        CHECK(s.busy == s.kernel + s.batch);
+        CHECK(s.busy == s.kernel + s.batch + s.silu);
         CHECK(s.busy <= t1 - t0);  // inside the wall time
         CHECK(p.late_ns() == 0);
         return s;
@@ -241,8 +249,11 @@ TEST_CASE("metal command buffers report their GPU time to the recorder",
         CHECK(timed.kernel > 0);  // each dispatch's own span
         CHECK(timed.batch == 0);
         // 2100 dispatches: past one sample buffer's 2048, into a second.
-        const Sums many = run(1, true, 2100, 4096);
+        // Those past 2048 run silu_mul, so only the second buffer's
+        // samples (its range, the name offset) can report silu_mul.
+        const Sums many = run(1, true, 2100, 4096, 2048);
         CHECK(many.kernel > 0);
+        CHECK(many.silu > 0);
         CHECK(many.batch == 0);
         // 32 batches at the default 1 in 16: some timed, the rest whole.
         if (std::getenv("LOCUS_GPU_PROFILE_EVERY") == nullptr) {
