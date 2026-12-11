@@ -47,6 +47,10 @@ bool cuda_kv_mirror_load(const void*, std::size_t, float*, std::size_t) {
 }
 
 void cuda_kv_mirror_free(void*) {}
+bool cuda_kv_mirror_commit(void*, std::size_t, std::size_t) {
+    return false;
+}
+std::size_t cuda_kv_mirror_backed(const void*) { return 0; }
 
 bool cuda_kv_attend(const KvAttend&) { return false; }
 

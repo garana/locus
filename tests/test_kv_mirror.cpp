@@ -1,6 +1,7 @@
 // Device mirror of the paged KV pool (i#466): the mirror must hold the
 // host pool's bits at the same offsets after every synced write.
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -137,6 +138,61 @@ TEST_CASE("kv mirror: a failed store drops the mirror", "[kv][mirror]") {
     REQUIRE(cache.mirror_data() == nullptr);
 }
 
+namespace {
+
+/** Float ranges the fake commit was asked to back, and whether the next
+ *  one fails. */
+std::vector<std::pair<std::size_t, std::size_t>> g_commits;
+bool g_commit_fails = false;
+
+bool fake_commit(void*, std::size_t off, std::size_t n) {
+    if (g_commit_fails) {
+        return false;
+    }
+    g_commits.emplace_back(off, n);
+    return true;
+}
+
+}  // namespace
+
+// i#1411: a mirror that backs its range as blocks are handed out gets
+// each new block backed before use, once, from the end of the backed
+// part; a failed commit drops the mirror.
+TEST_CASE("kv mirror: blocks are committed as the cache hands them out",
+          "[kv][mirror]") {
+    PagedKvCache cache(small_geom());
+    auto* v = new std::vector<float>(
+        PagedKvCache::pool_floats(cache.geometry()), 0.0f);
+    g_commits.clear();
+    g_commit_fails = false;
+    cache.attach_mirror({v, &fake_store, &fake_release, &fake_commit});
+    REQUIRE(g_commits.empty());  // no block in use yet
+    const std::size_t bs = PagedKvCache::pool_floats(cache.geometry()) /
+                           cache.geometry().n_blocks;
+    Seq a, b;
+    REQUIRE(cache.ensure_capacity(a, 6));  // blocks 0 and 1
+    REQUIRE(g_commits.size() == 2);
+    CHECK(g_commits[0] == std::pair<std::size_t, std::size_t>{0, bs});
+    CHECK(g_commits[1] == std::pair<std::size_t, std::size_t>{bs, bs});
+    a.n_tokens = 6;
+    REQUIRE(cache.fork(a, b));  // the tail copy takes block 2
+    REQUIRE(g_commits.size() == 3);
+    CHECK(g_commits[2] == std::pair<std::size_t, std::size_t>{2 * bs, bs});
+    cache.release(b);  // block 2 back to the free list: still backed
+    Seq c;
+    REQUIRE(cache.ensure_capacity(c, 4));  // reuses block 2
+    REQUIRE(c.blocks == std::vector<locus::kv::BlockId>{2});
+    CHECK(g_commits.size() == 3);
+    c.n_tokens = 4;
+    g_commit_fails = true;
+    REQUIRE(cache.ensure_capacity(c, 4));  // block 3: the device is full
+    g_commit_fails = false;
+    CHECK(cache.mirror_data() == nullptr);
+    c.n_tokens = 8;
+    REQUIRE(cache.ensure_capacity(c, 4));  // no mirror: nothing to back
+    CHECK(g_commits.size() == 3);
+}
+
 TEST_CASE("kv mirror: attach rejects a quantized cache or a bad mirror",
           "[kv][mirror]") {
     std::vector<float> dev(16);
@@ -158,11 +214,17 @@ TEST_CASE("kv mirror: attach rejects a quantized cache or a bad mirror",
 
 namespace {
 
-/** @returns the CUDA mirror's contents (whole pool). */
+/** @returns the CUDA mirror's contents: its backed part (i#1411), the
+ *  rest the host pool's (unused blocks, which nothing reads). */
 std::vector<float> load_mirror(const PagedKvCache& cache) {
-    std::vector<float> out(PagedKvCache::pool_floats(cache.geometry()));
+    const float* host = cache.pool_data();
+    std::vector<float> out(host,
+                           host + PagedKvCache::pool_floats(cache.geometry()));
+    const std::size_t backed = std::min(
+        out.size(), locus::backend::cuda_kv_mirror_backed(cache.mirror_data()) /
+                        sizeof(float));
     REQUIRE(locus::backend::cuda_kv_mirror_load(cache.mirror_data(), 0,
-                                                out.data(), out.size()));
+                                                out.data(), backed));
     return out;
 }
 
@@ -178,7 +240,8 @@ TEST_CASE("kv mirror: the CUDA mirror holds the stored bits",
         PagedKvCache::pool_floats(cache.geometry()));
     REQUIRE(dev != nullptr);
     cache.attach_mirror({dev, &locus::backend::cuda_kv_mirror_store,
-                         &locus::backend::cuda_kv_mirror_free});
+                         &locus::backend::cuda_kv_mirror_free,
+                         &locus::backend::cuda_kv_mirror_commit});
     Seq seq;
     REQUIRE(cache.ensure_capacity(seq, 7));
     std::mt19937 rng(466);
@@ -192,6 +255,61 @@ TEST_CASE("kv mirror: the CUDA mirror holds the stored bits",
         }
         cache.sync_rows(seq, l, 0, 7);
     }
+    REQUIRE(same_bits(cache, load_mirror(cache).data()));
+}
+
+// i#1411: on a device with virtual memory management the CUDA mirror
+// reserves the pool and backs it granule by granule as blocks are
+// handed out; a copy into the part not backed yet is refused, not run.
+TEST_CASE("kv mirror: the CUDA mirror is backed as blocks fill",
+          "[kv][mirror][cuda]") {
+    if (!locus::backend::cuda_backend_usable()) {
+        SKIP("no usable CUDA device");
+    }
+    PagedKvCache::Geometry g;
+    g.n_layers = 2;
+    g.kv_dim = 512;
+    g.block_tokens = 16;
+    g.n_blocks = 64;  // 128 KB blocks, an 8 MB pool
+    PagedKvCache cache(g);
+    const std::size_t pool = PagedKvCache::pool_floats(g);
+    const std::size_t bs = pool / g.n_blocks;
+    void* dev = locus::backend::cuda_kv_mirror_alloc(pool);
+    REQUIRE(dev != nullptr);
+    cache.attach_mirror({dev, &locus::backend::cuda_kv_mirror_store,
+                         &locus::backend::cuda_kv_mirror_free,
+                         &locus::backend::cuda_kv_mirror_commit});
+    if (locus::backend::cuda_kv_mirror_backed(dev) == SIZE_MAX) {
+        SKIP("the device has no virtual memory management");
+    }
+    CHECK(locus::backend::cuda_kv_mirror_backed(dev) == 0);
+    Seq seq;
+    REQUIRE(cache.ensure_capacity(seq, 16));  // block 0
+    const std::size_t first = locus::backend::cuda_kv_mirror_backed(dev);
+    CHECK(first >= bs * sizeof(float));
+    CHECK(first < pool * sizeof(float));
+    // The last block is not backed: its copy is refused.
+    std::vector<float> row(bs, 1.0f);
+    CHECK_FALSE(locus::backend::cuda_kv_mirror_store(
+        dev, pool - bs, row.data(), bs));
+    // 40 blocks (5 MB) need more granules; their rows reach the device.
+    seq.n_tokens = 16;
+    REQUIRE(cache.ensure_capacity(seq, 39 * 16));
+    seq.n_tokens = 40 * 16;
+    CHECK(locus::backend::cuda_kv_mirror_backed(dev) >=
+          40 * bs * sizeof(float));
+    std::mt19937 rng(1411);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    for (std::uint32_t l = 0; l < g.n_layers; ++l) {
+        for (std::uint32_t p = 0; p < seq.n_tokens; ++p) {
+            for (std::uint32_t i = 0; i < g.kv_dim; ++i) {
+                cache.k(seq, l, p)[i] = ud(rng);
+                cache.v(seq, l, p)[i] = ud(rng);
+            }
+        }
+        cache.sync_rows(seq, l, 0, seq.n_tokens);
+    }
+    REQUIRE(cache.mirror_data() != nullptr);
     REQUIRE(same_bits(cache, load_mirror(cache).data()));
 }
 

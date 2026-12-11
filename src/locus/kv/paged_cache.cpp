@@ -88,8 +88,24 @@ bool PagedKvCache::ensure_capacity(Seq& seq, std::uint32_t n_more) {
     }
     for (std::uint32_t i = 0; i < need_blocks; ++i) {
         seq.blocks.push_back(alloc_.allocate().value());
+        commit_block(seq.blocks.back());
     }
     return true;
+}
+
+void PagedKvCache::commit_block(BlockId id) {
+    if (!mirror_ || mirror_commit_ == nullptr || id < mirror_backed_) {
+        return;
+    }
+    const std::size_t off = std::size_t{mirror_backed_} * block_stride_;
+    const std::size_t n = (std::size_t{id} + 1) * block_stride_ - off;
+    if (!mirror_commit_(mirror_.get(), off, n)) {
+        mirror_.reset();  // the device is full: readers use the host
+        mirror_store_ = nullptr;
+        mirror_commit_ = nullptr;
+        return;
+    }
+    mirror_backed_ = id + 1;
 }
 
 void PagedKvCache::release(Seq& seq) {
@@ -126,6 +142,7 @@ bool PagedKvCache::fork(const Seq& parent, Seq& child) {
             return false;
         }
         copy_id = *id;
+        commit_block(copy_id);
         if (quantized()) {
             std::memcpy(qpool_ptr_ + *id * q_block_stride_,
                         qpool_ptr_ +
@@ -163,6 +180,12 @@ void PagedKvCache::attach_mirror(const Mirror& m) {
     }
     mirror_ = {m.dev, m.release};
     mirror_store_ = m.store;
+    mirror_commit_ = m.commit;
+    mirror_backed_ = 0;
+    // Blocks handed out before the mirror came: back them all now.
+    if (alloc_.free_blocks() < geom_.n_blocks) {
+        commit_block(geom_.n_blocks - 1);
+    }
 }
 
 void PagedKvCache::sync_rows(const Seq& seq, std::uint32_t layer,

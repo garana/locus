@@ -985,7 +985,8 @@ kv::PagedKvCache TransformerModel::make_cache(
             kv::PagedKvCache::pool_floats(geom));
         if (dev != nullptr) {
             cache.attach_mirror({dev, backend_->ops.kv_mirror_store,
-                                 backend_->ops.kv_mirror_free});
+                                 backend_->ops.kv_mirror_free,
+                                 backend_->ops.kv_mirror_commit});
         }
     }
     return cache;

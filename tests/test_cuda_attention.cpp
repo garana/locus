@@ -49,7 +49,8 @@ TEST_CASE("cuda attention over the KV mirror matches the host",
         PagedKvCache::pool_floats(g));
     REQUIRE(dev != nullptr);
     cache.attach_mirror({dev, &locus::backend::cuda_kv_mirror_store,
-                         &locus::backend::cuda_kv_mirror_free});
+                         &locus::backend::cuda_kv_mirror_free,
+                         &locus::backend::cuda_kv_mirror_commit});
     Seq other, seq;
     REQUIRE(cache.ensure_capacity(other, 32));
     constexpr std::uint32_t n_pos = 100;
@@ -201,7 +202,8 @@ TEST_CASE("cuda flash prefill attention tracks the host",
             PagedKvCache::pool_floats(g));
         REQUIRE(dev != nullptr);
         cache.attach_mirror({dev, &locus::backend::cuda_kv_mirror_store,
-                             &locus::backend::cuda_kv_mirror_free});
+                             &locus::backend::cuda_kv_mirror_free,
+                             &locus::backend::cuda_kv_mirror_commit});
         // Another sequence first, so seq's blocks are not the pool's
         // first ones and its table can sit at an offset (below).
         Seq other, seq;
