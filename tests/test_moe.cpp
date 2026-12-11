@@ -1307,6 +1307,50 @@ TEST_CASE("dequant-amortized batch matvec matches per-token "
     }
 }
 
+TEST_CASE("batched matmuls keep their bits however many row slices",
+          "[batch][threads]") {
+    // for_row_slices cuts 8 slices a thread at the full fan-out and one
+    // a thread under LOCUS_THREADS (i#1425). A row's dot does not depend
+    // on its slice, so every count gives the same bits. 1024 rows: up to
+    // 16 slices of 64. Every CPU backend, F32 and Q8_0 (the quantized-
+    // activation batch kernels), 37 tokens.
+    using locus::backend::Mat;
+    constexpr std::uint32_t rows = 1024, cols = 256, n = 37;
+    const std::vector<float> w = weights(std::size_t{rows} * cols, 81);
+    const std::vector<float> xb = weights(std::size_t{n} * cols, 82);
+    const std::vector<std::byte> q = quantize_q8_0(w, rows, cols);
+    for (const auto& b : locus::backend::backends()) {
+        if (!b.available || b.name == "vulkan" || b.name == "cuda" ||
+            b.name == "metal") {
+            continue;
+        }
+        for (const bool q8 : {false, true}) {
+            DYNAMIC_SECTION(b.name << (q8 ? " q8_0" : " f32")) {
+                const Mat m =
+                    q8 ? Mat{locus::gguf::TensorType::kQ8_0, q.data(),
+                             rows, cols}
+                       : Mat{locus::gguf::TensorType::kF32,
+                             reinterpret_cast<const std::byte*>(w.data()),
+                             rows, cols};
+                const auto run = [&](const char* threads) {
+                    if (threads != nullptr) {
+                        setenv("LOCUS_THREADS", threads, 1);
+                    } else {
+                        unsetenv("LOCUS_THREADS");
+                    }
+                    std::vector<float> out(std::size_t{n} * rows);
+                    locus::model::matvec_batch(b.ops, m, xb, out, n);
+                    unsetenv("LOCUS_THREADS");
+                    return out;
+                };
+                const std::vector<float> one = run("1");
+                REQUIRE(run("2") == one);
+                REQUIRE(run(nullptr) == one);
+            }
+        }
+    }
+}
+
 TEST_CASE("qwen2moe gated shared expert scales only the shared "
           "expert",
           "[moe]") {
