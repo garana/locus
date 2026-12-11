@@ -2513,10 +2513,15 @@ void VulkanContext::dispatch(Kernel k,
     // Slot 0 is the batch start; keep the last slot for its end.
     if ((im.per_kernel || im.batch_gp) && im.batch_timed &&
         im.ts_tag.size() + 2 < Impl::kMaxTs) {
-        // Only the debug profile adds a barrier here; gpu_profile()
-        // adds none, so the dispatches run as without it (i#1394).
-        if (im.per_kernel && im.serial_dispatch) {
-            im.barrier();  // as in mark_stage
+        // A driver that serializes dispatches itself (serial_dispatch:
+        // MoltenVK) writes a timestamp without waiting for them unless a
+        // barrier comes first (as in mark_stage); the barrier costs it
+        // no overlap, since its dispatches never overlap. Elsewhere a
+        // barrier already ends each dispatch (below), so the timestamp
+        // after it closes this dispatch's own run, and gpu_profile()
+        // adds no barrier (i#1394).
+        if (im.serial_dispatch) {
+            im.barrier();
         }
         im.ts_tag.push_back(static_cast<int>(k));
         vkCmdWriteTimestamp(
