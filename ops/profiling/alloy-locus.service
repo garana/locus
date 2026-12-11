@@ -1,0 +1,27 @@
+# Grafana Alloy as a root systemd service that profiles locus (see
+# ops/profiling/README.md). Root is needed for eBPF. Install as
+# /etc/systemd/system/alloy-locus.service, with the binary at
+# /usr/local/bin/alloy and ops/profiling/locus.alloy at
+# /etc/alloy-locus/locus.alloy, all owned by root.
+[Unit]
+Description=Grafana Alloy: eBPF CPU profiles of locus to Pyroscope
+After=network-online.target
+
+[Service]
+User=root
+# The Pyroscope server that stores the profiles.
+Environment=PYROSCOPE_URL=http://127.0.0.1:4040
+# Alloy's own web page stays on loopback.
+ExecStart=/usr/local/bin/alloy run \
+    --server.http.listen-addr=127.0.0.1:12345 \
+    --storage.path=/var/lib/alloy-locus \
+    --disable-reporting \
+    /etc/alloy-locus/locus.alloy
+Restart=on-failure
+RestartSec=10
+# A cap, so the profiler never takes memory a model needs; lower it on
+# a small host (300M on a 4 GB board that runs other services).
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,55 @@
+// Grafana Alloy: continuous CPU profiles of locus, by eBPF, pushed to a
+// Pyroscope server (see ops/profiling/README.md). Tested with Alloy
+// 1.22.0 and Pyroscope 2.4.4.
+//
+// Set PYROSCOPE_URL in the service's environment to the server, e.g.
+// http://127.0.0.1:4040 on the host that runs it.
+
+// Every process on the host, looked at every 15 s: a locus process that
+// ends sooner may not be profiled at all.
+discovery.process "all" {
+  refresh_interval = "15s"
+}
+
+// Only locus: a process whose command name or executable is locus-* or
+// locus_* (locus-run, locus-server, locus_tests, ...). Nothing else on
+// the host is sampled.
+discovery.relabel "locus" {
+  targets = discovery.process.all.targets
+
+  rule {
+    source_labels = ["__meta_process_comm", "__meta_process_exe"]
+    separator     = ";"
+    regex         = "(locus[-_][^;]*;.*|[^;]*;.*/locus[-_][^/]*)"
+    action        = "keep"
+  }
+
+  // The profile's service: the executable's base name.
+  rule {
+    source_labels = ["__meta_process_exe"]
+    regex         = ".*/([^/]+)"
+    target_label  = "service_name"
+    replacement   = "$1"
+  }
+}
+
+pyroscope.ebpf "locus" {
+  targets    = discovery.relabel.locus.output
+  forward_to = [pyroscope.write.server.receiver]
+  // C++ names as written (locus::engine::Engine::step()), not mangled.
+  demangle = "full"
+  // The sampled thread's name as the root frame of each stack
+  // (locus-pool0, locus-engine, locus-http, ...; the main thread keeps
+  // the program's name). The docs call it the process command name;
+  // the samples carry the thread's.
+  comm = "stackframe"
+}
+
+pyroscope.write "server" {
+  endpoint {
+    url = sys.env("PYROSCOPE_URL")
+  }
+  external_labels = {
+    host = constants.hostname,
+  }
+}

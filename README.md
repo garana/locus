@@ -271,7 +271,9 @@ most about 2%, on the M2 Pro's CPU); `-DLOCUS_FRAME_POINTERS=OFF` drops
 them. `-DLOCUS_DEBUG_INFO=ON` adds `-g` at the same optimization level,
 so a profile shows file and line for the code that runs. The threads
 carry names (`locus-pool3`, `locus-engine`, `locus-http`, ...), which
-perf, `top -H` and debuggers show.
+perf, `top -H` and debuggers show. `ops/profiling/` has a Grafana Alloy
+setup that profiles every locus process continuously into Pyroscope,
+as flame graphs split by thread.
 
 A CUDA toolkit, when found, builds the cuda backend for sm_50;
 `-DLOCUS_CUDA_ARCHITECTURES="50;61"` adds Pascal code, whose int8 dots
