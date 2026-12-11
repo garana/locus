@@ -28,6 +28,8 @@ void cuda_prefetch(const Mat&) {}
 void cuda_evict(const Mat&) {}
 
 std::size_t cuda_pool_budget() { return 0; }
+void cuda_pool_expect(std::size_t) {}
+bool cuda_gemm_tight() { return false; }
 bool cuda_prefill_gemm_on() { return false; }
 bool cuda_q8_int8_on() { return false; }
 bool cuda_quantize_q8_0_act(std::span<const float>, float*, std::int8_t*) {

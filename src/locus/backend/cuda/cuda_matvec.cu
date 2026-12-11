@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -2991,6 +2992,9 @@ class ScratchLease {
     ScratchLease(const ScratchLease&) = delete;
     ScratchLease& operator=(const ScratchLease&) = delete;
 
+    /** @returns Slot i's current size in bytes (0 before its first use). */
+    std::size_t cap(int i) const { return set_->cap[i]; }
+
     /** @returns slot i's buffer, grown to at least `bytes` (at least 1),
      *  or nullptr if the device allocation failed. */
     void* get(int i, std::size_t bytes) {
@@ -3024,7 +3028,20 @@ class ScratchLease {
  *  after it (static teardown order) does not touch it (i#1164). */
 std::atomic<bool> g_pool_alive{false};
 
+/** Set when the weights fill the card so tightly that the prefill GEMM's
+ *  handle and scratch would squeeze the forward's own buffers (i#1407,
+ *  WeightPool::expect): the tile kernels run instead. */
+std::atomic<bool> g_gemm_tight{false};
+
 #ifdef LOCUS_HAS_CUBLAS
+std::mutex g_cublas_mu;
+std::unordered_map<int, cublasHandle_t> g_cublas;
+/** Shared by launch_gemm while it holds a handle, unique to free one:
+ *  a model on another thread (two models, or --engines N on one device)
+ *  may run a GEMM when a tight model's expect() frees the handle. Never
+ *  taken under the pool's lock, since launch_gemm takes that inside. */
+std::shared_mutex g_cublas_use;
+
 /**
  * @returns The current device's cuBLAS handle, made once under a lock
  *     (cuBLAS takes one handle from several threads, not across
@@ -3033,14 +3050,27 @@ std::atomic<bool> g_pool_alive{false};
 cublasHandle_t device_cublas() {
     int dev = 0;
     cudaGetDevice(&dev);
-    static std::mutex mu;
-    static std::unordered_map<int, cublasHandle_t> handles;
-    std::lock_guard<std::mutex> lk(mu);
-    auto [it, fresh] = handles.try_emplace(dev, nullptr);
+    std::lock_guard<std::mutex> lk(g_cublas_mu);
+    auto [it, fresh] = g_cublas.try_emplace(dev, nullptr);
     if (fresh && cublasCreate(&it->second) != CUBLAS_STATUS_SUCCESS) {
         it->second = nullptr;
     }
     return it->second;
+}
+
+/** Frees the current device's cuBLAS handle and its workspace, when the
+ *  GEMM will not run (g_gemm_tight); device_cublas would make it again. */
+void release_device_cublas() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    std::unique_lock<std::shared_mutex> use(g_cublas_use);
+    std::lock_guard<std::mutex> lk(g_cublas_mu);
+    if (auto it = g_cublas.find(dev); it != g_cublas.end()) {
+        if (it->second != nullptr) {
+            cublasDestroy(it->second);
+        }
+        g_cublas.erase(it);
+    }
 }
 #endif
 
@@ -3251,6 +3281,8 @@ class WeightPool {
         std::lock_guard<std::mutex> lk(mu_);
         budget_ = bytes;
         cap_ = bytes;
+        expect_ = 0;  // a new budget forgets what a model expected
+        g_gemm_tight.store(false, std::memory_order_relaxed);
         if (budget_ == 0) {
             init_budget();
         }
@@ -3272,6 +3304,79 @@ class WeightPool {
         return budget_;
     }
 
+    /**
+     * The model's weight bytes (Ops.pool_expect, i#1407). The 80% budget
+     * leaves about a fifth of the free VRAM for scratch, which on a small
+     * card is more than the scratch needs: Llama 3.2 1B Q8_0 (1.25 GB)
+     * missed a 1.14 GB budget on a 2 GB card by 115 MB and streamed its
+     * head every step. When the card holds the weights and kScratchFloor
+     * besides, the budget rises to them. LOCUS_GPU_POOL_MB still rules.
+     */
+    /** @returns true when the fit turned tight (g_gemm_tight set): the
+     *  caller frees the cuBLAS handle, outside this lock. */
+    bool expect(std::size_t weight_bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        bind_check_locked();
+        if (weight_bytes == expect_) {
+            return false;
+        }
+        expect_ = weight_bytes;
+        // The flag follows the model now expected: a smaller one loaded
+        // after a tight one gets the GEMM back.
+        g_gemm_tight.store(false, std::memory_order_relaxed);
+        if (budget_ == 0) {
+            init_budget();
+        }
+        if (std::getenv("LOCUS_GPU_POOL_MB") != nullptr ||
+            weight_bytes <= budget_) {
+            return false;
+        }
+        std::size_t free_b = 0, total_b = 0;
+        if (!cuda_ok(cudaMemGetInfo(&free_b, &total_b))) {
+            return false;
+        }
+        // Room for pages: what they hold now plus what is free, less the
+        // scratch floor.
+        const std::size_t room = used_ + free_b;
+        if (room >= weight_bytes + kScratchFloor) {
+            budget_ = weight_bytes;
+            cap_ = std::max(cap_, budget_);
+            // A fit this tight leaves no room for the prefill GEMM's
+            // handle and scratch beside the forward's buffers: they
+            // squeezed them (Llama 1B Q8_0, 167 MB spare: prefill 43
+            // tok/s with the GEMM, 138 without). The tile kernels run.
+            if (room - weight_bytes < kScratchFloor + kGemmSpare) {
+                g_gemm_tight.store(true, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether `bytes` more of scratch leaves the free VRAM the expected
+     * weights not uploaded yet need (i#1407): the prefill GEMM's
+     * dequantize buffer (up to kGemmMaxBytes) must not take the room a
+     * weight then fails to get, which lowers the budget and streams that
+     * weight on every step after. True when nothing is expected.
+     */
+    bool scratch_room(std::size_t bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (expect_ == 0) {
+            return true;
+        }
+        const std::size_t want = std::min(expect_, budget_);
+        const std::size_t left = want > used_ ? want - used_ : 0;
+        std::size_t free_b = 0, total_b = 0;
+        if (!cuda_ok(cudaMemGetInfo(&free_b, &total_b))) {
+            return true;
+        }
+        // And headroom for the forward's own buffers: without it Llama
+        // 1B Q8_0 at a 4096-token KV took the GEMM with 167 MB left and
+        // prefilled at 41 tok/s, against 138 with the tile kernel.
+        return free_b >= left + bytes + kGemmHeadroom;
+    }
+
     /** Frees every resident page and empties the table. For tests:
      *  the pool keys weights by host pointer (valid only while that
      *  buffer is live), so transient test weights whose addresses get
@@ -3285,6 +3390,8 @@ class WeightPool {
         }
         table_.clear();
         used_ = 0;
+        expect_ = 0;
+        g_gemm_tight.store(false, std::memory_order_relaxed);
         note_used();
         device_ = -1;  // next access re-binds (i#24): a reset may precede
                        // a rebind to a different device; a stale device_
@@ -3355,7 +3462,8 @@ class WeightPool {
 #ifdef LOCUS_HAS_CUBLAS
             // The prefill GEMM's cuBLAS handle first, so the free VRAM
             // read below is what is left after it (i#1286).
-            if (cuda_prefill_gemm_on()) {
+            if (cuda_prefill_gemm_on() &&
+                !g_gemm_tight.load(std::memory_order_relaxed)) {
                 device_cublas();
             }
 #endif
@@ -3510,6 +3618,18 @@ class WeightPool {
     cudaStream_t stream_ = nullptr;
     int device_ = -1;  // device the pool bound to (i#24, bind_check_locked)
     std::size_t budget_ = 0;
+    std::size_t expect_ = 0;  // the model's weight bytes (expect)
+    /** VRAM kept beside the weights when expect() raises the budget: the
+     *  activation and attention scratch of a prefill chunk (a 1260 MB
+     *  pool beside about 160 MB of it ran Llama 1B Q8_0 at full speed on
+     *  a 2 GB card). The GEMM's scratch comes on top, by scratch_room. */
+    static constexpr std::size_t kScratchFloor = std::size_t{128} << 20;
+    /** Free VRAM the GEMM's scratch must leave besides (scratch_room). */
+    static constexpr std::size_t kGemmHeadroom = std::size_t{64} << 20;
+    /** Spare beyond kScratchFloor a tight fit needs to keep the GEMM:
+     *  its handle's workspace and a scratch (Llama 1B Q8_0 kept it with
+     *  263 MB spare, 406 tok/s, and lost to it with 167 MB). */
+    static constexpr std::size_t kGemmSpare = std::size_t{128} << 20;
     std::size_t cap_ = 0;  // the budget as set; regrow's ceiling
     std::uint64_t probe_clock_ = 0;  // clock_ at regrow's last read
     std::size_t used_ = 0;
@@ -4100,7 +4220,12 @@ bool launch_gemm(gguf::TensorType type, const std::uint8_t* w,
                  std::uint32_t cols, std::uint32_t n) {
 #ifdef LOCUS_HAS_CUBLAS
     const std::size_t bytes = std::size_t{rows} * cols * sizeof(float);
-    if (!cuda_prefill_gemm_on() || n < kGemmMinTokens ||
+    // Held to the end, so a tight model's expect() on another thread
+    // does not free the handle under this call; taken before the flag
+    // check, so a call after that release sees the flag.
+    std::shared_lock<std::shared_mutex> use(g_cublas_use);
+    if (!cuda_prefill_gemm_on() ||
+        g_gemm_tight.load(std::memory_order_relaxed) || n < kGemmMinTokens ||
         bytes > kGemmMaxBytes ||
         !has_tile_kernel(type)) {
         return false;
@@ -4115,6 +4240,11 @@ bool launch_gemm(gguf::TensorType type, const std::uint8_t* w,
     // read. Held across both launches; a later user of the set queues
     // behind them on the device's default stream.
     ScratchLease lease;
+    // Weights first (i#1407): growing the buffer must leave the room the
+    // expected weights not uploaded yet need; else the tile kernel runs.
+    if (lease.cap(0) < bytes && !pool().scratch_room(bytes)) {
+        return false;
+    }
     auto* deq = static_cast<float*>(lease.get(0, bytes));
     if (deq == nullptr) {
         return false;
@@ -4645,6 +4775,21 @@ void cuda_evict(const Mat& w) {
 std::size_t cuda_pool_budget() {
     ensure_device();
     return pool().budget();
+}
+
+void cuda_pool_expect(std::size_t weight_bytes) {
+    ensure_device();
+    if (pool().expect(weight_bytes)) {
+        // Its workspace and a scratch squeezed the forward's buffers:
+        // keeping the handle left Llama 1B Q8_0 at 39 tok/s prefill.
+#ifdef LOCUS_HAS_CUBLAS
+        release_device_cublas();
+#endif
+    }
+}
+
+bool cuda_gemm_tight() {
+    return g_gemm_tight.load(std::memory_order_relaxed);
 }
 
 void matvec_batch_cuda(const Mat& w, std::span<const float> x_batch,

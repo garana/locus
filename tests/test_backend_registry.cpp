@@ -1431,6 +1431,53 @@ TEST_CASE("cuda device matvec of a weight the pool cannot hold keeps "
     }
 }
 
+// i#1407: a model a little over the 80% budget, on a card that holds it
+// and the scratch floor, gets a budget that covers it; one the card
+// cannot hold keeps the 80% budget. A fit too tight for the prefill GEMM
+// turns it off, and a smaller model expected after turns it back on.
+TEST_CASE("cuda pool budget rises to the expected weights that fit",
+          "[backend][cuda]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    struct Restore {
+        ~Restore() {
+            cuda_pool_set_budget(0);
+            cuda_pool_reset();
+        }
+    } restore;
+    cuda_pool_reset();
+    cuda_pool_set_budget(0);  // about 80% of the free VRAM
+    const std::size_t b80 = cuda_pool_budget();
+    const std::size_t floor = std::size_t{128} << 20;
+    const std::size_t more = b80 + b80 / 20;  // 5% over the budget
+    // The card holds `more` and the floor when a quarter of the budget
+    // (its 20% of free, about) is at least the 5% plus the floor.
+    if (b80 / 4 < b80 / 20 + floor) {
+        SKIP("too little free VRAM for the case");
+    }
+    cuda_pool_expect(b80 / 2);  // under the budget: no change
+    REQUIRE(cuda_pool_budget() == b80);
+    cuda_pool_expect(more);  // over it, and the card holds it
+    REQUIRE(cuda_pool_budget() == more);
+    cuda_pool_set_budget(0);
+    const std::size_t b80b = cuda_pool_budget();
+    cuda_pool_expect(b80b * 4);  // far more than the card: unchanged
+    REQUIRE(cuda_pool_budget() == b80b);
+    REQUIRE_FALSE(cuda_gemm_tight());
+    // Free VRAM is about b80b * 5 / 4 (the budget is 80% of it): weights
+    // that leave the floor and 64 MB beside them fit too tightly for the
+    // GEMM, which wants the floor and 128 MB.
+    const std::size_t tight = b80b / 4 * 5 - floor - (std::size_t{64} << 20);
+    if (tight > b80b) {
+        cuda_pool_expect(tight);
+        CHECK(cuda_pool_budget() == tight);
+        CHECK(cuda_gemm_tight());
+        cuda_pool_expect(b80b / 2);  // a smaller model: the GEMM is back
+        CHECK_FALSE(cuda_gemm_tight());
+    }
+}
+
 // i#1290: a model read in the same order every step, one page larger
 // than the pool. LRU would evict the next page needed and miss on every
 // page; the pool keeps its resident set and streams the one that does

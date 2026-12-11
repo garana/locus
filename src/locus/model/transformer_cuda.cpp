@@ -135,8 +135,14 @@ bool TransformerModel::cuda_forward_supported() const {
     // 2 GB card, i#1196: 2.08 GB of weights, an 0.83 GB budget):
     // decline. No margin: Llama 3.2 1B Q8_0 (1.31 GB) fills 96% of its
     // 1.37 GB budget and runs resident; a 10% margin sent it per op
-    // (decode 25.8 to 23.6 tok/s).
+    // (decode 25.8 to 23.6 tok/s). The pool first learns the weights,
+    // so a card that holds them gets a budget that covers them (i#1407:
+    // with a desktop's 276 MB taken, that model missed an 80% budget by
+    // 115 MB and ran at 0.15x prefill, 0.30x decode).
     const backend::Ops& op = backend_->ops;
+    if (op.pool_expect != nullptr) {
+        op.pool_expect(weight_bytes_);
+    }
     if (op.pool_budget != nullptr && weight_bytes_ > op.pool_budget()) {
         return false;
     }

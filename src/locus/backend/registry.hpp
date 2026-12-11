@@ -202,6 +202,14 @@ struct Ops {
     /** Optional: @returns the weight pool's byte budget. */
     std::size_t (*pool_budget)();
     /**
+     * Optional: tells the weight pool how many bytes of weights the
+     * model will keep on the device (i#1407), so its budget can cover
+     * them when the card has room, and scratch growth leaves room for
+     * the ones not uploaded yet. Called before pool_budget is read;
+     * repeating the same value is free.
+     */
+    void (*pool_expect)(std::size_t weight_bytes);
+    /**
      * True when matvec() may be called concurrently from several
      * threads (the R9 row-split, matvec_mt). The CPU kernels and
      * the CUDA pager are re-entrant; the Vulkan backend drives a
