@@ -256,24 +256,6 @@ namespace {
 
 constexpr unsigned kAttendThreads = 256;
 
-/** Fixed-order tree reduction over the block (max when is_max, else
- *  sum); every thread gets the result. red holds blockDim floats. */
-__device__ float block_reduce(float v, float* red, bool is_max) {
-    const unsigned tid = threadIdx.x;
-    red[tid] = v;
-    __syncthreads();
-    for (unsigned s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) {
-            red[tid] = is_max ? fmaxf(red[tid], red[tid + s])
-                              : red[tid] + red[tid + s];
-        }
-        __syncthreads();
-    }
-    const float r = red[0];
-    __syncthreads();
-    return r;
-}
-
 /** Positions per chunk of gqa_attend_partial. Fixed, so a query's chunks
  *  (and so its bits) do not depend on how many queries share a launch. */
 constexpr std::uint32_t kAttendChunk = 128;
@@ -281,15 +263,16 @@ constexpr std::uint32_t kAttendChunk = 128;
 /**
  * GQA attention, first pass: one block per (KV head, query, chunk of
  * kAttendChunk positions). The block scores the query's `group` heads
- * of that KV head on the chunk's positions (one warp per K row, read
- * once for all of the group), and writes per head the chunk's max m,
- * sum l of exp(s - m) and weighted value sum acc, for gqa_attend_combine.
- * A chunk past the query's positions writes nothing.
+ * of that KV head on the chunk's positions (8 lanes per K row when hd is
+ * a multiple of 4, else a warp; each row read once for all of the
+ * group), takes each head's softmax in one warp, and writes per head the
+ * chunk's max m, sum l of exp(s - m) and weighted value sum acc, for
+ * gqa_attend_combine. A chunk past the query's positions writes nothing.
  *
  * part layout, per (query, KV head, chunk, head of the group): m, l, then
  * hd floats of acc. Shared memory: group * hd floats of q, group *
- * kAttendChunk scores, blockDim floats for the reductions and the value
- * pass's partial sums (group * blockDim), kAttendChunk row offsets.
+ * kAttendChunk scores, the value pass's partial sums (group *
+ * blockDim), kAttendChunk row offsets.
  * The group size is a template parameter, so its loops unroll and the
  * accumulators stay in registers. Needs hd dividing blockDim.
  */
@@ -332,9 +315,52 @@ __global__ void gqa_attend_partial(
     }
     __syncthreads();
 
-    // Scores: warp w takes positions w, w + nw, ... of the chunk; its
-    // lanes split the row and a fixed xor tree sums them.
-    for (std::uint32_t j = warp; j < n; j += nw) {
+    // Scores. With hd a multiple of 4 (rows 16-byte aligned): 8 lanes a
+    // row and 4 rows a warp, each lane reading float4s of its row, so a
+    // row's sum takes 3 xor steps a head, not 5 (i#1420: the shuffles,
+    // 20 a row for the 8 multiply-adds of hd 64 and a group of 4, bound
+    // the loop). Else warp w takes positions w, w + nw, ... and its
+    // lanes split the row. A fixed xor tree sums a row either way.
+    if (hd % 4 == 0) {
+        const std::uint32_t sub = lane / 8, sl = lane % 8, h4 = hd / 4;
+        const auto* q4 = reinterpret_cast<const float4*>(qs);
+        for (std::uint32_t j0 = 4 * warp; j0 < n; j0 += 4 * nw) {
+            const std::uint32_t j = j0 + sub;
+            float s[group];
+#pragma unroll
+            for (std::uint32_t g = 0; g < group; ++g) {
+                s[g] = 0.0f;
+            }
+            if (j < n) {
+                const auto* k4 = reinterpret_cast<const float4*>(kv + rows[j]);
+                for (std::uint32_t i = sl; i < h4; i += 8) {
+                    const float4 kk = __ldg(k4 + i);
+#pragma unroll
+                    for (std::uint32_t g = 0; g < group; ++g) {
+                        const float4 qq = q4[g * h4 + i];
+                        s[g] += qq.x * kk.x + qq.y * kk.y + qq.z * kk.z +
+                                qq.w * kk.w;
+                    }
+                }
+            }
+            // All 32 lanes shuffle (a row past n adds zeros): xor 4, 2
+            // and 1 stay within a row's 8 lanes.
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+#pragma unroll
+                for (std::uint32_t g = 0; g < group; ++g) {
+                    s[g] += __shfl_xor_sync(0xffffffffu, s[g], o);
+                }
+            }
+            if (sl == 0 && j < n) {
+#pragma unroll
+                for (std::uint32_t g = 0; g < group; ++g) {
+                    sc[g * kAttendChunk + j] = s[g] * scale;
+                }
+            }
+        }
+    }
+    for (std::uint32_t j = warp; hd % 4 != 0 && j < n; j += nw) {
         const float* k = kv + rows[j];
         float s[group];
 #pragma unroll
@@ -367,21 +393,30 @@ __global__ void gqa_attend_partial(
 
     float* pq = part + ((std::size_t{qi} * gridDim.x + kvh) * gridDim.z + c) *
                            group * (hd + 2);
-    for (std::uint32_t g = 0; g < group; ++g) {
+    // The chunk's softmax a head: warp g takes head g (and g + nw, ...),
+    // its max and sum by a fixed xor tree, so no block barrier until the
+    // value pass (i#1420: two block reductions a head took 16 barriers).
+    for (std::uint32_t g = warp; g < group; g += nw) {
         float* s = sc + g * kAttendChunk;
         float m = -INFINITY;
-        for (std::uint32_t j = tid; j < n; j += nt) {
+        for (std::uint32_t j = lane; j < n; j += 32) {
             m = fmaxf(m, s[j]);
         }
-        m = block_reduce(m, red, true);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        }
         float l = 0.0f;
-        for (std::uint32_t j = tid; j < n; j += nt) {
+        for (std::uint32_t j = lane; j < n; j += 32) {
             const float e = expf(s[j] - m);
             s[j] = e;
             l += e;
         }
-        l = block_reduce(l, red, false);
-        if (tid == 0) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            l += __shfl_xor_sync(0xffffffffu, l, o);
+        }
+        if (lane == 0) {
             pq[g * (hd + 2)] = m;
             pq[g * (hd + 2) + 1] = l;
         }
