@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 
 #include <algorithm>
 #include <atomic>
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "locus/backend/gpu_metrics.hpp"
+#include "locus/backend/gpu_profile.hpp"
 // kKernelParts: kernels.metal, embedded by CMake in pieces.
 #include "locus/backend/metal/kernels_src.hpp"
 #include "locus/model/expert_metrics.hpp"
@@ -53,6 +55,75 @@ struct Context::Impl {
     // may run alongside the one before (no barrier between them).
     std::size_t n_rec = 0;
     bool overlap_next = false;
+    // While gpu_profile() records (i#1426): the open batch is timed, one
+    // encoder a dispatch with a timestamp at each end (Apple GPUs sample
+    // only at the encoder's ends), and these are its kernels' names and
+    // the device's CPU / GPU clocks read at its start.
+    bool timed = false;
+    // Batches begun while gpu_profile() records; every timed_every()-th
+    // is timed.
+    std::uint64_t profiled_batches = 0;
+    // The timed batch's place in the current stride of timed_every(),
+    // drawn at random when a stride starts, so the pick does not lock to
+    // a token's batch count (the MoE path's L + 1 a token) and always
+    // time the same layers; xorshift64 state, never 0.
+    std::uint64_t timed_slot = 0;
+    std::uint64_t rng = 0x9e3779b97f4a7c15ull;
+    bool time_next = false;  // time_next_batch(): the next one is timed
+    std::vector<std::string> timed_names;
+    MTLTimestamp cpu0 = 0;
+    MTLTimestamp gpu0 = 0;
+    // Timestamp sample buffers, made as a timed batch needs them. Metal
+    // caps one at 32 KB, 4096 samples of 8 bytes (the M2 Pro refuses
+    // more), so each holds 2048 dispatches' two ends; a batch takes up
+    // to kMaxSampleBufs of them, and dispatches past that are not timed.
+    std::vector<id<MTLCounterSampleBuffer>> samples;
+    static constexpr std::size_t kBufSamples = 4096;
+    static constexpr std::size_t kMaxSampleBufs = 16;
+    // The timestamp counter set, when the device samples it at the stage
+    // boundary (looked up once; nil when it does not).
+    id<MTLCounterSet> ts_set = nil;
+    bool ts_checked = false;
+
+    /** @returns Whether the device samples timestamps at the stage
+     *  boundary, the start and end of an encoder. */
+    bool can_sample() {
+        if (!ts_checked) {
+            ts_checked = true;
+            if ([device supportsCounterSampling:
+                            MTLCounterSamplingPointAtStageBoundary]) {
+                for (id<MTLCounterSet> s in [device counterSets]) {
+                    if ([[s name]
+                            isEqualToString:MTLCommonCounterSetTimestamp]) {
+                        ts_set = s;
+                    }
+                }
+            }
+        }
+        return ts_set != nil;
+    }
+
+    /** @returns Sample buffer i, made on first use; nil when the device
+     *  cannot sample, i is past kMaxSampleBufs, or Metal refuses one. */
+    id<MTLCounterSampleBuffer> sample_buffer(std::size_t i) {
+        if (!can_sample() || i >= kMaxSampleBufs) {
+            return nil;
+        }
+        while (samples.size() <= i) {
+            MTLCounterSampleBufferDescriptor* d =
+                [MTLCounterSampleBufferDescriptor new];
+            d.counterSet = ts_set;
+            d.storageMode = MTLStorageModeShared;
+            d.sampleCount = kBufSamples;
+            id<MTLCounterSampleBuffer> b =
+                [device newCounterSampleBufferWithDescriptor:d error:nil];
+            if (b == nil) {
+                return nil;
+            }
+            samples.push_back(b);
+        }
+        return samples[i];
+    }
 };
 
 namespace {
@@ -65,13 +136,56 @@ std::size_t phase_slot() {
 }
 
 /**
+ * @returns How many profiled batches go by per timed one (i#1426):
+ * LOCUS_GPU_PROFILE_EVERY (1 times every batch), else 16, which keeps
+ * the profile's decode cost near CUDA's 2% (timing every batch cost
+ * Llama 1B decode 25% on the M2 Pro). Read once.
+ */
+std::uint64_t timed_every() {
+    static const std::uint64_t n = [] {
+        const char* e = std::getenv("LOCUS_GPU_PROFILE_EVERY");
+        if (e != nullptr) {
+            char* end = nullptr;
+            const unsigned long long v = std::strtoull(e, &end, 10);
+            if (end != e && *end == '\0' && v > 0) {
+                return static_cast<std::uint64_t>(v);
+            }
+        }
+        return std::uint64_t{16};
+    }();
+    return n;
+}
+
+/**
+ * @returns The offset, in ns, from Metal's host time (mach absolute
+ * time, the base of GPUStartTime and GPUEndTime) to the steady clock of
+ * gpu_profile_now_ns(). The two differ by the time the machine slept
+ * (46 s on a 31-day-up M2 Pro), so it is read again for each span.
+ */
+double host_to_steady_ns() {
+    static const mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t t{};
+        mach_timebase_info(&t);
+        return t;
+    }();
+    const double host_ns = static_cast<double>(mach_absolute_time()) *
+                           tb.numer / tb.denom;
+    return static_cast<double>(gpu_profile_now_ns()) - host_ns;
+}
+
+/**
  * Commits cb, waits for it, and adds it to the GPU counters (i#1381):
  * one submit, the host wait, and its GPU time (GPUStartTime to
  * GPUEndTime, which Metal fills in at no cost to the GPU) in all and
  * for this thread's phase. Batches never overlap (each is waited for
  * here before the next is made), so the times add up to busy time.
+ * While gpu_profile() records (i#1426), the same span goes to it as
+ * "metal <device>;<phase>;<what>": "batch" for a batch, the kernel's
+ * name for a dispatch run alone; not when `span` is false (a timed
+ * batch, which reports its kernels instead).
  */
-void finish(id<MTLCommandBuffer> cb, std::string_view what) {
+void finish(id<MTLCommandBuffer> cb, std::string_view what,
+            const std::string& device, bool span = true) {
     const auto t0 = std::chrono::steady_clock::now();
     [cb commit];
     [cb waitUntilCompleted];
@@ -88,11 +202,23 @@ void finish(id<MTLCommandBuffer> cb, std::string_view what) {
             std::chrono::duration_cast<std::chrono::nanoseconds>(wait)
                 .count()),
         kRelaxed);
-    const double sec = [cb GPUEndTime] - [cb GPUStartTime];
+    const double t_start = [cb GPUStartTime];
+    const double t_end = [cb GPUEndTime];
+    const double sec = t_end - t_start;
     if (sec > 0) {
         const auto ns = static_cast<std::uint64_t>(sec * 1e9);
         gm.device_ns.fetch_add(ns, kRelaxed);
         gm.phase_ns[phase_slot()].fetch_add(ns, kRelaxed);
+        GpuProfile* gp = span ? gpu_profile() : nullptr;
+        if (gp != nullptr) {
+            const double off = host_to_steady_ns();
+            std::string stack(model::run_phase_name(model::run_phase()));
+            stack += ';';
+            stack += what;
+            gp->add("metal " + device, stack,
+                    static_cast<std::uint64_t>(t_start * 1e9 + off),
+                    static_cast<std::uint64_t>(t_end * 1e9 + off));
+        }
     }
     gm.device_samples.fetch_add(1, kRelaxed);
 }
@@ -305,6 +431,12 @@ void Context::free(Buffer& b) {
     b = Buffer{};
 }
 
+bool Context::times_dispatches() { return impl_->sample_buffer(0) != nil; }
+
+bool Context::samples_stage_boundary() { return impl_->can_sample(); }
+
+void Context::time_next_batch() { impl_->time_next = true; }
+
 bool Context::has_kernel(std::string_view name) const {
     return impl_->kernels.count(std::string(name)) != 0;
 }
@@ -316,6 +448,35 @@ void Context::begin_batch() {
     impl_->batch = [impl_->queue commandBuffer];
     impl_->n_rec = 0;
     impl_->overlap_next = false;
+    // While gpu_profile() records, one batch in each stride of
+    // timed_every() is timed, at a random place in the stride (one
+    // encoder a dispatch costs a decode step about 25% on the M2 Pro, as
+    // the dispatches no longer overlap); the others report their whole
+    // span as "batch". Not under the debug profile, which runs every
+    // dispatch alone anyway, nor where the device cannot sample.
+    impl_->timed = false;
+    if (gpu_profile() != nullptr && Profile::get() == nullptr &&
+        impl_->sample_buffer(0) != nil) {
+        const std::uint64_t every = timed_every();
+        const std::uint64_t pos = impl_->profiled_batches++ % every;
+        if (pos == 0) {
+            std::uint64_t& x = impl_->rng;  // xorshift64
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            impl_->timed_slot = x % every;
+        }
+        impl_->timed = pos == impl_->timed_slot || impl_->time_next;
+    }
+    impl_->time_next = false;
+    impl_->timed_names.clear();
+    if (impl_->timed) {
+        // The CPU / GPU clock pair, to place the GPU timestamps.
+        [impl_->device sampleTimestamps:&impl_->cpu0
+                           gpuTimestamp:&impl_->gpu0];
+        impl_->enc = nil;  // one encoder a dispatch, in dispatch()
+        return;
+    }
     impl_->enc = [impl_->batch
         computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 }
@@ -329,11 +490,64 @@ void Context::end_batch() {
         throw std::logic_error("metal: no open batch");
     }
     id<MTLCommandBuffer> cb = impl_->batch;
-    [impl_->enc endEncoding];
+    [impl_->enc endEncoding];  // nil (a no-op) for a timed batch
     impl_->enc = nil;
     impl_->batch = nil;
+    const bool timed = impl_->timed;
+    impl_->timed = false;
     @autoreleasepool {
-        finish(cb, "batch");
+        finish(cb, "batch", impl_->name, !timed);
+        GpuProfile* gp = gpu_profile();
+        if (!timed || gp == nullptr || impl_->timed_names.empty()) {
+            return;
+        }
+        // Each dispatch's span from its encoder's two timestamps, placed
+        // on the CPU clock by the pairs read before and after the batch,
+        // then on the steady clock as finish() does.
+        MTLTimestamp cpu1 = 0, gpu1 = 0;
+        [impl_->device sampleTimestamps:&cpu1 gpuTimestamp:&gpu1];
+        const double rate =
+            gpu1 > impl_->gpu0
+                ? static_cast<double>(cpu1 - impl_->cpu0) /
+                      static_cast<double>(gpu1 - impl_->gpu0)
+                : 1.0;
+        const auto to_cpu = [&](MTLTimestamp g) {
+            return static_cast<double>(impl_->cpu0) +
+                   (static_cast<double>(g) - static_cast<double>(impl_->gpu0)) *
+                       rate;
+        };
+        const double off = host_to_steady_ns();
+        const std::string device = "metal " + impl_->name;
+        std::string stack(model::run_phase_name(model::run_phase()));
+        stack += ';';
+        const std::size_t root = stack.size();
+        constexpr std::size_t kPerBuf = Impl::kBufSamples / 2;
+        const std::size_t n = impl_->timed_names.size();
+        for (std::size_t j = 0; j * kPerBuf < n; ++j) {
+            // Buffer j holds dispatches j kPerBuf on, two samples each.
+            const std::size_t m = std::min(kPerBuf, n - j * kPerBuf);
+            NSData* data = [impl_->samples[j]
+                resolveCounterRange:NSMakeRange(0, 2 * m)];
+            if (data == nil ||
+                [data length] < 2 * m * sizeof(MTLCounterResultTimestamp)) {
+                continue;
+            }
+            const auto* ts =
+                static_cast<const MTLCounterResultTimestamp*>([data bytes]);
+            for (std::size_t i = 0; i < m; ++i) {
+                const MTLTimestamp a = ts[2 * i].timestamp;
+                const MTLTimestamp b = ts[2 * i + 1].timestamp;
+                if (a == MTLCounterErrorValue || b == MTLCounterErrorValue ||
+                    b <= a) {
+                    continue;
+                }
+                stack.resize(root);
+                stack += impl_->timed_names[j * kPerBuf + i];
+                gp->add(device, stack,
+                        static_cast<std::uint64_t>(to_cpu(a) + off),
+                        static_cast<std::uint64_t>(to_cpu(b) + off));
+            }
+        }
     }
 }
 
@@ -342,9 +556,10 @@ void Context::abandon_batch() noexcept {
         return;
     }
     // Never committed, so the GPU never touches its buffers.
-    [impl_->enc endEncoding];
+    [impl_->enc endEncoding];  // nil (a no-op) for a timed batch
     impl_->enc = nil;
     impl_->batch = nil;
+    impl_->timed = false;
 }
 
 void Context::dispatch(std::string_view name, std::span<const Arg> args,
@@ -371,11 +586,36 @@ void Context::dispatch(std::string_view name, std::span<const Arg> args,
         1, std::memory_order_relaxed);
     @autoreleasepool {
         const bool alone = impl_->batch == nil;
+        const bool timed = !alone && impl_->timed;
         id<MTLCommandBuffer> cb =
             alone ? [impl_->queue commandBuffer] : impl_->batch;
         id<MTLComputeCommandEncoder> enc =
             alone ? [cb computeCommandEncoder] : impl_->enc;
-        if (!alone) {
+        if (timed) {
+            // A timed batch (i#1426): this dispatch in an encoder of its
+            // own, timestamped at both ends. Encoders run in order, and
+            // the tracked buffers keep their writes before later reads,
+            // so no barrier is needed (dispatches marked to overlap run
+            // one after the other here). Past the sample buffer's room
+            // the encoder is not timed.
+            const std::size_t k = impl_->timed_names.size();
+            MTLComputePassDescriptor* pd =
+                [MTLComputePassDescriptor computePassDescriptor];
+            // Its two samples: buffer 2k / kBufSamples, index 2k in it
+            // (kBufSamples is even, so both land in one buffer).
+            if (id<MTLCounterSampleBuffer> sb = impl_->sample_buffer(
+                    2 * k / Impl::kBufSamples)) {
+                const std::size_t at0 = 2 * k % Impl::kBufSamples;
+                auto* at = pd.sampleBufferAttachments[0];
+                at.sampleBuffer = sb;
+                at.startOfEncoderSampleIndex = at0;
+                at.endOfEncoderSampleIndex = at0 + 1;
+                impl_->timed_names.emplace_back(name);
+            }
+            enc = [cb computeCommandEncoderWithDescriptor:pd];
+            impl_->overlap_next = false;
+            ++impl_->n_rec;
+        } else if (!alone) {
             // A barrier before each dispatch but the first, unless the
             // caller said this one is independent of the one before.
             if (impl_->n_rec > 0 && !impl_->overlap_next) {
@@ -402,16 +642,18 @@ void Context::dispatch(std::string_view name, std::span<const Arg> args,
         [enc dispatchThreadgroups:MTLSizeMake((threads + group - 1) / group,
                                               1, 1)
             threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
-        if (alone) {
+        if (timed) {
             [enc endEncoding];
-            finish(cb, name);
+        } else if (alone) {
+            [enc endEncoding];
+            finish(cb, name, impl_->name);
             if (Profile* pr = Profile::get()) {
                 pr->add(name, [cb GPUEndTime] - [cb GPUStartTime]);
             }
         } else if (Profile* pr = Profile::get()) {
             // Run this dispatch alone, then reopen the batch.
             [enc endEncoding];
-            finish(cb, name);
+            finish(cb, name, impl_->name);
             pr->add(name, [cb GPUEndTime] - [cb GPUStartTime]);
             impl_->batch = [impl_->queue commandBuffer];
             impl_->enc = [impl_->batch

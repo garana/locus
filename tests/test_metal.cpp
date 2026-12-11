@@ -26,6 +26,7 @@
 
 #include "catch_amalgamated.hpp"
 #include "locus/backend/cpu_ops.hpp"
+#include "locus/backend/gpu_profile.hpp"
 #include "locus/backend/metal/attention.hpp"
 #include "locus/backend/metal/context.hpp"
 #include "locus/backend/metal/conv.hpp"
@@ -156,6 +157,124 @@ TEST_CASE("metal add_f32 matches the CPU", "[metal]") {
     CHECK_THROWS_AS(ctx.dispatch("add_f32", args, bytes_of(params), n,
                                  1u << 20),
                     std::invalid_argument);
+    ctx.free(ba);
+    ctx.free(bb);
+    ctx.free(out);
+}
+
+// i#1426: while gpu_profile() records, a dispatch run alone reports its
+// command buffer's GPU span under its kernel's name, and a batch reports
+// each dispatch's own span from its encoder's timestamps (or one
+// "batch" span where the device cannot sample), under the Metal
+// device's frame. The spans fall in the wall time around them (host
+// time converted to the steady clock).
+TEST_CASE("metal command buffers report their GPU time to the recorder",
+          "[metal][gpu_profile]") {
+    if (!Context::usable()) {
+        SKIP("no Metal device");
+    }
+    using locus::backend::GpuProfile;
+    Context& ctx = Context::get();
+    constexpr std::uint32_t n = 1 << 20;
+    std::vector<float> a(n, 1.0f), b(n, 2.0f);
+    Context::Buffer ba = ctx.upload(std::as_bytes(std::span(a)));
+    Context::Buffer bb = ctx.upload(std::as_bytes(std::span(b)));
+    Context::Buffer out = ctx.alloc(n * sizeof(float));
+    const Context::Arg args[] = {{&ba, 0}, {&bb, 0}, {&out, 0}};
+    const std::string dev = "metal " + ctx.device_name() + ";";
+
+    // Sums the window of the 5 s up to t1 by kind: a span placed on the
+    // wrong clock (Metal's host time is tens of seconds behind the
+    // steady one after a sleep) falls outside and reads 0.
+    struct Sums {
+        std::uint64_t kernel = 0, batch = 0, busy = 0, silu = 0;
+    };
+    const Context::Arg silu_args[] = {{&out, 0}, {&ba, 0}};
+    // batches 0: the dispatches run alone; else that many batches of
+    // them, the first timed when time_first. Dispatches from silu_from
+    // on run silu_mul instead of add_f32 (a second kernel to find).
+    // alternate: odd batches run silu_mul throughout, a token of two
+    // batches.
+    const auto run = [&](int batches, bool time_first, int dispatches,
+                         std::uint32_t len, int silu_from = -1,
+                         bool alternate = false) {
+        GpuProfile p(0);  // a second is summed as soon as it is over
+        GpuProfile* const prev = locus::backend::set_gpu_profile(&p);
+        const std::uint64_t t0 = locus::backend::gpu_profile_now_ns();
+        for (int b = 0; b < std::max(batches, 1); ++b) {
+            if (batches > 0) {
+                if (b == 0 && time_first) {
+                    ctx.time_next_batch();
+                }
+                ctx.begin_batch();
+            }
+            for (int i = 0; i < dispatches; ++i) {
+                if ((silu_from >= 0 && i >= silu_from) ||
+                    (alternate && b % 2 == 1)) {
+                    ctx.dispatch("silu_mul", silu_args, bytes_of(len), len,
+                                 64);
+                } else {
+                    ctx.dispatch("add_f32", args, bytes_of(len), len, 64);
+                }
+            }
+            if (batches > 0) {
+                ctx.end_batch();
+            }
+        }
+        const std::uint64_t t1 = locus::backend::gpu_profile_now_ns();
+        locus::backend::set_gpu_profile(prev);
+        Sums s;
+        for (const auto& [stack, ns] :
+             p.window(t1 + 2'000'000'000, 5)) {
+            INFO("stack " << stack);
+            REQUIRE(stack.rfind(dev, 0) == 0);  // the device frame first
+            if (stack.ends_with(";idle")) {
+                continue;
+            }
+            s.busy += ns;
+            if (stack.ends_with(";add_f32")) s.kernel += ns;
+            if (stack.ends_with(";batch")) s.batch += ns;
+            if (stack.ends_with(";silu_mul")) s.silu += ns;
+        }
+        INFO("busy " << s.busy << " ns over " << (t1 - t0) << " ns");
+        CHECK(s.busy == s.kernel + s.batch + s.silu);
+        CHECK(s.busy <= t1 - t0);  // inside the wall time
+        CHECK(p.late_ns() == 0);
+        return s;
+    };
+    const Sums alone = run(0, false, 4, n);
+    CHECK(alone.kernel > 0);
+    CHECK(alone.batch == 0);
+    // A device that samples at the stage boundary must also get its
+    // sample buffers (Metal refuses one over 32 KB).
+    REQUIRE(ctx.times_dispatches() == ctx.samples_stage_boundary());
+    const Sums timed = run(1, true, 4, n);
+    if (ctx.times_dispatches()) {
+        CHECK(timed.kernel > 0);  // each dispatch's own span
+        CHECK(timed.batch == 0);
+        // 2100 dispatches: past one sample buffer's 2048, into a second.
+        // Those past 2048 run silu_mul, so only the second buffer's
+        // samples (its range, the name offset) can report silu_mul.
+        const Sums many = run(1, true, 2100, 4096, 2048);
+        CHECK(many.kernel > 0);
+        CHECK(many.silu > 0);
+        CHECK(many.batch == 0);
+        // 32 batches at the default 1 in 16: some timed, the rest whole.
+        if (std::getenv("LOCUS_GPU_PROFILE_EVERY") == nullptr) {
+            const Sums mixed = run(32, false, 4, n);
+            CHECK(mixed.kernel > 0);
+            CHECK(mixed.batch > 0);
+            // Batches alternating add_f32 / silu_mul, a token of 2: a
+            // fixed stride of 16 would time only one parity, so only one
+            // kernel; a random place in each of the 16 strides times
+            // both (all 16 on one parity: 2^-15).
+            const Sums alt = run(256, false, 4, 4096, -1, true);
+            CHECK(alt.kernel > 0);
+            CHECK(alt.silu > 0);
+        }
+    } else {
+        CHECK(timed.batch > 0);  // the command buffer's span
+    }
     ctx.free(ba);
     ctx.free(bb);
     ctx.free(out);
