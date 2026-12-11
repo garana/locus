@@ -32,10 +32,15 @@ is device, phase (`prefill`, `decode`), kernel, with `idle` for the
 time the device had no work; kernels that ran at once share that time,
 so a window sums to its length. Set `LOCUS_SERVER_ADDR` in Alloy's
 environment to the server's `host:port` (default `127.0.0.1:8080`).
+A server with keys (`--auth-helper`) refuses a scrape without one
+(401; Alloy logs "fetch profile failed"): uncomment `bearer_token_file`
+in the block and put a key the server allows in that file, owned by
+root, mode 0600.
 
 Checked on the i5-2400 with a GTX 750 Ti: Qwen2.5 0.5B Q8_0 on CUDA,
 a minute of completions, three scrapes: 45 s as decode 38.5 s, idle
-5.0 s and prefill 1.5 s, then by kernel.
+5.0 s and prefill 1.5 s, then by kernel; and the same with keys on
+and `bearer_token_file` set.
 
 ## Cost
 

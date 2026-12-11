@@ -60,6 +60,10 @@ pyroscope.scrape "locus_gpu" {
   ]
   forward_to      = [pyroscope.write.server.receiver]
   scrape_interval = "15s"
+  // A server with keys (--auth-helper) answers 401 without one, and
+  // Alloy only logs "fetch profile failed": give it a key it allows, in
+  // a root-owned 0600 file.
+  // bearer_token_file = "/etc/alloy-locus/locus.token"
 
   profiling_config {
     // locus-server serves none of the Go runtime's profiles.
