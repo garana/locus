@@ -83,7 +83,7 @@ void cuda_dev_free_bytes(void*) {}
 bool cuda_dev_upload_bytes(void*, const void*, std::size_t) { return false; }
 bool cuda_dev_kv_scatter(const float*, const float*, std::uint32_t,
                          std::uint32_t, const std::uint64_t*, std::size_t,
-                         std::size_t, float*, float*, std::size_t,
+                         std::size_t, void*, float*, std::size_t,
                          std::size_t) {
     return false;
 }

@@ -717,17 +717,18 @@ bool cuda_quantize_q8_0_act(std::span<const float> x, float* d,
                             std::int8_t* q);
 
 /**
- * Device mirror of a host F32 KV pool (Ops.kv_mirror_*, i#466).
- * cuda_kv_mirror_alloc returns `n_floats` zeroed device floats, outside
- * the weight pool's budget, or nullptr when they do not fit (and always
- * on non-CUDA builds). On a device with virtual memory management it
+ * Device mirror of a host F32 KV pool (Ops.kv_mirror_*, i#466), in f16
+ * (i#1420): offsets and counts below are in elements, the pool's floats.
+ * cuda_kv_mirror_alloc returns `n` zeroed device halves, outside the
+ * weight pool's budget, or nullptr when they do not fit (and always on
+ * non-CUDA builds). On a device with virtual memory management it
  * reserves the range and backs none of it: cuda_kv_mirror_commit backs
  * each part before use (i#1411).
  */
-void* cuda_kv_mirror_alloc(std::size_t n_floats);
+void* cuda_kv_mirror_alloc(std::size_t n);
 
 /**
- * Backs floats [off, off + n) of mirror `dev` with zeroed device memory
+ * Backs elements [off, off + n) of mirror `dev` with zeroed device memory
  * where not backed yet (Ops.kv_mirror_commit, i#1411). When the device
  * is full, frees the prefill GEMM's idle scratch, then turns the GEMM
  * off and frees its cuBLAS handle, before it gives up: the KV mirror
@@ -742,16 +743,17 @@ bool cuda_kv_mirror_commit(void* dev, std::size_t off, std::size_t n);
 std::size_t cuda_kv_mirror_backed(const void* dev);
 
 /**
- * Copies n floats from host `src` to mirror `dev` at float offset
- * `off`; `src` may be reused on return.
+ * Copies n floats from host `src` to mirror `dev` at element offset
+ * `off`, each rounded to the nearest f16 (ties to even, as the scatter
+ * kernel does); `src` may be reused on return.
  * @returns false on a CUDA error.
  */
 bool cuda_kv_mirror_store(void* dev, std::size_t off, const float* src,
                           std::size_t n);
 
 /**
- * Reads n floats of mirror `dev` at float offset `off` into `dst` (a
- * test seam). @returns false on a CUDA error.
+ * Reads n elements of mirror `dev` at element offset `off` into `dst`
+ * as floats (a test seam). @returns false on a CUDA error.
  */
 bool cuda_kv_mirror_load(const void* dev, std::size_t off, float* dst,
                          std::size_t n);
@@ -762,8 +764,9 @@ void cuda_kv_mirror_free(void* dev);
 /**
  * GQA attention on the GPU over a cuda_kv_mirror_alloc mirror
  * (Ops.kv_attend): one block per (KV head, query), so a query's output
- * does not depend on how many queries share the launch. Sums in another
- * order than the host's gqa_head, so it matches it to rounding, not bits.
+ * does not depend on how many queries share the launch. Reads K and V
+ * rounded to f16 and sums in another order than the host's gqa_head, so
+ * it matches it to f16 rounding, not bits.
  * @returns false on a CUDA error or an unsupported shape (always on
  *     non-CUDA builds).
  */
@@ -824,16 +827,16 @@ void cuda_dev_free_bytes(void* p);
 /** Copies bytes to the device (waits). */
 bool cuda_dev_upload_bytes(void* d, const void* h, std::size_t bytes);
 /**
- * Writes token t's K and V rows (dk / dv, n x kv_dim) into the KV mirror
- * at float offset drows[t] + layer_off (V v_off further), and into the
- * staging buffer at t * stage_stride + stage_off (V kv_dim further), for
- * the host pool's copy. drows is a device array of n offsets, uploaded
- * once per forward (it does not depend on the layer).
+ * Writes token t's K and V rows (dk / dv, n x kv_dim) into the f16 KV
+ * mirror at element offset drows[t] + layer_off (V v_off further), and
+ * into the staging buffer at t * stage_stride + stage_off (V kv_dim
+ * further), for the host pool's f32 copy. drows is a device array of n
+ * offsets, uploaded once per forward (it does not depend on the layer).
  */
 bool cuda_dev_kv_scatter(const float* dk, const float* dv,
                          std::uint32_t n, std::uint32_t kv_dim,
                          const std::uint64_t* drows, std::size_t layer_off,
-                         std::size_t v_off, float* mirror, float* stage,
+                         std::size_t v_off, void* mirror, float* stage,
                          std::size_t stage_stride, std::size_t stage_off);
 /** Waits for the queued work and unpins the weights. @returns false on
  *  a CUDA error. */

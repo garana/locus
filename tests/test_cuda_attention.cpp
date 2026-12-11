@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "locus/backend/cpu_ops.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
 #include "locus/gguf/gguf.hpp"
@@ -26,6 +27,13 @@ namespace {
 
 bool same_bits(float a, float b) {
     return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
+}
+
+/** @returns f rounded to the nearest f16: K and V the f16 mirror
+ *  (i#1420) holds exactly, so the host reference reads what the GPU
+ *  reads and only the sum order differs. */
+float as_f16(float f) {
+    return locus::backend::f16_to_f32(locus::backend::f32_to_f16(f));
 }
 
 }  // namespace
@@ -59,8 +67,8 @@ TEST_CASE("cuda attention over the KV mirror matches the host",
     std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
     for (std::uint32_t t = 0; t < n_pos; ++t) {
         for (std::uint32_t i = 0; i < g.kv_dim; ++i) {
-            cache.k(seq, layer, t)[i] = ud(rng);
-            cache.v(seq, layer, t)[i] = ud(rng);
+            cache.k(seq, layer, t)[i] = as_f16(ud(rng));
+            cache.v(seq, layer, t)[i] = as_f16(ud(rng));
         }
     }
     cache.sync_rows(seq, layer, 0, n_pos);
@@ -145,8 +153,8 @@ TEST_CASE("cuda attention over the KV mirror matches the host",
     REQUIRE(cache.ensure_capacity(seq2, 40));
     for (std::uint32_t t = 0; t < 40; ++t) {
         for (std::uint32_t i = 0; i < g.kv_dim; ++i) {
-            cache.k(seq2, layer, t)[i] = ud(rng);
-            cache.v(seq2, layer, t)[i] = ud(rng);
+            cache.k(seq2, layer, t)[i] = as_f16(ud(rng));
+            cache.v(seq2, layer, t)[i] = as_f16(ud(rng));
         }
     }
     cache.sync_rows(seq2, layer, 0, 40);
@@ -213,8 +221,8 @@ TEST_CASE("cuda flash prefill attention tracks the host",
             const std::uint32_t np = s == &seq ? n_pos : 20;
             for (std::uint32_t t = 0; t < np; ++t) {
                 for (std::uint32_t i = 0; i < g.kv_dim; ++i) {
-                    cache.k(*s, layer, t)[i] = ud(rng);
-                    cache.v(*s, layer, t)[i] = ud(rng);
+                    cache.k(*s, layer, t)[i] = as_f16(ud(rng));
+                    cache.v(*s, layer, t)[i] = as_f16(ud(rng));
                 }
             }
             cache.sync_rows(*s, layer, 0, np);

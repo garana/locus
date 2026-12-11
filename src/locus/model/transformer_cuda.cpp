@@ -55,7 +55,7 @@ struct DevBufs {
  *  (qd floats a row) into b.att, with the block and query tables on the
  *  host and their device copies in b. */
 backend::KvAttend attend_args(const kv::PagedKvCache& cache,
-                              std::uint32_t l, float* mirror,
+                              std::uint32_t l, const void* mirror,
                               const std::vector<std::uint32_t>& blocks,
                               const std::vector<std::uint32_t>& meta,
                               std::uint32_t n, const Hparams& hp,
@@ -264,8 +264,7 @@ bool TransformerModel::cuda_forward(
         return false;
     }
 
-    auto* mirror = const_cast<float*>(
-        static_cast<const float*>(cache.mirror_data()));
+    void* mirror = const_cast<void*>(cache.mirror_data());
     const float eps = hp_.rms_eps;
     // From here every exit goes through cuda_dev_finish, which unpins.
     bool ok = true;

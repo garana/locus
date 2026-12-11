@@ -5186,13 +5186,14 @@ unsigned blocks_for(std::size_t n, unsigned threads = 256) {
     return static_cast<unsigned>((n + threads - 1) / threads);
 }
 
-/** Token t's K and V rows (kv_dim floats each) to the mirror at
- *  rows[t] + layer_off (V v_off further) and to the host staging copy
- *  at t * stage_stride + stage_off (V kv_dim further). */
+/** Token t's K and V rows (kv_dim floats each) to the f16 mirror at
+ *  rows[t] + layer_off (V v_off further), rounded to nearest even, and
+ *  to the host staging copy at t * stage_stride + stage_off (V kv_dim
+ *  further) as they are. */
 __global__ void dev_kv_scatter_kernel(
     const float* __restrict__ k, const float* __restrict__ v,
     std::uint32_t kv_dim, const std::uint64_t* __restrict__ rows,
-    std::size_t layer_off, std::size_t v_off, float* __restrict__ mirror,
+    std::size_t layer_off, std::size_t v_off, __half* __restrict__ mirror,
     float* __restrict__ stage, std::size_t stage_stride,
     std::size_t stage_off) {
     const std::uint32_t t = blockIdx.y;
@@ -5202,9 +5203,9 @@ __global__ void dev_kv_scatter_kernel(
     }
     const float kk = k[std::size_t{t} * kv_dim + i];
     const float vv = v[std::size_t{t} * kv_dim + i];
-    float* m = mirror + rows[t] + layer_off + i;
-    m[0] = kk;
-    m[v_off] = vv;
+    __half* m = mirror + rows[t] + layer_off + i;
+    m[0] = __float2half_rn(kk);
+    m[v_off] = __float2half_rn(vv);
     float* s = stage + t * stage_stride + stage_off + i;
     s[0] = kk;
     s[kv_dim] = vv;
@@ -5357,12 +5358,12 @@ bool cuda_dev_upload_bytes(void* d, const void* h, std::size_t bytes) {
 bool cuda_dev_kv_scatter(const float* dk, const float* dv,
                          std::uint32_t n, std::uint32_t kv_dim,
                          const std::uint64_t* drows, std::size_t layer_off,
-                         std::size_t v_off, float* mirror, float* stage,
+                         std::size_t v_off, void* mirror, float* stage,
                          std::size_t stage_stride, std::size_t stage_off) {
     const ProfScope prof("kv_scatter");
     dev_kv_scatter_kernel<<<dim3(blocks_for(kv_dim), n), 256>>>(
-        dk, dv, kv_dim, drows, layer_off, v_off, mirror, stage,
-        stage_stride, stage_off);
+        dk, dv, kv_dim, drows, layer_off, v_off,
+        static_cast<__half*>(mirror), stage, stage_stride, stage_off);
     return cuda_ok(cudaGetLastError());
 }
 

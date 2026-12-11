@@ -2,7 +2,9 @@
 // cache (alloc, store, load, free) and cuda_kv_attend, a two-pass GQA
 // attention (per-chunk partials, then a combine in chunk order, so the
 // bits do not depend on how many queries share a launch). A shape the
-// kernels do not take returns false and the host attends.
+// kernels do not take returns false and the host attends. The mirror
+// holds f16 (i#1420): the host pool stays f32, and the GPU's attention
+// reads K and V rounded to f16, half the bytes of f32.
 
 #include "locus/backend/cuda/cuda_common.cuh"
 #include "locus/backend/cuda/cuda_profile.cuh"
@@ -10,6 +12,7 @@
 #include "locus/backend/variants.hpp"
 
 #include <cuda.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -52,6 +55,9 @@ std::unordered_map<CUdeviceptr, Reserved>& reserved() {
     static auto* m = new std::unordered_map<CUdeviceptr, Reserved>;
     return *m;
 }
+
+/** Bytes of one mirror element (an f16; i#1420). */
+constexpr std::size_t kKvBytes = sizeof(__half);
 
 bool cu_ok(CUresult r) { return r == CUDA_SUCCESS; }
 
@@ -119,7 +125,7 @@ bool map_granule(Reserved& r, CUdeviceptr base, std::size_t g) {
 
 }  // namespace
 
-void* cuda_kv_mirror_alloc(std::size_t n_floats) {
+void* cuda_kv_mirror_alloc(std::size_t n) {
     ensure_device();
     int dev = 0;
     cudaGetDevice(&dev);
@@ -130,8 +136,8 @@ void* cuda_kv_mirror_alloc(std::size_t n_floats) {
     cudaFree(nullptr);
     CUmemAllocationProp prop{};
     std::size_t gran = 0;
-    if (n_floats != 0 && grow_on(dev, prop, gran)) {
-        const std::size_t bytes = n_floats * sizeof(float);
+    if (n != 0 && grow_on(dev, prop, gran)) {
+        const std::size_t bytes = n * kKvBytes;
         const std::size_t size = (bytes + gran - 1) / gran * gran;
         CUdeviceptr base = 0;
         if (cu_ok(cuMemAddressReserve(&base, size, 0, 0, 0))) {
@@ -147,12 +153,11 @@ void* cuda_kv_mirror_alloc(std::size_t n_floats) {
         }
     }
     void* p = nullptr;
-    if (n_floats == 0 ||
-        !cuda_ok(cudaMalloc(&p, n_floats * sizeof(float)))) {
+    if (n == 0 || !cuda_ok(cudaMalloc(&p, n * kKvBytes))) {
         return nullptr;
     }
     // Zeroed, so a row read before its first store is 0, not garbage.
-    if (!cuda_ok(cudaMemset(p, 0, n_floats * sizeof(float)))) {
+    if (!cuda_ok(cudaMemset(p, 0, n * kKvBytes))) {
         cudaFree(p);
         return nullptr;
     }
@@ -161,8 +166,8 @@ void* cuda_kv_mirror_alloc(std::size_t n_floats) {
 
 namespace {
 
-/** Whether floats [off, off + n) of mirror `dev` are backed: always for
- *  a mirror allocated whole. A copy into a reserved range with no
+/** Whether elements [off, off + n) of mirror `dev` are backed: always
+ *  for a mirror allocated whole. A copy into a reserved range with no
  *  memory behind it would fault the GPU, so store and load refuse it. */
 bool backed_range(const void* dev, std::size_t off, std::size_t n) {
     std::lock_guard<std::mutex> lk(g_res_mu);
@@ -171,8 +176,8 @@ bool backed_range(const void* dev, std::size_t off, std::size_t n) {
         return true;
     }
     const Reserved& r = it->second;
-    const std::size_t b0 = off * sizeof(float);
-    const std::size_t b1 = (off + n) * sizeof(float);
+    const std::size_t b0 = off * kKvBytes;
+    const std::size_t b1 = (off + n) * kKvBytes;
     if (b1 > r.size) {
         return false;
     }
@@ -189,17 +194,33 @@ bool backed_range(const void* dev, std::size_t off, std::size_t n) {
 bool cuda_kv_mirror_store(void* dev, std::size_t off, const float* src,
                           std::size_t n) {
     ensure_device();
-    return backed_range(dev, off, n) &&
-           cuda_ok(cudaMemcpy(static_cast<float*>(dev) + off, src,
-                              n * sizeof(float), cudaMemcpyHostToDevice));
+    if (!backed_range(dev, off, n)) {
+        return false;
+    }
+    // Rounded to nearest even on the host, as the scatter kernel's
+    // __float2half_rn does on the device, so either path stores the
+    // same halves.
+    std::vector<__half> h(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        h[i] = __float2half_rn(src[i]);
+    }
+    return cuda_ok(cudaMemcpy(static_cast<__half*>(dev) + off, h.data(),
+                              n * kKvBytes, cudaMemcpyHostToDevice));
 }
 
 bool cuda_kv_mirror_load(const void* dev, std::size_t off, float* dst,
                          std::size_t n) {
     ensure_device();
-    return backed_range(dev, off, n) &&
-           cuda_ok(cudaMemcpy(dst, static_cast<const float*>(dev) + off,
-                              n * sizeof(float), cudaMemcpyDeviceToHost));
+    std::vector<__half> h(n);
+    if (!backed_range(dev, off, n) ||
+        !cuda_ok(cudaMemcpy(h.data(), static_cast<const __half*>(dev) + off,
+                            n * kKvBytes, cudaMemcpyDeviceToHost))) {
+        return false;
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        dst[i] = __half2float(h[i]);
+    }
+    return true;
 }
 
 void cuda_kv_mirror_free(void* dev) {
@@ -233,8 +254,8 @@ bool cuda_kv_mirror_commit(void* dev, std::size_t off, std::size_t n) {
         return true;  // allocated whole
     }
     Reserved& r = it->second;
-    const std::size_t b0 = off * sizeof(float);
-    const std::size_t b1 = (off + n) * sizeof(float);
+    const std::size_t b0 = off * kKvBytes;
+    const std::size_t b1 = (off + n) * kKvBytes;
     if (b1 > r.size) {
         return false;
     }
@@ -264,7 +285,7 @@ constexpr std::uint32_t kAttendChunk = 128;
  * GQA attention, first pass: one block per (KV head, query, chunk of
  * kAttendChunk positions). The block scores the query's `group` heads
  * of that KV head on the chunk's positions (8 lanes per K row when hd is
- * a multiple of 4, else a warp; each row read once for all of the
+ * a multiple of 8, else a warp; each row read once for all of the
  * group), takes each head's softmax in one warp, and writes per head the
  * chunk's max m, sum l of exp(s - m) and weighted value sum acc, for
  * gqa_attend_combine. A chunk past the query's positions writes nothing.
@@ -276,9 +297,20 @@ constexpr std::uint32_t kAttendChunk = 128;
  * The group size is a template parameter, so its loops unroll and the
  * accumulators stay in registers. Needs hd dividing blockDim.
  */
+/** The 8 halves of u, in order, as floats. */
+__device__ __forceinline__ void halves8(const uint4 u, float f[8]) {
+    const auto* h = reinterpret_cast<const __half2*>(&u);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float2 t = __half22float2(h[k]);
+        f[2 * k] = t.x;
+        f[2 * k + 1] = t.y;
+    }
+}
+
 template <std::uint32_t group>
 __global__ void gqa_attend_partial(
-    const float* __restrict__ kv, const std::uint32_t* __restrict__ blocks,
+    const __half* __restrict__ kv, const std::uint32_t* __restrict__ blocks,
     std::size_t block_stride, std::size_t layer_off, std::size_t v_off,
     std::uint32_t bt, std::uint32_t kv_dim, std::uint32_t hd, float scale,
     const std::uint32_t* __restrict__ qpos,
@@ -315,14 +347,14 @@ __global__ void gqa_attend_partial(
     }
     __syncthreads();
 
-    // Scores. With hd a multiple of 4 (rows 16-byte aligned): 8 lanes a
-    // row and 4 rows a warp, each lane reading float4s of its row, so a
-    // row's sum takes 3 xor steps a head, not 5 (i#1420: the shuffles,
-    // 20 a row for the 8 multiply-adds of hd 64 and a group of 4, bound
-    // the loop). Else warp w takes positions w, w + nw, ... and its
-    // lanes split the row. A fixed xor tree sums a row either way.
-    if (hd % 4 == 0) {
-        const std::uint32_t sub = lane / 8, sl = lane % 8, h4 = hd / 4;
+    // Scores. With hd a multiple of 8 (rows 16-byte aligned): 8 lanes a
+    // row and 4 rows a warp, each lane reading 8 halves of its row at a
+    // time, so a row's sum takes 3 xor steps a head, not 5 (i#1420: the
+    // shuffles, 20 a row for the 8 multiply-adds of hd 64 and a group of
+    // 4, bound the loop). Else warp w takes positions w, w + nw, ... and
+    // its lanes split the row. A fixed xor tree sums a row either way.
+    if (hd % 8 == 0) {
+        const std::uint32_t sub = lane / 8, sl = lane % 8, h8 = hd / 8;
         const auto* q4 = reinterpret_cast<const float4*>(qs);
         for (std::uint32_t j0 = 4 * warp; j0 < n; j0 += 4 * nw) {
             const std::uint32_t j = j0 + sub;
@@ -332,14 +364,17 @@ __global__ void gqa_attend_partial(
                 s[g] = 0.0f;
             }
             if (j < n) {
-                const auto* k4 = reinterpret_cast<const float4*>(kv + rows[j]);
-                for (std::uint32_t i = sl; i < h4; i += 8) {
-                    const float4 kk = __ldg(k4 + i);
+                const auto* k8 = reinterpret_cast<const uint4*>(kv + rows[j]);
+                for (std::uint32_t i = sl; i < h8; i += 8) {
+                    float kk[8];
+                    halves8(__ldg(k8 + i), kk);
 #pragma unroll
                     for (std::uint32_t g = 0; g < group; ++g) {
-                        const float4 qq = q4[g * h4 + i];
-                        s[g] += qq.x * kk.x + qq.y * kk.y + qq.z * kk.z +
-                                qq.w * kk.w;
+                        const float4 qa = q4[g * 2 * h8 + 2 * i];
+                        const float4 qb = q4[g * 2 * h8 + 2 * i + 1];
+                        s[g] += qa.x * kk[0] + qa.y * kk[1] + qa.z * kk[2] +
+                                qa.w * kk[3] + qb.x * kk[4] + qb.y * kk[5] +
+                                qb.z * kk[6] + qb.w * kk[7];
                     }
                 }
             }
@@ -360,15 +395,15 @@ __global__ void gqa_attend_partial(
             }
         }
     }
-    for (std::uint32_t j = warp; hd % 4 != 0 && j < n; j += nw) {
-        const float* k = kv + rows[j];
+    for (std::uint32_t j = warp; hd % 8 != 0 && j < n; j += nw) {
+        const __half* k = kv + rows[j];
         float s[group];
 #pragma unroll
         for (std::uint32_t g = 0; g < group; ++g) {
             s[g] = 0.0f;
         }
         for (std::uint32_t i = lane; i < hd; i += 32) {
-            const float kk = __ldg(k + i);
+            const float kk = __half2float(__ldg(k + i));
 #pragma unroll
             for (std::uint32_t g = 0; g < group; ++g) {
                 s[g] += qs[g * hd + i] * kk;
@@ -434,7 +469,7 @@ __global__ void gqa_attend_partial(
     }
 #pragma unroll 4
     for (std::uint32_t j = p; j < n; j += P) {
-        const float v = __ldg(kv + rows[j] + v_off + d);
+        const float v = __half2float(__ldg(kv + rows[j] + v_off + d));
 #pragma unroll
         for (std::uint32_t g = 0; g < group; ++g) {
             acc[g] += sc[g * kAttendChunk + j] * v;
@@ -517,7 +552,7 @@ constexpr std::uint32_t kFlashHeads = 32;
  */
 template <std::uint32_t HD>
 __global__ void gqa_attend_flash(
-    const float* __restrict__ kv, const std::uint32_t* __restrict__ blocks,
+    const __half* __restrict__ kv, const std::uint32_t* __restrict__ blocks,
     std::size_t block_stride, std::size_t layer_off, std::size_t v_off,
     std::uint32_t bt, std::uint32_t kv_dim, float scale,
     const std::uint32_t* __restrict__ qpos, std::uint32_t n_q,
@@ -587,32 +622,40 @@ __global__ void gqa_attend_flash(
         return blocks[t / bt] * block_stride + layer_off +
                std::size_t{t % bt} * kv_dim + std::size_t{kvh} * HD;
     };
-    // The tile's K (extra 0) or V (extra v_off) rows into kvs: 4 floats
-    // a load when every row start is 16-byte aligned (the pool from
-    // cudaMalloc and offsets in whole float4s; HD is a multiple of 32),
-    // else one; the same values either way.
-    const bool ld4 = reinterpret_cast<std::uintptr_t>(kv) % 16 == 0 &&
-                     block_stride % 4 == 0 && layer_off % 4 == 0 &&
-                     v_off % 4 == 0 && kv_dim % 4 == 0;
+    // The tile's K (extra 0) or V (extra v_off) rows into kvs as floats:
+    // 8 halves a load when every row start is 16-byte aligned (the pool
+    // from cudaMalloc and offsets in whole groups of 8; HD is a multiple
+    // of 32), else one; the same values either way.
+    const bool ld8 = reinterpret_cast<std::uintptr_t>(kv) % 16 == 0 &&
+                     block_stride % 8 == 0 && layer_off % 8 == 0 &&
+                     v_off % 8 == 0 && kv_dim % 8 == 0;
     const auto stage = [&](std::size_t extra, std::uint32_t n) {
-        if (ld4) {
-            for (std::uint32_t e = tid; e < KT * HD / 4; e += nt) {
-                const std::uint32_t j = e / (HD / 4), d = (e % (HD / 4)) * 4;
-                const float4 x =
-                    j < n ? __ldg(reinterpret_cast<const float4*>(
-                                kv + rowoff[j] + extra + d))
-                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (ld8) {
+            for (std::uint32_t e = tid; e < KT * HD / 8; e += nt) {
+                const std::uint32_t j = e / (HD / 8), d = (e % (HD / 8)) * 8;
+                float x[8];
+                if (j < n) {
+                    halves8(__ldg(reinterpret_cast<const uint4*>(
+                                kv + rowoff[j] + extra + d)),
+                            x);
+                } else {
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        x[k] = 0.0f;
+                    }
+                }
                 float* o = kvs + j * KS + d;
-                o[0] = x.x;
-                o[1] = x.y;
-                o[2] = x.z;
-                o[3] = x.w;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    o[k] = x[k];
+                }
             }
         } else {
             for (std::uint32_t e = tid; e < KT * HD; e += nt) {
                 const std::uint32_t j = e / HD, d = e % HD;
                 kvs[j * KS + d] =
-                    j < n ? __ldg(kv + rowoff[j] + extra + d) : 0.0f;
+                    j < n ? __half2float(__ldg(kv + rowoff[j] + extra + d))
+                          : 0.0f;
             }
         }
     };
@@ -881,7 +924,7 @@ bool cuda_kv_attend(const KvAttend& a) {
         // (the queries share it: one_seq), as qtab does for the two-pass
         // kernels; the n_blocks check above covers tab + pos / bt.
         kernel<<<dim3(a.n_kv_heads, (a.n_q + qt - 1) / qt), kAttendThreads,
-                 sh>>>(static_cast<const float*>(a.mirror),
+                 sh>>>(static_cast<const __half*>(a.mirror),
                        dblocks + meta[a.n_q],
                        a.block_stride, a.layer_off, a.v_off, a.block_tokens,
                        a.n_kv_heads * a.head_dim, a.kq_scale, qpos, a.n_q,
@@ -899,7 +942,7 @@ bool cuda_kv_attend(const KvAttend& a) {
     const auto partial = [&](auto kernel) {
         kernel<<<dim3(a.n_kv_heads, a.n_q, chunks), kAttendThreads,
                  shared>>>(
-            static_cast<const float*>(a.mirror), dblocks, a.block_stride,
+            static_cast<const __half*>(a.mirror), dblocks, a.block_stride,
             a.layer_off, a.v_off, a.block_tokens, a.n_kv_heads * a.head_dim,
             a.head_dim, a.kq_scale, qpos, qtab, dq, a.q_stride,
             static_cast<float*>(s.part));
