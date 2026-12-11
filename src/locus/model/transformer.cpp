@@ -2572,8 +2572,32 @@ backend::QuantBatch& quant_batch() {
 }
 
 /**
+ * How many row-slices for_row_slices cuts a rows-row batched matmul into
+ * (i#1425): kSlicesPerThread a thread when the fan-out is the whole
+ * pool, so the pool hands slices to threads as they free up and a late
+ * or preempted thread stalls the others for one small slice, not a
+ * quarter of the matrix (Pi 5, Llama 1B prefill: the matmuls' idle
+ * thread time 23% -> 10%; Q4_0 81.6 -> 88.4 tok/s, Q4_K_M 59.6 ->
+ * 67.7). When the fan-out is
+ * capped (LOCUS_THREADS, or performance cores only), mt_slices(): one a
+ * thread, as the slice count is then what caps the threads taking part.
+ * @param rows The matrix's rows.
+ * @returns The slice count, at most rows / 64.
+ */
+std::size_t batch_slices(std::uint32_t rows) {
+    constexpr std::size_t kSlicesPerThread = 8;
+    constexpr std::uint32_t kMinRowsPerSlice = 64;
+    const std::size_t fan = mt_fanout();
+    if (fan < sys::ThreadPool::instance().parallelism()) {
+        return mt_slices(rows);
+    }
+    return std::min<std::size_t>(fan * kSlicesPerThread,
+                                 rows / kMinRowsPerSlice);
+}
+
+/**
  * Runs body(r0, r1) over row-slices of a rows-row matvec: threaded
- * across mt_slices() when the backend is re-entrant, else inline.
+ * across batch_slices() when the backend is re-entrant, else inline.
  * Each slice carries the full n-token batch, so the weight rows in
  * that slice stay hot across all n tokens (weight-stationary) while
  * the slices themselves fan out over cores.
@@ -2581,7 +2605,7 @@ backend::QuantBatch& quant_batch() {
 template <typename Body>
 void for_row_slices(const backend::Ops& op, std::uint32_t rows,
                     Body&& body) {
-    const std::size_t nslice = op.mt_safe ? mt_slices(rows) : 0;
+    const std::size_t nslice = op.mt_safe ? batch_slices(rows) : 0;
     if (nslice <= 1) {
         body(0u, rows);
         return;
