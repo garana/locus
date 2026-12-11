@@ -286,11 +286,14 @@ TEST_CASE("a cuda scope open across a newer reference still reports",
     // finish syncs and polls). The open scope's reference must survive
     // that, and its pair must be read back, not kept forever.
     void* outer = cuda_prof_open("outer");
-    std::thread([] {
+    // Catch2 asserts only on the test's own thread: the result comes back.
+    bool other_ok = false;
+    std::thread([&other_ok] {
         std::this_thread::sleep_for(std::chrono::milliseconds(1100));
         cuda_prof_close(cuda_prof_open("other"));
-        REQUIRE(cuda_dev_finish());
+        other_ok = cuda_dev_finish();
     }).join();
+    REQUIRE(other_ok);
     cuda_prof_close(outer);
     REQUIRE(cuda_dev_finish());
     REQUIRE(cuda_prof_pending() == 0);
