@@ -38,8 +38,10 @@ OpenAI and Anthropic HTTP APIs, with a small, vendored dependency set.
   `/v1/responses` (stateless), `/v1/embeddings`, `/v1/rerank`,
   `/v1/classify`, `/v1/models`, `/metrics`, `/health`,
   `/debug/pprof/gpu` (GPU time by phase and kernel as a pprof profile,
-  under `LOCUS_GPU_PROFILE=1`; CUDA reports into it, Vulkan and Metal
-  to come, #1394; decode about 2% slower while on). Each reply
+  under `LOCUS_GPU_PROFILE=1`; CUDA and Vulkan report into it, Metal to
+  come, #1394; decode about 2% slower while on with CUDA, 0.5% on a
+  Pi 5's V3D, 15% on MoltenVK, where a barrier before each timestamp
+  splits Metal's encoder). Each reply
   names the model that ran, its version and quantization (`X-Model`,
   `X-Model-Files`; docs/CLIENTS.md).
 - **Embedding models:** GGUFs of arch `bert` (BERT with WordPiece, or

@@ -1,6 +1,8 @@
 #include "locus/backend/vulkan/context.hpp"
 
 #include "locus/backend/vulkan/mem_fit.hpp"
+#include "locus/backend/gpu_profile.hpp"
+#include "locus/model/expert_metrics.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -1099,14 +1101,76 @@ struct VulkanContext::Impl {
 
     /**
      * Timestamps of a timed batch: slot 0 at its begin, one per stage
-     * mark (mark_stage) and, under LOCUS_VK_PROFILE=2, one after each
-     * dispatch, then one at its end. ts_tag[i] names slot i + 1: a
-     * kernel (>= 0) or a stage mark (-1 - stage).
+     * mark (mark_stage) and, under LOCUS_VK_PROFILE=2 or while
+     * gpu_profile() records, one after each dispatch, then one at its
+     * end. ts_tag[i] names slot i + 1: a kernel (>= 0) or a stage mark
+     * (-1 - stage).
      */
     static constexpr std::uint32_t kMaxTs = 4096;
     Profile prof;
     std::vector<int> ts_tag;
     bool per_kernel = false;  // LOCUS_VK_PROFILE=2
+    /** This batch reports its dispatches to gpu_profile() (i#1394): it
+     *  is timed whole, like under profiling(), but with no barrier
+     *  added. batch_phase is its run phase, for the stacks. */
+    bool batch_gp = false;
+    const char* batch_phase = "";
+    /** GPU ticks to host ns for gpu_profile(): a batch is seen done no
+     *  earlier than it ended, so each one bounds the offset; the
+     *  smallest over the current and previous 10 s is the estimate. */
+    double gp_cur = 0.0;
+    double gp_prev = 0.0;
+    bool gp_have_cur = false;
+    bool gp_have_prev = false;
+    std::uint64_t gp_epoch_ns = 0;
+
+    /**
+     * Reports a timed batch's dispatches to gpu_profile() (i#1394):
+     * dispatch i runs from slot i to slot i + 1 (its own timestamp, after
+     * it); a stage mark's slot is not a dispatch. Device ticks go to the
+     * host clock through the offset estimate, updated by this batch.
+     * @param ts The batch's timestamps, slots 0 .. last.
+     * @param last The batch's end slot.
+     * @param mask The timestamps' valid bits.
+     * @param seen_ns Steady-clock ns when the batch was seen done.
+     */
+    void report_gpu_profile(GpuProfile& gp, const std::uint64_t* ts,
+                            std::uint32_t last, std::uint64_t mask,
+                            std::uint64_t seen_ns) {
+        const auto dev_ns = [&](std::uint64_t t) {
+            return static_cast<double>(t & mask) * ts_period_ns;
+        };
+        constexpr std::uint64_t kEpochNs = 10'000'000'000;
+        if (seen_ns - gp_epoch_ns >= kEpochNs) {
+            gp_prev = gp_cur;
+            gp_have_prev = gp_have_cur;
+            gp_have_cur = false;
+            gp_epoch_ns = seen_ns;
+        }
+        const double obs = static_cast<double>(seen_ns) - dev_ns(ts[last]);
+        if (!gp_have_cur || obs < gp_cur) {
+            gp_cur = obs;
+            gp_have_cur = true;
+        }
+        const double off = gp_have_prev ? std::min(gp_cur, gp_prev) : gp_cur;
+        const std::string device = "vulkan " + device_name;
+        std::string stack;
+        for (std::size_t i = 0; i < ts_tag.size(); ++i) {
+            if (ts_tag[i] < 0) {
+                continue;  // a stage mark
+            }
+            const double a = dev_ns(ts[i]) + off;
+            const double b = dev_ns(ts[i + 1]) + off;
+            if (a <= 0 || b <= a) {
+                continue;  // a wrapped or unordered pair
+            }
+            stack = batch_phase;
+            stack += ';';
+            stack += kernel_name(static_cast<Kernel>(ts_tag[i]));
+            gp.add(device, stack, static_cast<std::uint64_t>(a),
+                   static_cast<std::uint64_t>(b));
+        }
+    }
     VkQueryPool qpool = VK_NULL_HANDLE;
     double ts_period_ns = 0.0;
     /** The queue's timestampValidBits (0: no timestamps). */
@@ -2350,12 +2414,16 @@ void VulkanContext::begin_batch() {
     }
     im.batch_t0 = std::chrono::steady_clock::now();
     im.ts_tag.clear();
+    // Under gpu_profile() every batch is timed whole (i#1394), so the
+    // sampled counters' scales are 1, as under profiling().
+    im.batch_gp = gpu_profile() != nullptr;
+    im.batch_phase = model::run_phase_name(model::run_phase());
+    const bool all = VulkanContext::profiling() || im.batch_gp;
     im.batch_timed =
-        im.qpool != VK_NULL_HANDLE &&
-        (VulkanContext::profiling() || im.sample_batch());
+        im.qpool != VK_NULL_HANDLE && (all || im.sample_batch());
     im.batch_staged =
-        im.batch_timed && (VulkanContext::profiling() ||
-                           im.sample_batch(VulkanContext::kStageEvery));
+        im.batch_timed &&
+        (all || im.sample_batch(VulkanContext::kStageEvery));
     if (im.batch_timed) {
         // Only stage marks and the per-kernel profile use more than
         // the two ends.
@@ -2443,10 +2511,17 @@ void VulkanContext::dispatch(Kernel k,
         im.traced[static_cast<int>(k)] = true;
     }
     // Slot 0 is the batch start; keep the last slot for its end.
-    if (im.per_kernel && im.batch_timed &&
+    if ((im.per_kernel || im.batch_gp) && im.batch_timed &&
         im.ts_tag.size() + 2 < Impl::kMaxTs) {
+        // A driver that serializes dispatches itself (serial_dispatch:
+        // MoltenVK) writes a timestamp without waiting for them unless a
+        // barrier comes first (as in mark_stage); the barrier costs it
+        // no overlap, since its dispatches never overlap. Elsewhere a
+        // barrier already ends each dispatch (below), so the timestamp
+        // after it closes this dispatch's own run, and gpu_profile()
+        // adds no barrier (i#1394).
         if (im.serial_dispatch) {
-            im.barrier();  // as in mark_stage
+            im.barrier();
         }
         im.ts_tag.push_back(static_cast<int>(k));
         vkCmdWriteTimestamp(
@@ -2600,9 +2675,10 @@ void VulkanContext::end_batch() {
             const auto to_ms = [&](std::uint64_t a, std::uint64_t b) {
                 return ticks(a, b) / 1e6;
             };
-            // A sampled batch stands for the kTimeEvery it represents.
-            const double scale =
-                VulkanContext::profiling() ? 1.0 : Impl::kTimeEvery;
+            // A sampled batch stands for the kTimeEvery it represents;
+            // under profiling() or gpu_profile() every batch is timed.
+            const bool every = VulkanContext::profiling() || im.batch_gp;
+            const double scale = every ? 1.0 : Impl::kTimeEvery;
             gm.device_ns.fetch_add(
                 static_cast<std::uint64_t>(ticks(ts[0], ts[last_ts]) *
                                            scale),
@@ -2613,9 +2689,7 @@ void VulkanContext::end_batch() {
             // stage mark, the span since the previous mark. A staged
             // batch stands for the kStageEvery timed ones.
             const double stage_scale =
-                VulkanContext::profiling()
-                    ? 1.0
-                    : scale * VulkanContext::kStageEvery;
+                every ? 1.0 : scale * VulkanContext::kStageEvery;
             std::uint32_t mark = 0;
             for (std::size_t i = 0; i < im.ts_tag.size(); ++i) {
                 const int tag = im.ts_tag[i];
@@ -2637,6 +2711,11 @@ void VulkanContext::end_batch() {
                         ticks(ts[mark], ts[last_ts]) * stage_scale),
                     std::memory_order_relaxed);
                 gm.stage_samples.fetch_add(1, std::memory_order_relaxed);
+            }
+            GpuProfile* gp = gpu_profile();
+            if (gp != nullptr && im.batch_gp) {
+                im.report_gpu_profile(*gp, ts, last_ts, mask,
+                                      ns(t2.time_since_epoch()));
             }
         }
     }
