@@ -22,6 +22,12 @@ Context::~Context() = default;
 
 int Context::apple_family() const { return 0; }
 
+bool Context::times_dispatches() { return false; }
+
+bool Context::samples_stage_boundary() { return false; }
+
+void Context::time_next_batch() {}
+
 const std::string& Context::device_name() const {
     static const std::string none;
     return none;

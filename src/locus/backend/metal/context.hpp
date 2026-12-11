@@ -73,6 +73,19 @@ class Context {
      *  M2's, 9: the M3's and M4's), or 0 below 7 or off Apple. */
     int apple_family() const;
 
+    /** @returns Whether a batch can time each dispatch for gpu_profile()
+     *  (i#1426): its first timestamp sample buffer was made. */
+    bool times_dispatches();
+
+    /** @returns Whether the device samples timestamps at the stage
+     *  boundary (the start and end of an encoder), which
+     *  times_dispatches() needs. */
+    bool samples_stage_boundary();
+
+    /** Times the next batch begun while gpu_profile() records, whatever
+     *  LOCUS_GPU_PROFILE_EVERY's count (tests). */
+    void time_next_batch();
+
     /**
      * @param bytes The size (0 gives a 1-byte buffer).
      * @returns A zeroed shared-storage buffer.
