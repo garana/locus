@@ -304,6 +304,64 @@ TEST_CASE("rope factors divide the frequency", "[ops]") {
     REQUIRE(a[1] == Approx(b[1]));
 }
 
+TEST_CASE("rope rotates every head as one head of its own", "[ops]") {
+    // The ropes share one angle table across heads: each head of an
+    // eight-head call equals that head given alone, bit for bit, and
+    // rope_norm equals its angles worked out pair by pair.
+    constexpr std::uint32_t kHeads = 8;
+    constexpr std::uint32_t kDim = 64;
+    constexpr std::uint32_t kPos = 1234;
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> u(-2.0f, 2.0f);
+    std::vector<float> x(std::size_t{kHeads} * kDim);
+    for (float& v : x) v = u(rng);
+    std::vector<float> factors(kDim / 2);
+    for (float& f : factors) f = 1.0f + 0.25f * u(rng) * u(rng);
+    Yarn yarn;
+    yarn.freq_scale = 0.25f;
+    yarn.mscale = 1.1f;
+    yarn.n_ctx_orig = 4096;
+    const auto per_head = [&](auto rope) {
+        std::vector<float> all = x;
+        rope(std::span<float>(all), kHeads);
+        for (std::uint32_t h = 0; h < kHeads; ++h) {
+            std::vector<float> one(x.begin() + h * kDim,
+                                   x.begin() + (h + 1) * kDim);
+            rope(std::span<float>(one), 1);
+            for (std::uint32_t i = 0; i < kDim; ++i) {
+                REQUIRE(std::bit_cast<std::uint32_t>(all[h * kDim + i]) ==
+                        std::bit_cast<std::uint32_t>(one[i]));
+            }
+        }
+        return all;
+    };
+    const std::vector<float> norm =
+        per_head([&](std::span<float> v, std::uint32_t n) {
+            rope_norm(v, n, kDim, kPos, 500000.0f, factors);
+        });
+    per_head([&](std::span<float> v, std::uint32_t n) {
+        rope_neox_yarn(v, n, kDim, kPos, 1000000.0f, yarn);
+    });
+    per_head([&](std::span<float> v, std::uint32_t n) {
+        rope_norm_yarn(v, n, kDim, kPos, 10000.0f, yarn);
+    });
+    for (std::uint32_t h = 0; h < kHeads; ++h) {
+        for (std::uint32_t i = 0; i < kDim; i += 2) {
+            const float theta =
+                static_cast<float>(kPos) *
+                std::pow(500000.0f, -static_cast<float>(i) /
+                                        static_cast<float>(kDim)) /
+                factors[i / 2];
+            const float c = std::cos(theta);
+            const float s = std::sin(theta);
+            const float x0 = x[h * kDim + i];
+            const float x1 = x[h * kDim + i + 1];
+            REQUIRE(norm[h * kDim + i] == Approx(x0 * c - x1 * s));
+            REQUIRE(norm[h * kDim + i + 1] == Approx(x0 * s + x1 * c));
+        }
+    }
+}
+
 TEST_CASE("matvec f32 and f16 agree", "[ops]") {
     const std::vector<float> wf = {1, 2, 3, 4, 5, 6};  // 2x3
     std::vector<std::uint16_t> wh(6);
