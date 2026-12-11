@@ -207,14 +207,17 @@ TEST_CASE("cuda device matvecs equal matvec_cuda", "[cuda][device]") {
         }
         // 13 and 31 tokens too: the Q4_K and Q6_K prefill tile (8 tokens
         // a warp, i#1195) then ends in a partial tile, as 37 rows do.
-        // From 32 tokens the tile types run a GEMM (dequantize plus
-        // cuBLAS, i#1200) where cuBLAS is built in: its own sum order,
+        // From 32 tokens the tile types and IQ4_XS run a GEMM (dequantize
+        // plus cuBLAS, i#1200, i#1422) where cuBLAS is built in: its own
+        // sum order,
         // so close to the per-token kernel, not its bits (the random
         // rows cancel to small sums, so about 1e-4 apart; a wrong
         // dequantize would be about 1 apart).
         const bool gemm_type = type == TensorType::kQ4_K ||
+                               type == TensorType::kQ5_K ||
                                type == TensorType::kQ6_K ||
-                               type == TensorType::kQ8_0;
+                               type == TensorType::kQ8_0 ||
+                               type == TensorType::kIQ4_XS;
         for (const std::uint32_t nb : {n, 13u, 31u}) {
             INFO("tokens " << nb);
             const std::vector<float> xb(x.begin(),

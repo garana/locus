@@ -121,21 +121,6 @@ __global__ void matvec_f32_kernel(const float* w, const float* x,
     out[r] = acc;
 }
 
-/** Unpacks the 6-bit scale/min of K-quant sub-block j from the
- *  packed 12-byte scales array (ggml get_scale_min_k4). */
-__device__ void scale_min_k4(int j, const std::uint8_t* q,
-                             std::uint8_t& d, std::uint8_t& m) {
-    if (j < 4) {
-        d = q[j] & 63;
-        m = q[j + 4] & 63;
-    } else {
-        d = static_cast<std::uint8_t>((q[j + 4] & 0x0f) |
-                                      ((q[j - 4] >> 6) << 4));
-        m = static_cast<std::uint8_t>((q[j + 4] >> 4) |
-                                      ((q[j] >> 6) << 4));
-    }
-}
-
 /**
  * One row of a Q4_K or Q5_K x Q8_K integer dot on device; bit-exact port
  * of the scalar vec_dot_q4_k_q8_k / vec_dot_q5_k_q8_k: decode(blk, aux8)
@@ -1091,10 +1076,10 @@ __device__ float warp_sum(float v) {
  * its first 16 bytes in registers (h: d and dmin f16, then scales[12]):
  * d1 = d * scale and m1 = dmin * min of sub-block 2j, d2 and m2 of 2j +
  * 1. A warp reads h with one 16-byte load, all lanes at one address,
- * and the decode has no branch (i#1417): byte loads and
- * scale_min_k4's branches took about 50 instructions a lane and block,
- * and with them the decode matvec ran at 29.3 tok/s, not 36.0 (Llama
- * 1B Q4_K_M, GTX 750 Ti). Same values as scale_min_k4.
+ * and the decode has no branch (i#1417): byte loads and ggml
+ * get_scale_min_k4's branches took about 50 instructions a lane and
+ * block, and with them the decode matvec ran at 29.3 tok/s, not 36.0
+ * (Llama 1B Q4_K_M, GTX 750 Ti). Same values as get_scale_min_k4.
  */
 __device__ inline void k4_pair_scales_h(uint4 h, std::uint32_t j,
                                         float& d1, float& m1, float& d2,
@@ -2590,6 +2575,20 @@ struct TileQ4K {
                                            std::uint32_t lane, float lo[4],
                                            float hi[4]) {
         q4_k_lane_values(blk, lane, lo, hi);
+        return 64 * (lane / 8) + 4 * (lane % 8);
+    }
+};
+
+/** The Q5_K super-block for matvec_tile_smem_kernel and the prefill
+ *  GEMM (i#1422): the per-token kernel's lane values, laid out as
+ *  Q4_K's. */
+struct TileQ5K {
+    static constexpr std::uint32_t kBytes = 176;
+    static constexpr std::uint32_t kHi = 32;
+    __device__ static std::uint32_t values(const std::uint8_t* blk,
+                                           std::uint32_t lane, float lo[4],
+                                           float hi[4]) {
+        q5_k_lane_values(blk, lane, lo, hi);
         return 64 * (lane / 8) + 4 * (lane % 8);
     }
 };
@@ -4161,7 +4160,38 @@ bool launch_batch(gguf::TensorType type, const std::uint8_t* w,
 /** @returns true if `type` has a prefill tile kernel (i#1195). */
 bool has_tile_kernel(gguf::TensorType type) {
     return type == gguf::TensorType::kQ4_K ||
+           type == gguf::TensorType::kQ5_K ||
            type == gguf::TensorType::kQ6_K || type == gguf::TensorType::kQ8_0;
+}
+
+/** @returns Whether launch_gemm can dequantize `type`: the tile types and
+ *  IQ4_XS (i#1422), whose short chunks keep the batch kernel. */
+bool has_gemm_dequant(gguf::TensorType type) {
+    return has_tile_kernel(type) || type == gguf::TensorType::kIQ4_XS;
+}
+
+/** An IQ4_XS weight dequantized to f32, row-major (i#1422): one warp per
+ *  (row, super-block), each lane writing the 8 values the per-token
+ *  kernel decodes for it, through the codebook in shared memory. Launch
+ *  with 128 threads a block. */
+__global__ void dequant_iq4_xs_kernel(const std::uint8_t* w,
+                                      const std::int8_t* kvalues, float* dst,
+                                      std::uint32_t rows, std::uint32_t nsb) {
+    __shared__ std::int8_t skv[16];
+    load_iq4_codebook(kvalues, skv);  // before any warp returns
+    const std::uint32_t lane = threadIdx.x % 32;
+    const std::size_t idx =
+        std::size_t{blockIdx.x} * (blockDim.x / 32) + threadIdx.x / 32;
+    if (idx >= std::size_t{rows} * nsb) {
+        return;
+    }
+    float lo[4], hi[4];
+    iq4_xs_lane_values(w + idx * 136, lane, skv, lo, hi);
+    float* d = dst + idx * 256 + 32 * (lane / 4) + 4 * (lane % 4);
+    for (int k = 0; k < 4; ++k) {
+        d[k] = lo[k];
+        d[16 + k] = hi[k];
+    }
 }
 
 /** A K-quant weight (TileQ4K, TileQ6K) dequantized to f32, row-major:
@@ -4269,8 +4299,15 @@ bool launch_gemm(gguf::TensorType type, const std::uint8_t* w,
     if (!cuda_prefill_gemm_on() ||
         g_gemm_tight.load(std::memory_order_relaxed) || n < kGemmMinTokens ||
         bytes > kGemmMaxBytes ||
-        !has_tile_kernel(type)) {
+        !has_gemm_dequant(type)) {
         return false;
+    }
+    const std::int8_t* kvalues = nullptr;
+    if (type == gguf::TensorType::kIQ4_XS) {
+        kvalues = device_kvalues_iq4nl();
+        if (kvalues == nullptr) {
+            return false;
+        }
     }
     cublasHandle_t handle = device_cublas();
     if (handle == nullptr) {
@@ -4299,10 +4336,19 @@ bool launch_gemm(gguf::TensorType type, const std::uint8_t* w,
                 <<<static_cast<unsigned>((sbs + 3) / 4), 128>>>(w, deq, rows,
                                                                 nsb);
             break;
+        case gguf::TensorType::kQ5_K:
+            dequant_ksb_kernel<TileQ5K>
+                <<<static_cast<unsigned>((sbs + 3) / 4), 128>>>(w, deq, rows,
+                                                                nsb);
+            break;
         case gguf::TensorType::kQ6_K:
             dequant_ksb_kernel<TileQ6K>
                 <<<static_cast<unsigned>((sbs + 3) / 4), 128>>>(w, deq, rows,
                                                                 nsb);
+            break;
+        case gguf::TensorType::kIQ4_XS:
+            dequant_iq4_xs_kernel<<<static_cast<unsigned>((sbs + 3) / 4),
+                                    128>>>(w, kvalues, deq, rows, nsb);
             break;
         default: {  // kQ8_0
             const std::size_t vals = std::size_t{rows} * cols;
@@ -4354,6 +4400,10 @@ bool launch_tile(gguf::TensorType type, const std::uint8_t* w,
     switch (type) {
         case gguf::TensorType::kQ4_K:
             matvec_tile_smem_kernel<R, T, kWarpRows, TileQ4K>
+                <<<grid, 32 * kWarpRows>>>(w, x, out, rows, cols, n);
+            return true;
+        case gguf::TensorType::kQ5_K:
+            matvec_tile_smem_kernel<R, T, kWarpRows, TileQ5K>
                 <<<grid, 32 * kWarpRows>>>(w, x, out, rows, cols, n);
             return true;
         case gguf::TensorType::kQ6_K:
