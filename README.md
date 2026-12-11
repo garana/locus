@@ -36,7 +36,9 @@ OpenAI and Anthropic HTTP APIs, with a small, vendored dependency set.
   copy-on-write prefix sharing; f32, f16, q8 or q4 KV.
 - **API:** `/v1/completions`, `/v1/chat/completions`, `/v1/messages`,
   `/v1/responses` (stateless), `/v1/embeddings`, `/v1/rerank`,
-  `/v1/classify`, `/v1/models`, `/metrics`, `/health`. Each reply
+  `/v1/classify`, `/v1/models`, `/metrics`, `/health`,
+  `/debug/pprof/gpu` (GPU time as a pprof profile, under
+  `LOCUS_GPU_PROFILE=1`; no backend reports into it yet, #1394). Each reply
   names the model that ran, its version and quantization (`X-Model`,
   `X-Model-Files`; docs/CLIENTS.md).
 - **Embedding models:** GGUFs of arch `bert` (BERT with WordPiece, or

@@ -283,6 +283,8 @@ class OpenAiServer {
      * by both the dispatch handler and the auth head stage. */
     enum class Route {
         kHealth, kModels, kModelById, kMetrics,
+        /** GET /debug/pprof/gpu: GPU time as a pprof profile (i#1395). */
+        kGpuProfile,
         kCompletions, kChat, kMessages, kResponses, kEmbeddings,
         kRerank, kClassify, kAudioSpeech,
         kImages, kImageEdits,

@@ -155,6 +155,18 @@ TEST_CASE("openai endpoints serve completions", "[server][e2e]") {
         REQUIRE(b.compare(sp, 4, "} 0\n") != 0);
     }
 
+    SECTION("the GPU profile route answers with a pprof profile") {
+        // i#1395: without LOCUS_GPU_PROFILE an empty profile, but one:
+        // it starts with the sample type (field 1, length-delimited).
+        auto res = client.Get("/debug/pprof/gpu?seconds=5");
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        REQUIRE(res->get_header_value("Content-Type") ==
+                "application/octet-stream");
+        REQUIRE(!res->body.empty());
+        REQUIRE(res->body[0] == '\x0a');
+    }
+
     SECTION("completions, non-streaming") {
         json req{{"prompt", "Once upon a time"},
                  {"max_tokens", 16}};
