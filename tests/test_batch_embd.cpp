@@ -138,6 +138,63 @@ TEST_CASE("forward_batch with input embeddings equals per-position forward",
     }
 }
 
+// i#1404: a prompt chunk before its last takes empty logits and skips
+// the head (the CPU forward) or computes it into a scratch row (the GPU
+// forwards). The cache must come out the same: the next chunk's logits
+// equal those after a first chunk that wrote its logits (bit for bit on
+// the CPU backends).
+TEST_CASE("forward_batch with empty logits skips the head but not the "
+          "chunk",
+          "[model][batch]") {
+    if (!std::filesystem::exists(stories_path())) {
+        SKIP("stories260K.gguf absent");
+    }
+    auto g = locus::gguf::GgufFile::open(stories_path());
+    auto model = TransformerModel::load(g);
+    const std::uint32_t V = model.hparams().n_vocab;
+    const std::vector<locus::tok::TokenId> first = {3, 9, 7, 1, 2};
+    const std::vector<locus::tok::TokenId> second = {5, 4, 6};
+    const auto n = static_cast<std::uint32_t>(first.size() + second.size());
+
+    for (const auto& be : locus::backend::backends()) {
+        if (!be.available || !be.selectable) {
+            continue;
+        }
+        DYNAMIC_SECTION("backend " << be.name) {
+            model.use_backend(be);
+            const auto run = [&](bool head_first) {
+                auto c = model.make_cache(16);
+                auto w = model.make_workspace();
+                Seq s;
+                REQUIRE(c.ensure_capacity(s, n));
+                std::vector<float> l(V, -1.0f);
+                model.forward_batch(first, c, s, w,
+                                    head_first ? std::span<float>(l)
+                                               : std::span<float>());
+                REQUIRE(s.n_tokens == first.size());
+                if (!head_first) {
+                    // Untouched: no head ran into the caller's buffer.
+                    REQUIRE(l == std::vector<float>(V, -1.0f));
+                }
+                model.forward_batch(second, c, s, w, l);
+                REQUIRE(s.n_tokens == n);
+                c.release(s);
+                return l;
+            };
+            const std::vector<float> want = run(true);
+            const std::vector<float> got = run(false);
+            if (be.ops.cpu && be.name != "metal") {
+                REQUIRE(got == want);
+            } else {
+                for (std::uint32_t r = 0; r < V; ++r) {
+                    REQUIRE(std::abs(got[r] - want[r]) <=
+                            1e-4f * std::max(1.0f, std::abs(want[r])));
+                }
+            }
+        }
+    }
+}
+
 // i#257: on vulkan, a chunk with input embeddings runs as one GPU batch
 // (vulkan_forward_batch with the embedding rows), not one GPU forward
 // per position. It must track the CPU's per-position forward_layers

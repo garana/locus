@@ -458,11 +458,16 @@ void Engine::advance(Request& r, std::uint32_t& budget) {
             if (nb >= 2 &&
                 r.n_fed + nb <= model_.hparams().n_ctx &&
                 cache_.ensure_capacity(r.seq, nb)) {
+                // Logits only for the prompt's last chunk: nothing
+                // reads an earlier chunk's, so it skips the head.
+                const bool last = r.n_fed + nb == n_prompt;
                 timed_step(metrics_, kPrefillStep, nb, [&] {
                     model_.forward_batch(
                         std::span<const tok::TokenId>(
                             r.prompt.data() + r.n_fed, nb),
-                        cache_, r.seq, ws_, logits_);
+                        cache_, r.seq, ws_,
+                        last ? std::span<float>(logits_)
+                             : std::span<float>());
                 });
                 r.n_fed += nb;
                 step_tokens_ += nb;
@@ -1141,11 +1146,15 @@ bool Engine::prefill_only(Request& r, std::uint32_t& budget) {
             if (nb >= 2 &&
                 r.n_fed + nb <= model_.hparams().n_ctx &&
                 cache_.ensure_capacity(r.seq, nb)) {
+                // As advance(): logits only for the prompt's last chunk.
+                const bool last = r.n_fed + nb == n_prompt;
                 timed_step(metrics_, kPrefillStep, nb, [&] {
                     model_.forward_batch(
                         std::span<const tok::TokenId>(
                             r.prompt.data() + r.n_fed, nb),
-                        cache_, r.seq, ws_, r.logits);
+                        cache_, r.seq, ws_,
+                        last ? std::span<float>(r.logits)
+                             : std::span<float>());
                 });
                 r.n_fed += nb;
                 step_tokens_ += nb;
