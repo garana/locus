@@ -1297,19 +1297,19 @@ __device__ std::uint32_t q6_k_lane_values(const std::uint8_t* blk,
         reinterpret_cast<const std::uint16_t*>(blk + 4 * lane);
     const auto* qh16 =
         reinterpret_cast<const std::uint16_t*>(blk + 128 + 32 * h + l0);
+    // Read-only loads (i#1417): 16-bit, as the block is 2-byte aligned.
     const std::uint32_t ql =
-        static_cast<std::uint32_t>(ql16[0]) |
-        (static_cast<std::uint32_t>(ql16[1]) << 16);
+        static_cast<std::uint32_t>(__ldg(ql16)) |
+        (static_cast<std::uint32_t>(__ldg(ql16 + 1)) << 16);
     const std::uint32_t qh =
-        static_cast<std::uint32_t>(qh16[0]) |
-        (static_cast<std::uint32_t>(qh16[1]) << 16);
+        static_cast<std::uint32_t>(__ldg(qh16)) |
+        (static_cast<std::uint32_t>(__ldg(qh16 + 1)) << 16);
     const std::uint16_t db =
-        static_cast<std::uint16_t>(blk[208]) |
-        (static_cast<std::uint16_t>(blk[209]) << 8);
+        __ldg(reinterpret_cast<const std::uint16_t*>(blk + 208));
     const float d = __half2float(__ushort_as_half(db));
     const auto* sc = reinterpret_cast<const std::int8_t*>(blk + 192);
     const std::uint32_t is = 8 * h + l0 / 16 + 2 * g;
-    const std::int8_t s_lo = sc[is], s_hi = sc[is + 4];
+    const std::int8_t s_lo = __ldg(sc + is), s_hi = __ldg(sc + is + 4);
     for (int k = 0; k < 4; ++k) {
         const std::uint32_t lb = (ql >> (8 * k)) & 0xff;
         const std::uint32_t hb = (qh >> (8 * k)) & 0xff;
