@@ -193,8 +193,11 @@ TEST_CASE("metal command buffers report their GPU time to the recorder",
     // batches 0: the dispatches run alone; else that many batches of
     // them, the first timed when time_first. Dispatches from silu_from
     // on run silu_mul instead of add_f32 (a second kernel to find).
+    // alternate: odd batches run silu_mul throughout, a token of two
+    // batches.
     const auto run = [&](int batches, bool time_first, int dispatches,
-                         std::uint32_t len, int silu_from = -1) {
+                         std::uint32_t len, int silu_from = -1,
+                         bool alternate = false) {
         GpuProfile p(0);  // a second is summed as soon as it is over
         GpuProfile* const prev = locus::backend::set_gpu_profile(&p);
         const std::uint64_t t0 = locus::backend::gpu_profile_now_ns();
@@ -206,7 +209,8 @@ TEST_CASE("metal command buffers report their GPU time to the recorder",
                 ctx.begin_batch();
             }
             for (int i = 0; i < dispatches; ++i) {
-                if (silu_from >= 0 && i >= silu_from) {
+                if ((silu_from >= 0 && i >= silu_from) ||
+                    (alternate && b % 2 == 1)) {
                     ctx.dispatch("silu_mul", silu_args, bytes_of(len), len,
                                  64);
                 } else {
@@ -260,6 +264,13 @@ TEST_CASE("metal command buffers report their GPU time to the recorder",
             const Sums mixed = run(32, false, 4, n);
             CHECK(mixed.kernel > 0);
             CHECK(mixed.batch > 0);
+            // Batches alternating add_f32 / silu_mul, a token of 2: a
+            // fixed stride of 16 would time only one parity, so only one
+            // kernel; a random place in each of the 16 strides times
+            // both (all 16 on one parity: 2^-15).
+            const Sums alt = run(256, false, 4, 4096, -1, true);
+            CHECK(alt.kernel > 0);
+            CHECK(alt.silu > 0);
         }
     } else {
         CHECK(timed.batch > 0);  // the command buffer's span

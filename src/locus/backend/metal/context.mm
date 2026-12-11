@@ -63,6 +63,12 @@ struct Context::Impl {
     // Batches begun while gpu_profile() records; every timed_every()-th
     // is timed.
     std::uint64_t profiled_batches = 0;
+    // The timed batch's place in the current stride of timed_every(),
+    // drawn at random when a stride starts, so the pick does not lock to
+    // a token's batch count (the MoE path's L + 1 a token) and always
+    // time the same layers; xorshift64 state, never 0.
+    std::uint64_t timed_slot = 0;
+    std::uint64_t rng = 0x9e3779b97f4a7c15ull;
     bool time_next = false;  // time_next_batch(): the next one is timed
     std::vector<std::string> timed_names;
     MTLTimestamp cpu0 = 0;
@@ -442,16 +448,25 @@ void Context::begin_batch() {
     impl_->batch = [impl_->queue commandBuffer];
     impl_->n_rec = 0;
     impl_->overlap_next = false;
-    // While gpu_profile() records, one batch in timed_every() is timed
-    // (one encoder a dispatch costs a decode step about 25% on the M2
-    // Pro, as the dispatches no longer overlap); the others report their
-    // whole span as "batch". Not under the debug profile, which runs
-    // every dispatch alone anyway, nor where the device cannot sample.
+    // While gpu_profile() records, one batch in each stride of
+    // timed_every() is timed, at a random place in the stride (one
+    // encoder a dispatch costs a decode step about 25% on the M2 Pro, as
+    // the dispatches no longer overlap); the others report their whole
+    // span as "batch". Not under the debug profile, which runs every
+    // dispatch alone anyway, nor where the device cannot sample.
     impl_->timed = false;
     if (gpu_profile() != nullptr && Profile::get() == nullptr &&
         impl_->sample_buffer(0) != nil) {
-        impl_->timed = impl_->profiled_batches++ % timed_every() == 0 ||
-                       impl_->time_next;
+        const std::uint64_t every = timed_every();
+        const std::uint64_t pos = impl_->profiled_batches++ % every;
+        if (pos == 0) {
+            std::uint64_t& x = impl_->rng;  // xorshift64
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            impl_->timed_slot = x % every;
+        }
+        impl_->timed = pos == impl_->timed_slot || impl_->time_next;
     }
     impl_->time_next = false;
     impl_->timed_names.clear();
