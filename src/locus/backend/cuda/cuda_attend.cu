@@ -122,7 +122,10 @@ void* cuda_kv_mirror_alloc(std::size_t n_floats) {
     ensure_device();
     int dev = 0;
     cudaGetDevice(&dev);
-    // The runtime's context, current for the driver calls below.
+    // The runtime's context, current for the driver calls below. The
+    // virtual memory calls take the device from their arguments, so a
+    // later commit on a thread with no context of its own works too
+    // (the CUDA growth test commits from a fresh thread).
     cudaFree(nullptr);
     CUmemAllocationProp prop{};
     std::size_t gran = 0;

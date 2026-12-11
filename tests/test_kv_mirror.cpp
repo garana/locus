@@ -8,6 +8,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "catch_amalgamated.hpp"
@@ -293,8 +294,13 @@ TEST_CASE("kv mirror: the CUDA mirror is backed as blocks fill",
     CHECK_FALSE(locus::backend::cuda_kv_mirror_store(
         dev, pool - bs, row.data(), bs));
     // 40 blocks (5 MB) need more granules; their rows reach the device.
+    // Committed from a fresh thread, as an engine thread whose first
+    // CUDA work is a commit: it has no current context of its own.
     seq.n_tokens = 16;
-    REQUIRE(cache.ensure_capacity(seq, 39 * 16));
+    bool grown = false;
+    std::thread([&] { grown = cache.ensure_capacity(seq, 39 * 16); }).join();
+    REQUIRE(grown);
+    REQUIRE(cache.mirror_data() != nullptr);
     seq.n_tokens = 40 * 16;
     CHECK(locus::backend::cuda_kv_mirror_backed(dev) >=
           40 * bs * sizeof(float));

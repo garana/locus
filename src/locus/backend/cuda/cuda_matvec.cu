@@ -5257,7 +5257,9 @@ bool cuda_detail::free_vram_for_kv(int step) {
     cudaGetDevice(&dev);
     if (step == 0) {
         // The idle sets' GEMM slot: a lease grows it again when the
-        // GEMM next runs and scratch_room allows.
+        // GEMM next runs and scratch_room allows. A set is idle once its
+        // launches are queued, not done: cudaFree waits for the device,
+        // so a queued GEMM still reads valid memory.
         bool freed = false;
         std::lock_guard<std::mutex> lk(g_scratch_mu);
         for (ScratchSet* s : g_scratch_free) {
