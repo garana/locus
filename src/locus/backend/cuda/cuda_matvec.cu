@@ -3562,6 +3562,10 @@ class WeightPool {
         // the page that then fits leaves used_ above it; regrow lifts
         // it back toward cap_ a pass later. The loop ends on a
         // cudaMalloc success or when no cold page is left (streams).
+        // One allocation a page (256-byte aligned): the Q4_K / Q5_K
+        // lanes read each block's first 16 bytes as one uint4
+        // (k4_pair_scales_h), so a page packed at an offset that is not
+        // a multiple of 16 would fault the GPU.
         while (!cuda_ok(cudaMalloc(&p, bytes))) {
             budget_ = std::max<std::size_t>(used_, 1);
             if (!evict_cold()) {
