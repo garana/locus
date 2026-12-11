@@ -1900,17 +1900,15 @@ void rope_norm(std::span<float> x, std::uint32_t n_heads,
                float freq_base, std::span<const float> factors) {
     assert(x.size() == static_cast<std::size_t>(n_heads) * head_dim);
     assert(factors.empty() || factors.size() >= head_dim / 2);
+    // The angles depend on the position alone: one table for all heads.
+    static thread_local std::vector<float> cs;
+    cs.resize(head_dim);
+    rope_norm_table(head_dim, pos, freq_base, factors, cs);
     for (std::uint32_t h = 0; h < n_heads; ++h) {
         float* v = x.data() + static_cast<std::size_t>(h) * head_dim;
         for (std::uint32_t i = 0; i + 1 < head_dim; i += 2) {
-            const float theta =
-                static_cast<float>(pos) *
-                std::pow(freq_base,
-                         -static_cast<float>(i) /
-                             static_cast<float>(head_dim)) /
-                (factors.empty() ? 1.0f : factors[i / 2]);
-            const float c = std::cos(theta);
-            const float s = std::sin(theta);
+            const float c = cs[i];
+            const float s = cs[i + 1];
             const float x0 = v[i];
             const float x1 = v[i + 1];
             v[i] = x0 * c - x1 * s;
@@ -2021,17 +2019,16 @@ void rope_neox_yarn(std::span<float> x, std::uint32_t n_heads,
     assert(x.size() ==
            static_cast<std::size_t>(n_heads) * head_dim);
     const std::uint32_t half = head_dim / 2;
-    float corr_lo, corr_hi;
-    yarn_corr_range_impl(head_dim, freq_base, yarn, corr_lo, corr_hi);
+    // The angles depend on the position alone: one table for all heads.
+    static thread_local std::vector<float> cs;
+    cs.resize(head_dim);
+    rope_neox_table(head_dim, pos, freq_base, yarn, cs);
     for (std::uint32_t h = 0; h < n_heads; ++h) {
         float* v =
             x.data() + static_cast<std::size_t>(h) * head_dim;
         for (std::uint32_t i = 0; i < half; ++i) {
-            const float theta =
-                yarn_theta(i, head_dim, pos, freq_base, yarn,
-                           corr_lo, corr_hi);
-            const float c = std::cos(theta) * yarn.mscale;
-            const float s = std::sin(theta) * yarn.mscale;
+            const float c = cs[2 * i];
+            const float s = cs[2 * i + 1];
             const float x0 = v[i];
             const float x1 = v[i + half];
             v[i] = x0 * c - x1 * s;
@@ -2095,17 +2092,17 @@ void rope_norm_yarn(std::span<float> x, std::uint32_t n_heads,
                     float freq_base, const Yarn& yarn) {
     assert(x.size() ==
            static_cast<std::size_t>(n_heads) * head_dim);
-    float corr_lo, corr_hi;
-    yarn_corr_range_impl(head_dim, freq_base, yarn, corr_lo, corr_hi);
+    // The angles depend on the position alone: one table for all heads
+    // (rope_neox_table's angle for pair i is this one's).
+    static thread_local std::vector<float> cs;
+    cs.resize(head_dim);
+    rope_neox_table(head_dim, pos, freq_base, yarn, cs);
     for (std::uint32_t h = 0; h < n_heads; ++h) {
         float* v =
             x.data() + static_cast<std::size_t>(h) * head_dim;
         for (std::uint32_t i = 0; i < head_dim / 2; ++i) {
-            const float theta =
-                yarn_theta(i, head_dim, pos, freq_base, yarn,
-                           corr_lo, corr_hi);
-            const float c = std::cos(theta) * yarn.mscale;
-            const float s = std::sin(theta) * yarn.mscale;
+            const float c = cs[2 * i];
+            const float s = cs[2 * i + 1];
             const float x0 = v[2 * i];
             const float x1 = v[2 * i + 1];
             v[2 * i] = x0 * c - x1 * s;
