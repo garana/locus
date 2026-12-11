@@ -45,6 +45,61 @@ pyroscope.ebpf "locus" {
   comm = "stackframe"
 }
 
+// GPU time from locus-server's /debug/pprof/gpu, by phase and kernel
+// (the server needs LOCUS_GPU_PROFILE=1 in its environment). Set
+// LOCUS_SERVER_ADDR to the server's host:port; 127.0.0.1:8080 when
+// unset. Alloy asks for ?seconds=15 every 15 s and gets that span's GPU
+// time.
+pyroscope.scrape "locus_gpu" {
+  targets = [
+    {
+      "__address__"  = coalesce(sys.env("LOCUS_SERVER_ADDR"),
+                                "127.0.0.1:8080"),
+      "service_name" = "locus-server",
+    },
+  ]
+  forward_to      = [pyroscope.write.server.receiver]
+  scrape_interval = "15s"
+
+  profiling_config {
+    // locus-server serves none of the Go runtime's profiles.
+    profile.process_cpu {
+      enabled = false
+    }
+    profile.memory {
+      enabled = false
+    }
+    profile.goroutine {
+      enabled = false
+    }
+    profile.block {
+      enabled = false
+    }
+    profile.mutex {
+      enabled = false
+    }
+    profile.fgprof {
+      enabled = false
+    }
+    profile.godeltaprof_memory {
+      enabled = false
+    }
+    profile.godeltaprof_mutex {
+      enabled = false
+    }
+    profile.godeltaprof_block {
+      enabled = false
+    }
+    // delta: the endpoint answers with the GPU time of the last
+    // ?seconds=<scrape interval>, not a running total.
+    profile.custom "gpu" {
+      enabled = true
+      path    = "/debug/pprof/gpu"
+      delta   = true
+    }
+  }
+}
+
 pyroscope.write "server" {
   endpoint {
     url = sys.env("PYROSCOPE_URL")
