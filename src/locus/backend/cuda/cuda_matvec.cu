@@ -1086,21 +1086,45 @@ __device__ float warp_sum(float v) {
     return v;
 }
 
-/** The scales of sub-blocks 2j and 2j + 1 of a Q4_K or Q5_K block (d
- *  and dmin f16 at bytes 0 and 2, scales[12] at 4): d1 = d * scale and
- *  m1 = dmin * min of sub-block 2j, d2 and m2 of 2j + 1. */
-__device__ inline void k4_pair_scales(const std::uint8_t* blk,
-                                      std::uint32_t j, float& d1,
-                                      float& m1, float& d2, float& m2) {
-    const float d = ld_f16(blk);
-    const float dmin = ld_f16(blk + 2);
-    std::uint8_t sc, mn;
-    scale_min_k4(2 * j, blk + 4, sc, mn);
-    d1 = d * sc;
-    m1 = dmin * mn;
-    scale_min_k4(2 * j + 1, blk + 4, sc, mn);
-    d2 = d * sc;
-    m2 = dmin * mn;
+/**
+ * The scales of sub-blocks 2j and 2j + 1 of a Q4_K or Q5_K block, from
+ * its first 16 bytes in registers (h: d and dmin f16, then scales[12]):
+ * d1 = d * scale and m1 = dmin * min of sub-block 2j, d2 and m2 of 2j +
+ * 1. A warp reads h with one 16-byte load, all lanes at one address,
+ * and the decode has no branch (i#1417): byte loads and
+ * scale_min_k4's branches took about 50 instructions a lane and block,
+ * and with them the decode matvec ran at 29.3 tok/s, not 36.0 (Llama
+ * 1B Q4_K_M, GTX 750 Ti). Same values as scale_min_k4.
+ */
+__device__ inline void k4_pair_scales_h(uint4 h, std::uint32_t j,
+                                        float& d1, float& m1, float& d2,
+                                        float& m2) {
+    const float d = __half2float(
+        __ushort_as_half(static_cast<std::uint16_t>(h.x & 0xffff)));
+    const float dmin =
+        __half2float(__ushort_as_half(static_cast<std::uint16_t>(h.x >> 16)));
+    // get_scale_min_k4 of sub-blocks s = 2j and 2j + 1, without branches.
+    // Their bytes sit at byte 2 (j & 1) of each scales word: y holds
+    // scales[0..3], z [4..7], w [8..11]. For j < 2 (s < 4): sc = y byte
+    // & 63, mn = z byte & 63. For j >= 2: sc = w byte & 15 | (y byte >>
+    // 6) << 4, mn = w byte >> 4 | (z byte >> 6) << 4.
+    const std::uint32_t o = 16 * (j & 1);
+    const std::uint32_t y = h.y >> o;
+    const std::uint32_t z = h.z >> o;
+    const std::uint32_t wv = h.w >> o;
+    const bool lo4 = j < 2;
+    const std::uint32_t mlo = lo4 ? 63u : 15u;  // the low part's bits
+    const std::uint32_t mhi = lo4 ? 0u : 0x30u;  // the top 2 bits, if any
+    const std::uint32_t ls = lo4 ? y : wv;
+    const std::uint32_t lm = lo4 ? z : wv >> 4;
+    const std::uint32_t sc1 = (ls & mlo) | (((y >> 6) << 4) & mhi);
+    const std::uint32_t sc2 = ((ls >> 8) & mlo) | (((y >> 14) << 4) & mhi);
+    const std::uint32_t mn1 = (lm & mlo) | (((z >> 6) << 4) & mhi);
+    const std::uint32_t mn2 = ((lm >> 8) & mlo) | (((z >> 14) << 4) & mhi);
+    d1 = d * static_cast<float>(sc1);
+    m1 = dmin * static_cast<float>(mn1);
+    d2 = d * static_cast<float>(sc2);
+    m2 = dmin * static_cast<float>(mn2);
 }
 
 /** The 8 weights lane `lane` owns in Q4_K block blk, as d * q - m (the
@@ -1110,9 +1134,10 @@ __device__ inline void q4_k_lane_values(const std::uint8_t* blk,
                                         std::uint32_t lane, float vlo[4],
                                         float vhi[4]) {
     float d1, m1, d2, m2;
-    k4_pair_scales(blk, lane / 8, d1, m1, d2, m2);
+    k4_pair_scales_h(__ldg(reinterpret_cast<const uint4*>(blk)), lane / 8,
+                     d1, m1, d2, m2);
     const std::uint32_t q4 =
-        reinterpret_cast<const std::uint32_t*>(blk + 16)[lane];
+        __ldg(reinterpret_cast<const std::uint32_t*>(blk + 16) + lane);
     for (int k = 0; k < 4; ++k) {
         const std::uint32_t q = (q4 >> (8 * k)) & 0xff;
         vlo[k] = d1 * static_cast<float>(q & 0x0f) - m1;
@@ -1129,7 +1154,9 @@ __device__ inline void q5_k_lane_values(const std::uint8_t* blk,
     const std::uint32_t j = lane / 8;
     const std::uint32_t c = 4 * (lane % 8);
     float d1, m1, d2, m2;
-    k4_pair_scales(blk, j, d1, m1, d2, m2);
+    // 176-byte blocks keep 16-byte alignment, as 144-byte Q4_K ones.
+    k4_pair_scales_h(__ldg(reinterpret_cast<const uint4*>(blk)), j, d1, m1,
+                     d2, m2);
     const std::uint32_t ql4 =
         __ldg(reinterpret_cast<const std::uint32_t*>(blk + 48) + lane);
     const std::uint32_t qh4 =
@@ -1189,6 +1216,9 @@ __global__ void matvec_q4_k_warp_kernel(const std::uint8_t* w,
     const std::uint32_t j = lane / 8;
     const std::uint32_t c = 4 * (lane % 8);
     float acc = 0.0f;
+    // 4 blocks' loads in flight a lane; the same order (i#1417: 36.5 ->
+    // 37.2 tok/s on Llama 1B Q4_K_M, GTX 750 Ti).
+#pragma unroll 4
     for (std::uint32_t b = 0; b < nsb; ++b) {
         float vlo[4], vhi[4];
         q4_k_lane_values(row + static_cast<std::size_t>(b) * 144, lane, vlo,
@@ -1269,19 +1299,19 @@ __device__ std::uint32_t q6_k_lane_values(const std::uint8_t* blk,
         reinterpret_cast<const std::uint16_t*>(blk + 4 * lane);
     const auto* qh16 =
         reinterpret_cast<const std::uint16_t*>(blk + 128 + 32 * h + l0);
+    // Read-only loads (i#1417): 16-bit, as the block is 2-byte aligned.
     const std::uint32_t ql =
-        static_cast<std::uint32_t>(ql16[0]) |
-        (static_cast<std::uint32_t>(ql16[1]) << 16);
+        static_cast<std::uint32_t>(__ldg(ql16)) |
+        (static_cast<std::uint32_t>(__ldg(ql16 + 1)) << 16);
     const std::uint32_t qh =
-        static_cast<std::uint32_t>(qh16[0]) |
-        (static_cast<std::uint32_t>(qh16[1]) << 16);
+        static_cast<std::uint32_t>(__ldg(qh16)) |
+        (static_cast<std::uint32_t>(__ldg(qh16 + 1)) << 16);
     const std::uint16_t db =
-        static_cast<std::uint16_t>(blk[208]) |
-        (static_cast<std::uint16_t>(blk[209]) << 8);
+        __ldg(reinterpret_cast<const std::uint16_t*>(blk + 208));
     const float d = __half2float(__ushort_as_half(db));
     const auto* sc = reinterpret_cast<const std::int8_t*>(blk + 192);
     const std::uint32_t is = 8 * h + l0 / 16 + 2 * g;
-    const std::int8_t s_lo = sc[is], s_hi = sc[is + 4];
+    const std::int8_t s_lo = __ldg(sc + is), s_hi = __ldg(sc + is + 4);
     for (int k = 0; k < 4; ++k) {
         const std::uint32_t lb = (ql >> (8 * k)) & 0xff;
         const std::uint32_t hb = (qh >> (8 * k)) & 0xff;
@@ -3534,6 +3564,10 @@ class WeightPool {
         // the page that then fits leaves used_ above it; regrow lifts
         // it back toward cap_ a pass later. The loop ends on a
         // cudaMalloc success or when no cold page is left (streams).
+        // One allocation a page (256-byte aligned): the Q4_K / Q5_K
+        // lanes read each block's first 16 bytes as one uint4
+        // (k4_pair_scales_h), so a page packed at an offset that is not
+        // a multiple of 16 would fault the GPU.
         while (!cuda_ok(cudaMalloc(&p, bytes))) {
             budget_ = std::max<std::size_t>(used_, 1);
             if (!evict_cold()) {
