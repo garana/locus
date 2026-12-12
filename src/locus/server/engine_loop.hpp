@@ -121,8 +121,10 @@ class EngineLoop {
      * Follows a request (i#989): after each step the worker queues its
      * new tokens, logprobs and state, which take() collects without
      * waiting on a step. Takes the engine mutex once (at most one step);
-     * idempotent. Ends after the take() that reports a terminal state,
-     * at unfollow(), or when release() drops the request.
+     * idempotent. Progress the request made before the follow (all of
+     * it, if it is done) is queued at once and goes to the progress hook
+     * as a step's would (i#1428). Ends after the take() that reports a
+     * terminal state, at unfollow(), or when release() drops the request.
      */
     void follow(std::uint64_t id);
 
@@ -151,9 +153,10 @@ class EngineLoop {
     /**
      * Sets the hook the worker runs after a step (or a cancel) that
      * queued progress for any followed request, with their ids (i#1005),
-     * so an event loop can wake and take() those alone. It runs with
-     * the engine mutex held: it must not block or call into this
-     * EngineLoop. Set it before the first follow().
+     * so an event loop can wake and take() those alone; follow() runs it
+     * too, on its caller's thread, for progress made before the follow.
+     * It runs with the engine mutex held: it must not block or call into
+     * this EngineLoop. Set it before the first follow().
      */
     void set_progress_hook(ProgressHook hook);
 

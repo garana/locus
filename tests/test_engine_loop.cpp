@@ -365,6 +365,44 @@ TEST_CASE("EngineLoop follow: take() adds up to the final view",
     CHECK(other.generated.empty());
 }
 
+// i#1428: a request that finished before it was followed gets no later
+// step, so follow() itself hands its queued progress to the hook; one
+// take() then reports all of it, terminal.
+TEST_CASE("EngineLoop follow: a request done before the follow reaches "
+          "the hook",
+          "[e2e][engine_loop]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("stories260K model not present");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    locus::engine::Engine::Config cfg;
+    const locus::tok::TokenId never_eos = model.hparams().n_vocab;
+    locus::server::EngineLoop loop(model, never_eos, cfg);
+    HookWake wake;
+    loop.set_progress_hook(wake.hook());
+
+    const std::uint64_t id =
+        loop.submit(tok.encode("Once upon a time", true), 8);
+    REQUIRE(loop.wait_done(id).status == locus::engine::Status::kDone);
+    {
+        std::lock_guard<std::mutex> lk(wake.mu);
+        REQUIRE(wake.calls == 0);  // nobody followed it while it ran
+    }
+    loop.follow(id);
+    {
+        std::lock_guard<std::mutex> lk(wake.mu);
+        CHECK(wake.calls == 1);
+        CHECK(wake.last == std::vector<std::uint64_t>{id});
+    }
+    locus::server::EngineLoop::View acc;
+    REQUIRE(loop.take(id, acc));
+    CHECK(acc.status == locus::engine::Status::kDone);
+    CHECK(acc.generated.size() == 8);
+    CHECK_FALSE(loop.take(id, acc));  // ended at the terminal take
+}
+
 // i#989: cancelling a followed request queues kCancelled (cancel
 // publishes, so a parked worker does not hide it), and unfollow drops
 // the queue.
