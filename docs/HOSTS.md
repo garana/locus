@@ -198,29 +198,31 @@ GB; driver 580.178.04, CUDA 12.6); Ubuntu 24.04, GCC 13.
 
 Automatic: CUDA when its one-submit forward takes the model (a dense
 llama or qwen2, an f32 KV cache, weights within the weight pool, about
-80% of free VRAM: 1.7x to 3.2x the CPU's decode, 9.7x to 12x its
+80% of free VRAM: 2.3x to 4.8x the CPU's decode, 8.7x to 12x its
 prefill); else the CPU backend `sse4` (its AVX build), which beats
 CUDA's per-op path on models that do not fit the 2 GB card. The
 `backend:` line at startup says which and why.
 
 Against llama.cpp (e8e6c7a, built here: CUDA for sm_50 with `-ngl 99`,
-and CPU-only, 4 threads; 2026-11-27), main 6e13558f, `--backend cuda`
+and CPU-only, 4 threads; 2026-12-12), main bddf5db2, `--backend cuda`
 and `--backend sse4`. tok/s:
 
-| model                      | phase                   | CUDA  | llama.cpp CUDA | share | CPU (sse4) | llama.cpp CPU | share |
-|----------------------------|-------------------------|-------|----------------|-------|------------|---------------|-------|
-| llama-3.2-1b-q8_0          | prefill 512 (501 tok)   | 406.5 | 503.3          | 0.81x | 41.0       | 42.6          | 0.96x |
-| llama-3.2-1b-q8_0          | decode 128              | 35.9  | 36.1           | 0.99x | 9.7        | 11.0          | 0.88x |
-| llama-3.2-1b-q8_0          | prefill 2048 (2101 tok) | 238.2 | 449.4          | 0.53x | 34.6       | 39.6          | 0.87x |
-| llama-3.2-1b-q4_k_m        | prefill 512 (501 tok)   | 387.2 | 496.0          | 0.78x | 37.7       | 44.3          | 0.85x |
-| llama-3.2-1b-q4_k_m        | decode 128              | 27.1  | 31.5           | 0.86x | 13.5       | 17.0          | 0.79x |
-| llama-3.2-1b-q4_k_m        | prefill 2048 (2101 tok) | 229.7 | 448.7          | 0.51x | 32.1       | 41.6          | 0.77x |
-| qwen2.5-0.5b-instruct-q8_0 | prefill 512 (501 tok)   | 885.6 | 1186.4         | 0.75x | 98.7       | 107.1         | 0.92x |
-| qwen2.5-0.5b-instruct-q8_0 | decode 128              | 54.2  | 80.8           | 0.67x | 21.2       | 25.2          | 0.84x |
-| qwen2.5-0.5b-instruct-q8_0 | prefill 2048 (2123 tok) | 428.3 | 994.4          | 0.43x | 77.5       | 97.1          | 0.80x |
+| model                      | phase                   | CUDA   | llama.cpp CUDA | share | CPU (sse4) | llama.cpp CPU | share |
+|----------------------------|-------------------------|--------|----------------|-------|------------|---------------|-------|
+| llama-3.2-1b-q8_0          | prefill 512 (501 tok)   | 515.1  | 500.3          | 1.03x | 42.9       | 41.8          | 1.03x |
+| llama-3.2-1b-q8_0          | decode 128              | 46.4   | 36.1           | 1.29x | 9.6        | 10.4          | 0.92x |
+| llama-3.2-1b-q8_0          | prefill 2048 (2121 tok) | 427.8  | 445.0          | 0.96x | 38.9       | 38.3          | 1.02x |
+| llama-3.2-1b-q4_k_m        | prefill 512 (501 tok)   | 481.5  | 495.7          | 0.97x | 55.3       | 44.2          | 1.25x |
+| llama-3.2-1b-q4_k_m        | decode 128              | 36.8   | 31.4           | 1.17x | 15.7       | 16.0          | 0.98x |
+| llama-3.2-1b-q4_k_m        | prefill 2048 (2121 tok) | 401.3  | 448.3          | 0.90x | 45.9       | 40.7          | 1.13x |
+| qwen2.5-0.5b-instruct-q8_0 | prefill 512 (501 tok)   | 1268.2 | 1185.9         | 1.07x | 107.7      | 108.3         | 0.99x |
+| qwen2.5-0.5b-instruct-q8_0 | decode 128              | 82.2   | 80.7           | 1.02x | 21.7       | 24.1          | 0.90x |
+| qwen2.5-0.5b-instruct-q8_0 | prefill 2048 (2154 tok) | 943.1  | 993.5          | 0.95x | 84.7       | 95.2          | 0.89x |
 
-On CUDA the long prompt is the gap (the attention over the prefix);
-Qwen2.5's decode leaves its small matmuls' launch overhead bare.
+On CUDA prefill trails a little (0.90x to 0.97x, the long prompt
+most), and decode leads even though locus decodes after its 501-token
+prompt and llama-bench from an empty context. On the CPU, decode
+trails by 2% to 10%, and so does Qwen2.5's long prompt (0.89x).
 
 | workload                         | default (CPU) | llama.cpp CPU | `--backend cuda` | llama.cpp CUDA | source      |
 |----------------------------------|---------------|---------------|------------------|----------------|-------------|
@@ -244,11 +246,10 @@ Qwen2.5's decode leaves its small matmuls' launch overhead bare.
   decode is bound by memory bandwidth: with 16 GB (one module out) it
   ran 32% to 40% slower on both. The MoE rows have the 9.5 GB file in
   the page cache; a cold first prefill runs at 8.5.
-- On CUDA, prefill is at 0.71x to 0.80x of llama.cpp: chunks of 32
-  tokens or more run as a cuBLAS GEMM (#1200; its rows on main
-  c65a89b9 plus that change). Decode is at 0.88x on Q4_K_M, 1.04x on
-  Q8_0 and 0.69x on Qwen2.5: the Q8_0 decode kernel takes two rows a
-  warp (#1197; its rows on main 098a2590 plus that change). Qwen2.5
+- On CUDA (the "Against llama.cpp" table is the current ratio), chunks
+  of 32 tokens or more run as a cuBLAS GEMM (#1200; its rows on main
+  c65a89b9 plus that change), and the Q8_0 decode kernel takes two rows
+  a warp (#1197; its rows on main 098a2590 plus that change). Qwen2.5
   runs on the one-submit forward since #1196; Orpheus per op (below).
 - Orpheus (1.94 GB of weights) does not fit the 2 GB card: llama.cpp
   fails to load it, and locus runs it per op, paging its weights
