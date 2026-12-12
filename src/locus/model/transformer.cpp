@@ -1961,7 +1961,8 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
         // last token in that one. So its attention, wo and FFN run for
         // those tokens only, the chunk's tokens t0 .. n - 1; its q / k /
         // v, RoPE and cache rows still run for all n, which later tokens
-        // read (as llama.cpp's inp_out_ids; i#1431).
+        // read (as llama.cpp's inp_out_ids; i#1431). After it, x's rows
+        // below t0 still hold the layer before's values: stale.
         const std::uint32_t keep =
             plain && l + 1 == hp_.n_layers && !lay.is_moe() &&
                     !all_logits && !hidden_only
