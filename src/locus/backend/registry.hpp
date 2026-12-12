@@ -12,10 +12,12 @@ namespace locus::backend {
  * GQA attention over a device KV mirror (Ops.kv_attend, i#466): n_q
  * queries of one sequence at positions base .. base + n_q - 1, query i
  * seeing positions 0 .. base + i. Offsets are in elements into the
- * mirror, which has the host paged pool's layout (CUDA's holds f16).
+ * mirror, which has the host paged pool's layout and element type.
  */
 struct KvAttend {
     const void* mirror = nullptr;
+    /** The mirror holds f16 (an f16 cache's, i#1420); else f32. */
+    bool half = false;
     /** The sequence's block table: position t is in blocks[t / bt]. */
     const std::uint32_t* blocks = nullptr;
     std::uint32_t n_blocks = 0;
@@ -165,15 +167,15 @@ struct Ops {
      */
     void (*free_kv)(float* pool) = nullptr;
     /**
-     * Optional device mirror of a host F32 KV pool (i#466; nullptr:
-     * none), one element a pool float, each in the backend's own type
-     * (CUDA: f16, i#1420). Allocates `n` elements, or returns nullptr
-     * when the device cannot hold them (the cache then has no mirror).
+     * Optional device mirror of a host F32 or F16 KV pool (i#466,
+     * i#1420; nullptr: none), of the pool's element type (`elem` bytes,
+     * 4 or 2). Allocates `n` elements, or returns nullptr when the
+     * device cannot hold them (the cache then has no mirror).
      */
-    void* (*kv_mirror_alloc)(std::size_t n) = nullptr;
-    /** Copies n host floats to mirror `dev` at element offset `off`;
-     *  @returns false on a device error. */
-    bool (*kv_mirror_store)(void* dev, std::size_t off, const float* src,
+    void* (*kv_mirror_alloc)(std::size_t n, std::size_t elem) = nullptr;
+    /** Copies n host elements, as they are, to mirror `dev` at element
+     *  offset `off`; @returns false on a device error. */
+    bool (*kv_mirror_store)(void* dev, std::size_t off, const void* src,
                             std::size_t n) = nullptr;
     /** Frees a kv_mirror_alloc allocation. */
     void (*kv_mirror_free)(void* dev) = nullptr;

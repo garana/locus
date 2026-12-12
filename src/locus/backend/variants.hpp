@@ -688,6 +688,15 @@ void cuda_pool_expect(std::size_t weight_bytes);
  */
 bool cuda_gemm_tight();
 
+/**
+ * @param bytes More device memory a KV mirror would commit.
+ * @returns Whether the free VRAM still holds the expected weights not
+ *     uploaded yet and 64 MB after it (i#1420): a mirror
+ *     commit takes no room the weights need. True when no weights are
+ *     expected, and on non-CUDA builds.
+ */
+bool cuda_pool_mirror_room(std::size_t bytes);
+
 /** Sets cuda_gemm_tight (a test seam: the disk prefix key holds it,
  *  i#1410); the cuBLAS handle is left as it is. No-op on non-CUDA
  *  builds. */
@@ -717,15 +726,16 @@ bool cuda_quantize_q8_0_act(std::span<const float> x, float* d,
                             std::int8_t* q);
 
 /**
- * Device mirror of a host F32 KV pool (Ops.kv_mirror_*, i#466), in f16
- * (i#1420): offsets and counts below are in elements, the pool's floats.
- * cuda_kv_mirror_alloc returns `n` zeroed device halves, outside the
- * weight pool's budget, or nullptr when they do not fit (and always on
- * non-CUDA builds). On a device with virtual memory management it
- * reserves the range and backs none of it: cuda_kv_mirror_commit backs
- * each part before use (i#1411).
+ * Device mirror of a host KV pool (Ops.kv_mirror_*, i#466), of the
+ * pool's element type: `elem` bytes, 4 (f32) or 2 (f16, i#1420); offsets
+ * and counts below are in elements. cuda_kv_mirror_alloc returns `n`
+ * zeroed device elements, outside the weight pool's budget, or nullptr
+ * when they do not fit or `elem` is neither (and always on non-CUDA
+ * builds). On a device with virtual memory management it reserves the
+ * range and backs none of it: cuda_kv_mirror_commit backs each part
+ * before use (i#1411).
  */
-void* cuda_kv_mirror_alloc(std::size_t n);
+void* cuda_kv_mirror_alloc(std::size_t n, std::size_t elem);
 
 /**
  * Backs elements [off, off + n) of mirror `dev` with zeroed device memory
@@ -743,19 +753,18 @@ bool cuda_kv_mirror_commit(void* dev, std::size_t off, std::size_t n);
 std::size_t cuda_kv_mirror_backed(const void* dev);
 
 /**
- * Copies n floats from host `src` to mirror `dev` at element offset
- * `off`, each rounded to the nearest f16 (ties to even, as the scatter
- * kernel does); `src` may be reused on return.
- * @returns false on a CUDA error.
+ * Copies n elements from host `src` (of the mirror's type) to mirror
+ * `dev` at element offset `off`, as they are; `src` may be reused on
+ * return. @returns false on a CUDA error.
  */
-bool cuda_kv_mirror_store(void* dev, std::size_t off, const float* src,
+bool cuda_kv_mirror_store(void* dev, std::size_t off, const void* src,
                           std::size_t n);
 
 /**
- * Reads n elements of mirror `dev` at element offset `off` into `dst`
- * as floats (a test seam). @returns false on a CUDA error.
+ * Reads n elements of mirror `dev` at element offset `off` into `dst`,
+ * as they are (a test seam). @returns false on a CUDA error.
  */
-bool cuda_kv_mirror_load(const void* dev, std::size_t off, float* dst,
+bool cuda_kv_mirror_load(const void* dev, std::size_t off, void* dst,
                          std::size_t n);
 
 /** Frees a cuda_kv_mirror_alloc allocation. */
@@ -765,8 +774,8 @@ void cuda_kv_mirror_free(void* dev);
  * GQA attention on the GPU over a cuda_kv_mirror_alloc mirror
  * (Ops.kv_attend): one block per (KV head, query), so a query's output
  * does not depend on how many queries share the launch. Reads K and V
- * rounded to f16 and sums in another order than the host's gqa_head, so
- * it matches it to f16 rounding, not bits.
+ * as the mirror holds them (f32, or f16 with a.half) and sums in another
+ * order than the host's gqa_head, so it matches it closely, not bits.
  * @returns false on a CUDA error or an unsupported shape (always on
  *     non-CUDA builds).
  */
@@ -827,17 +836,20 @@ void cuda_dev_free_bytes(void* p);
 /** Copies bytes to the device (waits). */
 bool cuda_dev_upload_bytes(void* d, const void* h, std::size_t bytes);
 /**
- * Writes token t's K and V rows (dk / dv, n x kv_dim) into the f16 KV
- * mirror at element offset drows[t] + layer_off (V v_off further), and
- * into the staging buffer at t * stage_stride + stage_off (V kv_dim
- * further), for the host pool's f32 copy. drows is a device array of n
- * offsets, uploaded once per forward (it does not depend on the layer).
+ * Writes token t's K and V rows (dk / dv, n x kv_dim) into the KV
+ * mirror (f32, or f16 when `half`, rounded to nearest even as the host
+ * stores an f16 row) at element offset drows[t] + layer_off (V v_off
+ * further), and into the staging buffer at t * stage_stride + stage_off
+ * (V kv_dim further) as floats, for the host pool's copy. drows is a
+ * device array of n offsets, uploaded once per forward (it does not
+ * depend on the layer).
  */
 bool cuda_dev_kv_scatter(const float* dk, const float* dv,
                          std::uint32_t n, std::uint32_t kv_dim,
                          const std::uint64_t* drows, std::size_t layer_off,
-                         std::size_t v_off, void* mirror, float* stage,
-                         std::size_t stage_stride, std::size_t stage_off);
+                         std::size_t v_off, void* mirror, bool half,
+                         float* stage, std::size_t stage_stride,
+                         std::size_t stage_off);
 /** Waits for the queued work and unpins the weights. @returns false on
  *  a CUDA error. */
 bool cuda_dev_finish();

@@ -414,7 +414,7 @@ measurements behind each choice: [docs/HOSTS.md](docs/HOSTS.md).
 | sse4    | x86-64; vectorized matvec and int8 dots (built with AVX too), the rest scalar                      |
 | scalar  | portable reference, every weight type                                                              |
 | vulkan  | the whole forward pass on the GPU: matmuls, norms, RoPE, paged attention, MoE routing              |
-| cuda    | matvec and attention on the GPU (paged weight pool, f16 KV cache copy); the rest on the CPU        |
+| cuda    | matvec and attention on the GPU (paged weight pool, f32 or f16 KV cache copy); the rest on the CPU |
 | metal   | Apple GPUs (#10): llama, qwen2, qwen3 and MoE on the GPU, else CPU; no image DiTs yet              |
 
 Without `--backend` or `LOCUS_BACKEND`, a Mac runs a model on metal

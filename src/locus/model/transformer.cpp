@@ -977,12 +977,14 @@ kv::PagedKvCache TransformerModel::make_cache(
     // attention, and qwen2's where the CUDA forward takes the model
     // (i#1196): their host paths write just the (layer, pos) rows they
     // sync after each attention.
-    if (kv_type == kv::KvType::kF32 &&
+    // An F16 cache's mirror holds its halves (i#1420), so the GPU attends
+    // over the values the host would.
+    if (kv::PagedKvCache::mirrorable(kv_type) &&
         (spec_->plain_attention ||
          (spec_->qwen2_attention && cuda_forward_supported())) &&
         backend_->ops.kv_mirror_alloc != nullptr) {
         void* dev = backend_->ops.kv_mirror_alloc(
-            kv::PagedKvCache::pool_floats(geom));
+            kv::PagedKvCache::pool_floats(geom), cache.mirror_elem_bytes());
         if (dev != nullptr) {
             cache.attach_mirror({dev, backend_->ops.kv_mirror_store,
                                  backend_->ops.kv_mirror_free,
@@ -1223,11 +1225,15 @@ void TransformerModel::attend_plain_batch(
         if (stored) {
             cache.store_row(s, l, pos[t], false, {kt, kv_dim});
             cache.store_row(s, l, pos[t], true, {vt, kv_dim});
-        } else {
-            cache.sync_rows(s, l, pos[t], 1);
         }
+        cache.sync_rows(s, l, pos[t], 1);
     }
-    if (stored) {
+    // On the GPU over the device mirror when there is one (an F32 or F16
+    // cache's, holding the host's values), else on the host.
+    if (device_gqa_attend_seqs(op, cache, seqs, l, hp_, pos, b.q.data(),
+                               b.xb2.data(), E)) {
+        // done on the GPU
+    } else if (stored) {
         // The rows as stored, by type, as the one-token path reads them
         // (attend_quantized), so the same values and bits.
         for (std::uint32_t t = 0; t < n; ++t) {
@@ -1271,8 +1277,7 @@ void TransformerModel::attend_plain_batch(
                     break;
             }
         }
-    } else if (!device_gqa_attend_seqs(op, cache, seqs, l, hp_, pos,
-                                       b.q.data(), b.xb2.data(), E)) {
+    } else {
         for (std::uint32_t t = 0; t < n; ++t) {
             const kv::PagedKvCache::Seq& s = *seqs[t];
             gqa_attend(
@@ -2030,7 +2035,14 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                 }
             });
             cache.sync_rows(seq, l, base, n);
-            if (quant && !stored_rows) {
+            // Every row is stored, so all (token, head) pairs attend in
+            // one dispatch: on the GPU over the device KV mirror when
+            // there is one (an F32 or F16 cache's, holding the host's
+            // values; the same bits per token as the decode path), else
+            // on the host.
+            const bool on_device = device_gqa_attend(
+                op, cache, seq, l, hp_, base, n, qb.data(), ab.data(), q_dim);
+            if (!on_device && quant && !stored_rows) {
                 // The layer's rows 0 .. base + n - 1 decoded once, the
                 // chunk's own rows read back through the codec as the
                 // one-token path reads them.
@@ -2045,11 +2057,9 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                                    {vmat.data() + o, kv_dim});
                 });
             }
-            // Every row is stored, so all (token, head) pairs attend in
-            // one dispatch: on the GPU over the device KV mirror when
-            // there is one (the same bits per token as the decode path;
-            // F32 caches only), else on the host.
-            if (stored_rows) {
+            if (on_device) {
+                // done on the GPU
+            } else if (stored_rows) {
                 // The cache read as stored, decoded in the kernel: the
                 // same values as its decoded rows, fewer bytes, and no
                 // whole-layer copy.
@@ -2090,8 +2100,7 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                     case kv::KvType::kF32:
                         break;
                 }
-            } else if (!device_gqa_attend(op, cache, seq, l, hp_, base, n,
-                                          qb.data(), ab.data(), q_dim)) {
+            } else {
                 gqa_attend_batch(
                     qb.data(), ab.data(), q_dim, n, base, hp_.n_heads, hd,
                     group, hp_.kq_scale,

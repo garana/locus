@@ -62,6 +62,7 @@ backend::KvAttend attend_args(const kv::PagedKvCache& cache,
                               const DevBufs& b, std::size_t qd) {
     backend::KvAttend a;
     a.mirror = mirror;
+    a.half = cache.mirror_half();
     a.blocks = blocks.data();
     a.n_blocks = static_cast<std::uint32_t>(blocks.size());
     a.block_stride = cache.block_floats();
@@ -86,7 +87,8 @@ backend::KvAttend attend_args(const kv::PagedKvCache& cache,
 
 /** Copies the n tokens' new K and V rows of every layer (kvd floats
  *  each, from the device staging area `stage`) into the host pool,
- *  which stays the source of truth. */
+ *  which stays the source of truth; an F16 pool rounds them as the
+ *  scatter rounded the mirror's. */
 void store_kv_rows(kv::PagedKvCache& cache,
                    std::span<kv::PagedKvCache::Seq* const> seqs,
                    std::span<const std::uint32_t> pos, std::uint32_t n,
@@ -97,6 +99,12 @@ void store_kv_rows(kv::PagedKvCache& cache,
         for (std::uint32_t l = 0; l < layers; ++l) {
             const float* src =
                 stage.data() + t * stage_stride + std::size_t{l} * 2 * kvd;
+            if (cache.quantized()) {
+                cache.store_row(*seqs[t], l, pos[t], false, {src, kvd});
+                cache.store_row(*seqs[t], l, pos[t], true,
+                                {src + kvd, kvd});
+                continue;
+            }
             std::memcpy(cache.k(*seqs[t], l, pos[t]), src,
                         kvd * sizeof(float));
             std::memcpy(cache.v(*seqs[t], l, pos[t]), src + kvd,
@@ -157,7 +165,8 @@ bool TransformerModel::cuda_forward(
     std::span<const float* const> embd, LogitRows rows_out) const {
     using namespace locus::backend;
     const auto n = static_cast<std::uint32_t>(toks.size());
-    if (n == 0 || !cuda_forward_supported() || cache.quantized() ||
+    // An F32 or F16 cache with its mirror (only those keep one).
+    if (n == 0 || !cuda_forward_supported() ||
         cache.mirror_data() == nullptr) {
         return false;
     }
@@ -296,7 +305,7 @@ bool TransformerModel::cuda_forward(
                  b.k, b.v, n, static_cast<std::uint32_t>(kvd),
                  static_cast<const std::uint64_t*>(b.rows),
                  cache.layer_offset(l), cache.layer_floats() / 2, mirror,
-                 b.stage, stage_stride, std::size_t{l} * 2 * kvd);
+                 cache.mirror_half(), b.stage, stage_stride, std::size_t{l} * 2 * kvd);
         if (!ok) {
             break;
         }

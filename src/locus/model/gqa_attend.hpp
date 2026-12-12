@@ -1283,6 +1283,7 @@ inline bool device_gqa_attend(const backend::Ops& op,
     }
     backend::KvAttend a;
     a.mirror = cache.mirror_data();
+    a.half = cache.mirror_half();
     a.blocks = seq.blocks.data();
     a.n_blocks = static_cast<std::uint32_t>(seq.blocks.size());
     a.block_stride = cache.block_floats();
@@ -1328,6 +1329,7 @@ inline bool device_gqa_attend_seqs(
     }
     backend::KvAttend a;
     a.mirror = cache.mirror_data();
+    a.half = cache.mirror_half();
     a.blocks = blocks.data();
     a.n_blocks = static_cast<std::uint32_t>(blocks.size());
     a.block_stride = cache.block_floats();

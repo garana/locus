@@ -172,8 +172,8 @@ bool PagedKvCache::fork(const Seq& parent, Seq& child) {
 }
 
 void PagedKvCache::attach_mirror(const Mirror& m) {
-    if (quantized()) {
-        throw std::invalid_argument("a KV mirror needs an F32 cache");
+    if (!mirrorable(geom_.kv_type)) {
+        throw std::invalid_argument("a KV mirror needs an F32 or F16 cache");
     }
     if (m.dev == nullptr || m.store == nullptr || m.release == nullptr) {
         throw std::invalid_argument("incomplete KV mirror");
@@ -217,8 +217,8 @@ void PagedKvCache::push_rows(BlockId b, std::uint32_t rel,
                               std::size_t{in_block} * geom_.kv_dim;
     const std::size_t v_off = k_off + layer_stride_ / 2;
     const std::size_t len = std::size_t{n} * geom_.kv_dim;
-    if (!mirror_store_(mirror_.get(), k_off, pool_ptr_ + k_off, len) ||
-        !mirror_store_(mirror_.get(), v_off, pool_ptr_ + v_off, len)) {
+    if (!mirror_store_(mirror_.get(), k_off, host_elem(k_off), len) ||
+        !mirror_store_(mirror_.get(), v_off, host_elem(v_off), len)) {
         mirror_.reset();  // stale from here on: readers use the host
         mirror_store_ = nullptr;
     }
@@ -229,10 +229,18 @@ void PagedKvCache::sync_block(BlockId id) {
         return;
     }
     const std::size_t off = std::size_t{id} * block_stride_;
-    if (!mirror_store_(mirror_.get(), off, pool_ptr_ + off, block_stride_)) {
+    if (!mirror_store_(mirror_.get(), off, host_elem(off), block_stride_)) {
         mirror_.reset();  // stale from here on: readers use the host
         mirror_store_ = nullptr;
     }
+}
+
+const void* PagedKvCache::host_elem(std::size_t off) const {
+    // An F16 pool keeps the F32 layout in halves (kv_row_bytes), so an
+    // element offset is the same in both.
+    return geom_.kv_type == KvType::kF16
+               ? static_cast<const void*>(qpool_ptr_ + off * 2)
+               : static_cast<const void*>(pool_ptr_ + off);
 }
 
 float* PagedKvCache::k(const Seq& seq, std::uint32_t layer,

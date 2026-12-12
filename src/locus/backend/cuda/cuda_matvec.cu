@@ -3413,6 +3413,30 @@ class WeightPool {
         return free_b >= left + bytes + kGemmHeadroom;
     }
 
+    /**
+     * Whether `bytes` more of KV mirror leaves the free VRAM the expected
+     * weights not uploaded yet need, plus kGemmHeadroom (i#1420): the
+     * weights and the prefill scratch come first. A mirror that grew
+     * into their room at 8k tokens (Llama 1B Q8_0, 2 GB card) left 3
+     * MiB free and prefilled at 27 to 39 tok/s, against 33 with no
+     * mirror. kScratchFloor would count the forward's buffers twice
+     * (they hold their VRAM by then): it refused a 2k mirror that fit
+     * (418 tok/s prefill, 64 without). True when nothing is expected.
+     */
+    bool mirror_room(std::size_t bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (expect_ == 0) {
+            return true;
+        }
+        const std::size_t want = std::min(expect_, budget_);
+        const std::size_t left = want > used_ ? want - used_ : 0;
+        std::size_t free_b = 0, total_b = 0;
+        if (!cuda_ok(cudaMemGetInfo(&free_b, &total_b))) {
+            return true;
+        }
+        return free_b >= left + bytes + kGemmHeadroom;
+    }
+
     /** Frees every resident page and empties the table. For tests:
      *  the pool keys weights by host pointer (valid only while that
      *  buffer is live), so transient test weights whose addresses get
@@ -4897,6 +4921,11 @@ bool cuda_gemm_tight() {
     return g_gemm_tight.load(std::memory_order_relaxed);
 }
 
+bool cuda_pool_mirror_room(std::size_t bytes) {
+    ensure_device();
+    return pool().mirror_room(bytes);
+}
+
 void cuda_set_gemm_tight(bool on) {
     g_gemm_tight.store(on, std::memory_order_relaxed);
 }
@@ -5186,14 +5215,21 @@ unsigned blocks_for(std::size_t n, unsigned threads = 256) {
     return static_cast<unsigned>((n + threads - 1) / threads);
 }
 
-/** Token t's K and V rows (kv_dim floats each) to the f16 mirror at
- *  rows[t] + layer_off (V v_off further), rounded to nearest even, and
- *  to the host staging copy at t * stage_stride + stage_off (V kv_dim
- *  further) as they are. */
+__device__ __forceinline__ void kv_put(float* m, float x) { *m = x; }
+/** Rounded to nearest even, as the host's f32_to_f16 stores a row. */
+__device__ __forceinline__ void kv_put(__half* m, float x) {
+    *m = __float2half_rn(x);
+}
+
+/** Token t's K and V rows (kv_dim floats each) to the mirror (of T:
+ *  float, or __half for an f16 cache) at rows[t] + layer_off (V v_off
+ *  further), and to the host staging copy at t * stage_stride +
+ *  stage_off (V kv_dim further) as they are. */
+template <class T>
 __global__ void dev_kv_scatter_kernel(
     const float* __restrict__ k, const float* __restrict__ v,
     std::uint32_t kv_dim, const std::uint64_t* __restrict__ rows,
-    std::size_t layer_off, std::size_t v_off, __half* __restrict__ mirror,
+    std::size_t layer_off, std::size_t v_off, T* __restrict__ mirror,
     float* __restrict__ stage, std::size_t stage_stride,
     std::size_t stage_off) {
     const std::uint32_t t = blockIdx.y;
@@ -5203,9 +5239,9 @@ __global__ void dev_kv_scatter_kernel(
     }
     const float kk = k[std::size_t{t} * kv_dim + i];
     const float vv = v[std::size_t{t} * kv_dim + i];
-    __half* m = mirror + rows[t] + layer_off + i;
-    m[0] = __float2half_rn(kk);
-    m[v_off] = __float2half_rn(vv);
+    T* m = mirror + rows[t] + layer_off + i;
+    kv_put(m, kk);
+    kv_put(m + v_off, vv);
     float* s = stage + t * stage_stride + stage_off + i;
     s[0] = kk;
     s[kv_dim] = vv;
@@ -5358,12 +5394,20 @@ bool cuda_dev_upload_bytes(void* d, const void* h, std::size_t bytes) {
 bool cuda_dev_kv_scatter(const float* dk, const float* dv,
                          std::uint32_t n, std::uint32_t kv_dim,
                          const std::uint64_t* drows, std::size_t layer_off,
-                         std::size_t v_off, void* mirror, float* stage,
-                         std::size_t stage_stride, std::size_t stage_off) {
+                         std::size_t v_off, void* mirror, bool half,
+                         float* stage, std::size_t stage_stride,
+                         std::size_t stage_off) {
     const ProfScope prof("kv_scatter");
-    dev_kv_scatter_kernel<<<dim3(blocks_for(kv_dim), n), 256>>>(
-        dk, dv, kv_dim, drows, layer_off, v_off,
-        static_cast<__half*>(mirror), stage, stage_stride, stage_off);
+    const dim3 grid(blocks_for(kv_dim), n);
+    if (half) {
+        dev_kv_scatter_kernel<<<grid, 256>>>(
+            dk, dv, kv_dim, drows, layer_off, v_off,
+            static_cast<__half*>(mirror), stage, stage_stride, stage_off);
+    } else {
+        dev_kv_scatter_kernel<<<grid, 256>>>(
+            dk, dv, kv_dim, drows, layer_off, v_off,
+            static_cast<float*>(mirror), stage, stage_stride, stage_off);
+    }
     return cuda_ok(cudaGetLastError());
 }
 

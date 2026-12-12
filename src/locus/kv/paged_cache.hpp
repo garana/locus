@@ -216,47 +216,63 @@ class PagedKvCache {
     }
 
     /**
-     * A device copy of the F32 pool (i#466), with the same layout, so a
-     * row's float offset is the same on both sides. The host pool stays
-     * the source of truth; the device copy is only as fresh as the
-     * sync_rows calls made after each write.
+     * A device copy of an F32 or F16 pool (i#466, i#1420), with the same
+     * layout and element type, so a row's element offset is the same on
+     * both sides and both hold the same values. The host pool stays the
+     * source of truth; the device copy is only as fresh as the sync_rows
+     * calls made after each write.
      */
     struct Mirror {
-        /** Device allocation of pool_floats(geom) floats. */
+        /** Device allocation of pool_floats(geom) elements of
+         *  mirror_elem_bytes(). */
         void* dev = nullptr;
         /**
-         * Copies `n` floats from host `src` to `dev` at float offset
-         * `off`. @returns false on a device error.
+         * Copies `n` elements from host `src` to `dev` at element offset
+         * `off`, as they are. @returns false on a device error.
          */
-        bool (*store)(void* dev, std::size_t off, const float* src,
+        bool (*store)(void* dev, std::size_t off, const void* src,
                       std::size_t n) = nullptr;
         /** Frees `dev`; called when the cache drops the mirror. */
         void (*release)(void* dev) = nullptr;
         /**
-         * Optional: backs floats [off, off + n) of `dev` (zeroed) before
-         * first use, for a mirror that reserves its range and fills it
-         * as blocks are allocated (i#1411). @returns false when the
-         * device cannot; the cache then drops the mirror.
+         * Optional: backs elements [off, off + n) of `dev` (zeroed)
+         * before first use, for a mirror that reserves its range and
+         * fills it as blocks are allocated (i#1411). @returns false when
+         * the device cannot; the cache then drops the mirror.
          */
         bool (*commit)(void* dev, std::size_t off, std::size_t n) = nullptr;
     };
 
+    /** @returns Whether a cache of `type` can keep a mirror: F32 or F16,
+     *  the pools whose rows are plain elements. */
+    static bool mirrorable(KvType type) {
+        return type == KvType::kF32 || type == KvType::kF16;
+    }
+
+    /** @returns Bytes of one mirror element: 4 for F32, 2 for F16. */
+    std::size_t mirror_elem_bytes() const {
+        return geom_.kv_type == KvType::kF16 ? 2 : sizeof(float);
+    }
+
     /**
-     * Adopts `m` as this cache's device mirror (F32 only). The cache
+     * Adopts `m` as this cache's device mirror (F32 or F16). The cache
      * owns it from here and releases it when destroyed. fork() keeps
      * the copied tail block in step on its own; every other row write
      * needs a sync_rows call.
-     * @throws std::invalid_argument on a quantized cache or an
-     *     incomplete Mirror.
+     * @throws std::invalid_argument on a Q8 / Q4 cache or an incomplete
+     *     Mirror.
      */
     void attach_mirror(const Mirror& m);
 
     /** @returns The mirror's device pointer, or nullptr without one. */
     const void* mirror_data() const { return mirror_.get(); }
 
-    /** F32 pool layout, for a device reader of the mirror: floats per
-     *  block, and per (block, layer) with K rows in the first half and
-     *  V rows in the second. */
+    /** @returns Whether the mirror holds f16 (an F16 cache's). */
+    bool mirror_half() const { return geom_.kv_type == KvType::kF16; }
+
+    /** Pool layout, for a device reader of the mirror: elements (floats,
+     *  or halves of an F16 pool) per block, and per (block, layer) with K
+     *  rows in the first half and V rows in the second. */
     std::size_t block_floats() const { return block_stride_; }
     std::size_t layer_floats() const { return layer_stride_; }
 
@@ -349,8 +365,11 @@ class PagedKvCache {
     /** Device mirror (null when none), released with the cache. */
     std::unique_ptr<void, void (*)(void*)> mirror_{nullptr, nullptr};
     /** Mirror::store of the attached mirror. */
-    bool (*mirror_store_)(void*, std::size_t, const float*,
+    bool (*mirror_store_)(void*, std::size_t, const void*,
                           std::size_t) = nullptr;
+    /** The host element at element offset `off` (F32 or F16 pool), the
+     *  source of a mirror store. */
+    const void* host_elem(std::size_t off) const;
     /** Mirror::commit of the attached mirror (null: backed whole). */
     bool (*mirror_commit_)(void*, std::size_t, std::size_t) = nullptr;
     /** Blocks [0, this) of the mirror are backed. */

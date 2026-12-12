@@ -30,6 +30,7 @@ void cuda_evict(const Mat&) {}
 std::size_t cuda_pool_budget() { return 0; }
 void cuda_pool_expect(std::size_t) {}
 bool cuda_gemm_tight() { return false; }
+bool cuda_pool_mirror_room(std::size_t) { return true; }
 void cuda_set_gemm_tight(bool) {}
 bool cuda_prefill_gemm_on() { return false; }
 bool cuda_q8_int8_on() { return false; }
@@ -37,13 +38,13 @@ bool cuda_quantize_q8_0_act(std::span<const float>, float*, std::int8_t*) {
     return false;
 }
 
-void* cuda_kv_mirror_alloc(std::size_t) { return nullptr; }
+void* cuda_kv_mirror_alloc(std::size_t, std::size_t) { return nullptr; }
 
-bool cuda_kv_mirror_store(void*, std::size_t, const float*, std::size_t) {
+bool cuda_kv_mirror_store(void*, std::size_t, const void*, std::size_t) {
     return false;
 }
 
-bool cuda_kv_mirror_load(const void*, std::size_t, float*, std::size_t) {
+bool cuda_kv_mirror_load(const void*, std::size_t, void*, std::size_t) {
     return false;
 }
 
@@ -83,7 +84,7 @@ void cuda_dev_free_bytes(void*) {}
 bool cuda_dev_upload_bytes(void*, const void*, std::size_t) { return false; }
 bool cuda_dev_kv_scatter(const float*, const float*, std::uint32_t,
                          std::uint32_t, const std::uint64_t*, std::size_t,
-                         std::size_t, void*, float*, std::size_t,
+                         std::size_t, void*, bool, float*, std::size_t,
                          std::size_t) {
     return false;
 }

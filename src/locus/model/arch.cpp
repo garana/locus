@@ -152,6 +152,13 @@ void llama_attention(const TransformerModel& m,
                   m.rope_factors());
         cache.store_row(seq, l, pos, false, kbuf);
         cache.store_row(seq, l, pos, true, vbuf);
+        // An F16 cache's device mirror (CUDA, i#1420) holds the same
+        // halves, so the GPU attends over the stored values.
+        cache.sync_rows(seq, l, pos, 1);
+        if (device_gqa_attend(op, cache, seq, l, hp, pos, 1, ws.q.data(),
+                              ws.out.data(), ws.q.size())) {
+            return;
+        }
         attend_quantized(cache, seq, l, 0, pos, ws.q.data(), ws.out.data(),
                          hp, attend_isa(op));
         return;
@@ -787,6 +794,8 @@ void qwen2moe_attention(const TransformerModel& m,
         rope(kbuf, hp.n_kv_heads);
         cache.store_row(seq, l, pos, false, kbuf);
         cache.store_row(seq, l, pos, true, vbuf);
+        // An F16 cache's mirror stays in step for the CUDA forward.
+        cache.sync_rows(seq, l, pos, 1);
         attend_quantized(cache, seq, l, 0, pos, ws.q.data(), ws.out.data(),
                          hp, attend_isa(op));
         return;
