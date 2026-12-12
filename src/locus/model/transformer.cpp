@@ -1777,8 +1777,9 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
     // Empty logits: no head (a prompt chunk before its last, i#1404; on
     // a Pi 5, Llama 3.2 1B Q4_0's 2048-token prefill ran its 215 MB head
     // once a 64-token chunk, and skipping all but the last is 8.7%
-    // faster). The GPU forwards below write the head regardless, so
-    // they get a scratch row; the CPU forward skips it at the end.
+    // faster). cuda_forward skips it too (i#1440); the other GPU forwards
+    // write the head regardless, so they get a scratch row; the CPU
+    // forward skips it at the end.
     std::vector<float> head_scratch;
     const bool no_head = logits.empty() && !all_logits && !hidden_only;
     if (no_head && (backend_->name == "cuda" || backend_->name == "vulkan" ||
@@ -1796,7 +1797,8 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
         for (std::uint32_t t = 0; t < n; ++t) {
             at[t] = base + t;
         }
-        if (cuda_forward(toks, same, at, cache, ws, logits, all_logits,
+        if (cuda_forward(toks, same, at, cache, ws,
+                         no_head ? std::span<float>{} : logits, all_logits,
                          embd)) {
             lap.lap(StageMetrics::kNoLayer, Stage::kDevice);
             seq.n_tokens = base + n;

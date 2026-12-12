@@ -968,7 +968,8 @@ class TransformerModel {
      * share the call, so decode, batched decode and prefill agree.
      *
      * @param logits n * n_vocab floats when all_logits, else n_vocab (the
-     *     last token's).
+     *     last token's), or empty for no head (a prompt chunk before its
+     *     last; all_logits must then be false).
      * @param embd Empty, or one entry per token: nullptr to embed the
      *     token, or n_embd floats used instead of its row (Janus image
      *     slots, as forward_batch's embd); that token is then ignored.

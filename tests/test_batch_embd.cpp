@@ -139,8 +139,9 @@ TEST_CASE("forward_batch with input embeddings equals per-position forward",
 }
 
 // i#1404: a prompt chunk before its last takes empty logits and skips
-// the head (the CPU forward) or computes it into a scratch row (the GPU
-// forwards). The cache must come out the same: the next chunk's logits
+// the head (the CPU forward and cuda_forward, i#1440) or computes it into
+// a scratch row (the other GPU forwards). The cache must come out the
+// same: the next chunk's logits
 // equal those after a first chunk that wrote its logits (bit for bit on
 // the CPU backends).
 TEST_CASE("forward_batch with empty logits skips the head but not the "

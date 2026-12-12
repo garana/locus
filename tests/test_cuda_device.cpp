@@ -70,6 +70,7 @@ struct Dev {
 std::vector<std::byte> quant_rows(TensorType t, std::uint32_t rows,
                                   std::uint32_t cols, std::uint32_t seed) {
     const std::size_t bytes = t == TensorType::kQ4_K    ? 144
+                              : t == TensorType::kQ5_K   ? 176
                               : t == TensorType::kQ6_K   ? 210
                               : t == TensorType::kQ8_0   ? 34
                               : t == TensorType::kIQ4_XS ? 136
@@ -91,7 +92,7 @@ std::vector<std::byte> quant_rows(TensorType t, std::uint32_t rows,
             continue;
         }
         std::memcpy(w.data() + b * bytes, &d, 2);
-        if (t == TensorType::kQ4_K) {
+        if (t == TensorType::kQ4_K || t == TensorType::kQ5_K) {
             std::memcpy(w.data() + b * bytes + 2, &dmin, 2);
         }
     }
@@ -184,8 +185,8 @@ TEST_CASE("cuda device matvecs equal matvec_cuda", "[cuda][device]") {
     constexpr std::uint32_t n = 40;
     const auto x = random_floats(std::size_t{n} * cols, 8);
     for (const TensorType type :
-         {TensorType::kQ4_K, TensorType::kQ6_K, TensorType::kQ8_0,
-          TensorType::kIQ4_NL, TensorType::kIQ4_XS}) {
+         {TensorType::kQ4_K, TensorType::kQ5_K, TensorType::kQ6_K,
+          TensorType::kQ8_0, TensorType::kIQ4_NL, TensorType::kIQ4_XS}) {
         INFO("type " << static_cast<int>(type));
         // w's address may repeat across types; the pool keys by address.
         cuda_pool_reset();
