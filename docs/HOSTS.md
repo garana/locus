@@ -204,27 +204,27 @@ CUDA's per-op path on models that do not fit the 2 GB card. The
 `backend:` line at startup says which and why.
 
 Against llama.cpp (e8e6c7a, built here: CUDA for sm_50 with `-ngl 99`,
-and CPU-only, 4 threads; 2026-12-12), main bddf5db2 (the Q4_K_M CUDA
-prefill rows with the float4 dequantize of i#1440), `--backend cuda`
+and CPU-only, 4 threads; 2026-12-12), main bddf5db2 (the CUDA prefill
+rows with the float4 dequantize of i#1440 and i#1444), `--backend cuda`
 and `--backend sse4`. tok/s:
 
 | model                      | phase                   | CUDA   | llama.cpp CUDA | share | CPU (sse4) | llama.cpp CPU | share |
 |----------------------------|-------------------------|--------|----------------|-------|------------|---------------|-------|
-| llama-3.2-1b-q8_0          | prefill 512 (501 tok)   | 515.1  | 500.3          | 1.03x | 42.9       | 41.8          | 1.03x |
+| llama-3.2-1b-q8_0          | prefill 512 (501 tok)   | 526.9  | 504.7          | 1.04x | 42.9       | 41.8          | 1.03x |
 | llama-3.2-1b-q8_0          | decode 128              | 46.4   | 36.1           | 1.29x | 9.6        | 10.4          | 0.92x |
-| llama-3.2-1b-q8_0          | prefill 2048 (2121 tok) | 427.8  | 445.0          | 0.96x | 38.9       | 38.3          | 1.02x |
+| llama-3.2-1b-q8_0          | prefill 2048 (2121 tok) | 438.3  | 448.7          | 0.98x | 38.9       | 38.3          | 1.02x |
 | llama-3.2-1b-q4_k_m        | prefill 512 (501 tok)   | 523.0  | 496.6          | 1.05x | 55.3       | 44.2          | 1.25x |
 | llama-3.2-1b-q4_k_m        | decode 128              | 36.8   | 31.4           | 1.17x | 15.7       | 16.0          | 0.98x |
 | llama-3.2-1b-q4_k_m        | prefill 2048 (2121 tok) | 436.5  | 448.0          | 0.97x | 45.9       | 40.7          | 1.13x |
-| qwen2.5-0.5b-instruct-q8_0 | prefill 512 (501 tok)   | 1268.2 | 1185.9         | 1.07x | 107.7      | 108.3         | 0.99x |
+| qwen2.5-0.5b-instruct-q8_0 | prefill 512 (501 tok)   | 1292.9 | 1185.7         | 1.09x | 107.7      | 108.3         | 0.99x |
 | qwen2.5-0.5b-instruct-q8_0 | decode 128              | 82.2   | 80.7           | 1.02x | 21.7       | 24.1          | 0.90x |
-| qwen2.5-0.5b-instruct-q8_0 | prefill 2048 (2154 tok) | 943.1  | 993.5          | 0.95x | 84.7       | 95.2          | 0.89x |
+| qwen2.5-0.5b-instruct-q8_0 | prefill 2048 (2154 tok) | 961.5  | 994.6          | 0.97x | 84.7       | 95.2          | 0.89x |
 
-On CUDA the long prompt's prefill trails a little (0.95x to 0.97x), the
-512-token one leads (1.03x to 1.07x), and decode leads even though
+On CUDA the long prompt's prefill trails a little (0.97x to 0.98x), the
+512-token one leads (1.04x to 1.09x), and decode leads even though
 locus decodes after its 501-token prompt and llama-bench from an empty
-context. On the CPU, decode
-trails by 2% to 10%, and so does Qwen2.5's long prompt (0.89x).
+context. On the CPU, decode trails by 2% to 10%, and so does Qwen2.5's
+long prompt (0.89x).
 
 | workload                         | default (CPU) | llama.cpp CPU | `--backend cuda` | llama.cpp CUDA | source      |
 |----------------------------------|---------------|---------------|------------------|----------------|-------------|
