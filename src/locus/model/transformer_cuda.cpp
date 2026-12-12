@@ -315,26 +315,40 @@ bool TransformerModel::cuda_forward(
         if (!ok) {
             break;
         }
+        // The last layer's output is read only for the tokens with
+        // logits: none in a chunk before the prompt's last, the last
+        // token in that one. So its FFN runs for those m tokens only, from
+        // row t0 (as the CPU forward and llama.cpp's inp_out_ids; i#1446);
+        // x's rows below t0 then keep the attention's sum, never read.
+        const std::uint32_t m =
+            l + 1 == L && !all_logits ? (with_head ? 1u : 0u) : n;
+        const std::size_t t0 = n - m;
         ok = op.kv_attend(
                  attend_args(cache, l, mirror, blocks, meta, n, hp_, b, qd)) &&
              cuda_dev_matvec_batch(lay.wo, b.att, b.o, n, b.scratch) &&
-             cuda_dev_add(b.x, b.o, std::size_t{n} * E) &&
-             cuda_dev_rmsnorm(b.x, fn, eps, b.xb, E, n) &&
-             cuda_dev_matvec_batch(lay.w_gate, b.xb, b.gate, n, b.scratch) &&
-             cuda_dev_matvec_batch(lay.w_up, b.xb, b.up, n, b.scratch) &&
-             cuda_dev_silu_mul(b.gate, b.up, std::size_t{n} * ff) &&
-             cuda_dev_matvec_batch(lay.w_down, b.gate, b.o, n, b.scratch) &&
              cuda_dev_add(b.x, b.o, std::size_t{n} * E);
+        if (!ok || m == 0) {
+            continue;
+        }
+        float* x0 = b.x + t0 * E;
+        float* xb0 = b.xb + t0 * E;
+        ok = cuda_dev_rmsnorm(x0, fn, eps, xb0, E, m) &&
+             cuda_dev_matvec_batch(lay.w_gate, xb0, b.gate, m, b.scratch) &&
+             cuda_dev_matvec_batch(lay.w_up, xb0, b.up, m, b.scratch) &&
+             cuda_dev_silu_mul(b.gate, b.up, std::size_t{m} * ff) &&
+             cuda_dev_matvec_batch(lay.w_down, b.gate, b.o, m, b.scratch) &&
+             cuda_dev_add(x0, b.o, std::size_t{m} * E);
     }
-    if (ok) {
+    // The output norm and the head for the nh tokens with logits only
+    // (the rows the last layer's FFN wrote); nothing without a head.
+    if (ok && with_head) {
         const float* on = cuda_dev_const(out_norm_.data(), E);
-        ok = on != nullptr && cuda_dev_rmsnorm(b.x, on, eps, b.xb, E, n) &&
-             (!with_head ||
-              (all_logits
-                   ? cuda_dev_matvec_batch(head, b.xb, b.logits, n,
-                                           b.scratch)
-                   : cuda_dev_matvec(head, b.xb + std::size_t{n - 1} * E,
-                                     b.logits)));
+        const std::size_t h0 = std::size_t{n - nh} * E;
+        ok = on != nullptr &&
+             cuda_dev_rmsnorm(b.x + h0, on, eps, b.xb + h0, E, nh) &&
+             (all_logits
+                  ? cuda_dev_matvec_batch(head, b.xb, b.logits, n, b.scratch)
+                  : cuda_dev_matvec(head, b.xb + h0, b.logits));
     }
     ok = cuda_dev_finish() && ok;
     std::vector<float> stage(std::size_t{n} * stage_stride);
@@ -347,7 +361,9 @@ bool TransformerModel::cuda_forward(
          !cuda_dev_download(R == V ? logits.data() : packed.data(), b.logits,
                             std::size_t{nh} * R)) ||
         !cuda_dev_download(stage.data(), b.stage, stage.size()) ||
-        !cuda_dev_download(ws.xb.data(), b.xb + std::size_t{n - 1} * E, E)) {
+        (with_head &&
+         !cuda_dev_download(ws.xb.data(), b.xb + std::size_t{n - 1} * E,
+                            E))) {
         return false;
     }
     store_kv_rows(cache, seqs, pos, n, stage, stage_stride, kvd, L);
