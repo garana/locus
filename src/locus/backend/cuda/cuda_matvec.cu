@@ -3063,6 +3063,11 @@ std::atomic<bool> g_pool_alive{false};
  *  WeightPool::expect): the tile kernels run instead. */
 std::atomic<bool> g_gemm_tight{false};
 
+/** Set when free_vram_for_kv turned the GEMM off for a KV mirror (not
+ *  WeightPool::expect): kv_room_back turns it on again once the mirror
+ *  is gone. Cleared wherever g_gemm_tight is cleared. */
+std::atomic<bool> g_gemm_kv_off{false};
+
 #ifdef LOCUS_HAS_CUBLAS
 std::mutex g_cublas_mu;
 std::unordered_map<int, cublasHandle_t> g_cublas;
@@ -3319,6 +3324,7 @@ class WeightPool {
         cap_ = bytes;
         expect_ = 0;  // a new budget forgets what a model expected
         g_gemm_tight.store(false, std::memory_order_relaxed);
+        g_gemm_kv_off.store(false, std::memory_order_relaxed);
         if (budget_ == 0) {
             init_budget();
         }
@@ -3360,6 +3366,7 @@ class WeightPool {
         // The flag follows the model now expected: a smaller one loaded
         // after a tight one gets the GEMM back.
         g_gemm_tight.store(false, std::memory_order_relaxed);
+        g_gemm_kv_off.store(false, std::memory_order_relaxed);
         if (budget_ == 0) {
             init_budget();
         }
@@ -3428,6 +3435,7 @@ class WeightPool {
         used_ = 0;
         expect_ = 0;
         g_gemm_tight.store(false, std::memory_order_relaxed);
+        g_gemm_kv_off.store(false, std::memory_order_relaxed);
         note_used();
         device_ = -1;  // next access re-binds (i#24): a reset may precede
                        // a rebind to a different device; a stale device_
@@ -5186,13 +5194,21 @@ unsigned blocks_for(std::size_t n, unsigned threads = 256) {
     return static_cast<unsigned>((n + threads - 1) / threads);
 }
 
-/** Token t's K and V rows (kv_dim floats each) to the mirror at
- *  rows[t] + layer_off (V v_off further) and to the host staging copy
- *  at t * stage_stride + stage_off (V kv_dim further). */
+__device__ __forceinline__ void kv_put(float* m, float x) { *m = x; }
+/** Rounded to nearest even, as the host's f32_to_f16 stores a row. */
+__device__ __forceinline__ void kv_put(__half* m, float x) {
+    *m = __float2half_rn(x);
+}
+
+/** Token t's K and V rows (kv_dim floats each) to the mirror (of T:
+ *  float, or __half for an f16 cache) at rows[t] + layer_off (V v_off
+ *  further), and to the host staging copy at t * stage_stride +
+ *  stage_off (V kv_dim further) as they are. */
+template <class T>
 __global__ void dev_kv_scatter_kernel(
     const float* __restrict__ k, const float* __restrict__ v,
     std::uint32_t kv_dim, const std::uint64_t* __restrict__ rows,
-    std::size_t layer_off, std::size_t v_off, float* __restrict__ mirror,
+    std::size_t layer_off, std::size_t v_off, T* __restrict__ mirror,
     float* __restrict__ stage, std::size_t stage_stride,
     std::size_t stage_off) {
     const std::uint32_t t = blockIdx.y;
@@ -5202,9 +5218,9 @@ __global__ void dev_kv_scatter_kernel(
     }
     const float kk = k[std::size_t{t} * kv_dim + i];
     const float vv = v[std::size_t{t} * kv_dim + i];
-    float* m = mirror + rows[t] + layer_off + i;
-    m[0] = kk;
-    m[v_off] = vv;
+    T* m = mirror + rows[t] + layer_off + i;
+    kv_put(m, kk);
+    kv_put(m + v_off, vv);
     float* s = stage + t * stage_stride + stage_off + i;
     s[0] = kk;
     s[kv_dim] = vv;
@@ -5357,12 +5373,20 @@ bool cuda_dev_upload_bytes(void* d, const void* h, std::size_t bytes) {
 bool cuda_dev_kv_scatter(const float* dk, const float* dv,
                          std::uint32_t n, std::uint32_t kv_dim,
                          const std::uint64_t* drows, std::size_t layer_off,
-                         std::size_t v_off, float* mirror, float* stage,
-                         std::size_t stage_stride, std::size_t stage_off) {
+                         std::size_t v_off, void* mirror, bool half,
+                         float* stage, std::size_t stage_stride,
+                         std::size_t stage_off) {
     const ProfScope prof("kv_scatter");
-    dev_kv_scatter_kernel<<<dim3(blocks_for(kv_dim), n), 256>>>(
-        dk, dv, kv_dim, drows, layer_off, v_off, mirror, stage,
-        stage_stride, stage_off);
+    const dim3 grid(blocks_for(kv_dim), n);
+    if (half) {
+        dev_kv_scatter_kernel<<<grid, 256>>>(
+            dk, dv, kv_dim, drows, layer_off, v_off,
+            static_cast<__half*>(mirror), stage, stage_stride, stage_off);
+    } else {
+        dev_kv_scatter_kernel<<<grid, 256>>>(
+            dk, dv, kv_dim, drows, layer_off, v_off,
+            static_cast<float*>(mirror), stage, stage_stride, stage_off);
+    }
     return cuda_ok(cudaGetLastError());
 }
 
@@ -5404,12 +5428,20 @@ bool cuda_detail::free_vram_for_kv(int step) {
     }
     if (step == 1 && !g_gemm_tight.load(std::memory_order_relaxed)) {
         g_gemm_tight.store(true, std::memory_order_relaxed);
+        g_gemm_kv_off.store(true, std::memory_order_relaxed);
 #ifdef LOCUS_HAS_CUBLAS
         release_device_cublas();
 #endif
         return true;
     }
     return false;
+}
+
+void cuda_detail::kv_room_back() {
+    if (g_gemm_kv_off.exchange(false, std::memory_order_relaxed)) {
+        // device_cublas makes the handle again when the GEMM next runs.
+        g_gemm_tight.store(false, std::memory_order_relaxed);
+    }
 }
 
 }  // namespace locus::backend

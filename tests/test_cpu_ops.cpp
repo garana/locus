@@ -88,6 +88,32 @@ TEST_CASE("f16 conversion rounds ties to even including subnormals",
     REQUIRE(f32_to_f16(-1.5f * kSubUlp) == (0x8000 | 0x0002));
 }
 
+TEST_CASE("f16 conversion overflows and NaNs as IEEE round to nearest",
+          "[ops]") {
+    // The CUDA scatter rounds an F16 cache's mirror with
+    // __float2half_rn and the host pool with f32_to_f16 (i#1420); both
+    // must give the IEEE result here too. 65504 is the largest half,
+    // 65520 the tie to the next (2^16), which rounds to infinity.
+    const float kTie = 65520.0f;
+    REQUIRE(f32_to_f16(65504.0f) == 0x7bff);
+    REQUIRE(f32_to_f16(std::nextafter(kTie, 0.0f)) == 0x7bff);
+    REQUIRE(f32_to_f16(kTie) == 0x7c00);
+    REQUIRE(f32_to_f16(1e6f) == 0x7c00);
+    REQUIRE(f32_to_f16(-kTie) == 0xfc00);
+    REQUIRE(f32_to_f16(std::numeric_limits<float>::infinity()) == 0x7c00);
+    REQUIRE(f32_to_f16(-std::numeric_limits<float>::infinity()) == 0xfc00);
+    // A NaN stays a NaN (the payload may differ from the device's).
+    const std::uint16_t nan = f32_to_f16(std::nanf(""));
+    REQUIRE((nan & 0x7c00) == 0x7c00);
+    REQUIRE((nan & 0x03ff) != 0);
+    // The smallest subnormal's half rounds to zero (a tie, to even),
+    // just above it to the smallest subnormal.
+    const float kSubUlp = std::ldexp(1.0f, -24);
+    REQUIRE(f32_to_f16(0.5f * kSubUlp) == 0x0000);
+    REQUIRE(f32_to_f16(std::nextafter(0.5f * kSubUlp, 1.0f)) == 0x0001);
+    REQUIRE(f32_to_f16(-0.0f) == 0x8000);
+}
+
 TEST_CASE("rmsnorm matches the closed form", "[ops]") {
     const float x[] = {3.0f, 4.0f};
     const float w[] = {1.0f, 2.0f};

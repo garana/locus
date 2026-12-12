@@ -46,7 +46,7 @@ TEST_CASE("cuda attention over the KV mirror matches the host",
     g.n_blocks = 12;
     PagedKvCache cache(g);
     void* dev = locus::backend::cuda_kv_mirror_alloc(
-        PagedKvCache::pool_floats(g));
+        PagedKvCache::pool_floats(g), sizeof(float));
     REQUIRE(dev != nullptr);
     cache.attach_mirror({dev, &locus::backend::cuda_kv_mirror_store,
                          &locus::backend::cuda_kv_mirror_free,
@@ -177,6 +177,96 @@ TEST_CASE("cuda attention over the KV mirror matches the host",
         cuda.ops, plain, ps, layer, hp, 0, 1, q.data(), out.data(), width));
 }
 
+// i#1420: an F16 cache's mirror holds its halves, so the device reads
+// what the host does: decode (8 halves a load at hd 32, one a lane at
+// hd 4) for every group, and the flash prefill (hd 64) match the host
+// over the stored rows.
+TEST_CASE("cuda attention over an F16 cache's mirror matches the host",
+          "[cuda][attention][mirror]") {
+    if (!locus::backend::cuda_backend_usable()) {
+        SKIP("no usable CUDA device");
+    }
+    const auto& cuda = *locus::backend::find_backend("cuda");
+    for (const std::uint32_t hd : {32u, 4u, 64u}) {
+        INFO("hd " << hd);
+        const std::uint32_t n_kv = hd == 4 ? 8 : 2, layer = 1;
+        PagedKvCache::Geometry g;
+        g.n_layers = 2;
+        g.kv_dim = n_kv * hd;  // a multiple of 32, as F16 needs
+        g.block_tokens = 16;
+        g.n_blocks = 12;
+        g.kv_type = locus::kv::KvType::kF16;
+        PagedKvCache cache(g);
+        void* dev = locus::backend::cuda_kv_mirror_alloc(
+            PagedKvCache::pool_floats(g), cache.mirror_elem_bytes());
+        REQUIRE(dev != nullptr);
+        cache.attach_mirror({dev, &locus::backend::cuda_kv_mirror_store,
+                             &locus::backend::cuda_kv_mirror_free,
+                             &locus::backend::cuda_kv_mirror_commit});
+        Seq other, seq;
+        REQUIRE(cache.ensure_capacity(other, 32));
+        constexpr std::uint32_t n_pos = 100;
+        REQUIRE(cache.ensure_capacity(seq, n_pos));
+        std::mt19937 rng(1420 + hd);
+        std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+        std::vector<float> row(g.kv_dim);
+        // The stored rows, widened, for the host reference.
+        std::vector<float> kd(std::size_t{n_pos} * g.kv_dim),
+            vd(kd.size());
+        for (std::uint32_t t = 0; t < n_pos; ++t) {
+            for (bool value : {false, true}) {
+                for (auto& x : row) {
+                    x = ud(rng);
+                }
+                cache.store_row(seq, layer, t, value, row);
+                cache.load_row(seq, layer, t, value,
+                               {(value ? vd : kd).data() +
+                                    std::size_t{t} * g.kv_dim,
+                                g.kv_dim});
+            }
+        }
+        cache.sync_rows(seq, layer, 0, n_pos);
+        const auto kat = [&](std::uint32_t t) -> const float* {
+            return kd.data() + std::size_t{t} * g.kv_dim;
+        };
+        const auto vat = [&](std::uint32_t t) -> const float* {
+            return vd.data() + std::size_t{t} * g.kv_dim;
+        };
+        for (std::uint32_t grp = 1; grp <= 8; ++grp) {
+            INFO("group " << grp);
+            locus::model::Hparams hp;
+            hp.n_heads = n_kv * grp;
+            hp.n_kv_heads = n_kv;
+            hp.head_dim = hd;
+            hp.kq_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+            const std::size_t w = std::size_t{hp.n_heads} * hd;
+            // One decode query, then a 5-query chunk of one sequence (the
+            // flash kernel at hd 64).
+            for (const std::uint32_t n_q : {1u, 5u}) {
+                INFO("n_q " << n_q);
+                const std::uint32_t base = n_pos - n_q;
+                std::vector<float> q(n_q * w), out(n_q * w), ref(w);
+                for (auto& x : q) {
+                    x = ud(rng);
+                }
+                REQUIRE(locus::model::device_gqa_attend(
+                    cuda.ops, cache, seq, layer, hp, base, n_q, q.data(),
+                    out.data(), w));
+                for (std::uint32_t i = 0; i < n_q; ++i) {
+                    locus::model::gqa_attend(q.data() + i * w, ref.data(),
+                                             hp.n_heads, hd, grp, base + i,
+                                             hp.kq_scale, kat, vat);
+                    for (std::size_t j = 0; j < w; ++j) {
+                        REQUIRE(out[i * w + j] ==
+                                Catch::Approx(ref[j]).epsilon(1e-4).margin(
+                                    1e-5));
+                    }
+                }
+            }
+        }
+    }
+}
+
 // i#1254: a prefill chunk of one sequence at head width 64 or 128 takes
 // the flash kernel (K / V tiles in shared memory, an online softmax);
 // it tracks the host attention for every group the CUDA path takes, a
@@ -199,7 +289,7 @@ TEST_CASE("cuda flash prefill attention tracks the host",
         g.n_blocks = 12;
         PagedKvCache cache(g);
         void* dev = locus::backend::cuda_kv_mirror_alloc(
-            PagedKvCache::pool_floats(g));
+            PagedKvCache::pool_floats(g), sizeof(float));
         REQUIRE(dev != nullptr);
         cache.attach_mirror({dev, &locus::backend::cuda_kv_mirror_store,
                              &locus::backend::cuda_kv_mirror_free,

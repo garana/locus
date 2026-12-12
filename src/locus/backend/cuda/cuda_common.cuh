@@ -35,6 +35,18 @@ void ensure_device();
 bool free_vram_for_kv(int step);
 
 /**
+ * Turns the prefill GEMM on again when free_vram_for_kv turned it off,
+ * once a KV mirror freed its memory (i#1420): a cache that dropped its
+ * mirror on a full card would otherwise prefill with the tile kernels
+ * for the rest of the run (Llama 1B Q8_0 at 8k tokens on a 2 GB card:
+ * 27 tok/s, against 33 with no mirror). The flag is per process: with
+ * two mirrors on one card, freeing one turns the GEMM on while the other
+ * may still fill it; the GEMM then gets scratch only when scratch_room
+ * allows, else the tile kernels run, so it slows, it does not fail.
+ */
+void kv_room_back();
+
+/**
  * cudaDeviceSynchronize after a launch, charging the wait to the CUDA
  * metrics (i#285): one submit and the host time until the device is
  * done. A call may launch more than one kernel, so dispatches stays 0.
