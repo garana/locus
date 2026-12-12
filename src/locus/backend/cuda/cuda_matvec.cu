@@ -3068,6 +3068,16 @@ std::atomic<bool> g_gemm_tight{false};
  *  is gone. Cleared wherever g_gemm_tight is cleared. */
 std::atomic<bool> g_gemm_kv_off{false};
 
+/** How many times g_gemm_tight changed (cuda_gemm_changes). */
+std::atomic<std::uint64_t> g_gemm_changes{0};
+
+/** Stores g_gemm_tight, counting a change in g_gemm_changes. */
+void set_gemm_tight(bool on) {
+    if (g_gemm_tight.exchange(on, std::memory_order_relaxed) != on) {
+        g_gemm_changes.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 #ifdef LOCUS_HAS_CUBLAS
 std::mutex g_cublas_mu;
 std::unordered_map<int, cublasHandle_t> g_cublas;
@@ -3323,7 +3333,7 @@ class WeightPool {
         budget_ = bytes;
         cap_ = bytes;
         expect_ = 0;  // a new budget forgets what a model expected
-        g_gemm_tight.store(false, std::memory_order_relaxed);
+        set_gemm_tight(false);
         g_gemm_kv_off.store(false, std::memory_order_relaxed);
         if (budget_ == 0) {
             init_budget();
@@ -3365,7 +3375,7 @@ class WeightPool {
         expect_ = weight_bytes;
         // The flag follows the model now expected: a smaller one loaded
         // after a tight one gets the GEMM back.
-        g_gemm_tight.store(false, std::memory_order_relaxed);
+        set_gemm_tight(false);
         g_gemm_kv_off.store(false, std::memory_order_relaxed);
         if (budget_ == 0) {
             init_budget();
@@ -3389,7 +3399,7 @@ class WeightPool {
             // squeezed them (Llama 1B Q8_0, 167 MB spare: prefill 43
             // tok/s with the GEMM, 138 without). The tile kernels run.
             if (room - weight_bytes < kScratchFloor + kGemmSpare) {
-                g_gemm_tight.store(true, std::memory_order_relaxed);
+                set_gemm_tight(true);
                 return true;
             }
         }
@@ -3434,7 +3444,7 @@ class WeightPool {
         table_.clear();
         used_ = 0;
         expect_ = 0;
-        g_gemm_tight.store(false, std::memory_order_relaxed);
+        set_gemm_tight(false);
         g_gemm_kv_off.store(false, std::memory_order_relaxed);
         note_used();
         device_ = -1;  // next access re-binds (i#24): a reset may precede
@@ -4906,7 +4916,11 @@ bool cuda_gemm_tight() {
 }
 
 void cuda_set_gemm_tight(bool on) {
-    g_gemm_tight.store(on, std::memory_order_relaxed);
+    set_gemm_tight(on);
+}
+
+std::uint64_t cuda_gemm_changes() {
+    return g_gemm_changes.load(std::memory_order_relaxed);
 }
 
 void matvec_batch_cuda(const Mat& w, std::span<const float> x_batch,
@@ -5427,7 +5441,7 @@ bool cuda_detail::free_vram_for_kv(int step) {
         return freed;
     }
     if (step == 1 && !g_gemm_tight.load(std::memory_order_relaxed)) {
-        g_gemm_tight.store(true, std::memory_order_relaxed);
+        set_gemm_tight(true);
         g_gemm_kv_off.store(true, std::memory_order_relaxed);
 #ifdef LOCUS_HAS_CUBLAS
         release_device_cublas();
@@ -5440,7 +5454,7 @@ bool cuda_detail::free_vram_for_kv(int step) {
 void cuda_detail::kv_room_back() {
     if (g_gemm_kv_off.exchange(false, std::memory_order_relaxed)) {
         // device_cublas makes the handle again when the GEMM next runs.
-        g_gemm_tight.store(false, std::memory_order_relaxed);
+        set_gemm_tight(false);
     }
 }
 

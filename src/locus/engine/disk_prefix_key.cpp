@@ -119,6 +119,7 @@ DiskKey disk_key_for(const gguf::GgufFile& g, const std::string& path,
         // first settles the second (the pool's expect), so it is asked
         // first.
         o = fnv(o, m.cuda_forward_on());
+        k.gemm_changes = backend::cuda_gemm_changes();
         o = fnv(o, backend::cuda_prefill_gemm_on() &&
                        !backend::cuda_gemm_tight());
     }

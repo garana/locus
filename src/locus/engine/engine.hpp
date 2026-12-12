@@ -307,6 +307,8 @@ class Engine {
     std::uint64_t disk_prefix_refused_tokens() const {
         return disk_refused_tokens_;
     }
+    /** Whether the disk tier closed for this run (disk_open, i#1410). */
+    bool disk_prefix_closed() const { return disk_closed_; }
 
     /** Invoked after each newly sampled token (streaming). */
     std::function<void(const Request&, tok::TokenId)> on_token;
@@ -443,6 +445,12 @@ class Engine {
      * cap). */
     bool write_back(std::span<const tok::TokenId> key,
                     const std::vector<kv::BlockId>& blocks);
+    /** @returns false, from then on, once this run computes K/V another
+     * way than the store's key says (i#1410): the CUDA prefill GEMM
+     * went off or on (cuda_gemm_changes moved), or the KV mirror that
+     * device attention read was dropped. The disk tier is then neither
+     * read nor written. */
+    bool disk_open();
     /** @returns The first n tokens of r's context: prompt, then the
      *  output so far. */
     std::vector<tok::TokenId> context_of(const Request& r,
@@ -494,6 +502,9 @@ class Engine {
     std::uint64_t disk_loaded_tokens_ = 0;
     std::uint64_t disk_swapped_tokens_ = 0;
     std::uint64_t disk_refused_tokens_ = 0;
+    bool disk_closed_ = false;
+    /** The model runs on CUDA (disk_open reads the GEMM switch). */
+    bool disk_cuda_ = false;
     // After cache_: destroyed first, so a read in flight finishes
     // before the pool it writes goes away.
     std::unique_ptr<DiskPrefixWorker> disk_worker_;

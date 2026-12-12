@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "locus/backend/variants.hpp"
 #include "locus/model/expert_metrics.hpp"
 #include "locus/model/speculative.hpp"
 
@@ -72,6 +73,7 @@ Engine::Engine(const model::TransformerModel& m, tok::TokenId eos,
         }
         // Device attention over a KV mirror (CUDA) gives other K/V
         // bits than the host's; only this cache knows if it has one.
+        disk_cuda_ = m.active_backend().name == "cuda";
         cfg_.disk_prefix->set_device_attention(
             cache_.mirror_data() != nullptr &&
             m.active_backend().ops.kv_attend != nullptr);
@@ -139,6 +141,9 @@ Engine::~Engine() {
     // files just written.
     try {
         disk_worker_->drain();
+        if (!disk_open()) {
+            return;
+        }
         struct Entry {
             std::span<const tok::TokenId> key;
             const std::vector<kv::BlockId>* blocks;
@@ -606,7 +611,7 @@ void Engine::preempt(std::uint64_t victim_id) {
     // victim, whose recompute costs most, is written here from the pool
     // itself, before its blocks are freed: no copy, at the cost of this
     // step waiting for the disk (i#642).
-    if (disk_worker_) {
+    if (disk_worker_ && disk_open()) {
         const std::uint32_t bt = cache_.geometry().block_tokens;
         const std::uint32_t n = std::min(
             v.seq.n_tokens / bt,
@@ -819,7 +824,7 @@ std::vector<tok::TokenId> Engine::context_of(const Request& r,
 }
 
 bool Engine::try_disk_load(Request& r) {
-    if (r.n_fed != r.reused_prefix_tokens) {
+    if (r.n_fed != r.reused_prefix_tokens || !disk_open()) {
         return false;
     }
     // The tokens to cover: the prompt, and for a readmitted victim the
@@ -915,11 +920,25 @@ void Engine::absorb_disk_loads() {
     }
 }
 
+bool Engine::disk_open() {
+    if (disk_closed_) {
+        return false;
+    }
+    const DiskKey& k = cfg_.disk_prefix->key();
+    // The GEMM switch is process wide: only a CUDA run uses it.
+    if ((!disk_cuda_ || backend::cuda_gemm_changes() == k.gemm_changes) &&
+        (!k.device_attention || cache_.mirror_data() != nullptr)) {
+        return true;
+    }
+    disk_closed_ = true;
+    return false;
+}
+
 bool Engine::write_back(std::span<const tok::TokenId> key,
                         const std::vector<kv::BlockId>& blocks) {
     const auto n = static_cast<std::uint32_t>(blocks.size());
     const std::size_t bb = cache_.block_bytes();
-    if (n == 0) {
+    if (n == 0 || !disk_open()) {
         return false;
     }
     if (cfg_.disk_prefix->find(key) >= n) {

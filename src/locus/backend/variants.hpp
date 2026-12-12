@@ -694,6 +694,14 @@ bool cuda_gemm_tight();
 void cuda_set_gemm_tight(bool on);
 
 /**
+ * @returns How many times cuda_gemm_tight changed in this process: at a
+ *     model's expect, when a KV mirror took the GEMM's room or gave it
+ *     back, or by the seam. A disk prefix store closes when it moves
+ *     (i#1410). 0 on non-CUDA builds.
+ */
+std::uint64_t cuda_gemm_changes();
+
+/**
  * @returns Whether CUDA prefill chunks of 32 tokens or more run as a
  *     dequantize plus cuBLAS GEMM (i#1200): a build with cuBLAS, and
  *     LOCUS_CUDA_GEMM not 0; false on non-CUDA builds.

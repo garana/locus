@@ -869,7 +869,11 @@ guarding the default path.
   experts run: routed on the GPU, or on the host with the picks on the
   GPU or on the CPU (i#1179), settled once the KV pool exists; a model with
   the MoE hybrid on is refused, since its hot set follows the requests
-  served before, and so are remote experts, #1185),
+  served before, and so are remote experts, #1185;
+  on CUDA the whole-model forward or the per-op path and the prefill
+  GEMM or the tile kernels, both picked from the free VRAM at load; a
+  full card can turn the GEMM off and on, or drop the KV mirror, during
+  a run, and the engine then stops using the tier for that run, i#1410),
   the tokens and a checksum per block, so a mismatch
   or a torn file reads as a miss; a byte cap evicts the least recently
   used file. The checksums catch damage, not tampering, so the
