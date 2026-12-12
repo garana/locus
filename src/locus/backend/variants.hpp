@@ -677,9 +677,18 @@ std::size_t cuda_pool_budget();
  * i#1407): the budget rises to them when the free VRAM holds them plus
  * a scratch floor (not when LOCUS_GPU_POOL_MB sets it), and the prefill
  * GEMM grows its scratch only when the expected weights not uploaded yet
- * still fit. No-op on non-CUDA builds.
+ * still fit. Each `owner` (a live model) keeps its own claim, and the
+ * pool settles on the largest, so with two models on one card a forward
+ * of either moves nothing (i#1436). No-op on non-CUDA builds.
  */
-void cuda_pool_expect(std::size_t weight_bytes);
+void cuda_pool_expect(const void* owner, std::size_t weight_bytes);
+
+/**
+ * Drops `owner`'s claim (cuda_pool_expect) when its model goes, so the
+ * budget and the prefill GEMM's switch follow the models left. No-op
+ * when it made none, and on non-CUDA builds.
+ */
+void cuda_pool_forget(const void* owner);
 
 /**
  * @returns Whether the expected weights fit so tightly that the prefill

@@ -405,7 +405,12 @@ TEST_CASE("kv mirror: freeing a mirror that filled the card gives the "
     }
     CHECK_FALSE(locus::backend::cuda_kv_mirror_commit(dev, 0, n));
     CHECK(locus::backend::cuda_gemm_tight());  // turned off for the KV
+    // i#1436: another cache's mirror, still there, keeps it off.
+    void* other = locus::backend::cuda_kv_mirror_alloc(1024, 2);
+    REQUIRE(other != nullptr);
     locus::backend::cuda_kv_mirror_free(dev);
+    CHECK(locus::backend::cuda_gemm_tight());
+    locus::backend::cuda_kv_mirror_free(other);
     CHECK_FALSE(locus::backend::cuda_gemm_tight());
     locus::backend::cuda_pool_set_budget(0);
 }
