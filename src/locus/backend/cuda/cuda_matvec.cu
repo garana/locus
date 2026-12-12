@@ -4265,18 +4265,30 @@ __global__ void dequant_ksb_kernel(const std::uint8_t* w, float* dst,
         make_float4(hi[0], hi[1], hi[2], hi[3]);
 }
 
-/** A Q8_0 weight dequantized to f32 (d * q), one thread per value. */
+/** A Q8_0 weight dequantized to f32 (d * q), 8 values a thread (n is a
+ *  multiple of 32): four 16-bit loads (the 34-byte blocks are only
+ *  2-byte aligned) and two float4 stores. One value a thread kept too
+ *  few bytes in flight and wrote about 25 GB/s on the GTX 750 Ti. */
 __global__ void dequant_q8_0_kernel(const std::uint8_t* w, float* dst,
                                     std::size_t n) {
-    const std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+    const std::size_t i =
+        (std::size_t{blockIdx.x} * blockDim.x + threadIdx.x) * 8;
     if (i >= n) {
         return;
     }
     const std::uint8_t* blk = w + (i / 32) * 34;
-    std::uint16_t dh;
-    memcpy(&dh, blk, 2);
-    const float d = __half2float(__ushort_as_half(dh));
-    dst[i] = d * static_cast<float>(static_cast<std::int8_t>(blk[2 + i % 32]));
+    const auto* q16 = reinterpret_cast<const std::uint16_t*>(blk + 2 + i % 32);
+    const float d = __half2float(
+        __ushort_as_half(__ldg(reinterpret_cast<const std::uint16_t*>(blk))));
+    float v[8];
+    for (int k = 0; k < 4; ++k) {
+        const std::uint16_t p = __ldg(q16 + k);
+        v[2 * k] = d * static_cast<float>(static_cast<std::int8_t>(p & 0xff));
+        v[2 * k + 1] = d * static_cast<float>(static_cast<std::int8_t>(p >> 8));
+    }
+    auto* o = reinterpret_cast<float4*>(dst + i);
+    o[0] = make_float4(v[0], v[1], v[2], v[3]);
+    o[1] = make_float4(v[4], v[5], v[6], v[7]);
 }
 
 }  // namespace
@@ -4402,7 +4414,8 @@ bool launch_gemm(gguf::TensorType type, const std::uint8_t* w,
             break;
         default: {  // kQ8_0
             const std::size_t vals = std::size_t{rows} * cols;
-            dequant_q8_0_kernel<<<static_cast<unsigned>((vals + 255) / 256),
+            dequant_q8_0_kernel<<<static_cast<unsigned>((vals / 8 + 255) /
+                                                        256),
                                   256>>>(w, deq, vals);
             break;
         }
