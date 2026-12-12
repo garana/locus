@@ -195,6 +195,71 @@ TEST_CASE("forward_batch with empty logits skips the head but not the "
     }
 }
 
+// i#1431: a prefill chunk's last layer runs attention, wo and the FFN
+// only for the tokens whose output is read (none before the prompt's
+// last chunk, the last token in it), but its K and V rows for all. Against
+// a prefill that keeps every token (all_logits): the prompt's last logits
+// agree within float order, and the next decoded token's logits are the
+// same bits, as both caches hold the same rows.
+TEST_CASE("a prefill chunk's last layer keeps every token's K and V rows",
+          "[model][batch]") {
+    if (!std::filesystem::exists(stories_path())) {
+        SKIP("stories260K.gguf absent");
+    }
+    auto g = locus::gguf::GgufFile::open(stories_path());
+    auto model = TransformerModel::load(g);
+    const std::uint32_t V = model.hparams().n_vocab;
+    const std::vector<locus::tok::TokenId> first = {3, 9, 7, 1, 2, 8, 4};
+    const std::vector<locus::tok::TokenId> second = {5, 4, 6, 10, 11};
+    const std::vector<locus::tok::TokenId> next = {12};
+    const auto n =
+        static_cast<std::uint32_t>(first.size() + second.size() + 1);
+
+    for (const auto& be : locus::backend::backends()) {
+        if (!be.available || !be.selectable || !be.ops.cpu ||
+            be.name == "metal") {
+            continue;
+        }
+        DYNAMIC_SECTION("backend " << be.name) {
+            model.use_backend(be);
+            // keep_all: every chunk with all_logits (every token through
+            // the last layer); else empty logits, then the last token's.
+            const auto run = [&](bool keep_all, std::vector<float>& last) {
+                auto c = model.make_cache(32);
+                auto w = model.make_workspace();
+                Seq s;
+                REQUIRE(c.ensure_capacity(s, n));
+                std::vector<float> all(first.size() * V);
+                model.forward_batch(
+                    first, c, s, w,
+                    keep_all ? std::span<float>(all) : std::span<float>(),
+                    keep_all);
+                all.resize(second.size() * V);
+                last.assign(V, 0.0f);
+                if (keep_all) {
+                    model.forward_batch(second, c, s, w, all, true);
+                    std::copy_n(all.end() - V, V, last.begin());
+                } else {
+                    model.forward_batch(second, c, s, w, last);
+                }
+                std::vector<float> dec(V);
+                model.forward_batch(next, c, s, w, dec);
+                REQUIRE(s.n_tokens == n);
+                c.release(s);
+                return dec;
+            };
+            std::vector<float> last_all, last_skip;
+            const std::vector<float> dec_all = run(true, last_all);
+            const std::vector<float> dec_skip = run(false, last_skip);
+            REQUIRE(dec_skip == dec_all);
+            for (std::uint32_t r = 0; r < V; ++r) {
+                REQUIRE(std::abs(last_skip[r] - last_all[r]) <=
+                        1e-4f * std::max(1.0f, std::abs(last_all[r])));
+            }
+        }
+    }
+}
+
 // i#257: on vulkan, a chunk with input embeddings runs as one GPU batch
 // (vulkan_forward_batch with the embedding rows), not one GPU forward
 // per position. It must track the CPU's per-position forward_layers
