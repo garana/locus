@@ -411,6 +411,53 @@ TEST_CASE("engine refuses a disk tier whose key does not match",
     REQUIRE_THROWS_AS(Engine(model, tok.eos_id(), cfg), std::invalid_argument);
 }
 
+// i#1410: the CUDA prefill GEMM can go off and on during a run (a KV
+// mirror takes its room, then gives it back), so the run's later K/V
+// are not what the key computed at startup says. Once the switch moves,
+// the engine neither reads nor writes the store; a run keyed after the
+// move uses it again.
+TEST_CASE("engine closes the disk tier when the CUDA GEMM switch moves",
+          "[engine][disk_prefix][cuda]") {
+    if (!fs::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    if (!locus::backend::cuda_backend_usable()) {
+        SKIP("no usable CUDA device");
+    }
+    Fixture f("cuda");
+    REQUIRE(f.model.active_backend().name == "cuda");
+    TempDir t("locus-edp-gemm");
+    std::size_t bb;
+    DiskKey key = key_for(f.model, bb);
+    key.gemm_changes = locus::backend::cuda_gemm_changes();
+    {
+        auto store = std::make_shared<DiskPrefixStore>(t.dir, key, bb,
+                                                       64 << 20);
+        Engine e(f.model, f.tok.eos_id(), f.config(store));
+        f.fill(e, *store);
+        REQUIRE_FALSE(e.disk_prefix_closed());
+        // Off and back on: the switch ends as it was, but K/V computed
+        // in between could sit in the RAM cache.
+        const bool was = locus::backend::cuda_gemm_tight();
+        locus::backend::cuda_set_gemm_tight(!was);
+        locus::backend::cuda_set_gemm_tight(was);
+        REQUIRE(locus::backend::cuda_gemm_changes() == key.gemm_changes + 2);
+        const auto id = e.submit(f.p, 20);
+        e.run_to_completion();
+        CHECK(e.disk_prefix_closed());
+        CHECK(e.disk_prefix_hits() == 0);
+        CHECK(e.get(id)->generated == f.want);
+    }
+    key.gemm_changes = locus::backend::cuda_gemm_changes();
+    auto store = std::make_shared<DiskPrefixStore>(t.dir, key, bb, 64 << 20);
+    Engine e(f.model, f.tok.eos_id(), f.config(store));
+    const auto id = e.submit(f.p, 20);
+    e.run_to_completion();
+    CHECK_FALSE(e.disk_prefix_closed());
+    CHECK(e.disk_prefix_hits() == 1);
+    CHECK(e.get(id)->generated == f.want);
+}
+
 // i#621: a pool too small for two growing sequences preempts the newer
 // one. With a disk tier its full blocks (prompt and output so far) are
 // written there and read back on readmission instead of recomputed;

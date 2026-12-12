@@ -59,6 +59,11 @@ struct DiskKey {
      *  changes the K/V bits. The header mixes it into `overrides`, so
      *  the layout stays and a default budget keeps its files. */
     std::uint32_t prefill_budget = 0;
+    /** backend::cuda_gemm_changes when disk_key_for read the prefill
+     *  GEMM choice into `overrides`; not stored. When it moves later,
+     *  the run computes K/V with the other choice, so the engine stops
+     *  using the store (i#1410). */
+    std::uint64_t gemm_changes = 0;
 };
 
 /**
