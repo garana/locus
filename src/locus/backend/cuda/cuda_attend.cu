@@ -395,87 +395,62 @@ __global__ void __launch_bounds__(kAttendThreads, group <= 4 ? 8 : 6)
     }
     __syncthreads();
 
-    // Scores. With hd a multiple of W (rows 16-byte aligned): 8 lanes a
-    // row and 4 rows a warp, each lane reading W elements of its row a
-    // load (4 floats or 8 halves), so a row's sum takes 3 xor steps a
-    // head, not 5 (i#1420: the shuffles, 20 a row for the 8 multiply-adds
-    // of hd 64 and a group of 4, bound the loop). Else warp w takes
-    // positions w, w + nw, ... and its lanes split the row. A fixed xor
-    // tree sums a row either way.
+    // Scores. With hd a multiple of W (rows 16-byte aligned): L = 4 lanes
+    // a row and 8 rows a warp, lane sl reading loads sl, sl + 4, ... of
+    // its row (W elements a load: 4 floats or 8 halves), so a row's sum
+    // takes 2 xor steps a head (i#1420: with 8 lanes a row, the shuffles
+    // bound the loop over an f16 mirror; 4 lanes took 105.5 -> 94.9 us a
+    // layer, 2 lanes 98, 1 lane 112, and two rows a lane group 99; f32
+    // stays at 125, bound by the memory bus). Else warp w takes positions
+    // w, w + nw, ... and its lanes split the row. A fixed xor tree sums a
+    // row either way.
     using E = KvElem<T>;
     constexpr std::uint32_t W = E::kVec;
     if (hd % W == 0) {
-        const std::uint32_t sub = lane / 8, sl = lane % 8, hw = hd / W;
-        const std::uint32_t h4 = hd / 4;
+        constexpr std::uint32_t L = 4;
+        const std::uint32_t sl = lane % L, hw = hd / W, h4 = hd / 4;
         const auto* q4 = reinterpret_cast<const float4*>(qs);
-        // R rows a lane group (j, j + 4, ...), so each q read serves R
-        // rows: 2 for halves (a lane's one load a row of hd 64 leaves the
-        // loop waiting on it; 114 -> 106 us a layer), 1 for floats (two
-        // loads a row already; a second row took 127 -> 137 us).
-        constexpr std::uint32_t R = W == 8 ? 2 : 1;
-        for (std::uint32_t j0 = 4 * R * warp; j0 < n; j0 += 4 * R * nw) {
-            float s[R][group];
+        for (std::uint32_t j0 = (32 / L) * warp; j0 < n;
+             j0 += (32 / L) * nw) {
+            const std::uint32_t j = j0 + lane / L;
+            float s[group];
 #pragma unroll
-            for (std::uint32_t r = 0; r < R; ++r) {
-#pragma unroll
-                for (std::uint32_t g = 0; g < group; ++g) {
-                    s[r][g] = 0.0f;
-                }
+            for (std::uint32_t g = 0; g < group; ++g) {
+                s[g] = 0.0f;
             }
-            if (j0 + sub < n) {
-                // A row past n reads row j0 + sub again; its sum is dropped.
-                const typename E::Vec* kr[R];
-#pragma unroll
-                for (std::uint32_t r = 0; r < R; ++r) {
-                    const std::uint32_t j = j0 + sub + 4 * r;
-                    kr[r] = reinterpret_cast<const typename E::Vec*>(
-                        kv + rows[j < n ? j : j0 + sub]);
-                }
-                for (std::uint32_t i = sl; i < hw; i += 8) {
-                    float x[R][W];
-#pragma unroll
-                    for (std::uint32_t r = 0; r < R; ++r) {
-                        E::widen(__ldg(kr[r] + i), x[r]);
-                    }
+            if (j < n) {
+                const auto* kr =
+                    reinterpret_cast<const typename E::Vec*>(kv + rows[j]);
+#pragma unroll 4
+                for (std::uint32_t i = sl; i < hw; i += L) {
+                    float x[W];
+                    E::widen(__ldg(kr + i), x);
 #pragma unroll
                     for (std::uint32_t g = 0; g < group; ++g) {
                         const float4 qa = q4[g * h4 + (W / 4) * i];
-#pragma unroll
-                        for (std::uint32_t r = 0; r < R; ++r) {
-                            s[r][g] += qa.x * x[r][0] + qa.y * x[r][1] +
-                                       qa.z * x[r][2] + qa.w * x[r][3];
-                        }
+                        s[g] += qa.x * x[0] + qa.y * x[1] + qa.z * x[2] +
+                                qa.w * x[3];
                         if constexpr (W == 8) {
                             const float4 qb = q4[g * h4 + 2 * i + 1];
-#pragma unroll
-                            for (std::uint32_t r = 0; r < R; ++r) {
-                                s[r][g] += qb.x * x[r][4] + qb.y * x[r][5] +
-                                           qb.z * x[r][6] + qb.w * x[r][7];
-                            }
+                            s[g] += qb.x * x[4] + qb.y * x[5] + qb.z * x[6] +
+                                    qb.w * x[7];
                         }
                     }
                 }
             }
-            // All 32 lanes shuffle (a row past n adds zeros): xor 4, 2
-            // and 1 stay within a row's 8 lanes.
+            // All 32 lanes shuffle (a row past n adds zeros): xor 2 and 1
+            // stay within a row's 4 lanes.
 #pragma unroll
-            for (int o = 4; o > 0; o >>= 1) {
+            for (int o = L / 2; o > 0; o >>= 1) {
 #pragma unroll
-                for (std::uint32_t r = 0; r < R; ++r) {
-#pragma unroll
-                    for (std::uint32_t g = 0; g < group; ++g) {
-                        s[r][g] += __shfl_xor_sync(0xffffffffu, s[r][g], o);
-                    }
+                for (std::uint32_t g = 0; g < group; ++g) {
+                    s[g] += __shfl_xor_sync(0xffffffffu, s[g], o);
                 }
             }
+            if (sl == 0 && j < n) {
 #pragma unroll
-            for (std::uint32_t r = 0; r < R; ++r) {
-                const std::uint32_t j = j0 + sub + 4 * r;
-                if (sl == 0 && j < n) {
-#pragma unroll
-                    for (std::uint32_t g = 0; g < group; ++g) {
-                        sc[g * kAttendChunk + j] = s[r][g] * scale;
-                    }
+                for (std::uint32_t g = 0; g < group; ++g) {
+                    sc[g * kAttendChunk + j] = s[g] * scale;
                 }
             }
         }
