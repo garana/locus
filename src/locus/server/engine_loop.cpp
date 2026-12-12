@@ -149,11 +149,21 @@ bool EngineLoop::queue_locked(std::uint64_t id, Follow& f) const {
 
 void EngineLoop::follow(std::uint64_t id) {
     auto lk = lock_turn();
-    std::lock_guard<std::mutex> pk(pmu_);
-    const auto [it, fresh] = followed_.try_emplace(id);
-    if (fresh) {
-        queue_locked(id, it->second);
-        it->second.changed = true;  // the first take reports the state
+    bool news = false;
+    {
+        std::lock_guard<std::mutex> pk(pmu_);
+        const auto [it, fresh] = followed_.try_emplace(id);
+        if (fresh) {
+            news = queue_locked(id, it->second);
+            it->second.changed = true;  // the first take reports the state
+        }
+    }
+    // Progress made before the follow (all of it, for a request already
+    // done: no later step queues it) goes to the hook now, as a step's
+    // would, with the engine mutex held as there (i#1428).
+    if (news && progress_hook_) {
+        const std::uint64_t ids[] = {id};
+        progress_hook_(ids);
     }
 }
 

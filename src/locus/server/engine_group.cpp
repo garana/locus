@@ -183,7 +183,8 @@ void EngineGroup::set_progress_hook(const EngineLoop::ProgressHook& hook) {
             continue;
         }
         // Engine e's local ids back to group ids (local * n + e); the
-        // buffer is only touched by that engine's worker, under its mutex.
+        // buffer is only touched under that engine's mutex (its worker
+        // after a step, a follow() caller).
         loops_[e]->set_progress_hook(
             [hook, e, n, ids = std::vector<std::uint64_t>()](
                 std::span<const std::uint64_t> local) mutable {
