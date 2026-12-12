@@ -2974,21 +2974,23 @@ kernel void attn_rows_mma_f16(device const float* q [[buffer(0)]],
 // or half) cache at head HD (a multiple of 32): threadgroup g takes
 // the 8 queries q0 .. q0 + 7 of head g / nqb (query blocks first, so
 // groups that run together read one head's K and V), with 4
-// simdgroups. Q (as KT: an f32 cache keeps it float) and O (float)
-// live in threadgroup memory, not in registers (few registers a
-// thread). Per 64-position step:
+// simdgroups. Q (as KT: an f32 cache keeps it float) lives in
+// threadgroup memory; each simdgroup keeps its O column blocks (float)
+// in simdgroup matrices for the whole loop, stored once at the end
+// (i#1074). Per 64-position step:
 // 1. S = Q K^T, 8 x 64 into ss: simdgroup s takes the blocks of 8 keys
 //    s and s + 4, K read straight from the pool (a block's 8 rows sit
 //    in one page at a fixed stride, as the page size is a multiple of
 //    8; loaded transposed);
 // 2. the online softmax, simdgroup s for rows s and s + 4: a lane takes
 //    two scores; the row's max and sum by simd_max / simd_sum; P into
-//    sp as KT (half with an f16 cache), the O row scaled;
-// 3. O += P V, simdgroup s for O's column blocks s, s + 4, ... (HD /
-//    32 of them), V read straight from the pool; in the block that
-//    holds `last`, V is staged with its rows from `last` on as zero
-//    (a reused page may hold anything there, and 0 x NaN is NaN).
-// A threadgroup barrier between the steps; the causal mask is the
+//    sp as KT (half with an f16 cache), the row's rescale factor onto
+//    the diagonal of sd;
+// 3. O = diag(sd) O + P V, simdgroup s for O's column blocks s, s + 4,
+//    ... (HD / 32 of them), V read straight from the pool; in the block
+//    that holds `last`, V is staged with its rows from `last` on as
+//    zero (a reused page may hold anything there, and 0 x NaN is NaN).
+// A threadgroup barrier after steps 1 and 2; the causal mask is the
 // position test in step 2.
 constant constexpr uint kFaSg = 4;
 constant constexpr uint kFaStep = 64;  // positions a step
@@ -3013,7 +3015,7 @@ inline void attn_fa(device const float* q, device const KT* pool,
                     constant AttnRowsParams& pr, uint g, uint tid, uint sg,
                     uint lane, threadgroup KT* sq, threadgroup float* so,
                     threadgroup float* ss, threadgroup KT* sp,
-                    threadgroup KT* vt) {
+                    threadgroup KT* vt, threadgroup float* sd) {
     static_assert(HD % 32 == 0, "attn_fa: O's column blocks by 4");
     constexpr uint hd = HD;
     constexpr uint NO = HD / 32;  // O's column blocks a simdgroup
@@ -3026,7 +3028,16 @@ inline void attn_fa(device const float* q, device const KT* pool,
         const uint r = e / hd, i = e % hd;
         sq[e] = KT(q0 + r < n_q ? src.qv(q0 + r, h, i) * src.scale()
                                   : 0.0f);
-        so[e] = 0.0f;
+    }
+    // sd: diag(the 8 rows' rescale factors) for step 3; the softmax
+    // writes the diagonal, the rest stays 0.
+    for (uint e = tid; e < 64; e += kFaSg * 32) {
+        sd[e] = 0.0f;
+    }
+    // This simdgroup's O column blocks, in registers for the whole loop.
+    simdgroup_float8x8 lo[NO];
+    for (uint ii = 0; ii < NO; ++ii) {
+        lo[ii] = simdgroup_float8x8(0.0f);
     }
     // This simdgroup's two rows' running max and sum (the same in every
     // lane).
@@ -3092,15 +3103,18 @@ inline void attn_fa(device const float* q, device const KT* pool,
             rm[jj] = mnew;
             sp[j * kFaStep + 2 * lane] = KT(p2[0]);
             sp[j * kFaStep + 2 * lane + 1] = KT(p2[1]);
-            for (uint i = lane; i < hd; i += 32) {
-                so[j * hd + i] *= ms;
+            if (lane == 0) {
+                sd[9 * j] = ms;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        // 3. O += P V: column blocks sg, sg + 4, ...
-        simdgroup_float8x8 lo[NO];
-        for (uint ii = 0; ii < NO; ++ii) {
-            simdgroup_load(lo[ii], so + 8 * (sg + kFaSg * ii), hd);
+        // 3. O = diag(ms) O + P V: column blocks sg, sg + 4, ...
+        {
+            simdgroup_float8x8 md;
+            simdgroup_load(md, sd, 8);
+            for (uint ii = 0; ii < NO; ++ii) {
+                simdgroup_multiply(lo[ii], md, lo[ii]);
+            }
         }
         // The step's whole blocks of 8 below `last`; a step short of 8
         // is the last one: the blocks past `last` are skipped (their P
@@ -3138,11 +3152,14 @@ inline void attn_fa(device const float* q, device const KT* pool,
                 }
             }
         }
-        for (uint ii = 0; ii < NO; ++ii) {
-            simdgroup_store(lo[ii], so + 8 * (sg + kFaSg * ii), hd);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // No barrier here: the next step's step 1 writes only ss, last
+        // read before the barrier above, and its barrier keeps sp and sd
+        // from being rewritten before every simdgroup is past step 3.
     }
+    for (uint ii = 0; ii < NO; ++ii) {
+        simdgroup_store(lo[ii], so + 8 * (sg + kFaSg * ii), hd);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     // O / sum, rows sg and sg + 4 by this simdgroup.
     for (uint jj = 0; jj < 2; ++jj) {
         const uint j = jj * kFaSg + sg;
@@ -3172,8 +3189,9 @@ inline void attn_fa(device const float* q, device const KT* pool,
         threadgroup float ss[8 * kFaStep];                                 \
         threadgroup KT sp[8 * kFaStep];                                    \
         threadgroup KT vt[kFaSg * (HD / 32) * 64];                         \
+        threadgroup float sd[64];                                          \
         attn_fa<KT, HD>(q, pool, blocks, out, pr, g, tid, sg, lane, sq, so, \
-                        ss, sp, vt);                                       \
+                        ss, sp, vt, sd);                                   \
     }
 ATTN_FA_KERNEL(attn_fa_h64, float, 64)
 ATTN_FA_KERNEL(attn_fa_h64_f16, half, 64)
