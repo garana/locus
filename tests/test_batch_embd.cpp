@@ -202,7 +202,7 @@ TEST_CASE("forward_batch with empty logits skips the head but not the "
 // a prefill that keeps every token (all_logits): the prompt's last logits
 // agree within float order, and the next decoded token's logits are the
 // same bits, as both caches hold the same rows. cuda_forward does the same
-// (i#1446).
+// (i#1446, i#1448).
 TEST_CASE("a prefill chunk's last layer keeps every token's K and V rows",
           "[model][batch]") {
     if (!std::filesystem::exists(stories_path())) {
