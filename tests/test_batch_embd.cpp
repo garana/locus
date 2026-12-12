@@ -201,7 +201,8 @@ TEST_CASE("forward_batch with empty logits skips the head but not the "
 // last chunk, the last token in it), but its K and V rows for all. Against
 // a prefill that keeps every token (all_logits): the prompt's last logits
 // agree within float order, and the next decoded token's logits are the
-// same bits, as both caches hold the same rows.
+// same bits, as both caches hold the same rows. cuda_forward does the same
+// (i#1446).
 TEST_CASE("a prefill chunk's last layer keeps every token's K and V rows",
           "[model][batch]") {
     if (!std::filesystem::exists(stories_path())) {
@@ -217,8 +218,8 @@ TEST_CASE("a prefill chunk's last layer keeps every token's K and V rows",
         static_cast<std::uint32_t>(first.size() + second.size() + 1);
 
     for (const auto& be : locus::backend::backends()) {
-        if (!be.available || !be.selectable || !be.ops.cpu ||
-            be.name == "metal") {
+        if (!be.available || !be.selectable ||
+            (!be.ops.cpu && be.name != "cuda") || be.name == "metal") {
             continue;
         }
         DYNAMIC_SECTION("backend " << be.name) {

@@ -965,7 +965,8 @@ class TransformerModel {
      * the attention, wo, the FFN and the residual adds), one upload of
      * the embeddings and one download of the logits and of the new K/V
      * rows for the host pool. Each token gets the same bits however many
-     * share the call, so decode, batched decode and prefill agree.
+     * share the call, so decode, batched decode and prefill agree. The
+     * last layer's FFN runs only for the tokens with logits (i#1446).
      *
      * @param logits n * n_vocab floats when all_logits, else n_vocab (the
      *     last token's), or empty for no head (a prompt chunk before its
