@@ -289,7 +289,7 @@ constexpr std::uint32_t kAttendChunk = 128;
 /**
  * Reads of a mirror element type T (float, or __half for an F16 cache's
  * mirror): kVec elements a 16-byte load (Vec), widened to floats in
- * order, or one element at p.
+ * order, or one element at p, or two (p 8-byte or 4-byte aligned).
  */
 template <class T>
 struct KvElem;
@@ -305,6 +305,9 @@ struct KvElem<float> {
         f[3] = u.w;
     }
     __device__ static float one(const float* p) { return __ldg(p); }
+    __device__ static float2 two(const float* p) {
+        return __ldg(reinterpret_cast<const float2*>(p));
+    }
 };
 
 template <>
@@ -322,6 +325,9 @@ struct KvElem<__half> {
     }
     __device__ static float one(const __half* p) {
         return __half2float(__ldg(p));
+    }
+    __device__ static float2 two(const __half* p) {
+        return __half22float2(__ldg(reinterpret_cast<const __half2*>(p)));
     }
 };
 
@@ -341,9 +347,17 @@ struct KvElem<__half> {
  * The group size is a template parameter, so its loops unroll and the
  * accumulators stay in registers. Needs hd dividing blockDim. T is the
  * mirror's element type (KvElem).
+ *
+ * Capped at 32 registers a thread for a group of up to 4, so 8 blocks fit
+ * an SM where 64 fit 4 (i#1420: on sm_50 a block waits mostly on its
+ * loads, and a 2048-token decode of Llama 3.2 1B has 136 blocks a layer
+ * for 5 SMs; 167 -> 136 us a layer). A larger group gets 40 (6 blocks):
+ * at 32 its accumulators spill, and Qwen2.5 0.5B (group 7) decoded 1%
+ * slower than with no cap; with none (83 registers), 3% slower.
  */
 template <class T, std::uint32_t group>
-__global__ void gqa_attend_partial(
+__global__ void __launch_bounds__(kAttendThreads, group <= 4 ? 8 : 6)
+    gqa_attend_partial(
     const T* __restrict__ kv, const std::uint32_t* __restrict__ blocks,
     std::size_t block_stride, std::size_t layer_off, std::size_t v_off,
     std::uint32_t bt, std::uint32_t kv_dim, std::uint32_t hd, float scale,
@@ -394,31 +408,50 @@ __global__ void gqa_attend_partial(
         const std::uint32_t sub = lane / 8, sl = lane % 8, hw = hd / W;
         const std::uint32_t h4 = hd / 4;
         const auto* q4 = reinterpret_cast<const float4*>(qs);
-        for (std::uint32_t j0 = 4 * warp; j0 < n; j0 += 4 * nw) {
-            const std::uint32_t j = j0 + sub;
-            float s[group];
+        // R rows a lane group (j, j + 4, ...), so each q read serves R
+        // rows: 2 for halves (a lane's one load a row of hd 64 leaves the
+        // loop waiting on it; 114 -> 106 us a layer), 1 for floats (two
+        // loads a row already; a second row took 127 -> 137 us).
+        constexpr std::uint32_t R = W == 8 ? 2 : 1;
+        for (std::uint32_t j0 = 4 * R * warp; j0 < n; j0 += 4 * R * nw) {
+            float s[R][group];
 #pragma unroll
-            for (std::uint32_t g = 0; g < group; ++g) {
-                s[g] = 0.0f;
+            for (std::uint32_t r = 0; r < R; ++r) {
+#pragma unroll
+                for (std::uint32_t g = 0; g < group; ++g) {
+                    s[r][g] = 0.0f;
+                }
             }
-            if (j < n) {
-                const auto* kw =
-                    reinterpret_cast<const typename E::Vec*>(kv + rows[j]);
+            if (j0 + sub < n) {
+                // A row past n reads row j0 + sub again; its sum is dropped.
+                const typename E::Vec* kr[R];
+#pragma unroll
+                for (std::uint32_t r = 0; r < R; ++r) {
+                    const std::uint32_t j = j0 + sub + 4 * r;
+                    kr[r] = reinterpret_cast<const typename E::Vec*>(
+                        kv + rows[j < n ? j : j0 + sub]);
+                }
                 for (std::uint32_t i = sl; i < hw; i += 8) {
-                    float kk[W];
-                    E::widen(__ldg(kw + i), kk);
+                    float x[R][W];
+#pragma unroll
+                    for (std::uint32_t r = 0; r < R; ++r) {
+                        E::widen(__ldg(kr[r] + i), x[r]);
+                    }
 #pragma unroll
                     for (std::uint32_t g = 0; g < group; ++g) {
                         const float4 qa = q4[g * h4 + (W / 4) * i];
-                        if constexpr (W == 4) {
-                            s[g] += qa.x * kk[0] + qa.y * kk[1] +
-                                    qa.z * kk[2] + qa.w * kk[3];
-                        } else {
+#pragma unroll
+                        for (std::uint32_t r = 0; r < R; ++r) {
+                            s[r][g] += qa.x * x[r][0] + qa.y * x[r][1] +
+                                       qa.z * x[r][2] + qa.w * x[r][3];
+                        }
+                        if constexpr (W == 8) {
                             const float4 qb = q4[g * h4 + 2 * i + 1];
-                            s[g] += qa.x * kk[0] + qa.y * kk[1] +
-                                    qa.z * kk[2] + qa.w * kk[3] +
-                                    qb.x * kk[4] + qb.y * kk[5] +
-                                    qb.z * kk[6] + qb.w * kk[7];
+#pragma unroll
+                            for (std::uint32_t r = 0; r < R; ++r) {
+                                s[r][g] += qb.x * x[r][4] + qb.y * x[r][5] +
+                                           qb.z * x[r][6] + qb.w * x[r][7];
+                            }
                         }
                     }
                 }
@@ -428,14 +461,21 @@ __global__ void gqa_attend_partial(
 #pragma unroll
             for (int o = 4; o > 0; o >>= 1) {
 #pragma unroll
-                for (std::uint32_t g = 0; g < group; ++g) {
-                    s[g] += __shfl_xor_sync(0xffffffffu, s[g], o);
+                for (std::uint32_t r = 0; r < R; ++r) {
+#pragma unroll
+                    for (std::uint32_t g = 0; g < group; ++g) {
+                        s[r][g] += __shfl_xor_sync(0xffffffffu, s[r][g], o);
+                    }
                 }
             }
-            if (sl == 0 && j < n) {
 #pragma unroll
-                for (std::uint32_t g = 0; g < group; ++g) {
-                    sc[g * kAttendChunk + j] = s[g] * scale;
+            for (std::uint32_t r = 0; r < R; ++r) {
+                const std::uint32_t j = j0 + sub + 4 * r;
+                if (sl == 0 && j < n) {
+#pragma unroll
+                    for (std::uint32_t g = 0; g < group; ++g) {
+                        sc[g * kAttendChunk + j] = s[r][g] * scale;
+                    }
                 }
             }
         }
@@ -506,23 +546,70 @@ __global__ void gqa_attend_partial(
     // Weighted value sum: thread (p, d) takes dimension d of positions
     // p, p + P, ... (P = nt / hd slices) for every head of the group, so
     // each V float is read once; the P slices then add in slice order.
-    const std::uint32_t P = nt / hd, p = tid / hd, d = tid % hd;
-    float acc[group];
-#pragma unroll
-    for (std::uint32_t g = 0; g < group; ++g) {
-        acc[g] = 0.0f;
-    }
-#pragma unroll 4
-    for (std::uint32_t j = p; j < n; j += P) {
-        const float v = E::one(kv + rows[j] + v_off + d);
+    // With rows of an even element count, a thread takes dimensions d and
+    // d + 1 of positions p, p + 2P, ... (2P slices) in one 2-element load,
+    // so each score read from shared memory serves two multiply-adds
+    // (i#1420: 136 -> 127 us a layer with an f32 cache, 132 -> 114 with
+    // f16, whose one-half loads were 2 bytes). `even` is the same for the
+    // whole block, so its barrier is reached by every thread.
+    const std::uint32_t P = nt / hd;
+    const bool even = hd % 2 == 0 && kv_dim % 2 == 0 &&
+                      block_stride % 2 == 0 && layer_off % 2 == 0 &&
+                      v_off % 2 == 0;
+    if (even) {
+        const std::uint32_t hh = hd / 2, p = tid / hh, d = 2 * (tid % hh);
+        float a0[group], a1[group];
 #pragma unroll
         for (std::uint32_t g = 0; g < group; ++g) {
-            acc[g] += sc[g * kAttendChunk + j] * v;
+            a0[g] = 0.0f;
+            a1[g] = 0.0f;
         }
-    }
+#pragma unroll 4
+        for (std::uint32_t j = p; j < n; j += 2 * P) {
+            const float2 v = E::two(kv + rows[j] + v_off + d);
 #pragma unroll
-    for (std::uint32_t g = 0; g < group; ++g) {
-        red[g * nt + tid] = acc[g];
+            for (std::uint32_t g = 0; g < group; ++g) {
+                const float w = sc[g * kAttendChunk + j];
+                a0[g] += w * v.x;
+                a1[g] += w * v.y;
+            }
+        }
+        // 2P slices, red holds P: the upper half stores, the lower half
+        // adds it to its own, so red ends with P slices as below.
+        if (p >= P) {
+#pragma unroll
+            for (std::uint32_t g = 0; g < group; ++g) {
+                red[g * nt + (p - P) * hd + d] = a0[g];
+                red[g * nt + (p - P) * hd + d + 1] = a1[g];
+            }
+        }
+        __syncthreads();
+        if (p < P) {
+#pragma unroll
+            for (std::uint32_t g = 0; g < group; ++g) {
+                red[g * nt + p * hd + d] += a0[g];
+                red[g * nt + p * hd + d + 1] += a1[g];
+            }
+        }
+    } else {
+        const std::uint32_t p = tid / hd, d = tid % hd;
+        float acc[group];
+#pragma unroll
+        for (std::uint32_t g = 0; g < group; ++g) {
+            acc[g] = 0.0f;
+        }
+#pragma unroll 4
+        for (std::uint32_t j = p; j < n; j += P) {
+            const float v = E::one(kv + rows[j] + v_off + d);
+#pragma unroll
+            for (std::uint32_t g = 0; g < group; ++g) {
+                acc[g] += sc[g * kAttendChunk + j] * v;
+            }
+        }
+#pragma unroll
+        for (std::uint32_t g = 0; g < group; ++g) {
+            red[g * nt + tid] = acc[g];
+        }
     }
     __syncthreads();
     for (std::uint32_t i = tid; i < group * hd; i += nt) {
