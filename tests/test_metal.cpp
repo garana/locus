@@ -2186,9 +2186,9 @@ TEST_CASE("the default backend follows metal_forward's gate",
     if (metal) {
         CHECK(why == "default; metal_forward takes this model");
     }
-    // An f16 cache too (i#1245: the tools' default on Metal).
-    CHECK(model.use_backend_for("", KvType::kF16, &why).name ==
-          (metal ? "metal" : best));
+    // An f16 cache too (i#1245: the tools' default on Metal; cuda_forward
+    // takes it as well, i#1441).
+    CHECK(model.use_backend_for("", KvType::kF16, &why).name == first);
     // metal_forward declines a quantized cache.
     CHECK(model.use_backend_for("", KvType::kQ8, &why).name == best);
     if (metal) {
