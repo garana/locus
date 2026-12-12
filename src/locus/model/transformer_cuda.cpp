@@ -197,6 +197,13 @@ bool TransformerModel::cuda_forward(
     const std::size_t qd = std::size_t{H} * hd;
     const std::size_t kvd = std::size_t{KV} * hd;
     const std::uint32_t nh = all_logits ? n : 1;  // tokens with logits
+    // The last layer's output is read only for the tokens with logits:
+    // none in a chunk before the prompt's last, the last token in that
+    // one. So past its K / V rows, that layer runs for those m tokens
+    // only, from row t0 (as the CPU forward and llama.cpp's inp_out_ids;
+    // i#1446, i#1448).
+    const std::uint32_t m = with_head ? nh : 0;
+    const std::uint32_t t0 = n - m;
     const std::uint32_t bt = cache.geometry().block_tokens;
     // The head rows to compute, [lo, lo + R) (speech needs only its own
     // tokens', i#689); the rest of each token's logits are -inf. A bad
@@ -242,6 +249,15 @@ bool TransformerModel::cuda_forward(
         }
         meta[t] = pos[t];
         meta[n + t] = it->second;
+    }
+    // The last layer's query table for rows t0 .. n - 1 (its m
+    // positions, then their offsets), uploaded with the rest.
+    if (m != 0 && m != n) {
+        meta.resize(std::size_t{2} * (n + m));
+        for (std::uint32_t i = 0; i < m; ++i) {
+            meta[std::size_t{2} * n + i] = meta[t0 + i];
+            meta[std::size_t{2} * n + m + i] = meta[n + t0 + i];
+        }
     }
 
     thread_local DevBufs b;
@@ -290,54 +306,63 @@ bool TransformerModel::cuda_forward(
         // qwen2's q / k / v biases, added after each projection as
         // qwen2moe_attention does; a missing one adds nothing.
         const auto bias = [&](float* d, std::span<const float> bh,
-                              std::size_t width) {
+                              std::size_t width, std::uint32_t rows) {
             if (bh.empty()) {
                 return true;
             }
             const float* db = cuda_dev_const(bh.data(), bh.size());
             return db != nullptr && bh.size() == width &&
-                   cuda_dev_add_rows(d, db, width, n);
+                   cuda_dev_add_rows(d, db, width, rows);
         };
+        // Every layer writes K and V for all n tokens. The rest runs on r
+        // rows from r0: all n, or in the last layer the m from t0, whose
+        // x rows are the only ones read after (x's rows below t0 keep the
+        // layer's input there, never read).
+        const std::uint32_t r = l + 1 == L ? m : n;
+        const std::uint32_t r0 = n - r;
+        float* q0 = b.q + std::size_t{r0} * qd;
+        float* att0 = b.att + std::size_t{r0} * qd;
+        float* x0 = b.x + std::size_t{r0} * E;
+        float* xb0 = b.xb + std::size_t{r0} * E;
         ok = an != nullptr && fn != nullptr &&
              cuda_dev_rmsnorm(b.x, an, eps, b.xb, E, n) &&
-             cuda_dev_matvec_batch(lay.wq, b.xb, b.q, n, b.scratch) &&
              cuda_dev_matvec_batch(lay.wk, b.xb, b.k, n, b.scratch) &&
              cuda_dev_matvec_batch(lay.wv, b.xb, b.v, n, b.scratch) &&
-             bias(b.q, lay.wq_bias, qd) && bias(b.k, lay.wk_bias, kvd) &&
-             bias(b.v, lay.wv_bias, kvd) &&
-             cuda_dev_rope(b.q, b.cs, H, hd, qd, n, neox) &&
+             bias(b.k, lay.wk_bias, kvd, n) && bias(b.v, lay.wv_bias, kvd, n) &&
              cuda_dev_rope(b.k, b.cs, KV, hd, kvd, n, neox) &&
              cuda_dev_kv_scatter(
                  b.k, b.v, n, static_cast<std::uint32_t>(kvd),
                  static_cast<const std::uint64_t*>(b.rows),
                  cache.layer_offset(l), cache.layer_floats() / 2, mirror,
                  cache.mirror_half(), b.stage, stage_stride, std::size_t{l} * 2 * kvd);
-        if (!ok) {
-            break;
-        }
-        // The last layer's output is read only for the tokens with
-        // logits: none in a chunk before the prompt's last, the last
-        // token in that one. So its FFN runs for those m tokens only, from
-        // row t0 (as the CPU forward and llama.cpp's inp_out_ids; i#1446);
-        // x's rows below t0 then keep the attention's sum, never read.
-        const std::uint32_t m =
-            l + 1 == L && !all_logits ? (with_head ? 1u : 0u) : n;
-        const std::size_t t0 = n - m;
-        ok = op.kv_attend(
-                 attend_args(cache, l, mirror, blocks, meta, n, hp_, b, qd)) &&
-             cuda_dev_matvec_batch(lay.wo, b.att, b.o, n, b.scratch) &&
-             cuda_dev_add(b.x, b.o, std::size_t{n} * E);
-        if (!ok || m == 0) {
+        if (!ok || r == 0) {
             continue;
         }
-        float* x0 = b.x + t0 * E;
-        float* xb0 = b.xb + t0 * E;
-        ok = cuda_dev_rmsnorm(x0, fn, eps, xb0, E, m) &&
-             cuda_dev_matvec_batch(lay.w_gate, xb0, b.gate, m, b.scratch) &&
-             cuda_dev_matvec_batch(lay.w_up, xb0, b.up, m, b.scratch) &&
-             cuda_dev_silu_mul(b.gate, b.up, std::size_t{m} * ff) &&
-             cuda_dev_matvec_batch(lay.w_down, b.gate, b.o, m, b.scratch) &&
-             cuda_dev_add(x0, b.o, std::size_t{m} * E);
+        backend::KvAttend att =
+            attend_args(cache, l, mirror, blocks, meta, n, hp_, b, qd);
+        if (r != n) {
+            // The m-row query table past the first 2n entries of meta.
+            const std::size_t tail = std::size_t{2} * n;
+            att.n_q = r;
+            att.q_pos = meta.data() + tail;
+            att.q_table = meta.data() + tail + r;
+            att.q = q0;
+            att.out = att0;
+            att.dev_meta = static_cast<const std::uint32_t*>(b.meta) + tail;
+        }
+        ok = cuda_dev_matvec_batch(lay.wq, xb0, q0, r, b.scratch) &&
+             bias(q0, lay.wq_bias, qd, r) &&
+             cuda_dev_rope(q0, b.cs + std::size_t{r0} * hd, H, hd, qd, r,
+                           neox) &&
+             op.kv_attend(att) &&
+             cuda_dev_matvec_batch(lay.wo, att0, b.o, r, b.scratch) &&
+             cuda_dev_add(x0, b.o, std::size_t{r} * E) &&
+             cuda_dev_rmsnorm(x0, fn, eps, xb0, E, r) &&
+             cuda_dev_matvec_batch(lay.w_gate, xb0, b.gate, r, b.scratch) &&
+             cuda_dev_matvec_batch(lay.w_up, xb0, b.up, r, b.scratch) &&
+             cuda_dev_silu_mul(b.gate, b.up, std::size_t{r} * ff) &&
+             cuda_dev_matvec_batch(lay.w_down, b.gate, b.o, r, b.scratch) &&
+             cuda_dev_add(x0, b.o, std::size_t{r} * E);
     }
     // The output norm and the head for the nh tokens with logits only
     // (the rows the last layer's FFN wrote); nothing without a head.
