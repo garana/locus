@@ -1956,6 +1956,18 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
             lap.lap(l, Stage::kLayer);
             continue;
         }
+        // The last dense layer's output is read only for the tokens whose
+        // logits are asked: none in a chunk before the prompt's last, the
+        // last token in that one. So its attention, wo and FFN run for
+        // those tokens only, the chunk's tokens t0 .. n - 1; its q / k /
+        // v, RoPE and cache rows still run for all n, which later tokens
+        // read (as llama.cpp's inp_out_ids; i#1431).
+        const std::uint32_t keep =
+            plain && l + 1 == hp_.n_layers && !lay.is_moe() &&
+                    !all_logits && !hidden_only
+                ? (logits.empty() ? 0u : 1u)
+                : n;
+        const std::uint32_t t0 = n - keep;
         if (plain) {
             // Plain llama attention: q / k / v and wo as batched
             // matvecs over the chunk (each weight read once), RoPE, the
@@ -2039,10 +2051,14 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
             // one dispatch: on the GPU over the device KV mirror when
             // there is one (an F32 or F16 cache's, holding the host's
             // values; the same bits per token as the decode path), else
-            // on the host.
-            const bool on_device = device_gqa_attend(
-                op, cache, seq, l, hp_, base, n, qb.data(), ab.data(), q_dim);
-            if (!on_device && quant && !stored_rows) {
+            // on the host. Only the tokens t0 .. n - 1 whose output is
+            // read (all but in the last layer).
+            float* const qk = qb.data() + std::size_t{t0} * q_dim;
+            float* const ak = ab.data() + std::size_t{t0} * q_dim;
+            const bool on_device =
+                keep > 0 && device_gqa_attend(op, cache, seq, l, hp_,
+                                              base + t0, keep, qk, ak, q_dim);
+            if (!on_device && quant && !stored_rows && keep > 0) {
                 // The layer's rows 0 .. base + n - 1 decoded once, the
                 // chunk's own rows read back through the codec as the
                 // one-token path reads them.
@@ -2057,14 +2073,14 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                                    {vmat.data() + o, kv_dim});
                 });
             }
-            if (on_device) {
-                // done on the GPU
+            if (keep == 0 || on_device) {
+                // No output of this layer is read, or done on the GPU.
             } else if (stored_rows) {
                 // The cache read as stored, decoded in the kernel: the
                 // same values as its decoded rows, fewer bytes, and no
                 // whole-layer copy.
                 const auto run = [&](const auto& krow, const auto& vrow) {
-                    gqa_attend_batch(qb.data(), ab.data(), q_dim, n, base,
+                    gqa_attend_batch(qk, ak, q_dim, keep, base + t0,
                                      hp_.n_heads, hd, group, hp_.kq_scale,
                                      krow, vrow, attend_isa(op));
                 };
@@ -2102,7 +2118,7 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                 }
             } else {
                 gqa_attend_batch(
-                    qb.data(), ab.data(), q_dim, n, base, hp_.n_heads, hd,
+                    qk, ak, q_dim, keep, base + t0, hp_.n_heads, hd,
                     group, hp_.kq_scale,
                     [&](std::uint32_t p) -> const float* {
                         return quant ? kmat.data() + std::size_t{p} * kv_dim
@@ -2114,14 +2130,20 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                     },
                     attend_isa(op));
             }
-            matvec_batch(op, lay.wo, ab, {qb.data(), std::size_t{n} * E},
-                         n);
-            for_tokens(n, [&](std::uint32_t t) {
-                const std::size_t o = static_cast<std::size_t>(t) * E;
-                for (std::size_t i = o; i < o + E; ++i) {
-                    x[i] += qb[i];
-                }
-            });
+            if (keep > 0) {
+                matvec_batch(op, lay.wo,
+                             {ak, std::size_t{keep} * q_dim},
+                             {qb.data() + std::size_t{t0} * E,
+                              std::size_t{keep} * E},
+                             keep);
+                for_tokens(keep, [&](std::uint32_t t) {
+                    const std::size_t o =
+                        static_cast<std::size_t>(t0 + t) * E;
+                    for (std::size_t i = o; i < o + E; ++i) {
+                        x[i] += qb[i];
+                    }
+                });
+            }
             lap.lap(l, Stage::kAttention);
         } else {
             // Attention per token via the shared arch implementation
@@ -2144,25 +2166,41 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
         }
         if (!lay.is_moe()) {
             // Dense FFN: weight-stationary batched matvecs; the per-token
-            // steps between them across the pool (for_tokens).
-            for_tokens(n, [&](std::uint32_t t) {
+            // steps between them across the pool (for_tokens). Only the
+            // tokens t0 .. n - 1 whose output is read.
+            const std::size_t e0 = std::size_t{t0} * E;
+            const std::size_t f0 = std::size_t{t0} * ff;
+            const std::span<float> xbf_k(xbf.data() + e0,
+                                         std::size_t{keep} * E);
+            const std::span<float> gate_k(gate.data() + f0,
+                                          std::size_t{keep} * ff);
+            const std::span<float> up_k(up.data() + f0,
+                                        std::size_t{keep} * ff);
+            const std::span<float> xb2_k(xb2.data() + e0,
+                                         std::size_t{keep} * E);
+            for_tokens(keep, [&](std::uint32_t t) {
                 const std::size_t o =
-                    static_cast<std::size_t>(t) * E;
+                    static_cast<std::size_t>(t0 + t) * E;
                 apply_norm({x.data() + o, E}, lay.ffn_norm,
                         hp_.rms_eps, {xbf.data() + o, E});
             });
             lap.lap(l, Stage::kNorm);
-            matvec_batch(op, lay.w_gate, xbf, gate, n);
-            matvec_batch(op, lay.w_up, xbf, up, n);
-            for_tokens(n, [&](std::uint32_t t) {
+            if (keep > 0) {
+                matvec_batch(op, lay.w_gate, xbf_k, gate_k, keep);
+                matvec_batch(op, lay.w_up, xbf_k, up_k, keep);
+            }
+            for_tokens(keep, [&](std::uint32_t t) {
                 const std::size_t o =
-                    static_cast<std::size_t>(t) * ff;
+                    static_cast<std::size_t>(t0 + t) * ff;
                 silu_mul({gate.data() + o, ff}, {up.data() + o, ff},
                          {gate.data() + o, ff});
             });
-            matvec_batch(op, lay.w_down, gate, xb2, n);
-            for_tokens(n, [&](std::uint32_t t) {
-                const std::size_t o = static_cast<std::size_t>(t) * E;
+            if (keep > 0) {
+                matvec_batch(op, lay.w_down, gate_k, xb2_k, keep);
+            }
+            for_tokens(keep, [&](std::uint32_t t) {
+                const std::size_t o =
+                    static_cast<std::size_t>(t0 + t) * E;
                 for (std::size_t i = o; i < o + E; ++i) {
                     x[i] += xb2[i];
                 }
