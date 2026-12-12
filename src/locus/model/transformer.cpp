@@ -584,7 +584,8 @@ const backend::Backend& TransformerModel::use_backend_for(
         } else if (const backend::Backend* cu = backend::find_backend("cuda");
                    usable(cu)) {
             // i#1253: CUDA when its one-submit forward takes the model
-            // (an f32 KV cache, a plain llama or qwen2 with no MoE, and
+            // (an f32 or f16 KV cache, the ones with a device mirror,
+            // i#1441; a plain llama or qwen2 with no MoE, and
             // weights within the pool's budget, about 80% of free
             // VRAM). Else the CPU: the per-op CUDA path paged a model
             // over the budget and ran slower than the CPU on a 2 GB card
@@ -598,9 +599,9 @@ const backend::Backend& TransformerModel::use_backend_for(
             const std::string size =
                 mb(weight_bytes_) + " MB of weights, a " + mb(budget) +
                 " MB weight pool";
-            if (kv_type != kv::KvType::kF32) {
-                note = "default; a KV cache that is not f32 (cuda_forward "
-                       "takes f32): the best backend here";
+            if (!kv::PagedKvCache::mirrorable(kv_type)) {
+                note = "default; a KV cache that is not f32 or f16 "
+                       "(cuda_forward takes those): the best backend here";
             } else {
                 use_backend(*cu);  // cuda_forward_supported reads it
                 if (cuda_forward_supported()) {

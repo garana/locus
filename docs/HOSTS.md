@@ -197,7 +197,7 @@ GPU of compute capability 5.0. Measured on an Intel Core i5-2400
 GB; driver 580.178.04, CUDA 12.6); Ubuntu 24.04, GCC 13.
 
 Automatic: CUDA when its one-submit forward takes the model (a dense
-llama or qwen2, an f32 KV cache, weights within the weight pool, about
+llama or qwen2, an f32 or f16 KV cache, weights within the pool, about
 80% of free VRAM: 2.3x to 4.8x the CPU's decode, 8.7x to 12x its
 prefill); else the CPU backend `sse4` (its AVX build), which beats
 CUDA's per-op path on models that do not fit the 2 GB card. The
