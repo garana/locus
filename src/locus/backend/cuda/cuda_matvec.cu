@@ -3064,8 +3064,8 @@ std::atomic<bool> g_pool_alive{false};
 std::atomic<bool> g_gemm_tight{false};
 
 /** Set when free_vram_for_kv turned the GEMM off for a KV mirror (not
- *  WeightPool::expect): kv_room_back turns it on again once the mirror
- *  is gone. Cleared wherever g_gemm_tight is cleared. */
+ *  WeightPool::expect): kv_room_back turns it on again once the last
+ *  mirror is gone. Cleared wherever g_gemm_tight is cleared. */
 std::atomic<bool> g_gemm_kv_off{false};
 
 /** How many times g_gemm_tight changed (cuda_gemm_changes). */
@@ -3332,7 +3332,8 @@ class WeightPool {
         std::lock_guard<std::mutex> lk(mu_);
         budget_ = bytes;
         cap_ = bytes;
-        expect_ = 0;  // a new budget forgets what a model expected
+        expect_ = 0;  // a new budget forgets what the models expected
+        claims_.clear();
         set_gemm_tight(false);
         g_gemm_kv_off.store(false, std::memory_order_relaxed);
         if (budget_ == 0) {
@@ -3364,17 +3365,41 @@ class WeightPool {
      * head every step. When the card holds the weights and kScratchFloor
      * besides, the budget rises to them. LOCUS_GPU_POOL_MB still rules.
      */
-    /** @returns true when the fit turned tight (g_gemm_tight set): the
+    /** Each live model's claim (`owner`) counts, and the pool settles on
+     *  the largest (i#1436): with two models on one card a forward of
+     *  either does not move the budget or the GEMM switch.
+     *  @returns true when the fit turned tight (g_gemm_tight set): the
      *  caller frees the cuBLAS handle, outside this lock. */
-    bool expect(std::size_t weight_bytes) {
+    bool expect(const void* owner, std::size_t weight_bytes) {
         std::lock_guard<std::mutex> lk(mu_);
         bind_check_locked();
+        claims_[owner] = weight_bytes;
+        return settle_locked();
+    }
+
+    /** Drops `owner`'s claim, when its model goes: a smaller model left
+     *  gets the GEMM back. @returns as expect. */
+    bool forget(const void* owner) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (claims_.erase(owner) == 0) {
+            return false;
+        }
+        return settle_locked();
+    }
+
+    /** Sets the budget and the GEMM switch for the largest claim, when
+     *  it changed. @returns true when the fit turned tight. */
+    bool settle_locked() {
+        std::size_t weight_bytes = 0;
+        for (const auto& [o, b] : claims_) {
+            weight_bytes = std::max(weight_bytes, b);
+        }
         if (weight_bytes == expect_) {
             return false;
         }
         expect_ = weight_bytes;
-        // The flag follows the model now expected: a smaller one loaded
-        // after a tight one gets the GEMM back.
+        // The flag follows the largest claim now: a smaller model left
+        // after a tight one goes gets the GEMM back.
         set_gemm_tight(false);
         g_gemm_kv_off.store(false, std::memory_order_relaxed);
         if (budget_ == 0) {
@@ -3444,6 +3469,7 @@ class WeightPool {
         table_.clear();
         used_ = 0;
         expect_ = 0;
+        claims_.clear();
         set_gemm_tight(false);
         g_gemm_kv_off.store(false, std::memory_order_relaxed);
         note_used();
@@ -3676,7 +3702,9 @@ class WeightPool {
     cudaStream_t stream_ = nullptr;
     int device_ = -1;  // device the pool bound to (i#24, bind_check_locked)
     std::size_t budget_ = 0;
-    std::size_t expect_ = 0;  // the model's weight bytes (expect)
+    std::size_t expect_ = 0;  // the largest claim's weight bytes (expect)
+    /** Each live model's weight bytes, by its claim (expect, forget). */
+    std::unordered_map<const void*, std::size_t> claims_;
     /** VRAM kept beside the weights when expect() raises the budget: the
      *  activation and attention scratch of a prefill chunk (a 1260 MB
      *  pool beside about 160 MB of it ran Llama 1B Q8_0 at full speed on
@@ -4900,11 +4928,23 @@ std::size_t cuda_pool_budget() {
     return pool().budget();
 }
 
-void cuda_pool_expect(std::size_t weight_bytes) {
+void cuda_pool_expect(const void* owner, std::size_t weight_bytes) {
     ensure_device();
-    if (pool().expect(weight_bytes)) {
+    if (pool().expect(owner, weight_bytes)) {
         // Its workspace and a scratch squeezed the forward's buffers:
         // keeping the handle left Llama 1B Q8_0 at 39 tok/s prefill.
+#ifdef LOCUS_HAS_CUBLAS
+        release_device_cublas();
+#endif
+    }
+}
+
+void cuda_pool_forget(const void* owner) {
+    if (!g_pool_alive.load()) {
+        return;  // a model freed after the pool, at exit
+    }
+    ensure_device();
+    if (pool().forget(owner)) {
 #ifdef LOCUS_HAS_CUBLAS
         release_device_cublas();
 #endif

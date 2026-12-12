@@ -226,10 +226,14 @@ bool cuda_kv_mirror_load(const void* dev, std::size_t off, void* dst,
 
 void cuda_kv_mirror_free(void* dev) {
     ensure_device();
+    // The GEMM's room goes back only with the last mirror (i#1436):
+    // another cache's mirror may still fill the card.
+    bool last = false;
     {
         std::lock_guard<std::mutex> lk(g_res_mu);
         const auto base = reinterpret_cast<CUdeviceptr>(dev);
         elems().erase(base);
+        last = elems().empty();
         if (auto it = reserved().find(base); it != reserved().end()) {
             Reserved& r = it->second;
             cudaDeviceSynchronize();  // no kernel still reads it
@@ -241,12 +245,16 @@ void cuda_kv_mirror_free(void* dev) {
             }
             cuMemAddressFree(base, r.size);
             reserved().erase(it);
-            kv_room_back();
+            if (last) {
+                kv_room_back();
+            }
             return;
         }
     }
     cudaFree(dev);
-    kv_room_back();
+    if (last) {
+        kv_room_back();
+    }
 }
 
 bool cuda_kv_mirror_commit(void* dev, std::size_t off, std::size_t n) {

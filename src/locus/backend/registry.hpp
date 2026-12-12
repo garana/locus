@@ -219,9 +219,10 @@ struct Ops {
      * model will keep on the device (i#1407), so its budget can cover
      * them when the card has room, and scratch growth leaves room for
      * the ones not uploaded yet. Called before pool_budget is read;
-     * repeating the same value is free.
+     * repeating the same value is free. `owner` names the model: the
+     * pool settles on the largest live claim (cuda_pool_expect).
      */
-    void (*pool_expect)(std::size_t weight_bytes);
+    void (*pool_expect)(const void* owner, std::size_t weight_bytes);
     /**
      * True when matvec() may be called concurrently from several
      * threads (the R9 row-split, matvec_mt). The CPU kernels and

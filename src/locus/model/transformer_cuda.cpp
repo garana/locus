@@ -115,6 +115,10 @@ void store_kv_rows(kv::PagedKvCache& cache,
 
 }  // namespace
 
+TransformerModel::PoolClaim::~PoolClaim() {
+    backend::cuda_pool_forget(this);
+}
+
 bool TransformerModel::cuda_forward_supported() const {
     static const bool off = [] {
         const char* e = std::getenv("LOCUS_CUDA_FORWARD");
@@ -149,7 +153,7 @@ bool TransformerModel::cuda_forward_supported() const {
     // 115 MB and ran at 0.15x prefill, 0.30x decode).
     const backend::Ops& op = backend_->ops;
     if (op.pool_expect != nullptr) {
-        op.pool_expect(weight_bytes_);
+        op.pool_expect(pool_claim_.get(), weight_bytes_);
     }
     if (op.pool_budget != nullptr && weight_bytes_ > op.pool_budget()) {
         return false;

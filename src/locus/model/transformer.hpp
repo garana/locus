@@ -1186,6 +1186,16 @@ class TransformerModel {
     /** The loaded range's tensor bytes (stage_weight_bytes): decides
      *  the hybrid and sizes its hot zone. */
     std::uint64_t weight_bytes_ = 0;
+    /** Names this model to the CUDA weight pool (cuda_pool_expect,
+     *  i#1436); a model's copies share it, and the last one going drops
+     *  the model's claim (cuda_pool_forget). */
+    struct PoolClaim {
+        PoolClaim() = default;
+        PoolClaim(const PoolClaim&) = delete;
+        PoolClaim& operator=(const PoolClaim&) = delete;
+        ~PoolClaim();
+    };
+    std::shared_ptr<PoolClaim> pool_claim_ = std::make_shared<PoolClaim>();
     /** use_q8k_activations' choice: -1 none (the default rule), 0 off,
      * 1 on. */
     int q8k_override_ = -1;

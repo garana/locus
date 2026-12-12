@@ -28,7 +28,8 @@ void cuda_prefetch(const Mat&) {}
 void cuda_evict(const Mat&) {}
 
 std::size_t cuda_pool_budget() { return 0; }
-void cuda_pool_expect(std::size_t) {}
+void cuda_pool_expect(const void*, std::size_t) {}
+void cuda_pool_forget(const void*) {}
 bool cuda_gemm_tight() { return false; }
 void cuda_set_gemm_tight(bool) {}
 std::uint64_t cuda_gemm_changes() { return 0; }
