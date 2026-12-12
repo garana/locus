@@ -30,7 +30,6 @@ void cuda_evict(const Mat&) {}
 std::size_t cuda_pool_budget() { return 0; }
 void cuda_pool_expect(std::size_t) {}
 bool cuda_gemm_tight() { return false; }
-bool cuda_pool_mirror_room(std::size_t) { return true; }
 void cuda_set_gemm_tight(bool) {}
 bool cuda_prefill_gemm_on() { return false; }
 bool cuda_q8_int8_on() { return false; }

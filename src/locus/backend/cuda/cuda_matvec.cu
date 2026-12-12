@@ -3063,6 +3063,11 @@ std::atomic<bool> g_pool_alive{false};
  *  WeightPool::expect): the tile kernels run instead. */
 std::atomic<bool> g_gemm_tight{false};
 
+/** Set when free_vram_for_kv turned the GEMM off for a KV mirror (not
+ *  WeightPool::expect): kv_room_back turns it on again once the mirror
+ *  is gone. Cleared wherever g_gemm_tight is cleared. */
+std::atomic<bool> g_gemm_kv_off{false};
+
 #ifdef LOCUS_HAS_CUBLAS
 std::mutex g_cublas_mu;
 std::unordered_map<int, cublasHandle_t> g_cublas;
@@ -3319,6 +3324,7 @@ class WeightPool {
         cap_ = bytes;
         expect_ = 0;  // a new budget forgets what a model expected
         g_gemm_tight.store(false, std::memory_order_relaxed);
+        g_gemm_kv_off.store(false, std::memory_order_relaxed);
         if (budget_ == 0) {
             init_budget();
         }
@@ -3360,6 +3366,7 @@ class WeightPool {
         // The flag follows the model now expected: a smaller one loaded
         // after a tight one gets the GEMM back.
         g_gemm_tight.store(false, std::memory_order_relaxed);
+        g_gemm_kv_off.store(false, std::memory_order_relaxed);
         if (budget_ == 0) {
             init_budget();
         }
@@ -3413,30 +3420,6 @@ class WeightPool {
         return free_b >= left + bytes + kGemmHeadroom;
     }
 
-    /**
-     * Whether `bytes` more of KV mirror leaves the free VRAM the expected
-     * weights not uploaded yet need, plus kGemmHeadroom (i#1420): the
-     * weights and the prefill scratch come first. A mirror that grew
-     * into their room at 8k tokens (Llama 1B Q8_0, 2 GB card) left 3
-     * MiB free and prefilled at 27 to 39 tok/s, against 33 with no
-     * mirror. kScratchFloor would count the forward's buffers twice
-     * (they hold their VRAM by then): it refused a 2k mirror that fit
-     * (418 tok/s prefill, 64 without). True when nothing is expected.
-     */
-    bool mirror_room(std::size_t bytes) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (expect_ == 0) {
-            return true;
-        }
-        const std::size_t want = std::min(expect_, budget_);
-        const std::size_t left = want > used_ ? want - used_ : 0;
-        std::size_t free_b = 0, total_b = 0;
-        if (!cuda_ok(cudaMemGetInfo(&free_b, &total_b))) {
-            return true;
-        }
-        return free_b >= left + bytes + kGemmHeadroom;
-    }
-
     /** Frees every resident page and empties the table. For tests:
      *  the pool keys weights by host pointer (valid only while that
      *  buffer is live), so transient test weights whose addresses get
@@ -3452,6 +3435,7 @@ class WeightPool {
         used_ = 0;
         expect_ = 0;
         g_gemm_tight.store(false, std::memory_order_relaxed);
+        g_gemm_kv_off.store(false, std::memory_order_relaxed);
         note_used();
         device_ = -1;  // next access re-binds (i#24): a reset may precede
                        // a rebind to a different device; a stale device_
@@ -4921,11 +4905,6 @@ bool cuda_gemm_tight() {
     return g_gemm_tight.load(std::memory_order_relaxed);
 }
 
-bool cuda_pool_mirror_room(std::size_t bytes) {
-    ensure_device();
-    return pool().mirror_room(bytes);
-}
-
 void cuda_set_gemm_tight(bool on) {
     g_gemm_tight.store(on, std::memory_order_relaxed);
 }
@@ -5449,12 +5428,20 @@ bool cuda_detail::free_vram_for_kv(int step) {
     }
     if (step == 1 && !g_gemm_tight.load(std::memory_order_relaxed)) {
         g_gemm_tight.store(true, std::memory_order_relaxed);
+        g_gemm_kv_off.store(true, std::memory_order_relaxed);
 #ifdef LOCUS_HAS_CUBLAS
         release_device_cublas();
 #endif
         return true;
     }
     return false;
+}
+
+void cuda_detail::kv_room_back() {
+    if (g_gemm_kv_off.exchange(false, std::memory_order_relaxed)) {
+        // device_cublas makes the handle again when the GEMM next runs.
+        g_gemm_tight.store(false, std::memory_order_relaxed);
+    }
 }
 
 }  // namespace locus::backend

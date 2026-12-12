@@ -383,6 +383,33 @@ TEST_CASE("kv mirror: the CUDA mirror is backed as blocks fill",
     REQUIRE(same_bits(cache, load_mirror(cache).data()));
 }
 
+// i#1420: a commit on a full card turns the prefill GEMM off to make
+// room (free_vram_for_kv); once the cache drops that mirror and it frees
+// its memory, the GEMM comes back, or the rest of a long prefill runs
+// the tile kernels.
+TEST_CASE("kv mirror: freeing a mirror that filled the card gives the "
+          "prefill GEMM back",
+          "[kv][mirror][cuda]") {
+    if (!locus::backend::cuda_backend_usable()) {
+        SKIP("no usable CUDA device");
+    }
+    locus::backend::cuda_pool_set_budget(0);  // clears the GEMM flags
+    REQUIRE_FALSE(locus::backend::cuda_gemm_tight());
+    // The budget is about 80% of the free VRAM: halves for twice that.
+    const std::size_t n = locus::backend::cuda_pool_budget() / 4 * 5;
+    void* dev = locus::backend::cuda_kv_mirror_alloc(n, 2);
+    REQUIRE(dev != nullptr);
+    if (locus::backend::cuda_kv_mirror_backed(dev) == SIZE_MAX) {
+        locus::backend::cuda_kv_mirror_free(dev);
+        SKIP("the device has no virtual memory management");
+    }
+    CHECK_FALSE(locus::backend::cuda_kv_mirror_commit(dev, 0, n));
+    CHECK(locus::backend::cuda_gemm_tight());  // turned off for the KV
+    locus::backend::cuda_kv_mirror_free(dev);
+    CHECK_FALSE(locus::backend::cuda_gemm_tight());
+    locus::backend::cuda_pool_set_budget(0);
+}
+
 TEST_CASE("kv mirror: CUDA forwards keep the mirror equal to the host",
           "[kv][mirror][cuda]") {
     const auto* cuda = locus::backend::find_backend("cuda");

@@ -688,15 +688,6 @@ void cuda_pool_expect(std::size_t weight_bytes);
  */
 bool cuda_gemm_tight();
 
-/**
- * @param bytes More device memory a KV mirror would commit.
- * @returns Whether the free VRAM still holds the expected weights not
- *     uploaded yet and 64 MB after it (i#1420): a mirror
- *     commit takes no room the weights need. True when no weights are
- *     expected, and on non-CUDA builds.
- */
-bool cuda_pool_mirror_room(std::size_t bytes);
-
 /** Sets cuda_gemm_tight (a test seam: the disk prefix key holds it,
  *  i#1410); the cuBLAS handle is left as it is. No-op on non-CUDA
  *  builds. */

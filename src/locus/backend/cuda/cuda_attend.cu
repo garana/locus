@@ -241,10 +241,12 @@ void cuda_kv_mirror_free(void* dev) {
             }
             cuMemAddressFree(base, r.size);
             reserved().erase(it);
+            kv_room_back();
             return;
         }
     }
     cudaFree(dev);
+    kv_room_back();
 }
 
 bool cuda_kv_mirror_commit(void* dev, std::size_t off, std::size_t n) {
@@ -260,15 +262,6 @@ bool cuda_kv_mirror_commit(void* dev, std::size_t off, std::size_t n) {
     const std::size_t b0 = off * e;
     const std::size_t b1 = (off + n) * e;
     if (b1 > r.size) {
-        return false;
-    }
-    std::size_t fresh = 0;  // bytes of granules not mapped yet
-    for (std::size_t g = b0 / r.gran; g * r.gran < b1; ++g) {
-        fresh += r.mapped[g] == 0 ? r.gran : 0;
-    }
-    // The weights come first: a commit that takes their room fails, and
-    // the cache drops the mirror (i#1420).
-    if (fresh != 0 && !cuda_pool_mirror_room(fresh)) {
         return false;
     }
     for (std::size_t g = b0 / r.gran; g * r.gran < b1; ++g) {
