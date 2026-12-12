@@ -4233,16 +4233,20 @@ __global__ void dequant_iq4_xs_kernel(const std::uint8_t* w,
     }
     float lo[4], hi[4];
     iq4_xs_lane_values(w + idx * 136, lane, skv, lo, hi);
+    // Two float4 stores, as dequant_ksb_kernel (i#1440).
     float* d = dst + idx * 256 + 32 * (lane / 4) + 4 * (lane % 4);
-    for (int k = 0; k < 4; ++k) {
-        d[k] = lo[k];
-        d[16 + k] = hi[k];
-    }
+    *reinterpret_cast<float4*>(d) = make_float4(lo[0], lo[1], lo[2], lo[3]);
+    *reinterpret_cast<float4*>(d + 16) =
+        make_float4(hi[0], hi[1], hi[2], hi[3]);
 }
 
 /** A K-quant weight (TileQ4K, TileQ6K) dequantized to f32, row-major:
  *  one warp per (row, super-block), each lane writing the 8 values the
- *  per-token kernel decodes for it. Launch with 128 threads a block. */
+ *  per-token kernel decodes for it. A lane's 4 low values are adjacent
+ *  and 16-byte aligned (e is a multiple of 4), as are its 4 high ones,
+ *  so it writes two float4s: 4 scalar stores 16 bytes apart per lane
+ *  each wrote a quarter of every line they touched (i#1440). Launch
+ *  with 128 threads a block. */
 template <class Q>
 __global__ void dequant_ksb_kernel(const std::uint8_t* w, float* dst,
                                    std::uint32_t rows, std::uint32_t nsb) {
@@ -4255,10 +4259,10 @@ __global__ void dequant_ksb_kernel(const std::uint8_t* w, float* dst,
     float lo[4], hi[4];
     const std::uint32_t e = Q::values(w + idx * Q::kBytes, lane, lo, hi);
     float* d = dst + idx * 256;  // row r's super-block b: (r * nsb + b)
-    for (int k = 0; k < 4; ++k) {
-        d[e + k] = lo[k];
-        d[e + Q::kHi + k] = hi[k];
-    }
+    *reinterpret_cast<float4*>(d + e) = make_float4(lo[0], lo[1], lo[2],
+                                                    lo[3]);
+    *reinterpret_cast<float4*>(d + e + Q::kHi) =
+        make_float4(hi[0], hi[1], hi[2], hi[3]);
 }
 
 /** A Q8_0 weight dequantized to f32 (d * q), one thread per value. */

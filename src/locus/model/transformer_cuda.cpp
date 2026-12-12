@@ -174,7 +174,9 @@ bool TransformerModel::cuda_forward(
         cache.mirror_data() == nullptr) {
         return false;
     }
-    if (!embd.empty() && embd.size() != n) {
+    // Empty logits: no head (a prompt chunk before its last, i#1440).
+    const bool with_head = !logits.empty();
+    if ((!embd.empty() && embd.size() != n) || (!with_head && all_logits)) {
         return false;
     }
     const auto embedded = [&](std::uint32_t t) {
@@ -327,27 +329,30 @@ bool TransformerModel::cuda_forward(
     if (ok) {
         const float* on = cuda_dev_const(out_norm_.data(), E);
         ok = on != nullptr && cuda_dev_rmsnorm(b.x, on, eps, b.xb, E, n) &&
-             (all_logits
-                  ? cuda_dev_matvec_batch(head, b.xb, b.logits, n,
-                                          b.scratch)
-                  : cuda_dev_matvec(head, b.xb + std::size_t{n - 1} * E,
-                                    b.logits));
+             (!with_head ||
+              (all_logits
+                   ? cuda_dev_matvec_batch(head, b.xb, b.logits, n,
+                                           b.scratch)
+                   : cuda_dev_matvec(head, b.xb + std::size_t{n - 1} * E,
+                                     b.logits)));
     }
     ok = cuda_dev_finish() && ok;
     std::vector<float> stage(std::size_t{n} * stage_stride);
     // The whole head lands in logits as is; a row range lands in a
     // packed buffer, then at its rows.
-    std::vector<float> packed(R == V ? 0 : std::size_t{nh} * R);
+    std::vector<float> packed(R == V || !with_head ? 0
+                                                   : std::size_t{nh} * R);
     if (!ok ||
-        !cuda_dev_download(R == V ? logits.data() : packed.data(), b.logits,
-                           std::size_t{nh} * R) ||
+        (with_head &&
+         !cuda_dev_download(R == V ? logits.data() : packed.data(), b.logits,
+                            std::size_t{nh} * R)) ||
         !cuda_dev_download(stage.data(), b.stage, stage.size()) ||
         !cuda_dev_download(ws.xb.data(), b.xb + std::size_t{n - 1} * E, E)) {
         return false;
     }
     store_kv_rows(cache, seqs, pos, n, stage, stage_stride, kvd, L);
     const float ninf = -std::numeric_limits<float>::infinity();
-    for (std::uint32_t t = 0; t < nh; ++t) {
+    for (std::uint32_t t = 0; with_head && t < nh; ++t) {
         const std::span<float> row = logits.subspan(std::size_t{t} * V, V);
         if (R != V) {
             std::fill(row.begin(), row.begin() + lo, ninf);
