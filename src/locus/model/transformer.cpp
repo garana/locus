@@ -1582,6 +1582,17 @@ bool TransformerModel::f16_kv_rows() const {
            kvd % kv::kKvBlock == 0;
 }
 
+bool TransformerModel::supports_bidirectional() const {
+    // Only the CPU batched GQA attention (plain, qwen2, qwen3) lets a
+    // chunk's tokens see each other both ways; the GPU forwards and the
+    // per-token attention are causal.
+    return (spec_->plain_attention || spec_->qwen2_attention ||
+            spec_->qwen3_attention) &&
+           spec_->forward == nullptr && spec_->layer_batch == nullptr &&
+           backend_->name != "vulkan" && backend_->name != "cuda" &&
+           !backend_->ops.self_parallel;
+}
+
 bool TransformerModel::supports_batch() const {
     // forward_batch batches the FFN through op.matvec and reuses
     // the per-token attention, so every CPU/CUDA arch (llama /
@@ -1723,15 +1734,7 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
     if (n == 0) {
         throw std::invalid_argument("forward_batch: empty batch");
     }
-    // Only the CPU batched GQA attention (plain, qwen2, qwen3) lets a
-    // chunk's tokens see each other both ways; the GPU forwards and the
-    // per-token attention are causal.
-    if (bidirectional &&
-        (!(spec_->plain_attention || spec_->qwen2_attention ||
-           spec_->qwen3_attention) ||
-         spec_->forward != nullptr || spec_->layer_batch != nullptr ||
-         backend_->name == "vulkan" ||
-         backend_->name == "cuda" || backend_->ops.self_parallel)) {
+    if (bidirectional && !supports_bidirectional()) {
         throw std::invalid_argument(
             "forward_batch: bidirectional needs a CPU backend and a dense "
             "GQA arch");

@@ -745,6 +745,12 @@ class TransformerModel {
      * (every CPU/CUDA backend + arch; Vulkan opts out). */
     bool supports_batch() const;
 
+    /** @returns true when forward_batch runs `bidirectional` chunks:
+     * a CPU backend (not Vulkan, CUDA or a self-parallel one) and a
+     * dense GQA arch (plain, qwen2, qwen3) without its own forward or
+     * layer body (i#1492). */
+    bool supports_bidirectional() const;
+
     /** @returns Whether the CPU attention can read an f16 KV cache's
      * rows as stored for this model (i#1365): GQA attention (plain,
      * qwen2 or qwen3), head size a multiple of 8, K / V rows of

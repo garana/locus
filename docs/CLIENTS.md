@@ -133,9 +133,10 @@ an M2 Pro's CPU).
 (**) HiDream-O1-Image (`scripts/image/convert-hidream-o1.py`) is
 loaded when the `--model` GGUF holds its `hidream.*` keys: the chat
 model is the denoiser. `size` is any "WxH" with both sides multiples
-of 32 from 64 to 2048; the default is 1024x1024. On a Vulkan or CUDA
-backend the request fails: the two-way attention of its image tokens
-runs on the CPU backends only. A request whose `model` starts with
+of 32 from 64 to 2048; the default is 1024x1024. The two-way attention
+of its image tokens runs on the CPU backends only: on a Vulkan or CUDA
+backend the server prints a warning at start and does not load it
+(images answer 503). A request whose `model` starts with
 `hidream` goes to it, and so does every request when no other image
 model is loaded.
 
