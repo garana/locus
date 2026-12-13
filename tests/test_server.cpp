@@ -3244,6 +3244,71 @@ TEST_CASE("images endpoint returns the reference image end to end",
     REQUIRE(differ * 1000 <= want.rgb.size());
 }
 
+// i#1489: HiDream-O1 behind /v1/images/generations, on the 2-layer GGUF
+// (scripts/image/convert-hidream-o1.py --blocks 2): the --model GGUF's
+// hidream.* keys load it; bad requests are refused; a 64 x 64, 2-step
+// request returns a PNG of that size with the seed and the model name.
+TEST_CASE("images endpoint serves hidream-o1",
+          "[server][image][hidream][e2e]") {
+    const std::string path = std::string(LOCUS_SOURCE_DIR) +
+                             "/tests/models/hidream-o1-2block-bf16.gguf";
+    if (!std::filesystem::exists(path)) {
+        SKIP("hidream-o1-2block-bf16.gguf absent");
+    }
+    auto g = locus::gguf::GgufFile::open(path);
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::tokenizer_from_gguf(g);
+    locus::server::OpenAiServer::Options o;
+    o.model_path = path;
+    locus::server::OpenAiServer server(model, *tok, o);
+    const int port = server.bind_any_port("127.0.0.1");
+    REQUIRE(port > 0);
+    std::jthread th([&] { server.listen_after_bind(); });
+    struct Join {
+        locus::server::OpenAiServer& s;
+        std::jthread& t;
+        ~Join() {
+            s.stop();
+            t.join();
+        }
+    } join{server, th};
+    httplib::Client c("127.0.0.1", port);
+    c.set_read_timeout(600, 0);
+    auto post = [&](const json& j) {
+        return c.Post("/v1/images/generations", j.dump(),
+                      "application/json");
+    };
+    const std::string prompt = "A red fox in the snow";
+    for (const json& bad :
+         {json{{"prompt", ""}}, json{{"prompt", prompt}, {"n", 2}},
+          json{{"prompt", prompt}, {"size", "100x64"}},
+          json{{"prompt", prompt}, {"size", "4096x64"}},
+          json{{"prompt", prompt}, {"steps", 0}},
+          json{{"prompt", prompt}, {"guidance_scale", -1}},
+          json{{"prompt", prompt}, {"response_format", "url"}}}) {
+        INFO(bad.dump());
+        auto res = post(bad);
+        REQUIRE_RES(res);
+        REQUIRE(res->status == 400);
+    }
+    auto res = post({{"prompt", prompt},
+                     {"size", "96x64"},
+                     {"steps", 2},
+                     {"seed", 5},
+                     {"response_format", "b64_json"}});
+    REQUIRE_RES(res);
+    INFO(res->body.substr(0, 200));
+    REQUIRE(res->status == 200);
+    CHECK(res->get_header_value("X-Image-Seed") == "5");
+    CHECK(res->get_header_value("X-Model") == "hidream-o1");
+    const json body = json::parse(res->body);
+    REQUIRE(body["data"].size() == 1);
+    const auto got = png_test::parse_stored_png(
+        unbase64(body["data"][0]["b64_json"].get<std::string>()));
+    CHECK(got.w == 96);
+    CHECK(got.h == 64);
+}
+
 namespace {
 
 /** The vision test image (tests/golden/janus_apple.png) as base64. */

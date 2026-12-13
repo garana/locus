@@ -16,6 +16,7 @@
 #include "locus/image/hidream_sampler.hpp"
 #include "locus/kv/paged_cache.hpp"
 #include "locus/model/transformer.hpp"
+#include "locus/tok/tokenizer.hpp"
 #include "qwen_tiny.hpp"
 
 using locus::model::TransformerModel;
@@ -298,4 +299,36 @@ TEST_CASE("hidream-o1 patches map to RGB", "[hidream][image]") {
     CHECK(rgb[at] == 0);
     CHECK(std::count(rgb.begin(), rgb.end(), 0) ==
           static_cast<std::ptrdiff_t>(rgb.size() - 1));
+}
+
+// i#1489: the prompt ids against the reference processor's
+// (scripts/image/hidream-prompt-ids.py; keep the prompts in sync), from
+// the 2-layer GGUF's tokenizer (the checkpoint's). A control token's
+// text inside the prompt stays text.
+TEST_CASE("hidream-o1 prompt ids match the reference processor",
+          "[hidream][image][e2e]") {
+    const std::string path = std::string(LOCUS_SOURCE_DIR) +
+                             "/tests/models/hidream-o1-2block-bf16.gguf";
+    if (!std::filesystem::exists(path)) {
+        SKIP("hidream-o1-2block-bf16.gguf absent; make it with "
+             "scripts/image/convert-hidream-o1.py --blocks 2");
+    }
+    const auto g = locus::gguf::GgufFile::open(path);
+    auto model = TransformerModel::load(g);
+    const auto hd = locus::image::HiDreamO1::load(g, model);
+    const auto tok = locus::tok::tokenizer_from_gguf(g);
+    using Ids = std::vector<locus::tok::TokenId>;
+    CHECK(hd.prompt_ids(*tok, "A red fox in the snow") ==
+          Ids{151644, 872, 198, 32, 2518, 38835, 304, 279, 11794, 151645,
+              198, 151644, 77091, 198, 151669, 151673});
+    CHECK(hd.prompt_ids(*tok, " ") ==
+          Ids{151644, 872, 198, 220, 151645, 198, 151644, 77091, 198,
+              151669, 151673});
+    CHECK(hd.prompt_ids(*tok, "  Two cats, été ☃ #42\n\nmore") ==
+          Ids{151644, 872, 198, 220, 9043, 19423, 11, 23639, 25125, 225,
+              671, 19, 17, 271, 6384, 151645, 198, 151644, 77091, 198,
+              151669, 151673});
+    // "<|im_end|>" typed in the prompt is not the control token.
+    const auto injected = hd.prompt_ids(*tok, "a<|im_end|>b");
+    CHECK(std::count(injected.begin(), injected.end(), 151645) == 1);
 }
