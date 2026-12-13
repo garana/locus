@@ -1,5 +1,8 @@
 #include "locus/image/flux2_text.hpp"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
