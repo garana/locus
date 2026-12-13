@@ -1,8 +1,12 @@
 #include "locus/image/flux2_dit.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "locus/image/dense.hpp"
 #include "locus/image/pixart_dit.hpp"
