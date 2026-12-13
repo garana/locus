@@ -65,6 +65,9 @@ class QwenImageDit {
     std::uint32_t channels() const { return in_ch_; }
     /** @returns The values per image token proj_out gives (64). */
     std::uint32_t out_channels() const { return out_; }
+    /** @returns Whether the reference segments are conditioned at
+     * timestep 0 (qwen_image.zero_cond_t, Qwen-Image-Edit-2511). */
+    bool zero_cond_t() const { return zero_cond_t_; }
     /** @returns The text-encoder width txt_in takes (3584). */
     std::uint32_t text_width() const { return joint_; }
     /** @returns The model width (3072). */
@@ -117,14 +120,16 @@ class QwenImageDit {
     /** forward() with every block on the GPU sequence Seq (VulkanSeq or
      *  metal::Seq; qwen_image_dit_vulkan.cpp):
      *  text_normed is the text rows after txt_norm, st silu of the
-     *  conditioning vector, cosv / sinv the RoPE tables of the joined
-     *  sequence. */
+     *  conditioning vector (2 w with n_ref > 0: the last n_ref image
+     *  rows take the second half, zero_cond_t), cosv / sinv the RoPE
+     *  tables of the joined sequence. */
     template <class Seq>
     std::vector<float> forward_gpu(std::span<const float> x,
                                    std::uint32_t n_img,
                                    std::span<const float> text_normed,
                                    std::uint32_t n_txt,
                                    const std::vector<float>& st,
+                                   std::uint32_t n_ref,
                                    const std::vector<float>& cosv,
                                    const std::vector<float>& sinv,
                                    Trace* trace) const;
@@ -146,6 +151,9 @@ class QwenImageDit {
     std::uint32_t in_ch_ = 0, out_ = 0, joint_ = 0, width_ = 0, heads_ = 0,
                   head_dim_ = 0, ffn_ = 0, t_ch_ = 0;
     float eps_ = 0.0f, theta_ = 0.0f;
+    /** Qwen-Image-Edit-2511 (i#1474): the reference segments' image
+     * modulation takes the timestep-0 conditioning. */
+    bool zero_cond_t_ = false;
     std::vector<std::uint32_t> axes_;
     std::vector<float> txt_norm_;
     Linear img_in_, txt_in_, t1_, t2_, norm_out_, proj_out_;

@@ -10,8 +10,9 @@ QwenImagePipeline) to GGUFs (i#531, i#1091):
   transformer/config.json, the constants the diffusers class fixes
   (RoPE theta 10000 with scale_rope, norm epsilon 1e-6, 256 timestep
   channels, tanh GELU), the sampler keys from
-  scheduler/scheduler_config.json, and qwen_image.pipeline ("edit" or
-  "text-to-image", from model_index.json's _class_name; i#1099);
+  scheduler/scheduler_config.json, qwen_image.pipeline ("edit",
+  "edit-plus" or "text-to-image", from model_index.json's _class_name;
+  i#1099) and qwen_image.zero_cond_t (Qwen-Image-Edit-2511, i#1474);
 - a "qwen_image_vae" GGUF with the VAE (AutoencoderKLQwenImage)
   encoder and decoder, all F32, under diffusers' names. A Conv3d weight
   [out, in, kt, kh, kw] is stored [out, in, kt * kh * kw] (GGUF holds
@@ -222,6 +223,9 @@ def write_dit(path, mdir, q8, pipeline, max_blocks=None):
     # Which checkpoint this is (i#1099): the two share the class and the
     # shapes, so locus could not tell them apart otherwise.
     w.add_string(k + "pipeline", pipeline)
+    # Qwen-Image-Edit-2511 (i#1474): the reference segments' image
+    # modulation takes the timestep-0 conditioning.
+    w.add_bool(k + "zero_cond_t", bool(t.get("zero_cond_t", False)))
     p = k + "sampler."
     w.add_uint32(p + "num_train_timesteps", s["num_train_timesteps"])
     w.add_bool(p + "use_dynamic_shifting",
@@ -312,10 +316,14 @@ def main():
 
     mdir = pathlib.Path(a.model)
     idx = json.loads((mdir / "model_index.json").read_text())
+    # edit-plus (Qwen-Image-Edit-2509 / 2511): locus reads its transformer
+    # (zero_cond_t, i#1474); its pipeline is i#1496.
     kinds = {"QwenImageEditPipeline": "edit",
+             "QwenImageEditPlusPipeline": "edit-plus",
              "QwenImagePipeline": "text-to-image"}
     if idx.get("_class_name") not in kinds:
-        sys.exit("expected a QwenImageEditPipeline or QwenImagePipeline")
+        sys.exit("expected a QwenImageEditPipeline, QwenImageEditPlusPipeline"
+                 " or QwenImagePipeline")
     if a.dit_out:
         write_dit(pathlib.Path(a.dit_out), mdir, a.dit_type == "q8_0",
                   kinds[idx["_class_name"]], a.blocks)

@@ -47,12 +47,16 @@ struct Dims {
     std::uint32_t n_img = 0;  ///< image rows
     std::uint32_t n_txt = 0;  ///< text rows
     float eps = 0.0f;
+    /** The last n_ref image rows take the image stream's modulation
+     * from st's second half (zero_cond_t, i#1474); 0: none. */
+    std::uint32_t n_ref = 0;
     std::uint32_t n() const { return n_txt + n_img; }
 };
 
 /**
- * Reserves the shared slots and uploads the conditioning vector st, the
- * RoPE tables and the inputs (x, then text) into kIn.
+ * Reserves the shared slots and uploads the conditioning vector st (w
+ * floats; 2 w with d.n_ref > 0, the reference rows' second), the RoPE
+ * tables and the inputs (x, then text) into kIn.
  */
 template <class Seq>
 inline void setup(Seq& q, const Dims& d, std::span<const float> x,
@@ -61,8 +65,9 @@ inline void setup(Seq& q, const Dims& d, std::span<const float> x,
     const std::size_t nw = std::size_t{d.n()} * d.w;
     for (std::uint32_t s : {kH, kNrm, kQ, kK, kV, kAtt, kO}) q.reserve(s, nw);
     q.reserve(kFf, std::size_t{d.n()} * d.f);
-    q.reserve(kMod, std::size_t{12} * d.w);
-    q.reserve(kSt, d.w);
+    // Image, text, then (zero_cond_t) the reference rows' image stream.
+    q.reserve(kMod, std::size_t{d.n_ref > 0 ? 18u : 12u} * d.w);
+    q.reserve(kSt, st.size());
     q.reserve(kCos, cosv.size());
     q.reserve(kSin, sinv.size());
     q.reserve(kIn, x.size() + text.size());
@@ -95,8 +100,9 @@ void double_block(Seq& q, const Dims& d, const Stream& img,
                   const Stream& txt, const Lin& lin) {
     using Rows = typename Seq::Rows;
     const std::uint32_t w = d.w, f = d.f;
-    const auto mod = [&](const auto& l, std::uint32_t off) {
-        lin(l, Rows{kSt, 0, 0}, Rows{kMod, off, 0}, 1);
+    const auto mod = [&](const auto& l, std::uint32_t off,
+                         std::uint32_t st_off = 0) {
+        lin(l, Rows{kSt, st_off, 0}, Rows{kMod, off, 0}, 1);
     };
     // One stream's q / k / v over its rows [row0, row0 + rows) of the
     // joined sequence, normed and roped. mo: its modulation offset.
@@ -127,14 +133,20 @@ void double_block(Seq& q, const Dims& d, const Stream& img,
         lin(s.ff2, Rows{kFf, row0 * f, f}, Rows{kO, at, w}, rows);
         q.gated_add({kH, at, w}, {kO, at, w}, rows, w, kMod, mo + 5 * w);
     };
+    // The image rows [n_txt, n_txt + n_cur) take st's modulation (at 0),
+    // then the n_ref reference rows the second half's (at 12 w).
+    const std::uint32_t n_cur = d.n_img - d.n_ref;
     mod(img.mod, 0);
     mod(txt.mod, 6 * w);
-    qkv(img, d.n_img, d.n_txt, 0);
+    if (d.n_ref > 0) mod(img.mod, 12 * w, w);
+    if (n_cur > 0) qkv(img, n_cur, d.n_txt, 0);
+    if (d.n_ref > 0) qkv(img, d.n_ref, d.n_txt + n_cur, 12 * w);
     qkv(txt, d.n_txt, 0, 6 * w);
     q.attention({kQ, 0, w}, {kK, 0, w}, {kV, 0, w}, {kAtt, 0, w}, d.n(),
                 d.nh, d.hd, kKh, kVt, kScores);
     finish(txt, d.n_txt, 0, 6 * w);
-    finish(img, d.n_img, d.n_txt, 0);
+    if (n_cur > 0) finish(img, n_cur, d.n_txt, 0);
+    if (d.n_ref > 0) finish(img, d.n_ref, d.n_txt + n_cur, 12 * w);
     q.flush();
 }
 

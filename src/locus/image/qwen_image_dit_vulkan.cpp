@@ -12,11 +12,12 @@ template <class Seq>
 std::vector<float> QwenImageDit::forward_gpu(
     std::span<const float> x, std::uint32_t n_img,
     std::span<const float> text_normed, std::uint32_t n_txt,
-    const std::vector<float>& st, const std::vector<float>& cosv,
-    const std::vector<float>& sinv, Trace* trace) const {
+    const std::vector<float>& st, std::uint32_t n_ref,
+    const std::vector<float>& cosv, const std::vector<float>& sinv,
+    Trace* trace) const {
     using Rows = typename Seq::Rows;
     using namespace mmdit;
-    const Dims d{width_, head_dim_, heads_, ffn_, n_img, n_txt, eps_};
+    const Dims d{width_, head_dim_, heads_, ffn_, n_img, n_txt, eps_, n_ref};
     const std::uint32_t w = width_;
     const std::uint32_t ti = n_txt * w;  // first image row of a [n][w]
     Seq q;
@@ -44,12 +45,14 @@ std::vector<float> QwenImageDit::forward_gpu(
 template std::vector<float> QwenImageDit::forward_gpu<backend::VulkanSeq>(
     std::span<const float> x, std::uint32_t n_img,
     std::span<const float> text_normed, std::uint32_t n_txt,
-    const std::vector<float>& st, const std::vector<float>& cosv,
-    const std::vector<float>& sinv, Trace* trace) const;
+    const std::vector<float>& st, std::uint32_t n_ref,
+    const std::vector<float>& cosv, const std::vector<float>& sinv,
+    Trace* trace) const;
 template std::vector<float> QwenImageDit::forward_gpu<backend::metal::Seq>(
     std::span<const float> x, std::uint32_t n_img,
     std::span<const float> text_normed, std::uint32_t n_txt,
-    const std::vector<float>& st, const std::vector<float>& cosv,
-    const std::vector<float>& sinv, Trace* trace) const;
+    const std::vector<float>& st, std::uint32_t n_ref,
+    const std::vector<float>& cosv, const std::vector<float>& sinv,
+    Trace* trace) const;
 
 }  // namespace locus::image
