@@ -280,7 +280,8 @@ TEST_CASE("gqa_attend_batch equals gqa_attend per token", "[threads]") {
 // i#1494: with a horizon, every token of the batch sees positions
 // 0..horizon (a bidirectional chunk); each must equal its own gqa_attend
 // call at that position bit for bit, whatever the block size, on the
-// default and the FMA kernels, with and without a head-size tail.
+// default kernels and (on a CPU with FMA) the FMA ones, with and without
+// a head-size tail.
 TEST_CASE("gqa_attend_batch with a horizon equals gqa_attend there",
           "[threads]") {
     using locus::model::AttendIsa;
@@ -306,7 +307,10 @@ TEST_CASE("gqa_attend_batch with a horizon equals gqa_attend there",
         auto krow = [&](std::uint32_t t) { return k.data() + t * kv; };
         auto vrow = [&](std::uint32_t t) { return v.data() + t * kv; };
         const std::size_t qs = std::size_t{heads} * hd;
-        for (const AttendIsa isa : {AttendIsa::kAuto, AttendIsa::kFma}) {
+        // kFma runs AVX2 / FMA code on x86: only where the CPU has it.
+        std::vector<AttendIsa> isas = {AttendIsa::kAuto};
+        if (locus::model::attend_fma_cpu()) isas.push_back(AttendIsa::kFma);
+        for (const AttendIsa isa : isas) {
             std::vector<float> want(q.size(), -1.0f);
             for (std::uint32_t t = 0; t < n; ++t) {
                 locus::model::gqa_attend(q.data() + t * qs,
