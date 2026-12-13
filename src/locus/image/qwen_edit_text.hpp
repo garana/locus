@@ -51,12 +51,14 @@ struct EditPrompt {
  * times as the Qwen2.5-VL processor expands it, tokenized with special
  * tokens.
  *
+ * @param plus QwenImageEditPlusPipeline's template (Qwen-Image-Edit-2509
+ *     / 2511, i#1496): "Picture 1: " before <|vision_start|>.
  * @throws std::invalid_argument when the tokenizer has no single
  *     <|image_pad|> token, or n_image is 0.
  */
 EditPrompt qwen_edit_prompt(const tok::Tokenizer& tok,
                             std::string_view instruction,
-                            std::uint32_t n_image);
+                            std::uint32_t n_image, bool plus = false);
 
 /** The vision tower's merged rows for one reference image. */
 struct EditImageRows {

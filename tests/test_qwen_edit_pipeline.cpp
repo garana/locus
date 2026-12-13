@@ -133,6 +133,67 @@ TEST_CASE("qwen edit pipeline matches diffusers on tiny parts",
     REQUIRE_THROWS_AS(p->edit(req, op, {}, ow, oh), std::invalid_argument);
 }
 
+// i#1496: the same run through diffusers' QwenImageEditPlusPipeline
+// (make-qwen-edit-pipeline-golden.py --plus, diffusers 0.37.0), its
+// MMDiT with zero_cond_t (qwen_image_dit_synth_plus.gguf, pipeline
+// "edit-plus"): the "Picture 1: " template, the vision tower's image at
+// 64 x 64 pixels from the original (CONDITION_IMAGE_SIZE's stand-in),
+// the reference latents conditioned at timestep 0. Same bound.
+TEST_CASE("qwen edit plus pipeline matches diffusers on tiny parts",
+          "[qwen-edit][image]") {
+    if (!std::filesystem::exists(kTokModel)) {
+        SKIP("qwen2.5-0.5b-instruct-q8_0.gguf absent (its tokenizer)");
+    }
+    const auto tok_g = locus::gguf::GgufFile::open(kTokModel);
+    const auto lm_img = qwen_tiny::lm("qwen2vl", kVocab);
+    const auto lm_g = locus::gguf::GgufFile::parse(lm_img);
+    const auto v_img =
+        qwen_tiny::mmproj(qwen_tiny::kE, "qwen2.5vl_merger", true);
+    const auto v_g = locus::gguf::GgufFile::parse(v_img);
+    const auto dit_g = locus::gguf::GgufFile::open(
+        kDir + "golden/qwen_image_dit_synth_plus.gguf");
+    const auto vae_g =
+        locus::gguf::GgufFile::open(kDir + "golden/qwen_vae_synth.gguf");
+    const auto p =
+        QwenEditPipeline::from_parts(lm_g, v_g, dit_g, vae_g, tok_g);
+
+    QwenEditPipeline::Request req;
+    req.prompt = "Make the sky purple.";
+    req.negative_prompt = " ";
+    req.reference = reference();
+    req.steps = kSteps;
+    req.true_cfg_scale = kCfg;
+    req.area = kArea;
+    req.vision_area = 64 * 64;
+    const auto [w, h] = p->output_size(req);
+    const auto ref = read_f32(kDir + "golden/qwen_edit_plus_pipeline.f32");
+    REQUIRE(ref.size() >= 2);
+    REQUIRE(h == static_cast<std::uint32_t>(ref[0]));
+    REQUIRE(w == static_cast<std::uint32_t>(ref[1]));
+    REQUIRE(ref.size() == 2 + std::size_t{w} * h * 3);
+
+    const std::uint32_t s = p->vae_scale();
+    std::uint32_t state = 31337;
+    auto noise = qwen_tiny::lcg(
+        state, std::size_t{h / s / 2} * (w / s / 2) * p->channels());
+    for (float& x : noise) x *= 4.0f;
+    const auto& op = locus::backend::best_backend().ops;
+    const auto img = p->edit_from(noise, req, op, {});
+    REQUIRE(img.size() + 2 == ref.size());
+    double err = 0.0, norm = 0.0, worst = 0.0;
+    for (std::size_t i = 0; i < img.size(); ++i) {
+        const double d = double{img[i]} - ref[i + 2];
+        err += d * d;
+        norm += double{ref[i + 2]} * ref[i + 2];
+        worst = std::max(worst, std::abs(d));
+    }
+    err = std::sqrt(err / static_cast<double>(img.size()));
+    norm = std::sqrt(norm / static_cast<double>(img.size()));
+    WARN("error rms " << err << ", worst " << worst << ", reference rms "
+                      << norm);
+    REQUIRE(err <= 1e-5 * norm);
+}
+
 // i#670: auto_resize false encodes the reference at the output's area
 // when that is smaller than `area`. At an output whose area is `area`
 // or more it is the default, bit for bit; at a smaller output the

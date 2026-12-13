@@ -99,14 +99,45 @@ def prompt_ids(processor):
     print(path, len(got), template.count("{}"))
 
 
+def plus_prompt_ids(processor):
+    """The reference processor's ids for QwenImageEditPlusPipeline's
+    template with one image (i#1496): its prompt_template_encode with
+    "Picture 1: <|vision_start|><|image_pad|><|vision_end|>" before the
+    instruction, as its _get_qwen_prompt_embeds builds it (diffusers
+    0.37.0: the qwen2511 venv)."""
+    from diffusers import QwenImageEditPlusPipeline
+    from PIL import Image
+    from transformers import Qwen2VLProcessor
+
+    consts = [c for c in QwenImageEditPlusPipeline.__init__.__code__.co_consts
+              if isinstance(c, str)]
+    template = next(c for c in consts if "<|im_start|>system" in c)
+    code = QwenImageEditPlusPipeline._get_qwen_prompt_embeds.__code__
+    picture = next(c for c in code.co_consts
+                   if isinstance(c, str) and c.startswith("Picture {}"))
+    proc = Qwen2VLProcessor.from_pretrained(processor, use_fast=False)
+    img = Image.new("RGB", (84, 56), (200, 120, 40))
+    text = template.format(picture.format(1) + INSTRUCTION)
+    out = proc(text=[text], images=[img], return_tensors="np")
+    assert out["image_grid_thw"].tolist() == [[1, 4, 6]], (
+        out["image_grid_thw"])
+    got = out["input_ids"][0].astype("<i4")
+    path = GOLDEN / "qwen_edit_plus_prompt_ids.i32"
+    path.write_bytes(got.tobytes())
+    print(path, len(got), repr(picture))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", nargs="?", default="synth",
-                    choices=["synth", "ids"])
+                    choices=["synth", "ids", "ids-plus"])
     ap.add_argument("--processor", type=pathlib.Path)
     a = ap.parse_args()
     if a.mode == "ids":
         prompt_ids(a.processor)
+        return
+    if a.mode == "ids-plus":
+        plus_prompt_ids(a.processor)
         return
     lm = filled(mrope.gguf_shapes())
     tower = filled(vis.gguf_shapes(VISION))

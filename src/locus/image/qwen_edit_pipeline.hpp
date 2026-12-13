@@ -52,6 +52,11 @@ class QwenEditPipeline {
         /** The reference's pixel count for the VAE (the pipeline's
          *  1024 x 1024; smaller in tests). */
         std::uint64_t area = 1024 * 1024;
+        /** The Plus pipeline's (Qwen-Image-Edit-2509 / 2511, i#1496)
+         *  pixel count for the vision tower's image: its
+         *  CONDITION_IMAGE_SIZE, 384 x 384; smaller in tests. The edit
+         *  pipeline ignores it. */
+        std::uint64_t vision_area = 384 * 384;
         /** true (diffusers): the reference is encoded at about `area`
          *  pixels whatever the output size. false (i#670): at the
          *  output's area when that is smaller, so a small edit runs
@@ -154,6 +159,10 @@ class QwenEditPipeline {
     std::unique_ptr<QwenImageDit> dit_;
     std::unique_ptr<QwenImageSampler> sampler_;
     std::unique_ptr<QwenVae> vae_;
+    /** QwenImageEditPlusPipeline (qwen_image.pipeline "edit-plus":
+     *  Qwen-Image-Edit-2509 / 2511, i#1496): the "Picture 1: " template
+     *  and the vision tower's image at 384 x 384 pixels. */
+    bool plus_ = false;
 };
 
 }  // namespace locus::image

@@ -51,10 +51,37 @@ def rows(a):
     return np.stack([a[c, r] for c in range(3) for r in (0, h // 2, h - 1)])
 
 
+def plus():
+    """qwen_edit_plus_image.f32 (i#1496): QwenImageEditPlusPipeline's
+    condition image for the same crop: VaeImageProcessor.resize (LANCZOS)
+    of the original to calculate_dimensions(CONDITION_IMAGE_SIZE, w / h),
+    then BICUBIC to smart_resize's size; rows 0, h / 2 and h - 1 of each
+    channel. Needs diffusers 0.37.0 (the qwen2511 venv)."""
+    from diffusers.pipelines.qwenimage import pipeline_qwenimage_edit_plus
+    pp = pipeline_qwenimage_edit_plus
+    img = Image.open(GOLDEN / "janus_apple.png").convert("RGB")
+    img = img.crop((0, 0) + CROP)
+    cw, ch = pp.calculate_dimensions(pp.CONDITION_IMAGE_SIZE,
+                                     CROP[0] / CROP[1])
+    cond = VaeImageProcessor(vae_scale_factor=16).resize(img, ch, cw)
+    th, tw = smart_resize(ch, cw, 28, MIN_PIXELS, MAX_PIXELS)
+    text = cond.resize((tw, th), Image.BICUBIC)
+    t = np.asarray(text).transpose(2, 0, 1).astype(np.float32)
+    blob = rows(t).ravel().astype("<f4")
+    (GOLDEN / "qwen_edit_plus_image.f32").write_bytes(blob.tobytes())
+    print("condition", (cw, ch), "text", (tw, th), "floats", blob.size,
+          "area", pp.CONDITION_IMAGE_SIZE)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--processor", type=pathlib.Path)
+    ap.add_argument("--plus", action="store_true",
+                    help="write qwen_edit_plus_image.f32 only")
     a = ap.parse_args()
+    if a.plus:
+        plus()
+        return
 
     out = []
     for w, h in SIZES:

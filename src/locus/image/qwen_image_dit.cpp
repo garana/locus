@@ -328,23 +328,21 @@ void qwen_image_check_pipeline(const gguf::GgufFile& dit,
                                std::string_view want) {
     const auto got = dit.get_string("qwen_image.pipeline");
     if (!got || *got == want) return;
-    if (*got == "edit-plus") {
-        throw gguf::Error(
-            "qwen image: the transformer GGUF is a Qwen-Image-Edit-2509 / "
-            "2511 checkpoint (qwen_image.pipeline \"edit-plus\", "
-            "QwenImageEditPlusPipeline), which locus does not run yet "
-            "(i#1496)");
-    }
-    if (*got != "edit" && *got != "text-to-image") {
+    // Qwen-Image-Edit-2509 / 2511 (QwenImageEditPlusPipeline, i#1496)
+    // run in the edit pipeline, in its Plus mode.
+    if (*got == "edit-plus" && want == "edit") return;
+    if (*got != "edit" && *got != "edit-plus" && *got != "text-to-image") {
         throw gguf::Error("qwen image: unknown qwen_image.pipeline \"" +
                           std::string(*got) +
-                          "\" in the transformer GGUF (expected \"edit\" "
-                          "or \"text-to-image\")");
+                          "\" in the transformer GGUF (expected \"edit\", "
+                          "\"edit-plus\" or \"text-to-image\")");
     }
     if (want == "text-to-image") {
         throw gguf::Error(
             "qwen image: the transformer GGUF is a Qwen-Image-Edit "
-            "checkpoint (qwen_image.pipeline \"edit\"), but its folder has "
+            "checkpoint (qwen_image.pipeline \"" +
+            std::string(*got) +
+            "\"), but its folder has "
             "no vision tower (mmproj GGUF), so it would serve text to "
             "image with edit weights. Add the mmproj to serve edits, or "
             "use the Qwen-Image transformer to serve generations.");

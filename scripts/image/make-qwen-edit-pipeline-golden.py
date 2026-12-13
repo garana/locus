@@ -31,6 +31,7 @@ Tested with Python 3.12, torch 2.5.1, transformers 4.56.1, diffusers
     ecf5b0646cb28969cf16769c8ff10aabd036befcc7016527400b334deaa49eab
 """
 import argparse
+import hashlib
 import importlib.util
 import pathlib
 import sys
@@ -108,10 +109,91 @@ def text_encoder():
     return m
 
 
+COND_AREA = 64 * 64  # the Plus pipeline's CONDITION_IMAGE_SIZE stand-in
+
+
+def plus(processor):
+    """The same run through QwenImageEditPlusPipeline (i#1496, diffusers
+    0.37.0: the qwen2511 venv), its MMDiT with zero_cond_t (2511's): it
+    writes that MMDiT converted (qwen_image_dit_synth_plus.gguf,
+    pipeline "edit-plus") and the output (qwen_edit_plus_pipeline.f32,
+    the same layout). Stand-ins: VAE_IMAGE_SIZE and the output's 1024 x
+    1024 are AREA, CONDITION_IMAGE_SIZE is COND_AREA."""
+    import json
+    import shutil
+    import subprocess
+    import tempfile
+    from diffusers.pipelines.qwenimage import (
+        pipeline_qwenimage_edit_plus as qiep)
+    dit_mod = load("make-qwen-image-dit-goldens")
+    vae_mod = load("make-qwen-vae-goldens")
+    torch.manual_seed(0)
+    dit = QwenImageTransformer2DModel(**dit_mod.CFG,
+                                      zero_cond_t=True).float().eval()
+    fill(dit, dit_mod, 4242)
+    vae = AutoencoderKLQwenImage(**vae_mod.CFG).float().eval()
+    fill(vae, vae_mod, 12345)
+    with tempfile.TemporaryDirectory() as tmp:
+        d = pathlib.Path(tmp)
+        (d / "model_index.json").write_text(
+            json.dumps({"_class_name": "QwenImageEditPlusPipeline"}))
+        (d / "scheduler").mkdir()
+        (d / "scheduler" / "scheduler_config.json").write_text(
+            json.dumps(dit_mod.SCHED))
+        dit.save_pretrained(d / "transformer")
+        out = d / "qwen_image_dit_synth_plus.gguf"
+        subprocess.run([sys.executable, "-I",
+                        str(HERE / "convert-qwen-image.py"),
+                        "--model", str(d), "--dit-out", str(out)],
+                       check=True)
+        shutil.copy(out, GOLDEN / out.name)
+    proc = Qwen2VLProcessor.from_pretrained(processor)
+    sched = {k: v for k, v in dit_mod.SCHED.items()
+             if not k.startswith("_")}
+    pipe = qiep.QwenImageEditPlusPipeline(
+        scheduler=FlowMatchEulerDiscreteScheduler(**sched), vae=vae,
+        text_encoder=text_encoder(), tokenizer=proc.tokenizer,
+        processor=proc, transformer=dit)
+    pipe.set_progress_bar_config(disable=True)
+    dims = qiep.calculate_dimensions
+    stand_in = {qiep.CONDITION_IMAGE_SIZE: COND_AREA,
+                qiep.VAE_IMAGE_SIZE: AREA}
+    qiep.calculate_dimensions = (
+        lambda area, ratio: dims(stand_in.get(area, area), ratio))
+
+    rgb, _ = vae_mod.lcg(777, REF_H * REF_W * 3)
+    rgb = np.clip((rgb + 0.25) * 510.0, 0, 255).astype(np.uint8)
+    image = Image.fromarray(rgb.reshape(REF_H, REF_W, 3))
+    w, h = dims(AREA, REF_W / REF_H)
+    s = vae_mod.CFG["z_dim"] * 4
+    scale = 2 ** len(vae_mod.CFG["temperal_downsample"])
+    n_noise = (h // scale // 2) * (w // scale // 2)
+    noise, _ = vae_mod.lcg(31337, n_noise * s)
+    noise = torch.from_numpy(noise * np.float32(4.0)).view(1, n_noise, s)
+    with torch.no_grad():
+        img = pipe(image=image, prompt=PROMPT, negative_prompt=NEGATIVE,
+                   true_cfg_scale=CFG_SCALE, num_inference_steps=STEPS,
+                   latents=noise, output_type="np").images
+    assert img.shape == (1, h, w, 3), (img.shape, h, w)
+    blob = np.concatenate([np.array([h, w], dtype=np.float32),
+                           np.asarray(img, dtype=np.float32).ravel()])
+    path = GOLDEN / "qwen_edit_plus_pipeline.f32"
+    path.write_bytes(blob.astype("<f4").tobytes())
+    for name in ("qwen_image_dit_synth_plus.gguf",
+                 "qwen_edit_plus_pipeline.f32"):
+        print(name, hashlib.sha256((GOLDEN / name).read_bytes()).hexdigest())
+    print((h, w), float(np.sqrt(np.mean(np.square(img)))))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--processor", type=pathlib.Path, required=True)
+    ap.add_argument("--plus", action="store_true",
+                    help="the QwenImageEditPlusPipeline run (i#1496)")
     a = ap.parse_args()
+    if a.plus:
+        plus(a.processor)
+        return
     dit_mod = load("make-qwen-image-dit-goldens")
     vae_mod = load("make-qwen-vae-goldens")
     torch.manual_seed(0)

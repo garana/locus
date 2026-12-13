@@ -176,8 +176,13 @@ With a Qwen-Image-Edit directory, `/v1/images/edits` runs that model
 instead, as diffusers' QwenImageEditPipeline does: the prompt and the
 reference image go through Qwen2.5-VL with the edit template, the
 reference's VAE latents join the MMDiT's tokens, and the loop runs
-true CFG. The body is the same JSON (`image`, `prompt`, `seed`), plus
-`negative_prompt` (true CFG runs only with one; " " is the usual
+true CFG. With Qwen-Image-Edit-2509's or 2511's transformer (the
+converter marks it `edit-plus`; the other GGUFs are Qwen-Image-Edit's,
+whose weights 2511 shares) it runs as QwenImageEditPlusPipeline: the
+"Picture 1: " template, the vision tower's image at about 384 x 384
+pixels, and for 2511 the reference conditioned at timestep 0. One
+reference image for now. The body is the same JSON (`image`, `prompt`,
+`seed`), plus `negative_prompt` (true CFG runs only with one; " " is the usual
 choice), `true_cfg_scale` (default 4, from 0 to 100) and `steps` (2 to
 100, default 50). Without `size` the output keeps the image's aspect
 at about 1024 x 1024 pixels; `size` "WxH" sets it (sides 16 to 2048,

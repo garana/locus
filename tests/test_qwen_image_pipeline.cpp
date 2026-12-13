@@ -206,18 +206,17 @@ TEST_CASE("qwen image checkpoint kind must match the pipeline",
         CHECK(msg.find("text-to-image") != std::string::npos);
         CHECK(msg.find("Remove the mmproj") != std::string::npos);
     }
-    // Qwen-Image-Edit-2509 / 2511 (i#1474): its pipeline is not run yet,
-    // for either folder kind, and the message says so.
+    // Qwen-Image-Edit-2509 / 2511 (i#1496): an edit folder runs it (the
+    // Plus mode); a text-to-image folder refuses it, naming the value.
     const auto plus_img = with("edit-plus");
     const auto plus = locus::gguf::GgufFile::parse(plus_img);
-    for (const char* want : {"edit", "text-to-image"}) {
-        try {
-            qwen_image_check_pipeline(plus, want);
-            FAIL("expected gguf::Error");
-        } catch (const locus::gguf::Error& e) {
-            const std::string msg = e.what();
-            CHECK(msg.find("QwenImageEditPlusPipeline") != std::string::npos);
-            CHECK(msg.find("i#1496") != std::string::npos);
-        }
+    CHECK_NOTHROW(qwen_image_check_pipeline(plus, "edit"));
+    try {
+        qwen_image_check_pipeline(plus, "text-to-image");
+        FAIL("expected gguf::Error");
+    } catch (const locus::gguf::Error& e) {
+        const std::string msg = e.what();
+        CHECK(msg.find("\"edit-plus\"") != std::string::npos);
+        CHECK(msg.find("mmproj") != std::string::npos);
     }
 }
