@@ -93,6 +93,7 @@ add_library(locus
     src/locus/image/janus_vision.cpp
     src/locus/image/janus_vision_vulkan.cpp
     src/locus/image/hidream.cpp
+    src/locus/image/hidream_sampler.cpp
     src/locus/image/qwen_vae.cpp
     src/locus/image/qwen_image_dit.cpp
     src/locus/image/qwen_image_dit_vulkan.cpp

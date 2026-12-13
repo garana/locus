@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -12,6 +13,7 @@
 #include "catch_amalgamated.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/image/hidream.hpp"
+#include "locus/image/hidream_sampler.hpp"
 #include "locus/kv/paged_cache.hpp"
 #include "locus/model/transformer.hpp"
 #include "qwen_tiny.hpp"
@@ -176,4 +178,124 @@ TEST_CASE("hidream-o1 denoiser step matches the reference on 2 layers",
     WARN("x0 error rms " << err << ", reference rms " << norm);
     CHECK(err <= 1e-4 * norm);
     cache.release(seq);
+}
+
+// i#1487: the UniPC scheduler loop against the reference's
+// FlowUniPCMultistepScheduler driven as generate_image drives it (50
+// steps, shift 3, guidance 5), on a fake model
+// (scripts/image/make-hidream-sampler-golden.py; keep the constants and
+// the fake model in sync): the sigmas, the integer timesteps, then the
+// final z. The schedule matches exactly; z within 1e-3 of its RMS, not
+// bits (equal bits on the M4 Max, but logs and expm1 of float32 scalars
+// may differ by an ulp from torch's elsewhere, and z is rounded to BF16
+// at every step, so an ulp can flip a rounding).
+TEST_CASE("hidream-o1 unipc sampler matches the reference",
+          "[hidream][image]") {
+    constexpr std::uint32_t kSteps = 50, kN = 64;
+    constexpr float kGuidance = 5.0f, kNoise = 8.0f;
+    const auto ref = read_f32(kGolden + "hidream_o1_unipc.f32");
+    REQUIRE(ref.size() == (kSteps + 1) + kSteps + kN);
+    locus::image::HiDreamUniPC sched(kSteps, 3.0f);
+    REQUIRE(sched.sigmas().size() == kSteps + 1);
+    for (std::uint32_t i = 0; i <= kSteps; ++i) {
+        CHECK(sched.sigmas()[i] == ref[i]);
+    }
+    for (std::uint32_t i = 0; i < kSteps; ++i) {
+        CHECK(static_cast<float>(sched.timesteps()[i]) ==
+              ref[kSteps + 1 + i]);
+    }
+    auto bf16 = [](float x) {
+        std::uint32_t u;
+        std::memcpy(&u, &x, 4);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        u &= 0xffff0000u;
+        std::memcpy(&x, &u, 4);
+        return x;
+    };
+    std::uint32_t state = 99;
+    auto z = qwen_tiny::lcg(state, kN);
+    for (float& v : z) v = bf16(v * 4.0f * kNoise);
+    std::vector<float> mo(kN);
+    for (std::uint32_t k = 0; k < kSteps; ++k) {
+        const float tf = static_cast<float>(sched.timesteps()[k]) / 1000.0f;
+        const float sigma = std::max(tf, 0.001f);
+        for (std::uint32_t i = 0; i < kN; ++i) {
+            const float den = 1.0f + std::fabs(z[i]) * 0.125f;
+            const float xc = z[i] * 0.5f / den + 0.02f * static_cast<float>(k);
+            const float xu = z[i] * 0.25f / den - 0.01f * static_cast<float>(k);
+            const float vc = (xc - z[i]) / sigma;
+            const float vu = (xu - z[i]) / sigma;
+            mo[i] = -(vu + kGuidance * (vc - vu));
+        }
+        sched.step(mo, z);
+        for (float& v : z) v = bf16(v);
+    }
+    REQUIRE_THROWS(sched.step(mo, z));
+    const float* want = ref.data() + (kSteps + 1) + kSteps;
+    double err = 0.0, norm = 0.0;
+    std::uint32_t same = 0;
+    for (std::uint32_t i = 0; i < kN; ++i) {
+        err += (double{z[i]} - want[i]) * (double{z[i]} - want[i]);
+        norm += double{want[i]} * want[i];
+        same += z[i] == want[i] ? 1 : 0;
+    }
+    err = std::sqrt(err / kN);
+    norm = std::sqrt(norm / kN);
+    WARN("z error rms " << err << ", reference rms " << norm << ", "
+                        << same << " of " << kN << " equal");
+    CHECK(err <= 1e-3 * norm);
+}
+
+// i#1487: the whole loop on the 2-layer GGUF (a 64 x 64 image, 3 steps,
+// guidance): it runs, gives width x height x 3 bytes, and the same seed
+// gives the same image.
+TEST_CASE("hidream-o1 generate runs and is repeatable on 2 layers",
+          "[hidream][image][e2e]") {
+    const std::string path = std::string(LOCUS_SOURCE_DIR) +
+                             "/tests/models/hidream-o1-2block-bf16.gguf";
+    if (!std::filesystem::exists(path)) {
+        SKIP("hidream-o1-2block-bf16.gguf absent; make it with "
+             "scripts/image/convert-hidream-o1.py --blocks 2");
+    }
+    const auto g = locus::gguf::GgufFile::open(path);
+    auto model = TransformerModel::load(g);
+    const auto hd = locus::image::HiDreamO1::load(g, model);
+    const std::vector<locus::tok::TokenId> prompt = {
+        9707, 11, 1879, 0, 576, 11729, 304, 279, 11794, 13, 151669, 151673};
+    const std::vector<locus::tok::TokenId> uncond = {220, 151669, 151673};
+    locus::image::HiDreamParams p;
+    p.width = 64;
+    p.height = 64;
+    p.steps = 3;
+    p.seed = 7;
+    std::uint32_t calls = 0;
+    const auto a = locus::image::hidream_generate(
+        hd, model, prompt, uncond, p,
+        [&](std::uint32_t done, std::uint32_t total) {
+            ++calls;
+            CHECK(done <= total);
+        });
+    CHECK(calls == 3);
+    REQUIRE(a.size() == 64u * 64u * 3u);
+    const auto b =
+        locus::image::hidream_generate(hd, model, prompt, uncond, p);
+    CHECK(a == b);
+    p.seed = 8;
+    CHECK(locus::image::hidream_generate(hd, model, prompt, uncond, p) != a);
+}
+
+// i#1487: patches to pixels: patch (r, c)'s channel-major values land at
+// rows r * 32 + py, columns c * 32 + px; -1 maps to 0, 1 to 255.
+TEST_CASE("hidream-o1 patches map to RGB", "[hidream][image]") {
+    constexpr std::uint32_t kP = 32, kPP = kP * kP;
+    std::vector<float> z(2 * 3 * kPP, -1.0f);
+    // Patch (0, 1), green, at (py, px) = (2, 5): white.
+    z[std::size_t{1} * 3 * kPP + 1 * kPP + 2 * kP + 5] = 1.0f;
+    const auto rgb = locus::image::hidream_to_rgb(z, 1, 2, kP);
+    REQUIRE(rgb.size() == std::size_t{32} * 64 * 3);
+    const std::size_t at = (std::size_t{2} * 64 + 32 + 5) * 3;
+    CHECK(rgb[at + 1] == 255);
+    CHECK(rgb[at] == 0);
+    CHECK(std::count(rgb.begin(), rgb.end(), 0) ==
+          static_cast<std::ptrdiff_t>(rgb.size() - 1));
 }
