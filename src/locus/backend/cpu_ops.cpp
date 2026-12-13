@@ -2070,19 +2070,25 @@ void rope_mrope(std::span<float> x, std::uint32_t n_heads,
                : i < sections[0] + sections[1] ? 1
                                                : 2;
     };
+    // The angles depend on the token's (t, h, w) alone: one table for
+    // all heads (i#1485), the same float steps as yarn_theta without
+    // YARN, so equal positions give rope_neox_yarn's bits.
+    static thread_local std::vector<float> cs;
+    cs.resize(head_dim);
+    for (std::uint32_t i = 0; i < half; ++i) {
+        const float theta =
+            static_cast<float>(pos[axis(i)]) *
+            std::pow(freq_base, -2.0f * static_cast<float>(i) /
+                                    static_cast<float>(head_dim));
+        cs[2 * i] = std::cos(theta);
+        cs[2 * i + 1] = std::sin(theta);
+    }
     for (std::uint32_t h = 0; h < n_heads; ++h) {
         float* v =
             x.data() + static_cast<std::size_t>(h) * head_dim;
         for (std::uint32_t i = 0; i < half; ++i) {
-            const std::uint32_t s = axis(i);
-            // The same float steps as yarn_theta without YARN, so equal
-            // positions give rope_neox_yarn's bits.
-            const float theta =
-                static_cast<float>(pos[s]) *
-                std::pow(freq_base, -2.0f * static_cast<float>(i) /
-                                        static_cast<float>(head_dim));
-            const float c = std::cos(theta);
-            const float sn = std::sin(theta);
+            const float c = cs[2 * i];
+            const float sn = cs[2 * i + 1];
             const float x0 = v[i];
             const float x1 = v[i + half];
             v[i] = x0 * c - x1 * sn;
