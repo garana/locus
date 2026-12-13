@@ -243,7 +243,7 @@ UD-IQ1_S, 203 GB, streamed on a 32 GB machine) and Moonlight-16B-A3B
 | Kolibri-1 prefill, 560 tokens, Vulkan      | M4 Max (MoltenVK) | 383 tok/s (llama.cpp CPU: 73)          |
 | Llama-3.2-1B Q8_0 decode, CPU              | M4 Max (neon)     | 89 tok/s                               |
 | Llama-3.2-1B Q8_0 prefill, 8k tokens, CPU  | M2 Pro (neon)     | 124 tok/s                              |
-| Llama-3.2-1B Q8_0 prefill, 2k tokens, CPU  | i5-2400 (sse4)    | 45 tok/s (llama.cpp: 34)               |
+| Llama-3.2-1B Q8_0 prefill, 2k tokens, CPU  | i5-2400 (sse4)    | 48 tok/s (llama.cpp: 36)               |
 | Janus-Pro-1B, one image                    | M2 Pro (MoltenVK) | 22 s, decode included                  |
 | Orpheus speech, 3.8 s clip                 | M2 Pro (MoltenVK) | 12 s; first audio at 1.7 s             |
 | Qwen-Image-Edit, 512 x 512, 20 steps       | M4 Max (MoltenVK) | 344 s denoise with `auto_resize` false |
