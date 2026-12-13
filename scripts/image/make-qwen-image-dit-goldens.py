@@ -31,6 +31,9 @@ blocks are read, 00001 and 00009), it writes instead:
                              The matching GGUF is convert-qwen-image.py
                              --blocks 1 (BF16) on the same shards.
 
+--out NAME.f32 after --model names that file instead (i#1468:
+qwen_image_2512_dit_real.f32 from Qwen/Qwen-Image-2512 at 25468b98).
+
 Tested with Python 3.12, torch 2.5.1, diffusers 0.35.1, gguf 0.17.1 and
 numpy 2.1.3. With those, the outputs' sha256 (on an M4 Max, CPU):
 
@@ -40,6 +43,8 @@ numpy 2.1.3. With those, the outputs' sha256 (on an M4 Max, CPU):
     fb06bd7b33cd80f50c41b2f4c4d172ca0bf380b34b4a6bd519b269c2ebd7eb94
   qwen_image_dit_real.f32 (--model)
     72704fe3783f77bb9bb0441fc8b7cff0c1cc1203f600dbf009e34f1c3661fe88
+  qwen_image_2512_dit_real.f32 (--model, Qwen-Image-2512)
+    94318dd52bb409ef644c1ebf2731060e86b0208cbe3368de8336990e36819a40
 """
 import hashlib
 import json
@@ -86,7 +91,7 @@ REAL_TXT = 4
 REAL_SIGMA = 0.5
 
 
-def real(mdir):
+def real(mdir, out="qwen_image_dit_real.f32"):
     """The real model's block 0 on a small input (see the docstring)."""
     from safetensors import safe_open
     cfg = json.loads((mdir / "transformer" / "config.json").read_text())
@@ -119,15 +124,20 @@ def real(mdir):
     blob = np.concatenate([img0.numpy().ravel(), txt0.numpy().ravel(),
                            v.numpy().ravel()])
     data = blob.astype("<f4").tobytes()
-    (GOLDEN / "qwen_image_dit_real.f32").write_bytes(data)
-    print("qwen_image_dit_real.f32", hashlib.sha256(data).hexdigest(),
+    (GOLDEN / out).write_bytes(data)
+    print(out, hashlib.sha256(data).hexdigest(),
           "rms img0 %g txt0 %g" % (float(img0.pow(2).mean().sqrt()),
                                    float(txt0.pow(2).mean().sqrt())))
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--model":
-        real(pathlib.Path(sys.argv[2]))
+    if len(sys.argv) in (3, 5) and sys.argv[1] == "--model":
+        if len(sys.argv) == 5:
+            if sys.argv[3] != "--out":
+                sys.exit("usage: --model DIR [--out NAME.f32]")
+            real(pathlib.Path(sys.argv[2]), sys.argv[4])
+        else:
+            real(pathlib.Path(sys.argv[2]))
         return
     torch.manual_seed(0)
     m = QwenImageTransformer2DModel(**CFG).float().eval()

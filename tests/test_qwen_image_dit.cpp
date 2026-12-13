@@ -52,22 +52,28 @@ std::vector<float> lcg4(std::uint32_t state, std::size_t n) {
     return v;
 }
 
-/** REQUIREs the RMS of got - ref within rel of ref's RMS. */
+/** CHECKs the RMS of got - ref within rel of ref's RMS (a CHECK, so the
+ *  later comparisons of a leg still run and report). */
 void check_close(std::span<const float> got, std::span<const float> ref,
                  double rel) {
     REQUIRE(got.size() == ref.size());
     double err = 0.0, norm = 0.0, worst = 0.0;
+    std::size_t at = 0;
     for (std::size_t i = 0; i < ref.size(); ++i) {
         const double d = double{got[i]} - ref[i];
         err += d * d;
         norm += double{ref[i]} * ref[i];
-        worst = std::max(worst, std::abs(d));
+        if (std::abs(d) > worst) {
+            worst = std::abs(d);
+            at = i;
+        }
     }
     err = std::sqrt(err / static_cast<double>(ref.size()));
     norm = std::sqrt(norm / static_cast<double>(ref.size()));
-    WARN("error rms " << err << ", worst " << worst << ", reference rms "
+    WARN("error rms " << err << ", worst " << worst << " at " << at
+                      << " (reference " << ref[at] << "), reference rms "
                       << norm);
-    REQUIRE(err <= rel * norm);
+    CHECK(err <= rel * norm);
 }
 
 struct Leg {
@@ -178,19 +184,24 @@ TEST_CASE("qwen image dit rejects bad sizes", "[qwen-image][image]") {
                       std::invalid_argument);
 }
 
-// i#532 VALUES, with the real weights: a one-block model of
-// Qwen/Qwen-Image-Edit at ac7f931 (block 0 and the layers outside the
-// blocks, from the shards 00001 and 00009), converted by
-// scripts/image/convert-qwen-image.py --blocks 1 (BF16) to
-// tests/models/qwen-image-edit-1block-bf16.gguf, against diffusers on
-// the same weights in float32 (scripts/image/make-qwen-image-dit-goldens.py
-// --model): block 0's rows and the velocity, at the real widths.
-TEST_CASE("qwen image dit matches diffusers on a real block",
-          "[qwen-image][image][e2e]") {
-    const std::string path = std::string(LOCUS_SOURCE_DIR) +
-                             "/tests/models/qwen-image-edit-1block-bf16.gguf";
+/**
+ * Checks a one-block model of a real Qwen-Image DiT (block 0 and the
+ * layers outside the blocks, converted by
+ * scripts/image/convert-qwen-image.py --blocks 1, BF16) against
+ * diffusers on the same weights in float32
+ * (scripts/image/make-qwen-image-dit-goldens.py --model): block 0's
+ * rows and the velocity, at the real widths. Skips when the model is
+ * absent.
+ * @param model The GGUF's file name under tests/models.
+ * @param golden The diffusers output's file name under tests/golden.
+ * @param cpu_bound The CPU leg's relative bound.
+ */
+void check_real_block(const std::string& model, const std::string& golden,
+                      double cpu_bound) {
+    const std::string path =
+        std::string(LOCUS_SOURCE_DIR) + "/tests/models/" + model;
     if (!std::filesystem::exists(path)) {
-        SKIP("qwen-image-edit-1block-bf16.gguf absent; make it with "
+        SKIP(model + " absent; make it with "
              "scripts/image/convert-qwen-image.py --blocks 1");
     }
     const std::vector<Segment> segs = {{1, 2, 4}, {1, 2, 2}};
@@ -200,14 +211,14 @@ TEST_CASE("qwen image dit matches diffusers on a real block",
     REQUIRE(d.blocks() == 1);
     REQUIRE(d.width() == 3072);
     const std::uint32_t w = d.width();
-    const auto ref = read_f32(kGolden + "qwen_image_dit_real.f32");
+    const auto ref = read_f32(kGolden + golden);
     const std::size_t ni = std::size_t{n_img} * w, nt = std::size_t{n_txt} * w;
     const std::size_t nv = std::size_t{n_img} * d.out_channels();
     REQUIRE(ref.size() == ni + nt + nv);
     const auto x = lcg4(777, std::size_t{n_img} * d.channels());
     const auto text = lcg4(999, std::size_t{n_txt} * d.text_width());
     const std::span<const float> r(ref);
-    for (const Leg& leg : legs(1e-4)) {
+    for (const Leg& leg : legs(cpu_bound)) {
         DYNAMIC_SECTION(leg.name) {
             QwenImageDit::Trace trace;
             const auto v =
@@ -217,4 +228,27 @@ TEST_CASE("qwen image dit matches diffusers on a real block",
             check_close(v, r.subspan(ni + nt), leg.bound);
         }
     }
+}
+
+// i#532 VALUES, with the real weights of Qwen/Qwen-Image-Edit at
+// ac7f931 (block 0 and the layers outside it from the shards 00001 and
+// 00009).
+TEST_CASE("qwen image dit matches diffusers on a real block",
+          "[qwen-image][image][e2e]") {
+    check_real_block("qwen-image-edit-1block-bf16.gguf",
+                     "qwen_image_dit_real.f32", 1e-4);
+}
+
+// i#1468: the same check on Qwen/Qwen-Image-2512 at 25468b98
+// (Apache-2.0; its DiT config only drops pooled_projection_dim, which
+// the DiT does not use). Its image rows after block 0 carry one massive
+// channel (673, up to 1e8): float32 sums in another order than torch's
+// differ there by ~3e-4 of its value on every backend, and through the
+// output norm that moves the velocity by ~1e-4 of its RMS on the CPU
+// (4e-5 on the GPUs). So the CPU bound is 5e-4 here (1e-4 for Edit,
+// whose block-0 channel peaks at 6.5e7).
+TEST_CASE("qwen image 2512 dit matches diffusers on a real block",
+          "[qwen-image][image][e2e]") {
+    check_real_block("qwen-image-2512-1block-bf16.gguf",
+                     "qwen_image_2512_dit_real.f32", 5e-4);
 }

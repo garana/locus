@@ -186,7 +186,8 @@ start noise is locus's seeded sampler, not torch's, so a seed gives
 a different (but repeatable) image than diffusers.
 
 A Qwen-Image directory (the same GGUFs without the mmproj, and the
-text-to-image transformer, Qwen/Qwen-Image's) makes
+text-to-image transformer, Qwen/Qwen-Image's or Qwen/Qwen-Image-2512's,
+whose VAE and text encoder are Qwen-Image's) makes
 `/v1/images/generations` run Qwen-Image text to image, as diffusers'
 QwenImagePipeline does: the prompt goes through Qwen2.5-VL with the
 text-to-image template, and the loop runs true CFG on the noise
