@@ -39,6 +39,8 @@
 #include "locus/image/classifier.hpp"
 #include "locus/image/image_input.hpp"
 #include "locus/image/janus.hpp"
+#include "locus/image/hidream.hpp"
+#include "locus/image/hidream_sampler.hpp"
 #include "locus/image/janus_chat.hpp"
 #include "locus/image/janus_vision.hpp"
 #include "locus/image/qwen_vision.hpp"
@@ -1491,6 +1493,17 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
             }
         }
     }
+    // HiDream-O1-Image (i#1489): a --model GGUF with hidream.* is its
+    // denoiser; one that has the keys but fails to load stops the server.
+    if (!opt_.model_path.empty()) {
+        auto mg = std::make_unique<gguf::GgufFile>(
+            gguf::GgufFile::open(opt_.model_path));
+        if (mg->find("hidream.patch_size") != nullptr) {
+            hidream_ = std::make_unique<image::HiDreamO1>(
+                image::HiDreamO1::load(*mg, m));
+            hidream_gguf_ = std::move(mg);
+        }
+    }
     // A broken image pipeline directory stops the server here too. A
     // flux or clip_text GGUF (parts only FLUX.1 has) makes it a FLUX.1
     // pipeline, so a FLUX set missing a part names the FLUX parts; a
@@ -1654,6 +1667,10 @@ void OpenAiServer::build_model_headers() {
                 "janus-pro",
                 std::vector<std::string>{opt_.model_path,
                                          opt_.image_decoder_path});
+        }
+        if (hidream_) {
+            hidream_headers_ = model_headers(
+                "hidream-o1", std::vector<std::string>{opt_.model_path});
         }
     }
     for (auto [path, out] :
@@ -2439,7 +2456,7 @@ void OpenAiServer::install_routes() {
             // both, other FLUX.1 checkpoints generate (i#648),
             // Qwen-Image-Edit edits only, Janus, PixArt and Qwen-Image
             // generate only.
-            if (janus_ || pixart_ || flux_ || qwen_image_) {
+            if (janus_ || pixart_ || flux_ || qwen_image_ || hidream_) {
                 kinds.push_back("image");
             }
             if ((flux_ && flux_->may_edit()) || qwen_edit_) {
@@ -4382,11 +4399,106 @@ void OpenAiServer::install_routes() {
         }
     };
 
+    // HiDream-O1-Image (i#1489): the chat model is the denoiser. size
+    // (multiples of 32, 64 to 2048 a side), steps, guidance_scale and
+    // seed; the defaults are the full model's (1024x1024, 50, 5).
+    auto handle_hidream = [this](const http::Request& req,
+                                 http::ServerResponse& res,
+                                 const http::RequestContext& ctx) {
+        try {
+            const json body = http::parse_json(req.body);
+            const std::string prompt = require_prompt(body);
+            require_one_image(body);
+            require_b64_json(body);
+            image::HiDreamParams p;
+            if (body.contains("size")) {
+                std::tie(p.width, p.height) =
+                    parse_size_wxh(body_string(body, "size"));
+                if (p.width < 64 || p.height < 64 || p.width > 2048 ||
+                    p.height > 2048 || p.width % 32 != 0 ||
+                    p.height % 32 != 0) {
+                    throw std::invalid_argument(
+                        "size sides must be multiples of 32 from 64 to "
+                        "2048");
+                }
+            }
+            if (body.contains("steps")) {
+                const auto& v = body["steps"];
+                if (!v.is_number_integer() || v.get<std::int64_t>() < 1 ||
+                    v.get<std::int64_t>() > 100) {
+                    throw std::invalid_argument(
+                        "steps must be an integer from 1 to 100");
+                }
+                p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
+            }
+            if (body.contains("guidance_scale")) {
+                const auto& g = body["guidance_scale"];
+                if (!g.is_number() || !std::isfinite(g.get<double>()) ||
+                    g.get<double>() < 0.0 || g.get<double>() > 20.0) {
+                    throw std::invalid_argument(
+                        "guidance_scale must be from 0 to 20");
+                }
+                p.guidance = static_cast<float>(g.get<double>());
+            }
+            p.seed = read_seed(body);
+            const auto ids = hidream_->prompt_ids(tok_, prompt);
+            const auto uncond = hidream_->prompt_ids(tok_, " ");
+
+            using Clock = std::chrono::steady_clock;
+            std::vector<std::uint8_t> rgb;
+            Clock::time_point t0, t1;
+            {
+                const auto lk = try_image_lock(image_mu_, res, 60);
+                if (!lk.owns_lock()) return;
+                t0 = Clock::now();
+                rgb = image::hidream_generate(*hidream_, model_, ids, uncond,
+                                              p, {}, ctx.client_alive);
+                t1 = Clock::now();
+            }
+            if (rgb.empty()) {
+                res.status = 499;  // the client went away
+                return;
+            }
+            // encode_png takes the height first.
+            const auto png = image::encode_png(rgb, p.height, p.width);
+            res.set_header("X-Image-Seed", std::to_string(p.seed));
+            set_model_headers(res, hidream_headers_);
+            res.set_header(
+                "Server-Timing",
+                "denoise;dur=" +
+                    std::to_string(
+                        std::chrono::duration<double, std::milli>(t1 - t0)
+                            .count()));
+            set_png_reply(res, png);
+        } catch (const std::exception& e) {
+            set_error(res, e);
+        }
+    };
+
     auto handle_images = [this, handle_pixart, handle_flux,
-                          handle_qwen_image](const http::Request& req,
-                                             http::ServerResponse& res,
-                                             const http::RequestContext& ctx) {
+                          handle_qwen_image,
+                          handle_hidream](const http::Request& req,
+                                          http::ServerResponse& res,
+                                          const http::RequestContext& ctx) {
             auth_event("create", "images.generations", ctx.identity);
+            // HiDream-O1: a model that starts with "hidream", or every
+            // request when no other image model is loaded.
+            if (hidream_) {
+                bool named = false;
+                try {
+                    const json b = http::parse_json(req.body);
+                    named = b.contains("model") && b["model"].is_string() &&
+                            b["model"].get<std::string>().rfind("hidream",
+                                                                0) == 0;
+                } catch (const std::exception&) {
+                    // handle_hidream reports the parse error
+                }
+                if (named || (!qwen_image_ && !flux_ && !pixart_ &&
+                              !(vq16_ && janus_))) {
+                    handle_hidream(req, res, ctx);
+                    return;
+                }
+            }
             // Qwen-Image, as FLUX.1: a model that starts with "qwen", or
             // every request when Janus is not loaded.
             if (qwen_image_) {

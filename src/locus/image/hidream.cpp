@@ -76,6 +76,21 @@ HiDreamO1 HiDreamO1::load(const gguf::GgufFile& g,
     return h;
 }
 
+std::vector<tok::TokenId> HiDreamO1::prompt_ids(const tok::Tokenizer& tok,
+                                                std::string_view text) const {
+    const std::string head = "<|im_start|>user\n";
+    const std::string all =
+        head + std::string(text) +
+        "<|im_end|>\n<|im_start|>assistant\n<|boi_token|><|tms_token|>";
+    const tok::TextRange user{head.size(), head.size() + text.size()};
+    auto ids = tok.encode_literal(all, false, {&user, 1});
+    if (ids.empty() || ids.back() != tms_) {
+        throw std::runtime_error(
+            "hidream: the tokenizer has no <|tms_token|>");
+    }
+    return ids;
+}
+
 void HiDreamO1::timestep_embed(const backend::Ops& op, float t,
                                std::span<float> out) const {
     // TimestepEmbedder.timestep_embedding in float32: freqs =

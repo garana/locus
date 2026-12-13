@@ -215,7 +215,8 @@ std::vector<std::uint8_t> hidream_generate(
     const HiDreamO1& hd, const model::TransformerModel& m,
     std::span<const tok::TokenId> prompt,
     std::span<const tok::TokenId> uncond, const HiDreamParams& p,
-    const std::function<void(std::uint32_t, std::uint32_t)>& on_step) {
+    const std::function<void(std::uint32_t, std::uint32_t)>& on_step,
+    const std::function<bool()>& alive) {
     const std::uint32_t ps = hd.patch();
     if (p.width == 0 || p.height == 0 || p.width % ps != 0 ||
         p.height % ps != 0) {
@@ -267,6 +268,11 @@ std::vector<std::uint8_t> hidream_generate(
     std::vector<float> xc(nz), xu(nz), v(nz);
     const auto total = static_cast<std::uint32_t>(sched.timesteps().size());
     for (std::uint32_t s = 0; s < total; ++s) {
+        if (alive && !alive()) {
+            cache.release(sc);
+            if (cfg) cache.release(su);
+            return {};
+        }
         const float tf = static_cast<float>(sched.timesteps()[s]) / 1000.0f;
         const float t = 1.0f - tf;
         const float sigma = std::max(tf, 0.001f);

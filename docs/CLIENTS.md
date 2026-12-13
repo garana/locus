@@ -15,7 +15,7 @@ own docs.
 | POST /v1/classify             | HF-style  | image labels; needs `--image-classifier`    |
 | GET  /v1/models (and /{id})   | OpenAI    | model discovery                             |
 | POST /v1/audio/speech         | OpenAI    | Orpheus-TTS; needs `--audio-decoder`        |
-| POST /v1/images/generations   | OpenAI    | Janus-Pro, PixArt-alpha, FLUX.1, Qwen-Image |
+| POST /v1/images/generations   | OpenAI    | Janus, PixArt, FLUX.1, Qwen-Image, HiDream  |
 | POST /v1/images/edits         | OpenAI    | Qwen-Image-Edit, FLUX.1 Kontext; JSON body  |
 | POST /v1/videos               | OpenAI    | LTX-Video job; see Video output             |
 | GET  /v1/videos/{id}          | OpenAI    | the job: status, progress, error            |
@@ -29,7 +29,8 @@ Every reply from a model (text, embeddings, rerank, classify, speech,
 images, video) says which model ran, in two headers. `X-Model` is
 one token: the GGUF's architecture for a single model (`llama`,
 `qwen2vl`, `bert`), or the pipeline (`janus-pro`, `pixart`, `flux`,
-`flux-kontext`, `qwen-image`, `qwen-image-edit`, `ltx-video`).
+`flux-kontext`, `qwen-image`, `qwen-image-edit`, `hidream-o1`,
+`ltx-video`).
 `X-Model-Files` lists each GGUF it uses (for a pipeline, the GGUFs it
 loaded from its folder, not others kept there), in the RFC 8941 style:
 the file name, then `name` (`general.name`), `version`
@@ -115,6 +116,7 @@ model the server loaded:
 | Janus-Pro-1B | `--image-decoder <vq16.gguf>` | 384x384             | `cfg` (5), `temperature` (1; 0 = argmax), `seed` (random)                                                                 |
 | PixArt-alpha | `--image-model <dir>`         | 512x512             | `steps` (20, up to 100), `guidance_scale` (4.5), `seed` (random), `negative_prompt`                                       |
 | FLUX.1       | `--image-model <dir>`         | WxH (*)             | `steps` (28, 4 for schnell; up to 100), `guidance_scale` (3.5), `max_sequence_length` (512), `seed`, `lora`, `lora_scale` |
+| HiDream-O1   | `--model <hidream.gguf>`      | WxH (**)            | `steps` (50, up to 100), `guidance_scale` (5, up to 20; 1 or less: no CFG), `seed` (random)                               |
 
 (*) `size` is any "WxH" with both sides multiples of 16, up to 2048 a
 side and 1024 x 1024 pixels in all; the default is 1024x1024. On
@@ -127,6 +129,15 @@ runs each step there, and text generation on the same GPU waits for
 the whole step. Elsewhere FLUX runs on the CPU, minutes
 per image even at 256 (the same 256x256 request takes about 490 s on
 an M2 Pro's CPU).
+
+(**) HiDream-O1-Image (`scripts/image/convert-hidream-o1.py`) is
+loaded when the `--model` GGUF holds its `hidream.*` keys: the chat
+model is the denoiser. `size` is any "WxH" with both sides multiples
+of 32 from 64 to 2048; the default is 1024x1024. On a Vulkan or CUDA
+backend the request fails: the two-way attention of its image tokens
+runs on the CPU backends only. A request whose `model` starts with
+`hidream` goes to it, and so does every request when no other image
+model is loaded.
 
 A request whose `model` starts with `pixart` (or `flux`) goes to the
 pipeline in `--image-model`, and so does every request unless both a

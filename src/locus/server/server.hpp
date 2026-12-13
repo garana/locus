@@ -30,6 +30,7 @@ class SnacDecoder;
 }
 namespace locus::image {
 class ImageClassifier;
+class HiDreamO1;
 class JanusImageGen;
 class JanusVision;
 class QwenVision;
@@ -470,6 +471,11 @@ class OpenAiServer {
     // Qwen-Image text to image (a qwen_image GGUF without the vision
     // tower, i#1091), for /v1/images/generations.
     std::unique_ptr<image::QwenImagePipeline> qwen_image_;
+    // HiDream-O1-Image (i#1489): the --model GGUF holds hidream.*, so the
+    // chat model is its denoiser; its image path points into
+    // hidream_gguf_'s mapping (declared first, destroyed last).
+    std::unique_ptr<gguf::GgufFile> hidream_gguf_;
+    std::unique_ptr<image::HiDreamO1> hidream_;
     // The FLUX LoRAs (--lora-dir; null when not given).
     std::unique_ptr<image::LoraLibrary> loras_;
     std::mutex image_mu_;
@@ -501,7 +507,7 @@ class OpenAiServer {
     // speech, Janus images, the --image-model pipeline and video.
     ModelHeaders text_headers_, embed_headers_, rerank_headers_,
         classify_headers_, audio_headers_, janus_headers_, image_headers_,
-        video_headers_;
+        video_headers_, hidream_headers_;
     std::unique_ptr<kv::PagedKvCache> vision_cache_;
     model::TransformerModel::Workspace vision_ws_;
 };

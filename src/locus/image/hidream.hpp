@@ -50,6 +50,23 @@ class HiDreamO1 {
     tok::TokenId timestep_token() const { return tms_; }
 
     /**
+     * The prompt ids for `text` (i#1489), as build_t2i_text_sample makes
+     * them: the processor's chat template on one user message with the
+     * generation prompt, "<|im_start|>user\n" text "<|im_end|>\n"
+     * "<|im_start|>assistant\n", then "<|boi_token|><|tms_token|>". The
+     * text is encoded literally: a control token's text inside it stays
+     * text (the reference would read it as the token).
+     *
+     * @param tok The model's tokenizer (from the same GGUF).
+     * @param text The image description; " " for the unconditional
+     *     prompt, as the reference.
+     * @throws std::runtime_error when the ids do not end with the
+     *     timestep token (a tokenizer without the HiDream tokens).
+     */
+    std::vector<tok::TokenId> prompt_ids(const tok::Tokenizer& tok,
+                                         std::string_view text) const;
+
+    /**
      * Stores the prompt's K and V up to (not including) its last token,
      * the timestep token, in seq, which must be empty. The positions
      * are the tokens' indices (text: t = h = w).

@@ -80,14 +80,17 @@ struct HiDreamParams {
  *     when guidance <= 1.
  * @param on_step Called after each step with (done, total); may be
  *     empty.
- * @returns height x width x 3 bytes, RGB, row-major.
+ * @param alive Polled before each step; false stops the loop (a client
+ *     gone, i#1489). May be empty.
+ * @returns height x width x 3 bytes, RGB, row-major; empty when stopped.
  * @throws std::invalid_argument on bad sizes.
  */
 std::vector<std::uint8_t> hidream_generate(
     const HiDreamO1& hd, const model::TransformerModel& m,
     std::span<const tok::TokenId> prompt,
     std::span<const tok::TokenId> uncond, const HiDreamParams& p,
-    const std::function<void(std::uint32_t, std::uint32_t)>& on_step = {});
+    const std::function<void(std::uint32_t, std::uint32_t)>& on_step = {},
+    const std::function<bool()>& alive = {});
 
 /**
  * Patches (row-major, channel-major inside, as the reference's
