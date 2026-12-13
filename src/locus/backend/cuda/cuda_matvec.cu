@@ -1867,29 +1867,74 @@ __global__ void matvec_iq4_nl_warp_kernel(const std::uint8_t* w,
     }
 }
 
-/** The 8 weights lane `lane` owns in IQ4_XS block blk, as dl times the
- *  codebook value (the layout of matvec_iq4_xs_warp_kernel): vlo[k] is
- *  element 32 ib + c + k of the block, vhi[k] the one 16 past it
- *  (ib = lane / 4, c = 4 (lane % 4)). */
-__device__ inline void iq4_xs_lane_values(const std::uint8_t* blk,
-                                          std::uint32_t lane,
-                                          const std::int8_t* skv,
-                                          float vlo[4], float vhi[4]) {
-    const std::uint32_t ib = lane / 4;
-    const float d = ld_f16(blk);
-    const std::uint32_t scales_h = static_cast<std::uint32_t>(blk[2]) |
-                                   (static_cast<std::uint32_t>(blk[3]) << 8);
-    const int ls =
-        static_cast<int>(((blk[4 + ib / 2] >> (4 * (ib % 2))) & 0x0f) |
-                         (((scales_h >> (2 * ib)) & 3) << 4));
-    const float dl = d * (ls - 32);
-    const std::uint32_t q4 =
-        __ldg(reinterpret_cast<const std::uint32_t*>(blk + 8) + lane);
-    for (int k = 0; k < 4; ++k) {
-        const std::uint32_t q = (q4 >> (8 * k)) & 0xff;
-        vlo[k] = dl * skv[q & 0x0f];
-        vhi[k] = dl * skv[q >> 4];
+/** The 16-entry IQ4 codebook (device `kvalues`, 16-byte aligned) as
+ *  four words, for iq4_lookup8. */
+__device__ inline uint4 iq4_codebook_words(const std::int8_t* kvalues) {
+    return __ldg(reinterpret_cast<const uint4*>(kvalues));
+}
+
+/** Looks up the 8 nibbles of q4 in the codebook tab with byte permutes
+ *  (llama.cpp's get_int_from_table_16), no memory reads: byte k of .x
+ *  is the value of byte k's low nibble, byte k of .y its high one's.
+ *  __byte_perm reads the low 3 bits of each selector nibble, so two
+ *  permutes look up a nibble in each half of the table and a third
+ *  picks the half by the nibble's bit 3. */
+__device__ inline uint2 iq4_lookup8(std::uint32_t q4, uint4 tab) {
+    const std::uint32_t half = 0x32103210u | ((q4 & 0x88888888u) >> 1);
+    std::uint32_t t[2];
+    for (int i = 0; i < 2; ++i) {
+        const std::uint32_t s = q4 >> (16 * i);
+        const std::uint32_t lo = __byte_perm(tab.x, tab.y, s);
+        const std::uint32_t hi = __byte_perm(tab.z, tab.w, s);
+        t[i] = __byte_perm(lo, hi, half >> (16 * i));
     }
+    // t holds the values in nibble order: low, high, low, high, ...
+    return make_uint2(__byte_perm(t[0], t[1], 0x6420),
+                      __byte_perm(t[0], t[1], 0x7531));
+}
+
+/** The 8 weights lane `lane` owns in IQ4_XS block blk (the layout of
+ *  matvec_iq4_xs_warp_kernel) as codebook values, with their sub-block
+ *  scale dl returned: qlo[k] is element 32 ib + c + k of the block, qhi[k]
+ *  the one 16 past it (ib = lane / 4, c = 4 (lane % 4)). The header is
+ *  two word loads, not one load per byte. */
+__device__ inline float iq4_xs_lane_q(const std::uint8_t* blk,
+                                      std::uint32_t lane, uint4 tab,
+                                      float qlo[4], float qhi[4]) {
+    const auto* w32 = reinterpret_cast<const std::uint32_t*>(blk);
+    const std::uint32_t h0 = __ldg(w32);      // d, scales_h
+    const std::uint32_t h1 = __ldg(w32 + 1);  // scales_l[4]
+    const std::uint32_t ib = lane / 4;
+    const float d = __half2float(
+        __ushort_as_half(static_cast<std::uint16_t>(h0 & 0xffff)));
+    const int ls = static_cast<int>(((h1 >> (4 * ib)) & 0x0f) |
+                                    (((h0 >> (16 + 2 * ib)) & 3) << 4));
+    const uint2 q = iq4_lookup8(__ldg(w32 + 2 + lane), tab);
+    for (int k = 0; k < 4; ++k) {
+        qlo[k] = static_cast<float>(static_cast<std::int8_t>(q.x >> (8 * k)));
+        qhi[k] = static_cast<float>(static_cast<std::int8_t>(q.y >> (8 * k)));
+    }
+    return d * (ls - 32);
+}
+
+/** The 8 weights of iq4_xs_lane_q as values, dl times the codebook's. */
+__device__ inline void iq4_xs_lane_values(const std::uint8_t* blk,
+                                          std::uint32_t lane, uint4 tab,
+                                          float vlo[4], float vhi[4]) {
+    const float dl = iq4_xs_lane_q(blk, lane, tab, vlo, vhi);
+    for (int k = 0; k < 4; ++k) {
+        vlo[k] *= dl;
+        vhi[k] *= dl;
+    }
+}
+
+/** @returns acc plus dl times a lane's 8 products of codebook values
+ *  and x, in lane_dot8's order: the 8 weights share one sub-block, so dl
+ *  multiplies once, not per weight. */
+__device__ inline float iq4_xs_lane_dot(float acc, float dl,
+                                        const float qlo[4],
+                                        const float qhi[4], const float* xb) {
+    return __fmaf_rn(dl, lane_dot8<16>(0.0f, qlo, qhi, xb), acc);
 }
 
 /**
@@ -1900,18 +1945,17 @@ __device__ inline void iq4_xs_lane_values(const std::uint8_t* blk,
  * times dl = d * (ls - 32) with ls the sub-block's 6-bit scale. One
  * warp per row: lane L reads the 4 qs bytes at 4L (one coalesced
  * 128-byte read per warp; 136-byte blocks keep 8-byte alignment), so
- * ib = L / 4 and j = 4 (L % 4) .. +3. Each lane accumulates its 8
- * products over the row, then the warp sums the lanes, so the result
- * matches the CPU only to rounding. Launch with 32 * kWarpRows threads
- * per block.
+ * ib = L / 4 and j = 4 (L % 4) .. +3. Each lane adds dl times its 8
+ * products over the row (the codebook looked up in registers), then
+ * the warp sums the lanes, so the result matches the CPU only to
+ * rounding. Launch with 32 * kWarpRows threads per block.
  */
 __global__ void matvec_iq4_xs_warp_kernel(const std::uint8_t* w,
                                           const std::int8_t* kvalues,
                                           const float* x, float* out,
                                           std::uint32_t rows,
                                           std::uint32_t cols) {
-    __shared__ std::int8_t skv[16];
-    load_iq4_codebook(kvalues, skv);  // before any warp returns
+    const uint4 tab = iq4_codebook_words(kvalues);
     const std::uint32_t lane = threadIdx.x % 32;
     const std::uint32_t r = blockIdx.x * kWarpRows + threadIdx.x / 32;
     if (r >= rows) {
@@ -1924,11 +1968,11 @@ __global__ void matvec_iq4_xs_warp_kernel(const std::uint8_t* w,
     const std::uint32_t c = 4 * (lane % 4);
     float acc = 0.0f;
     for (std::uint32_t b = 0; b < nsb; ++b) {
-        float vlo[4], vhi[4];
-        iq4_xs_lane_values(row + static_cast<std::size_t>(b) * 136, lane,
-                           skv, vlo, vhi);
-        acc = lane_dot8<16>(
-            acc, vlo, vhi,
+        float qlo[4], qhi[4];
+        const float dl = iq4_xs_lane_q(
+            row + static_cast<std::size_t>(b) * 136, lane, tab, qlo, qhi);
+        acc = iq4_xs_lane_dot(
+            acc, dl, qlo, qhi,
             x + static_cast<std::size_t>(b) * 256 + 32 * ib + c);
     }
     acc = warp_sum(acc);
@@ -2909,19 +2953,18 @@ __global__ void matvec_batch_iq4_nl_kernel(const std::uint8_t* w,
 }
 
 /** Batched matvec_iq4_xs_warp_kernel: one warp per row, each lane with
- *  n token accumulators. A super-block's 8 weights per lane are looked
- *  up once as dl * kv (the per-token kernel's first product), then
- *  applied to every token in the per-token kernel's order, with the
- *  same warp sum, so the result is byte-identical to n per-token calls.
- *  Launch with 32 * kWarpRows threads per block. */
+ *  n token accumulators. A super-block's 8 weights per lane and their
+ *  scale dl are looked up once, then applied to every token through
+ *  the per-token kernel's iq4_xs_lane_dot, with the same warp sum, so
+ *  the result is byte-identical to n per-token calls. Launch with
+ *  32 * kWarpRows threads per block. */
 __global__ void matvec_batch_iq4_xs_kernel(const std::uint8_t* w,
                                            const std::int8_t* kvalues,
                                            const float* x, float* out,
                                            std::uint32_t rows,
                                            std::uint32_t cols,
                                            std::uint32_t n) {
-    __shared__ std::int8_t skv[16];
-    load_iq4_codebook(kvalues, skv);  // before any warp returns
+    const uint4 tab = iq4_codebook_words(kvalues);
     const std::uint32_t lane = threadIdx.x % 32;
     const std::uint32_t r = blockIdx.x * kWarpRows + threadIdx.x / 32;
     if (r >= rows) {
@@ -2937,14 +2980,14 @@ __global__ void matvec_batch_iq4_xs_kernel(const std::uint8_t* w,
         acc[t] = 0.0f;
     }
     for (std::uint32_t b = 0; b < nsb; ++b) {
-        float vlo[4], vhi[4];
-        iq4_xs_lane_values(row + static_cast<std::size_t>(b) * 136, lane,
-                           skv, vlo, vhi);
+        float qlo[4], qhi[4];
+        const float dl = iq4_xs_lane_q(
+            row + static_cast<std::size_t>(b) * 136, lane, tab, qlo, qhi);
         for (std::uint32_t t = 0; t < n; ++t) {
-            acc[t] = lane_dot8<16>(acc[t], vlo, vhi,
-                                   x + static_cast<std::size_t>(t) * cols +
-                                       static_cast<std::size_t>(b) * 256 +
-                                       32 * ib + c);
+            acc[t] = iq4_xs_lane_dot(acc[t], dl, qlo, qhi,
+                                     x + static_cast<std::size_t>(t) * cols +
+                                         static_cast<std::size_t>(b) * 256 +
+                                         32 * ib + c);
         }
     }
     for (std::uint32_t t = 0; t < n; ++t) {
@@ -4218,13 +4261,12 @@ bool has_gemm_dequant(gguf::TensorType type) {
 
 /** An IQ4_XS weight dequantized to f32, row-major (i#1422): one warp per
  *  (row, super-block), each lane writing the 8 values the per-token
- *  kernel decodes for it, through the codebook in shared memory. Launch
- *  with 128 threads a block. */
+ *  kernel decodes for it (dl times the codebook value). Launch with 128
+ *  threads a block. */
 __global__ void dequant_iq4_xs_kernel(const std::uint8_t* w,
                                       const std::int8_t* kvalues, float* dst,
                                       std::uint32_t rows, std::uint32_t nsb) {
-    __shared__ std::int8_t skv[16];
-    load_iq4_codebook(kvalues, skv);  // before any warp returns
+    const uint4 tab = iq4_codebook_words(kvalues);
     const std::uint32_t lane = threadIdx.x % 32;
     const std::size_t idx =
         std::size_t{blockIdx.x} * (blockDim.x / 32) + threadIdx.x / 32;
@@ -4232,7 +4274,7 @@ __global__ void dequant_iq4_xs_kernel(const std::uint8_t* w,
         return;
     }
     float lo[4], hi[4];
-    iq4_xs_lane_values(w + idx * 136, lane, skv, lo, hi);
+    iq4_xs_lane_values(w + idx * 136, lane, tab, lo, hi);
     // Two float4 stores, as dequant_ksb_kernel (i#1440).
     float* d = dst + idx * 256 + 32 * (lane / 4) + 4 * (lane % 4);
     *reinterpret_cast<float4*>(d) = make_float4(lo[0], lo[1], lo[2], lo[3]);
