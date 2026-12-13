@@ -45,6 +45,7 @@
 #include "locus/image/janus_vision.hpp"
 #include "locus/image/qwen_vision.hpp"
 #include "locus/image/qwen_vl_chat.hpp"
+#include "locus/image/flux2_pipeline.hpp"
 #include "locus/image/flux_pipeline.hpp"
 #include "locus/image/ltxv_pipeline.hpp"
 #include "locus/image/pixart_pipeline.hpp"
@@ -1520,7 +1521,7 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
     // clip GGUF) and Qwen-Image text to image without it; else PixArt,
     // whose error names both sets.
     if (!opt_.image_model_dir.empty()) {
-        bool flux = false, qwen = false, clip = false;
+        bool flux = false, flux2 = false, qwen = false, clip = false;
         std::error_code ec;
         for (const auto& e : std::filesystem::directory_iterator(
                  opt_.image_model_dir, ec)) {
@@ -1531,10 +1532,15 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
             const auto g = gguf::GgufFile::open(e.path().string());
             const auto arch = g.get_string("general.architecture");
             if (arch == "flux" || arch == "clip_text") flux = true;
+            if (arch == "flux2") flux2 = true;
             if (arch == "qwen_image") qwen = true;
             if (arch == "clip") clip = true;
         }
-        if (qwen && clip) {
+        if (flux2) {
+            // FLUX.2 klein: a flux2, a qwen3 and an autoencoder_kl GGUF
+            // (convert-flux2.py).
+            flux2_ = image::Flux2Pipeline::load_dir(opt_.image_model_dir);
+        } else if (qwen && clip) {
             qwen_edit_ =
                 image::QwenEditPipeline::load_dir(opt_.image_model_dir);
         } else if (qwen) {
@@ -1703,6 +1709,8 @@ void OpenAiServer::build_model_headers() {
         image_headers_ =
             model_headers(flux_->may_edit() ? "flux-kontext" : "flux",
                           flux_->file_paths());
+    } else if (flux2_) {
+        image_headers_ = model_headers("flux2-klein", flux2_->file_paths());
     } else if (pixart_) {
         image_headers_ = model_headers("pixart", pixart_->file_paths());
     }
@@ -2465,7 +2473,8 @@ void OpenAiServer::install_routes() {
             // both, other FLUX.1 checkpoints generate (i#648),
             // Qwen-Image-Edit edits only, Janus, PixArt and Qwen-Image
             // generate only.
-            if (janus_ || pixart_ || flux_ || qwen_image_ || hidream_) {
+            if (janus_ || pixart_ || flux_ || flux2_ || qwen_image_ ||
+                hidream_) {
                 kinds.push_back("image");
             }
             if ((flux_ && flux_->may_edit()) || qwen_edit_) {
@@ -4486,12 +4495,91 @@ void OpenAiServer::install_routes() {
         }
     };
 
+    // FLUX.2 klein (i#1506): size (multiples of 16, 64 to 2048 a side, at
+    // most 2048 x 2048 pixels), steps (4, 1 to 50) and seed. The
+    // distilled model takes no guidance.
+    auto handle_flux2 = [this](const http::Request& req,
+                               http::ServerResponse& res,
+                               const http::RequestContext& ctx) {
+        try {
+            const json body = http::parse_json(req.body);
+            image::Flux2Pipeline::Request p;
+            p.prompt = require_prompt(body);
+            require_one_image(body);
+            require_b64_json(body);
+            if (body.contains("size")) {
+                std::tie(p.width, p.height) =
+                    parse_size_wxh(body_string(body, "size"));
+                if (p.width < 64 || p.height < 64 || p.width > 2048 ||
+                    p.height > 2048 || p.width % 16 != 0 ||
+                    p.height % 16 != 0) {
+                    throw std::invalid_argument(
+                        "size sides must be multiples of 16 from 64 to "
+                        "2048");
+                }
+            }
+            if (body.contains("steps")) {
+                const auto& v = body["steps"];
+                if (!v.is_number_integer() || v.get<std::int64_t>() < 1 ||
+                    v.get<std::int64_t>() > 50) {
+                    throw std::invalid_argument(
+                        "steps must be an integer from 1 to 50");
+                }
+                p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
+            }
+            p.seed = read_seed(body);
+            // The DiT and the VAE run on the diffusion engine's ops; the
+            // text encoder on the CPU.
+            const auto& op = *diffusion_engine().ops;
+            image::Flux2Pipeline::Timing took;
+            std::vector<std::uint8_t> rgb;
+            {
+                const auto lk = try_image_lock(image_mu_, res, 60);
+                if (!lk.owns_lock()) return;
+                rgb = flux2_->generate(p, op, ctx.client_alive, &took);
+            }
+            if (rgb.empty()) {
+                res.status = 499;  // the client went away
+                return;
+            }
+            // encode_png takes the height first.
+            const auto png = image::encode_png(rgb, p.height, p.width);
+            res.set_header("X-Image-Seed", std::to_string(p.seed));
+            set_model_headers(res, image_headers_);
+            res.set_header("Server-Timing",
+                           "encode;dur=" + std::to_string(took.encode) +
+                               ", denoise;dur=" +
+                               std::to_string(took.denoise) +
+                               ", decode;dur=" + std::to_string(took.decode));
+            set_png_reply(res, png);
+        } catch (const std::exception& e) {
+            set_error(res, e);
+        }
+    };
+
     auto handle_images = [this, handle_pixart, handle_flux,
-                          handle_qwen_image,
-                          handle_hidream](const http::Request& req,
-                                          http::ServerResponse& res,
-                                          const http::RequestContext& ctx) {
+                          handle_qwen_image, handle_hidream,
+                          handle_flux2](const http::Request& req,
+                                        http::ServerResponse& res,
+                                        const http::RequestContext& ctx) {
             auth_event("create", "images.generations", ctx.identity);
+            // FLUX.2 klein, as Qwen-Image: a model that starts with
+            // "flux2", or every request when Janus is not loaded.
+            if (flux2_) {
+                bool named = false;
+                try {
+                    const json b = http::parse_json(req.body);
+                    named = b.contains("model") && b["model"].is_string() &&
+                            b["model"].get<std::string>().rfind("flux2",
+                                                                0) == 0;
+                } catch (const std::exception&) {
+                    // handle_flux2 reports the parse error
+                }
+                if (named || !vq16_ || !janus_) {
+                    handle_flux2(req, res, ctx);
+                    return;
+                }
+            }
             // HiDream-O1: a model that starts with "hidream", or every
             // request when no other image model is loaded.
             if (hidream_) {
@@ -4504,7 +4592,7 @@ void OpenAiServer::install_routes() {
                 } catch (const std::exception&) {
                     // handle_hidream reports the parse error
                 }
-                if (named || (!qwen_image_ && !flux_ && !pixart_ &&
+                if (named || (!qwen_image_ && !flux_ && !flux2_ && !pixart_ &&
                               !(vq16_ && janus_))) {
                     handle_hidream(req, res, ctx);
                     return;

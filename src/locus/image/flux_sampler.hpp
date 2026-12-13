@@ -38,6 +38,24 @@ class FluxSampler {
                               std::uint32_t image_tokens) const;
 
     /**
+     * The dynamic-shift schedule at a given mu (FLUX.2's pipeline works
+     * mu out with compute_empirical_mu, i#1506): linspace(1, 1 / steps,
+     * steps) shifted by exp(mu) / (exp(mu) + 1 / s - 1) in double, each
+     * stored as float, then 0.
+     *
+     * @throws std::invalid_argument on 0 steps.
+     */
+    static std::vector<float> dynamic_sigmas(std::uint32_t steps, double mu);
+
+    /**
+     * FLUX.2's compute_empirical_mu (diffusers 0.37.0), in double: a
+     * line in image_seq_len past 4300 tokens, else interpolated in the
+     * step count between its 10- and 200-step lines.
+     */
+    static double empirical_mu(std::uint32_t image_seq_len,
+                               std::uint32_t steps);
+
+    /**
      * The noise level the pipeline gives the transformer for sigma:
      * (sigma * 1000) / 1000 in float, as timesteps are stored and then
      * divided.

@@ -36,6 +36,7 @@ class JanusVision;
 class QwenVision;
 class PixArtPipeline;
 class FluxPipeline;
+class Flux2Pipeline;
 class QwenEditPipeline;
 class QwenImagePipeline;
 class LoraLibrary;
@@ -465,6 +466,8 @@ class OpenAiServer {
     // its GGUF mappings and shares image_mu_ with Janus.
     std::unique_ptr<image::PixArtPipeline> pixart_;
     std::unique_ptr<image::FluxPipeline> flux_;
+    // FLUX.2 klein (--image-model with a flux2 GGUF, i#1506).
+    std::unique_ptr<image::Flux2Pipeline> flux2_;
     // Qwen-Image-Edit (--image-model with a qwen_image GGUF and the
     // vision tower), for /v1/images/edits.
     std::unique_ptr<image::QwenEditPipeline> qwen_edit_;

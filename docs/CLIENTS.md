@@ -15,7 +15,7 @@ own docs.
 | POST /v1/classify             | HF-style  | image labels; needs `--image-classifier`    |
 | GET  /v1/models (and /{id})   | OpenAI    | model discovery                             |
 | POST /v1/audio/speech         | OpenAI    | Orpheus-TTS; needs `--audio-decoder`        |
-| POST /v1/images/generations   | OpenAI    | Janus, PixArt, FLUX.1, Qwen-Image, HiDream  |
+| POST /v1/images/generations   | OpenAI    | Janus, PixArt, FLUX, Qwen-Image, HiDream    |
 | POST /v1/images/edits         | OpenAI    | Qwen-Image-Edit, FLUX.1 Kontext; JSON body  |
 | POST /v1/videos               | OpenAI    | LTX-Video job; see Video output             |
 | GET  /v1/videos/{id}          | OpenAI    | the job: status, progress, error            |
@@ -29,7 +29,7 @@ Every reply from a model (text, embeddings, rerank, classify, speech,
 images, video) says which model ran, in two headers. `X-Model` is
 one token: the GGUF's architecture for a single model (`llama`,
 `qwen2vl`, `bert`), or the pipeline (`janus-pro`, `pixart`, `flux`,
-`flux-kontext`, `qwen-image`, `qwen-image-edit`, `hidream-o1`,
+`flux-kontext`, `flux2-klein`, `qwen-image`, `qwen-image-edit`, `hidream-o1`,
 `ltx-video`).
 `X-Model-Files` lists each GGUF it uses (for a pipeline, the GGUFs it
 loaded from its folder, not others kept there), in the RFC 8941 style:
@@ -117,6 +117,7 @@ model the server loaded:
 | PixArt-alpha | `--image-model <dir>`         | 512x512             | `steps` (20, up to 100), `guidance_scale` (4.5), `seed` (random), `negative_prompt`                                       |
 | FLUX.1       | `--image-model <dir>`         | WxH (*)             | `steps` (28, 4 for schnell; up to 100), `guidance_scale` (3.5), `max_sequence_length` (512), `seed`, `lora`, `lora_scale` |
 | HiDream-O1   | `--model <hidream.gguf>`      | WxH (**)            | `steps` (50, up to 100), `guidance_scale` (5, up to 20; 1 or less: no CFG), `seed` (random)                               |
+| FLUX.2 klein | `--image-model <dir>`         | WxH (***)           | `steps` (4, up to 50), `seed` (random); the distilled model takes no guidance                                             |
 
 (*) `size` is any "WxH" with both sides multiples of 16, up to 2048 a
 side and 1024 x 1024 pixels in all; the default is 1024x1024. On
@@ -139,6 +140,15 @@ backend the server prints a warning at start and does not load it
 (images answer 503). A request whose `model` starts with
 `hidream` goes to it, and so does every request when no other image
 model is loaded.
+
+(***) FLUX.2 klein 4B (`scripts/image/convert-flux2.py`: its qwen3
+text encoder, flux2 DiT and autoencoder_kl VAE GGUFs in one
+`--image-model` folder) runs as diffusers' Flux2KleinPipeline: 4
+distilled steps, no CFG. `size` is any "WxH" with both sides multiples
+of 16 from 64 to 2048; the default is 1024x1024. Its DiT runs on the
+CPU for now, so large images are slow. A request whose `model` starts with
+`flux2` goes to it, and so does every request unless both a Janus-Pro
+model and its `--image-decoder` are loaded.
 
 A request whose `model` starts with `pixart` (or `flux`) goes to the
 pipeline in `--image-model`, and so does every request unless both a
