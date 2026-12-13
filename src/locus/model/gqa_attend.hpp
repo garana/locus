@@ -786,23 +786,33 @@ template <int W, class KRow, class VRow>
     thread_local std::vector<float> att_buf;
     att_buf.resize(nq * stride);
     const std::size_t kvh = std::size_t{g} * hd;
-    // Query j: token t0 + j / group, head g * group + j % group.
-    const auto qrow = [&](std::uint32_t j) {
-        return std::size_t{t0 + j / group} * q_stride +
-               std::size_t{g * group + j % group} * hd;
-    };
-    const auto pos_of = [&](std::uint32_t j) {
-        return base + t0 + j / group;
-    };
+    // Query j: token t0 + j / group, head g * group + j % group; its q
+    // row offset and position looked up once here, not per step (group
+    // is a run-time value, so each lookup would be a division).
+    thread_local std::vector<std::size_t> qoff_buf;
+    thread_local std::vector<std::uint32_t> pos_buf;
+    qoff_buf.resize(nq);
+    pos_buf.resize(nq);
+    for (std::uint32_t j = 0; j < nq; ++j) {
+        qoff_buf[j] = std::size_t{t0 + j / group} * q_stride +
+                      std::size_t{g * group + j % group} * hd;
+        pos_buf[j] = base + t0 + j / group;
+    }
+    const std::size_t* qoff = qoff_buf.data();
+    const std::uint32_t* qpos = pos_buf.data();
+    const auto qrow = [&](std::uint32_t j) { return qoff[j]; };
+    const auto pos_of = [&](std::uint32_t j) { return qpos[j]; };
+    std::uint32_t first = 0;  // the first query that sees p
     for (std::uint32_t p = 0; p <= last; ++p) {
         const float* k = krow_at(p) + kvh;
-        // pos_of grows with j, so the queries that see p are a suffix:
-        // from the first one on, four at a time through dot4_f32_8 (the
-        // key row loaded once for four), then one at a time.
-        std::uint32_t j = 0;
-        while (j < nq && p > pos_of(j)) {
-            ++j;
+        // pos_of grows with j, so the queries that see p are a suffix,
+        // and it only shrinks as p grows: from the first one on, four at
+        // a time through dot4_f32_8 (the key row loaded once for four),
+        // then one at a time.
+        while (first < nq && p > pos_of(first)) {
+            ++first;
         }
+        std::uint32_t j = first;
         for (; j + 4 <= nq; j += 4) {
             const float* qs[4] = {q + qrow(j), q + qrow(j + 1),
                                   q + qrow(j + 2), q + qrow(j + 3)};
@@ -862,15 +872,169 @@ template <int W, class KRow, class VRow>
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-/** gqa_kv_block's 8-wide build, compiled for AVX (see gqa_head_avx). */
+/** @returns Lane r = lanes8_sum of a_r's lanes, by horizontal adds that
+ *  pair each a_r's lanes as lanes8_sum does, so the same bits. */
+[[gnu::target("avx"), gnu::always_inline]] inline __m256 tree8x8_avx(
+    __m256 a0, __m256 a1, __m256 a2, __m256 a3, __m256 a4, __m256 a5,
+    __m256 a6, __m256 a7) {
+    const __m256 g0 = _mm256_hadd_ps(_mm256_hadd_ps(a0, a1),
+                                     _mm256_hadd_ps(a2, a3));
+    const __m256 g1 = _mm256_hadd_ps(_mm256_hadd_ps(a4, a5),
+                                     _mm256_hadd_ps(a6, a7));
+    return _mm256_add_ps(_mm256_permute2f128_ps(g0, g1, 0x20),
+                         _mm256_permute2f128_ps(g0, g1, 0x31));
+}
+
+/**
+ * out[c .. c + 8 NV) += att[t] * vp[t][c ..] for t in [0, n), each
+ * element a multiply then an add per position in position order (the
+ * order gqa_kv_block's four-position groups and tail give), with the
+ * NV output vectors held in registers over the n positions.
+ */
+template <int NV>
+[[gnu::target("avx"), gnu::always_inline]] inline void v_chunk_avx(
+    float* out, const float* att, const float* const* vp, std::uint32_t n,
+    std::uint32_t c) {
+    __m256 o[NV];
+#pragma GCC unroll 8
+    for (int k = 0; k < NV; ++k) {
+        o[k] = _mm256_loadu_ps(out + c + 8 * k);
+    }
+    for (std::uint32_t t = 0; t < n; ++t) {
+        const __m256 a = _mm256_broadcast_ss(att + t);
+        const float* v = vp[t] + c;
+#pragma GCC unroll 8
+        for (int k = 0; k < NV; ++k) {
+            o[k] = _mm256_add_ps(o[k],
+                                 _mm256_mul_ps(a, _mm256_loadu_ps(v + 8 * k)));
+        }
+    }
+#pragma GCC unroll 8
+    for (int k = 0; k < NV; ++k) {
+        _mm256_storeu_ps(out + c + 8 * k, o[k]);
+    }
+}
+
+/** v_chunk_avx over a head of hd floats (a multiple of 8). */
+[[gnu::target("avx")]] inline void v_run_avx(float* out, const float* att,
+                                             const float* const* vp,
+                                             std::uint32_t n,
+                                             std::uint32_t hd) {
+    std::uint32_t c = 0;
+    for (; c + 64 <= hd; c += 64) {
+        v_chunk_avx<8>(out, att, vp, n, c);
+    }
+    switch ((hd - c) / 8) {
+        case 1: v_chunk_avx<1>(out, att, vp, n, c); break;
+        case 2: v_chunk_avx<2>(out, att, vp, n, c); break;
+        case 3: v_chunk_avx<3>(out, att, vp, n, c); break;
+        case 4: v_chunk_avx<4>(out, att, vp, n, c); break;
+        case 5: v_chunk_avx<5>(out, att, vp, n, c); break;
+        case 6: v_chunk_avx<6>(out, att, vp, n, c); break;
+        case 7: v_chunk_avx<7>(out, att, vp, n, c); break;
+        default: break;
+    }
+}
+
+/**
+ * gqa_kv_block's 8-wide build, compiled for AVX (see gqa_head_avx), with
+ * gqa_kv_block<8>'s bits. For hd a multiple of 8 it takes the FMA
+ * build's layout with a multiply and an add in place of each FMA: per
+ * key row, eight queries' scores at a time (the row loaded once for the
+ * eight; each lane's chain and the lanes8_sum tree as dot_f32_8's), then
+ * the value rows in tiles of kVTile positions, each query's output in
+ * registers over a tile (the same per-position adds in order). Other
+ * head sizes run gqa_kv_block<8>.
+ */
 template <class KRow, class VRow>
 [[gnu::target("avx")]] void gqa_kv_block_avx(
     const float* q, float* out, std::size_t q_stride, std::uint32_t t0,
     std::uint32_t t1, std::uint32_t base, std::uint32_t g, std::uint32_t hd,
     std::uint32_t group, float kq_scale, const KRow& krow_at,
     const VRow& vrow_at) {
-    gqa_kv_block<8>(q, out, q_stride, t0, t1, base, g, hd, group, kq_scale,
-                    krow_at, vrow_at);
+    if (hd % 8 != 0) {
+        gqa_kv_block<8>(q, out, q_stride, t0, t1, base, g, hd, group,
+                        kq_scale, krow_at, vrow_at);
+        return;
+    }
+    const std::uint32_t nq = (t1 - t0) * group;
+    const std::uint32_t last = base + t1 - 1;  // the furthest position
+    const std::size_t stride = std::size_t{last} + 1;
+    thread_local std::vector<float> att_buf;
+    att_buf.resize(nq * stride);
+    const std::size_t kvh = std::size_t{g} * hd;
+    // Query j: token t0 + j / group, head g * group + j % group; its q
+    // row and position looked up once here, not per step (a division).
+    thread_local std::vector<const float*> qp_buf;
+    thread_local std::vector<std::uint32_t> pos_buf;
+    qp_buf.resize(nq);
+    pos_buf.resize(nq);
+    for (std::uint32_t j = 0; j < nq; ++j) {
+        qp_buf[j] = q + std::size_t{t0 + j / group} * q_stride +
+                    std::size_t{g * group + j % group} * hd;
+        pos_buf[j] = base + t0 + j / group;
+    }
+    const float* const* qp = qp_buf.data();
+    const std::uint32_t* qpos = pos_buf.data();
+    std::uint32_t first = 0;  // the first query that sees p
+    for (std::uint32_t p = 0; p <= last; ++p) {
+        const float* k = krow_at(p) + kvh;
+        // The queries that see p are a suffix (qpos grows with j), and
+        // it only shrinks as p grows.
+        while (first < nq && p > qpos[first]) {
+            ++first;
+        }
+        std::uint32_t j = first;
+        for (; j + 8 <= nq; j += 8) {
+            // Unrolled, so the eight accumulators stay in registers.
+            const float* const* qj = qp + j;
+            __m256 a[8];
+#pragma GCC unroll 8
+            for (int r = 0; r < 8; ++r) {
+                a[r] = _mm256_setzero_ps();
+            }
+            for (std::uint32_t i = 0; i < hd; i += 8) {
+                const __m256 kv = _mm256_loadu_ps(k + i);
+#pragma GCC unroll 8
+                for (int r = 0; r < 8; ++r) {
+                    a[r] = _mm256_add_ps(
+                        a[r], _mm256_mul_ps(_mm256_loadu_ps(qj[r] + i), kv));
+                }
+            }
+            alignas(32) float d[8];
+            _mm256_store_ps(d, tree8x8_avx(a[0], a[1], a[2], a[3], a[4],
+                                           a[5], a[6], a[7]));
+            for (int r = 0; r < 8; ++r) {
+                att_buf[(j + r) * stride + p] = d[r] * kq_scale;
+            }
+        }
+        for (; j < nq; ++j) {
+            att_buf[j * stride + p] = dot_f32_8<8>(qp[j], k, hd) * kq_scale;
+        }
+    }
+    for (std::uint32_t j = 0; j < nq; ++j) {
+        backend::softmax_inplace(
+            {att_buf.data() + j * stride, std::size_t{qpos[j]} + 1});
+        float* oh = out + (qp[j] - q);
+        for (std::uint32_t i = 0; i < hd; ++i) {
+            oh[i] = 0.0f;
+        }
+    }
+    const float* vp[kVTile];
+    for (std::uint32_t tp = 0; tp <= last; tp += kVTile) {
+        const std::uint32_t m = std::min(kVTile, last + 1 - tp);
+        for (std::uint32_t r = 0; r < m; ++r) {
+            vp[r] = vrow_at(tp + r) + kvh;
+        }
+        for (std::uint32_t j = 0; j < nq; ++j) {
+            const std::uint32_t pos = qpos[j];
+            if (tp > pos) {
+                continue;
+            }
+            v_run_avx(out + (qp[j] - q), att_buf.data() + j * stride + tp, vp,
+                      std::min(m, pos + 1 - tp), hd);
+        }
+    }
 }
 
 /**
