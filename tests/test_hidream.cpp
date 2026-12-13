@@ -37,7 +37,8 @@ std::vector<float> read_f32(const std::string& path) {
 // i#1481: HiDream-O1-Image's Qwen3-VL language model cut to 2 layers
 // (scripts/image/convert-hidream-o1.py --blocks 2, BF16, to
 // tests/models/hidream-o1-2block-bf16.gguf) against transformers'
-// Qwen3VLTextModel on the same weights in float32
+// Qwen3VLTextModel on the same weights (the checkpoint's F32 rounded to
+// BF16, as the GGUF holds them) in float32
 // (scripts/image/make-hidream-text-golden.py; keep TOKENS and STRIDE in
 // sync): the last token's logits at every 37th vocabulary id, and its
 // argmax. Text positions, so the qwen3vl arch's plain RoPE (i#1476).
@@ -80,8 +81,9 @@ TEST_CASE("hidream-o1 language model matches transformers on 2 layers",
     err = std::sqrt(err / static_cast<double>(picks));
     norm = std::sqrt(norm / static_cast<double>(picks));
     WARN("logits error rms " << err << ", reference rms " << norm);
-    // BF16 weights read as in torch, float32 sums in another order.
-    CHECK(err <= 1e-3 * norm);
+    // The same BF16 weights on both sides, float32 sums in another order
+    // (~2e-6 seen on the M4 Max).
+    CHECK(err <= 1e-4 * norm);
     const auto argmax = static_cast<std::uint32_t>(
         std::max_element(last, last + V) - last);
     CHECK(argmax == static_cast<std::uint32_t>(ref[picks]));

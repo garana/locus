@@ -23,9 +23,10 @@ the GGUF is written tensor by tensor).
     run-offline.sh hidream scripts/image/convert-hidream-o1.py \
         --model DIR --out FILE.gguf [--type bf16|q8_0] [--blocks N]
 
---type: the 2-D weights' type (default bf16); norms, biases and the
-image path's small vectors stay F32. --blocks N keeps the first N
-language-model layers (a small real-weight model for tests).
+--type: the 2-D weights' type (default bf16). The checkpoint holds F32,
+so bf16 and q8_0 round the weights (f32 keeps them); norms and biases
+stay F32. --blocks N keeps the first N language-model layers (a small
+real-weight model for tests).
 """
 
 import argparse
@@ -162,7 +163,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True, help="the checkpoint dir")
     ap.add_argument("--out", required=True, help="the GGUF to write")
-    ap.add_argument("--type", choices=("bf16", "q8_0"), default="bf16")
+    ap.add_argument("--type", choices=("bf16", "q8_0", "f32"),
+                    default="bf16")
     ap.add_argument("--blocks", type=int,
                     help="keep only the first N layers (tests)")
     a = ap.parse_args()
