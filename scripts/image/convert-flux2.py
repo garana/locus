@@ -16,6 +16,12 @@ to GGUFs locus reads. So far (i#1499):
   2-D weights BF16 (or Q8_0 with --dit-type q8_0), the norms F32; the
   sizes as flux2.* keys. --blocks D,S keeps the first D double and S
   single blocks (a small real-weight model for tests).
+- --text-out (i#1503): the text encoder (Qwen3ForCausalLM, Qwen3-4B
+  for klein) as a "qwen3" GGUF under llama.cpp's names, 2-D weights
+  BF16, norms F32, with the BPE tokenizer of tokenizer/ and its pad
+  token (the pipeline pads every prompt with it). --text-layers N keeps
+  the first N layers (the pipeline reads the residual after 9, 18 and
+  27 of 36; a small model for tests).
 
 Run it only in a hash-locked venv (scripts/pyenv), offline:
 
@@ -188,6 +194,112 @@ def write_dit(path, mdir, f1, q8, blocks):
     f1.finish(w)
 
 
+def add_tokenizer(w, mdir):
+    """The Qwen BPE tokenizer of tokenizer/ (gpt2 model, qwen2 pre), its
+    pad token (the pipeline pads with it) and eos."""
+    from gguf import TokenType
+    tok = json.loads((mdir / "tokenizer" / "tokenizer.json").read_text())
+    if tok["model"]["type"] != "BPE":
+        sys.exit("expected a BPE tokenizer")
+    added = {a["content"]: a for a in tok["added_tokens"]}
+    n_vocab = max([*tok["model"]["vocab"].values(),
+                   *(a["id"] for a in tok["added_tokens"])]) + 1
+    tokens = [""] * n_vocab
+    types = [TokenType.UNUSED] * n_vocab
+    for s, i in tok["model"]["vocab"].items():
+        tokens[i] = s
+        types[i] = TokenType.NORMAL
+    for a in tok["added_tokens"]:
+        tokens[a["id"]] = a["content"]
+        types[a["id"]] = (TokenType.CONTROL if a["special"]
+                          else TokenType.USER_DEFINED)
+    for i in range(n_vocab):
+        if tokens[i] == "":
+            tokens[i] = "[PAD%d]" % i
+    merges = tok["model"]["merges"]
+    if merges and not isinstance(merges[0], str):
+        merges = [" ".join(m) for m in merges]
+    cfg = json.loads((mdir / "tokenizer" /
+                      "tokenizer_config.json").read_text())
+    w.add_tokenizer_model("gpt2")
+    w.add_tokenizer_pre("qwen2")
+    w.add_token_list(tokens)
+    w.add_token_types(types)
+    w.add_token_merges(merges)
+    for key, add in (("pad_token", w.add_pad_token_id),
+                     ("eos_token", w.add_eos_token_id)):
+        name = cfg.get(key)
+        name = name.get("content") if isinstance(name, dict) else name
+        if name not in added:
+            sys.exit("tokenizer_config's %s is not an added token" % key)
+        add(added[name]["id"])
+    w.add_add_bos_token(False)
+    return n_vocab
+
+
+def write_text(path, mdir, f1, n_layers):
+    """The text encoder (Qwen3ForCausalLM) as a "qwen3" GGUF under
+    llama.cpp's names, 2-D weights BF16, norms F32, with the tokenizer;
+    n_layers: the first layers to keep (None: all)."""
+    from gguf import GGMLQuantizationType, quants
+    t = f1.config(mdir / "text_encoder")
+    if t.get("architectures") != ["Qwen3ForCausalLM"]:
+        sys.exit("expected a Qwen3ForCausalLM text encoder")
+    nl = t["num_hidden_layers"] if n_layers is None else n_layers
+    if not 0 < nl <= t["num_hidden_layers"]:
+        sys.exit("--text-layers out of range")
+    arch = "qwen3"
+    w = gguf.GGUFWriter(str(path), arch)
+    w.add_name(f1.hf_source.model_name(mdir))
+    f1.hf_source.add_source(w, mdir)
+    hd = t.get("head_dim") or t["hidden_size"] // t["num_attention_heads"]
+    w.add_context_length(int(t["max_position_embeddings"]))
+    w.add_embedding_length(t["hidden_size"])
+    w.add_block_count(nl)
+    w.add_feed_forward_length(t["intermediate_size"])
+    w.add_head_count(t["num_attention_heads"])
+    w.add_head_count_kv(t["num_key_value_heads"])
+    w.add_key_length(hd)
+    w.add_value_length(hd)
+    w.add_rope_freq_base(float(t["rope_theta"]))
+    w.add_layer_norm_rms_eps(float(t["rms_norm_eps"]))
+    n_vocab = add_tokenizer(w, mdir)
+    w.add_vocab_size(n_vocab)
+
+    names = {"model.embed_tokens.weight": "token_embd.weight",
+             "model.norm.weight": "output_norm.weight",
+             "lm_head.weight": "output.weight"}
+    per = {"input_layernorm": "attn_norm",
+           "self_attn.q_proj": "attn_q", "self_attn.k_proj": "attn_k",
+           "self_attn.v_proj": "attn_v", "self_attn.o_proj": "attn_output",
+           "self_attn.q_norm": "attn_q_norm",
+           "self_attn.k_norm": "attn_k_norm",
+           "post_attention_layernorm": "ffn_norm",
+           "mlp.gate_proj": "ffn_gate", "mlp.up_proj": "ffn_up",
+           "mlp.down_proj": "ffn_down"}
+    for i in range(nl):
+        for src, dst in per.items():
+            names["model.layers.%d.%s.weight" % (i, src)] = \
+                "blk.%d.%s.weight" % (i, dst)
+    src = dict(f1.load_dir(mdir / "text_encoder", "model"))
+    # Tied embeddings (Qwen3-4B): no lm_head; locus reads token_embd.
+    want = [k for k in names if k in src or k != "lm_head.weight"]
+    missing = [k for k in want if k not in src]
+    if missing:
+        sys.exit("text encoder: missing " + ", ".join(missing[:3]))
+    for name in sorted(want):
+        a = src[name]
+        if a.ndim == 2 and a.dtype == np.uint16:
+            w.add_tensor(names[name], a, raw_dtype=GGMLQuantizationType.BF16)
+        elif a.ndim == 2:
+            w.add_tensor(names[name], quants.quantize(
+                f1.to_f32(a), GGMLQuantizationType.BF16),
+                raw_dtype=GGMLQuantizationType.BF16)
+        else:
+            w.add_tensor(names[name], f1.to_f32(a))
+    f1.finish(w)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True,
@@ -199,9 +311,12 @@ def main():
     ap.add_argument("--blocks", metavar="D,S",
                     help="keep the first D double and S single blocks "
                          "(tests)")
+    ap.add_argument("--text-out", help="the text encoder GGUF (qwen3)")
+    ap.add_argument("--text-layers", type=int,
+                    help="keep the text encoder's first N layers (tests)")
     a = ap.parse_args()
-    if not (a.vae_out or a.dit_out):
-        sys.exit("give --vae-out, --dit-out or both")
+    if not (a.vae_out or a.dit_out or a.text_out):
+        sys.exit("give one or more of --vae-out, --dit-out, --text-out")
     mdir = pathlib.Path(a.model)
     idx = json.loads((mdir / "model_index.json").read_text())
     if idx.get("_class_name") not in ("Flux2KleinPipeline", "Flux2Pipeline"):
@@ -219,6 +334,9 @@ def main():
         write_dit(pathlib.Path(a.dit_out), mdir, f1, a.dit_type == "q8_0",
                   blocks)
         print("wrote", a.dit_out)
+    if a.text_out:
+        write_text(pathlib.Path(a.text_out), mdir, f1, a.text_layers)
+        print("wrote", a.text_out)
 
 
 if __name__ == "__main__":

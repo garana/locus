@@ -1728,12 +1728,32 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                                bool all_logits,
                                std::span<const float* const> embd,
                                std::span<const MropePos> mrope,
-                               bool hidden_only, bool bidirectional) const {
+                               bool hidden_only, ChunkAttend attend) const {
     using namespace locus::backend;
     const auto n = static_cast<std::uint32_t>(toks.size());
     if (n == 0) {
         throw std::invalid_argument("forward_batch: empty batch");
     }
+    const bool bidirectional = attend != ChunkAttend::kCausal;
+    // gqa_attend_batch's horizon 0 means causal, so a prefix of one row
+    // (horizon 0) cannot be asked for; real prompts are longer.
+    if (attend == ChunkAttend::kPrefix && seq.n_tokens < 2) {
+        throw std::invalid_argument(
+            "forward_batch: a prefix-only chunk needs 2 or more rows "
+            "before it");
+    }
+    // The taps (i#1503) read the CPU layer loop's residual rows.
+    if (!ws.taps.empty() &&
+        (!hidden_only || spec_->layer_batch != nullptr ||
+         ws.tap_out.size() != ws.taps.size() * std::size_t{n} * hp_.n_embd ||
+         !std::is_sorted(ws.taps.begin(), ws.taps.end()) ||
+         ws.taps.front() == 0 || ws.taps.back() > hp_.n_layers)) {
+        throw std::invalid_argument(
+            "forward_batch: taps need hidden_only, increasing layer counts "
+            "in 1..n_layers and taps * n * n_embd outputs");
+    }
+    // A chunk that is not causal (both ways, or the prefix only) runs on
+    // the CPU batched GQA attention only (supports_bidirectional).
     if (bidirectional && !supports_bidirectional()) {
         throw std::invalid_argument(
             "forward_batch: bidirectional needs a CPU backend and a dense "
@@ -1779,6 +1799,12 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
             "forward_batch: this arch takes no input embeddings");
     }
     const std::uint32_t base = seq.n_tokens;
+    // gqa_attend_batch's horizon: 0 causal, else every query of the
+    // chunk sees rows 0..horizon.
+    const std::uint32_t horizon =
+        attend == ChunkAttend::kBidirectional ? base + n - 1
+        : attend == ChunkAttend::kPrefix      ? base - 1
+                                              : 0u;
     for (std::uint32_t i = 0; i < n; ++i) {
         const auto t = toks[i];
         if ((embd.empty() || embd[i] == nullptr) &&
@@ -2116,7 +2142,7 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                 gqa_attend_batch(qk, ak, q_dim, keep, base + t0, hp_.n_heads,
                                  hd, group, hp_.kq_scale, krow, vrow,
                                  attend_isa(op),
-                                 bidirectional ? base + n - 1 : 0u);
+                                 horizon);
             };
             if (keep == 0 || on_device) {
                 // No output of this layer is read, or done on the GPU.
@@ -2260,6 +2286,15 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
             moe_ffn_batch(lay, l, xbf, x, n, ws);
             lap.lap(l, Stage::kMoe);
         }
+        // The residual after l + 1 layers, when tapped (i#1503). Past the
+        // last tap no layer's output is read: stop.
+        for (std::size_t i = 0; i < ws.taps.size(); ++i) {
+            if (ws.taps[i] == l + 1) {
+                const std::size_t len = std::size_t{n} * E;
+                std::copy_n(x.data(), len, ws.tap_out.data() + i * len);
+            }
+        }
+        if (!ws.taps.empty() && l + 1 == ws.taps.back()) break;
     }
 
     // Prefill needs only the last token's logits; speculative verify

@@ -187,6 +187,20 @@ struct EmbedStep {
 /** One token's M-RoPE position: (t, h, w). */
 using MropePos = std::array<std::uint32_t, 3>;
 
+/** Which rows a forward_batch chunk's tokens attend to (base: the
+ *  first position of the chunk, n: its tokens). */
+enum class ChunkAttend {
+    /** Token t sees rows 0..base + t: a prompt. */
+    kCausal,
+    /** Every token sees rows 0..base + n - 1, the whole chunk too:
+     *  HiDream-O1's image tokens (i#1484). */
+    kBidirectional,
+    /** Every token sees rows 0..base - 1 only, not the chunk's (its own
+     *  either): right-padding a masked prompt, FLUX.2's pad tokens
+     *  (i#1503). Needs base >= 2. */
+    kPrefix,
+};
+
 /**
  * Qwen2-VL's rope positions for a prompt with one image (transformers'
  * get_rope_index): n_before text tokens at t = h = w = 0 .. n_before -
@@ -451,6 +465,10 @@ class TransformerModel {
         /** M-RoPE: the current token's (t, h, w) position, or nullptr
          * to rope with its cache slot (Hparams::rope_sections). */
         const std::uint32_t* mrope_pos = nullptr;
+        /** forward_batch's layer taps (i#1503): empty, or layer counts
+         * in increasing order whose residual stream goes to tap_out. */
+        std::span<const std::uint32_t> taps;
+        std::span<float> tap_out;
     };
 
     /** @returns A workspace sized for this model. */
@@ -725,11 +743,19 @@ class TransformerModel {
      *     final norm into logits (n * n_embd floats) and skip the head:
      *     a text encoder's last hidden states (i#574). CPU backends
      *     only; all_logits must be false.
-     * @param bidirectional Every token of the chunk attends to all the
-     *     chunk's positions too (up to base + n - 1), not only to those
-     *     before it: HiDream-O1's image tokens (i#1484). CPU backends,
-     *     dense GQA archs (plain, qwen2, qwen3) only.
+     * @param attend Which rows the chunk's tokens see (ChunkAttend).
+     *     Anything but kCausal: CPU backends, dense GQA archs (plain,
+     *     qwen2, qwen3) only.
      * @throws std::invalid_argument on misuse or unsupported arch.
+     *
+     * With ws.taps set (i#1503), the residual stream after each listed
+     * layer count (k: after layers 0..k - 1, transformers'
+     * hidden_states[k]) is copied for every token of the chunk into
+     * ws.tap_out: taps.size() blocks of n * n_embd floats, in taps'
+     * order. hidden_only must be true then. The layers after the last
+     * tap are skipped: logits gets the normed residual at the last tap,
+     * and the seq's cache rows of the skipped layers stay unwritten (an
+     * encoder's use: do not decode on that seq after).
      */
     void forward_batch(std::span<const tok::TokenId> tokens,
                        kv::PagedKvCache& cache,
@@ -739,13 +765,14 @@ class TransformerModel {
                        std::span<const float* const> embd = {},
                        std::span<const MropePos> mrope = {},
                        bool hidden_only = false,
-                       bool bidirectional = false) const;
+                       ChunkAttend attend = ChunkAttend::kCausal) const;
 
     /** @returns true when the batched forwards support this model
      * (every CPU/CUDA backend + arch; Vulkan opts out). */
     bool supports_batch() const;
 
-    /** @returns true when forward_batch runs `bidirectional` chunks:
+    /** @returns true when forward_batch runs chunks that are not causal
+     * (ChunkAttend kBidirectional or kPrefix):
      * a CPU backend (not Vulkan, CUDA or a self-parallel one) and a
      * dense GQA arch (plain, qwen2, qwen3) without its own forward or
      * layer body (i#1492). */

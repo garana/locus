@@ -178,7 +178,7 @@ void HiDreamO1::predict(const model::TransformerModel& m,
     }
     std::vector<float> hidden(std::size_t{n} * e);
     m.forward_batch(ids, cache, seq, ws, hidden, false, rows, pos, true,
-                    true);
+                    model::ChunkAttend::kBidirectional);
     seq.n_tokens = base;  // drop the step's rows; the prefix stays
 
     dense::linear(op, final_.w, final_.b,
