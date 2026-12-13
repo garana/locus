@@ -725,6 +725,10 @@ class TransformerModel {
      *     final norm into logits (n * n_embd floats) and skip the head:
      *     a text encoder's last hidden states (i#574). CPU backends
      *     only; all_logits must be false.
+     * @param bidirectional Every token of the chunk attends to all the
+     *     chunk's positions too (up to base + n - 1), not only to those
+     *     before it: HiDream-O1's image tokens (i#1484). CPU backends,
+     *     dense GQA archs (plain, qwen2, qwen3) only.
      * @throws std::invalid_argument on misuse or unsupported arch.
      */
     void forward_batch(std::span<const tok::TokenId> tokens,
@@ -734,7 +738,8 @@ class TransformerModel {
                        bool all_logits = false,
                        std::span<const float* const> embd = {},
                        std::span<const MropePos> mrope = {},
-                       bool hidden_only = false) const;
+                       bool hidden_only = false,
+                       bool bidirectional = false) const;
 
     /** @returns true when the batched forwards support this model
      * (every CPU/CUDA backend + arch; Vulkan opts out). */

@@ -1717,11 +1717,24 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                                bool all_logits,
                                std::span<const float* const> embd,
                                std::span<const MropePos> mrope,
-                               bool hidden_only) const {
+                               bool hidden_only, bool bidirectional) const {
     using namespace locus::backend;
     const auto n = static_cast<std::uint32_t>(toks.size());
     if (n == 0) {
         throw std::invalid_argument("forward_batch: empty batch");
+    }
+    // Only the CPU batched GQA attention (plain, qwen2, qwen3) lets a
+    // chunk's tokens see each other both ways; the GPU forwards and the
+    // per-token attention are causal.
+    if (bidirectional &&
+        (!(spec_->plain_attention || spec_->qwen2_attention ||
+           spec_->qwen3_attention) ||
+         spec_->forward != nullptr || spec_->layer_batch != nullptr ||
+         backend_->name == "vulkan" ||
+         backend_->name == "cuda" || backend_->ops.self_parallel)) {
+        throw std::invalid_argument(
+            "forward_batch: bidirectional needs a CPU backend and a dense "
+            "GQA arch");
     }
     // The GPU paths below return before the output branch: refuse them
     // rather than hand back logits as hidden states.
@@ -1805,7 +1818,8 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
             return;
         }
     }
-    if (mrope.empty() && !hidden_only && metal_forward_supported()) {
+    if (mrope.empty() && !hidden_only && !bidirectional &&
+        metal_forward_supported()) {
         // Metal (i#866): the batched prefill when it runs (matmuls,
         // token-exact to the per-token forward), else one GPU forward a
         // position.
@@ -2074,7 +2088,8 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
             float* const qk = qb.data() + std::size_t{t0} * q_dim;
             float* const ak = ab.data() + std::size_t{t0} * q_dim;
             const bool on_device =
-                keep > 0 && device_gqa_attend(op, cache, seq, l, hp_,
+                keep > 0 && !bidirectional &&
+                device_gqa_attend(op, cache, seq, l, hp_,
                                               base + t0, keep, qk, ak, q_dim);
             if (!on_device && quant && !stored_rows && keep > 0) {
                 // The layer's rows 0 .. base + n - 1 decoded once, the
@@ -2091,6 +2106,24 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                                    {vmat.data() + o, kv_dim});
                 });
             }
+            // Causal: token t sees the rows up to base + t, all tokens in
+            // one dispatch. Bidirectional: every token sees the chunk's
+            // rows too, up to base + n - 1, one query a dispatch.
+            const auto attend = [&](const auto& krow, const auto& vrow) {
+                if (!bidirectional) {
+                    gqa_attend_batch(qk, ak, q_dim, keep, base + t0,
+                                     hp_.n_heads, hd, group, hp_.kq_scale,
+                                     krow, vrow, attend_isa(op));
+                    return;
+                }
+                for (std::uint32_t t = 0; t < keep; ++t) {
+                    gqa_attend_batch(qk + std::size_t{t} * q_dim,
+                                     ak + std::size_t{t} * q_dim, q_dim, 1,
+                                     base + n - 1, hp_.n_heads, hd, group,
+                                     hp_.kq_scale, krow, vrow,
+                                     attend_isa(op));
+                }
+            };
             if (keep == 0 || on_device) {
                 // No output of this layer is read, or done on the GPU.
             } else if (stored_rows) {
@@ -2098,9 +2131,7 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                 // same values as its decoded rows, fewer bytes, and no
                 // whole-layer copy.
                 const auto run = [&](const auto& krow, const auto& vrow) {
-                    gqa_attend_batch(qk, ak, q_dim, keep, base + t0,
-                                     hp_.n_heads, hd, group, hp_.kq_scale,
-                                     krow, vrow, attend_isa(op));
+                    attend(krow, vrow);
                 };
                 switch (cache.geometry().kv_type) {
                     case kv::KvType::kF16:
@@ -2135,9 +2166,7 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                         break;
                 }
             } else {
-                gqa_attend_batch(
-                    qk, ak, q_dim, keep, base + t0, hp_.n_heads, hd,
-                    group, hp_.kq_scale,
+                attend(
                     [&](std::uint32_t p) -> const float* {
                         return quant ? kmat.data() + std::size_t{p} * kv_dim
                                      : cache.k(seq, l, p);
@@ -2145,8 +2174,7 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                     [&](std::uint32_t p) -> const float* {
                         return quant ? vmat.data() + std::size_t{p} * kv_dim
                                      : cache.v(seq, l, p);
-                    },
-                    attend_isa(op));
+                    });
             }
             if (keep > 0) {
                 matvec_batch(op, lay.wo,
