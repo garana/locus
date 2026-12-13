@@ -73,8 +73,9 @@ OpenAI and Anthropic HTTP APIs, with a small, vendored dependency set.
   (T5-XXL encoder, DiT, DPM-Solver++, SD VAE; one 512 x 512 PNG), or
   with FLUX.1 dev, schnell or Kontext dev as text to image (CLIP-L and
   T5-XXL, the MMDiT, flow-matching Euler, the FLUX VAE; up to 1024 x
-  1024 pixels), or with Qwen-Image (Qwen2.5-VL text encoder, the 20B
-  MMDiT with true CFG, the Qwen-Image VAE; up to 2048 a side).
+  1024 pixels), or with Qwen-Image or Qwen-Image-2512 (Qwen2.5-VL
+  text encoder, the 20B MMDiT with true CFG, the Qwen-Image VAE; up to
+  2048 a side).
   `/v1/images/edits` runs Qwen-Image-Edit
   (instruction-based edits with true CFG) or FLUX.1 Kontext dev on a
   reference image (its VAE-encoded tokens join the image tokens), for
