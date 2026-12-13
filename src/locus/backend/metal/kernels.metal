@@ -3026,8 +3026,11 @@ inline void attn_fa(device const float* q, device const KT* pool,
     const uint h = g / nqb, q0 = (g % nqb) * 8;
     for (uint e = tid; e < 8 * hd; e += kFaSg * 32) {
         const uint r = e / hd, i = e % hd;
-        sq[e] = KT(q0 + r < n_q ? src.qv(q0 + r, h, i) * src.scale()
-                                  : 0.0f);
+        // Scaled by log2(e) too: the softmax runs in base 2 (exp2), the
+        // same weights as exp of the unscaled scores.
+        sq[e] = KT(q0 + r < n_q
+                       ? src.qv(q0 + r, h, i) * (src.scale() * M_LOG2E_F)
+                       : 0.0f);
     }
     // sd: diag(the 8 rows' rescale factors) for step 3; the softmax
     // writes the diagonal, the rest stays 0.
@@ -3094,15 +3097,15 @@ inline void attn_fa(device const float* q, device const KT* pool,
             }
             const float mold = rm[jj];
             const float mnew = simd_max(max(mold, max(s2[0], s2[1])));
-            const float ms = mold == -INFINITY ? 0.0f : exp(mold - mnew);
+            const float ms = mold == -INFINITY ? 0.0f : exp2(mold - mnew);
             float2 p2;
             for (uint e = 0; e < 2; ++e) {
-                p2[e] = s2[e] == -INFINITY ? 0.0f : exp(s2[e] - mnew);
+                p2[e] = s2[e] == -INFINITY ? 0.0f : exp2(s2[e] - mnew);
             }
             rs[jj] = rs[jj] * ms + simd_sum(p2[0] + p2[1]);
             rm[jj] = mnew;
-            sp[j * kFaStep + 2 * lane] = KT(p2[0]);
-            sp[j * kFaStep + 2 * lane + 1] = KT(p2[1]);
+            *(threadgroup vec<KT, 2>*)(sp + j * kFaStep + 2 * lane) =
+                vec<KT, 2>(p2);
             if (lane == 0) {
                 sd[9 * j] = ms;
             }
