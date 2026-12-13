@@ -1788,10 +1788,10 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
         logits = head_scratch;
     }
     StageLap lap(stage_metrics_.get());
-    if (backend_->name == "cuda") {
+    if (backend_->name == "cuda" && mrope.empty()) {
         // Plain llama on CUDA: the whole chunk on the GPU (i#517), input
         // embeddings included, the same per-token bits as decode's
-        // cuda_forward.
+        // cuda_forward (which takes no M-RoPE positions).
         std::vector<kv::PagedKvCache::Seq*> same(n, &seq);
         std::vector<std::uint32_t> at(n);
         for (std::uint32_t t = 0; t < n; ++t) {
@@ -2019,12 +2019,26 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                 if (qwen3) {
                     head_norm(q, hp_.n_heads, lay.attn_q_norm);
                     head_norm(k, hp_.n_kv_heads, lay.attn_k_norm);
-                    backend::rope_neox_yarn(q, hp_.n_heads, hd, pos,
+                    if (!mrope.empty()) {
+                        // qwen3vl's (t, h, w) positions (i#1476).
+                        backend::rope_mrope(q, hp_.n_heads, hd,
+                                            mrope[t].data(),
+                                            hp_.rope_sections,
                                             hp_.rope_freq_base,
-                                            backend::Yarn{});
-                    backend::rope_neox_yarn(k, hp_.n_kv_heads, hd, pos,
+                                            hp_.rope_interleaved);
+                        backend::rope_mrope(k, hp_.n_kv_heads, hd,
+                                            mrope[t].data(),
+                                            hp_.rope_sections,
                                             hp_.rope_freq_base,
-                                            backend::Yarn{});
+                                            hp_.rope_interleaved);
+                    } else {
+                        backend::rope_neox_yarn(q, hp_.n_heads, hd, pos,
+                                                hp_.rope_freq_base,
+                                                backend::Yarn{});
+                        backend::rope_neox_yarn(k, hp_.n_kv_heads, hd, pos,
+                                                hp_.rope_freq_base,
+                                                backend::Yarn{});
+                    }
                 } else if (!qwen2) {
                     backend::rope_norm(q, hp_.n_heads, hd, pos,
                                        hp_.rope_freq_base, rope_factors());

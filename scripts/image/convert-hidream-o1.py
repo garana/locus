@@ -12,7 +12,11 @@ that locus loads as the `qwen3vl` arch (i#1481, part of i#1469):
 - metadata: hidream.patch_size, hidream.channels, hidream.freq_dim
   (the timestep sinusoid's width), hidream.timestep_scale (1000: the
   sinusoid takes 1000 t) and hidream.timestep_token (the token whose
-  embedding the timestep's replaces);
+  embedding the timestep's replaces); config.json does not carry these,
+  so they are the reference's constants (HiDream-ai/HiDream-O1-Image at
+  2c2d29ff: patch_size 32, in_channels 3, frequency_embedding_size 256,
+  t * 1000 and tms_token_id 151673 in models/qwen3_vl_transformers.py;
+  PATCH_SIZE in models/pipeline.py);
 - the BPE tokenizer from tokenizer.json (tokenizer.ggml.model "gpt2",
   pre "qwen2").
 

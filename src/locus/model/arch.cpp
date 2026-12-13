@@ -873,8 +873,10 @@ void qwen3moe_hparams(const gguf::GgufFile& g, const std::string& p,
 // token's three positions are equal, so every pair rotates by its
 // position: plain qwen3, as the reference does (HiDream-O1-Image's
 // apply_interleaved_mrope keeps t on the pairs past the h / w slots;
-// llama.cpp's [p, p, p, 0] leaves two of them unrotated). Image-token
-// positions come with the HiDream denoiser. ----
+// llama.cpp's [p, p, p, 0] leaves two of them unrotated). A token given
+// a (t, h, w) position (forward_batch's mrope, ws.mrope_pos) turns by
+// the interleaved rule (rope_mrope interleaved); HiDream-O1 places image
+// patch (r, c) at (4096, 4096 + r, 4096 + c). ----
 
 void qwen3vl_hparams(const gguf::GgufFile& g, const std::string& p,
                      Hparams& hp) {
@@ -883,6 +885,7 @@ void qwen3vl_hparams(const gguf::GgufFile& g, const std::string& p,
         throw gguf::Error("qwen3vl: experts are not supported");
     }
     read_rope_sections(g, p, hp, "qwen3vl");
+    hp.rope_interleaved = true;
 }
 
 void qwen3moe_attention_tensors(const gguf::GgufFile& g,
@@ -924,19 +927,29 @@ void qwen3moe_attention(const TransformerModel& m,
             rmsnorm(xh, w, hp.rms_eps, xh);
         }
     };
+    // NEOX rope at the cache slot; qwen3vl's M-RoPE when the token has a
+    // (t, h, w) position (i#1476).
+    const bool mrope = ws.mrope_pos != nullptr && hp.rope_sections[0] != 0;
+    auto rope = [&](std::span<float> x, std::uint32_t heads) {
+        if (mrope) {
+            rope_mrope(x, heads, hd, ws.mrope_pos, hp.rope_sections,
+                       hp.rope_freq_base, hp.rope_interleaved);
+        } else {
+            rope_neox_yarn(x, heads, hd, pos, hp.rope_freq_base, Yarn{});
+        }
+    };
 
     std::span<float> q(ws.q.data(), q_dim);
     matvec_mt(op, lay.wq, ws.xb, q);
     head_norm(q, hp.n_heads, lay.attn_q_norm);
-    rope_neox_yarn(q, hp.n_heads, hd, pos, hp.rope_freq_base, Yarn{});
+    rope(q, hp.n_heads);
 
     if (cache.quantized()) {
         std::vector<float> kbuf(kv_dim), vbuf(kv_dim);
         matvec_mt(op, lay.wk, ws.xb, kbuf);
         matvec_mt(op, lay.wv, ws.xb, vbuf);
         head_norm(kbuf, hp.n_kv_heads, lay.attn_k_norm);
-        rope_neox_yarn(kbuf, hp.n_kv_heads, hd, pos,
-                       hp.rope_freq_base, Yarn{});
+        rope(kbuf, hp.n_kv_heads);
         cache.store_row(seq, l, pos, false, kbuf);
         cache.store_row(seq, l, pos, true, vbuf);
         attend_quantized(cache, seq, l, 0, pos, q.data(), ws.out.data(), hp,
@@ -948,8 +961,7 @@ void qwen3moe_attention(const TransformerModel& m,
     matvec_mt(op, lay.wk, ws.xb, {krow, kv_dim});
     matvec_mt(op, lay.wv, ws.xb, {vrow, kv_dim});
     head_norm({krow, kv_dim}, hp.n_kv_heads, lay.attn_k_norm);
-    rope_neox_yarn({krow, kv_dim}, hp.n_kv_heads, hd, pos,
-                   hp.rope_freq_base, Yarn{});
+    rope({krow, kv_dim}, hp.n_kv_heads);
     auto krow_at = [&](std::uint32_t t) -> const float* {
         return cache.k(seq, l, t);
     };
