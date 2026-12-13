@@ -1295,6 +1295,14 @@ void rows4_block32_sse4(const std::byte* row0, std::size_t row_bytes,
         const std::byte* b1 = b0 + row_bytes;
         const std::byte* b2 = b1 + row_bytes;
         const std::byte* b3 = b2 + row_bytes;
+        // Each row is its own stream; the hardware prefetcher keeps up
+        // with them poorly, so each row's block 8 ahead (about 4 cache
+        // lines) is asked for now.
+        constexpr std::size_t kAhead = 8 * kBlk;
+        _mm_prefetch(reinterpret_cast<const char*>(b0 + kAhead), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(b1 + kAhead), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(b2 + kAhead), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(b3 + kAhead), _MM_HINT_T0);
         const std::int8_t* x = xq + b * 32;
         const __m128i p = _mm_hadd_epi32(
             _mm_hadd_epi32(blk32_lanes(dec(b0), x), blk32_lanes(dec(b1), x)),
