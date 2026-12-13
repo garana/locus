@@ -1252,6 +1252,31 @@ struct DecQ5_0 {
 };
 
 /**
+ * Four f16 values (the low 16 bits of each int32 lane) as floats, the
+ * bits f16_to_f32 gives for every pattern, in one vector: the exponent
+ * and mantissa shifted into a float's place and scaled by 2^112 (exact
+ * for normals and subnormals), inf and NaN given the all-ones exponent,
+ * then the sign. x86 before F16C has no instruction for this, and the
+ * four-row kernels need one scale a row each block.
+ *
+ * @param h Four binary16 bit patterns, zero-extended to 32 bits.
+ * @returns Their four float values.
+ */
+inline __m128 f16x4_to_f32_sse4(__m128i h) {
+    const __m128i em = _mm_and_si128(h, _mm_set1_epi32(0x7fff));
+    const __m128i sign =
+        _mm_slli_epi32(_mm_and_si128(h, _mm_set1_epi32(0x8000)), 16);
+    const __m128 two112 = _mm_castsi128_ps(_mm_set1_epi32(0x77800000));
+    const __m128 f =
+        _mm_mul_ps(_mm_castsi128_ps(_mm_slli_epi32(em, 13)), two112);
+    const __m128i infnan = _mm_and_si128(
+        _mm_cmpgt_epi32(em, _mm_set1_epi32(0x7bff)),
+        _mm_set1_epi32(0x7f800000));
+    return _mm_or_ps(_mm_or_ps(f, _mm_castsi128_ps(infnan)),
+                     _mm_castsi128_ps(sign));
+}
+
+/**
  * Four rows of block-32 weights (row r at row0 + r * row_bytes) dotted
  * with one Q8_0 activation: per block, the four rows' exact int dots in
  * one vector (an hadd tree of the lane sums), then lane r does row r's
@@ -1274,10 +1299,9 @@ void rows4_block32_sse4(const std::byte* row0, std::size_t row_bytes,
         const __m128i p = _mm_hadd_epi32(
             _mm_hadd_epi32(blk32_lanes(dec(b0), x), blk32_lanes(dec(b1), x)),
             _mm_hadd_epi32(blk32_lanes(dec(b2), x), blk32_lanes(dec(b3), x)));
-        const float xs = xd[b];
-        const __m128 d = _mm_set_ps(
-            f16_to_f32(load_u16(b3)) * xs, f16_to_f32(load_u16(b2)) * xs,
-            f16_to_f32(load_u16(b1)) * xs, f16_to_f32(load_u16(b0)) * xs);
+        const __m128i h = _mm_setr_epi32(load_u16(b0), load_u16(b1),
+                                         load_u16(b2), load_u16(b3));
+        const __m128 d = _mm_mul_ps(f16x4_to_f32_sse4(h), _mm_set1_ps(xd[b]));
         sum = _mm_add_ps(sum, _mm_mul_ps(_mm_cvtepi32_ps(p), d));
     }
     _mm_storeu_ps(out, sum);
