@@ -73,6 +73,42 @@ class SdVaeDecoder {
     /** @returns Whether the GGUF holds the encoder half too. */
     bool has_encoder() const { return has_encoder_; }
 
+    /** @returns Whether the GGUF holds FLUX.2's latent batch-norm
+     *  statistics (bn.running_mean / running_var, i#1499). */
+    bool has_latent_bn() const { return !bn_mean_.empty(); }
+
+    /**
+     * FLUX.2's decode (Flux2KleinPipeline's last steps, i#1499): the
+     * denoiser's tokens, one per 2 x 2 latent patch, row-major over a
+     * hp x wp grid with 4 latent_channels() values each (channel major:
+     * c * 4 + dy * 2 + dx), denormalized with the batch-norm statistics
+     * (x sqrt(var + eps) + mean, per value), unpatchified to
+     * [latent_channels][2 hp][2 wp], then decode().
+     *
+     * @throws std::invalid_argument without the statistics, or on a
+     *     wrong size.
+     */
+    std::vector<float> decode_packed(std::span<const float> tokens,
+                                     std::uint32_t hp, std::uint32_t wp,
+                                     const backend::Ops& op) const;
+
+    /**
+     * FLUX.2's encode (Flux2KleinPipeline._encode_vae_image, then
+     * _pack_latents; i#1499): encode()'s mode, patchified 2 x 2, then
+     * (x - mean) / sqrt(var + eps) with the batch-norm statistics, as
+     * tokens in decode_packed()'s layout.
+     *
+     * @param image [in_channels][h][w] in [-1, 1]; h and w multiples of
+     *     2 upscale().
+     * @returns (h / 2 upscale()) x (w / 2 upscale()) tokens of 4
+     *     latent_channels() values.
+     * @throws std::invalid_argument without the statistics or an
+     *     encoder, or on a bad size.
+     */
+    std::vector<float> encode_packed(std::span<const float> image,
+                                     std::uint32_t h, std::uint32_t w,
+                                     const backend::Ops& op) const;
+
     /**
      * The encoder half (diffusers' Encoder): conv_in, down blocks of
      * layers_per_block resnets, each but the last followed by a 3x3
@@ -106,6 +142,9 @@ class SdVaeDecoder {
     const gguf::GgufFile* g_ = nullptr;
     std::uint32_t latent_ = 0, out_ch_ = 0, layers_ = 0, groups_ = 0;
     float eps_ = 0.0f, scaling_ = 0.0f, shift_ = 0.0f;
+    /** FLUX.2: the batch norm over the 2 x 2 patchified latents. */
+    std::span<const float> bn_mean_, bn_var_;
+    float bn_eps_ = 0.0f;
     bool post_quant_ = true;
     bool has_encoder_ = false, quant_ = true;
     std::uint32_t in_ch_ = 3;

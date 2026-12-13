@@ -110,6 +110,17 @@ SdVaeDecoder SdVaeDecoder::load(const gguf::GgufFile& g) {
         d.t("post_quant_conv.weight", std::size_t{d.latent_} * d.latent_);
         d.t("post_quant_conv.bias", d.latent_);
     }
+    // FLUX.2 (i#1499): the batch norm over the 2 x 2 patchified latents,
+    // when the GGUF has it (convert-flux2.py).
+    if (g.find_tensor("bn.running_mean") != nullptr) {
+        const std::size_t c4 = std::size_t{4} * d.latent_;
+        d.bn_mean_ = d.t("bn.running_mean", c4);
+        d.bn_var_ = d.t("bn.running_var", c4);
+        d.bn_eps_ = f("autoencoder_kl.batch_norm_eps");
+        if (!(d.bn_eps_ > 0.0f)) {
+            throw gguf::Error("vae: bad batch_norm_eps");
+        }
+    }
     d.t("decoder.conv_in.weight", std::size_t{top} * d.latent_ * 9);
     d.t("decoder.conv_in.bias", top);
     res("decoder.mid_block.resnets.0", top, top);
@@ -340,6 +351,80 @@ std::vector<float> SdVaeDecoder::encode(std::span<const float> image,
     std::vector<float> out(s.data.begin(), s.data.begin() + half);
     for (float& x : out) x = (x - shift_) * scaling_;
     return out;
+}
+
+std::vector<float> SdVaeDecoder::decode_packed(std::span<const float> tokens,
+                                               std::uint32_t hp,
+                                               std::uint32_t wp,
+                                               const backend::Ops& op) const {
+    if (!has_latent_bn()) {
+        throw std::invalid_argument(
+            "vae: decode_packed needs the latent batch-norm statistics");
+    }
+    const std::uint32_t c4 = 4 * latent_;
+    if (hp == 0 || wp == 0 ||
+        tokens.size() != std::size_t{hp} * wp * c4) {
+        throw std::invalid_argument("vae: decode_packed sizes");
+    }
+    // x * sqrt(var + eps) + mean in float32, as the pipeline's tensors;
+    // then _unpatchify_latents: channel k = c * 4 + dy * 2 + dx of token
+    // (y, x) lands at [c][2 y + dy][2 x + dx].
+    std::vector<float> sd(c4);
+    for (std::uint32_t k = 0; k < c4; ++k) {
+        sd[k] = std::sqrt(bn_var_[k] + bn_eps_);
+    }
+    const std::uint32_t h = 2 * hp, w = 2 * wp;
+    std::vector<float> latent(std::size_t{latent_} * h * w);
+    for (std::uint32_t y = 0; y < hp; ++y) {
+        for (std::uint32_t x = 0; x < wp; ++x) {
+            const float* t =
+                tokens.data() + (std::size_t{y} * wp + x) * c4;
+            for (std::uint32_t k = 0; k < c4; ++k) {
+                const std::uint32_t c = k / 4, dy = (k / 2) % 2, dx = k % 2;
+                latent[(std::size_t{c} * h + 2 * y + dy) * w + 2 * x + dx] =
+                    t[k] * sd[k] + bn_mean_[k];
+            }
+        }
+    }
+    return decode(latent, h, w, op);
+}
+
+std::vector<float> SdVaeDecoder::encode_packed(std::span<const float> image,
+                                               std::uint32_t h,
+                                               std::uint32_t w,
+                                               const backend::Ops& op) const {
+    if (!has_latent_bn()) {
+        throw std::invalid_argument(
+            "vae: encode_packed needs the latent batch-norm statistics");
+    }
+    const std::uint32_t up = upscale();
+    if (h == 0 || w == 0 || h % (2 * up) != 0 || w % (2 * up) != 0) {
+        throw std::invalid_argument(
+            "vae: encode_packed sides must be multiples of 2 x upscale");
+    }
+    // The mode; (x - 0) * 1 here (the GGUF's scaling 1, shift 0).
+    const auto z = encode(image, h, w, op);
+    const std::uint32_t lh = h / up, lw = w / up;
+    const std::uint32_t hp = lh / 2, wp = lw / 2, c4 = 4 * latent_;
+    std::vector<float> sd(c4);
+    for (std::uint32_t k = 0; k < c4; ++k) {
+        sd[k] = std::sqrt(bn_var_[k] + bn_eps_);
+    }
+    // _patchify_latents, the normalization, then _pack_latents: token
+    // (y, x) channel k = c * 4 + dy * 2 + dx from [c][2 y + dy][2 x + dx].
+    std::vector<float> tokens(std::size_t{hp} * wp * c4);
+    for (std::uint32_t y = 0; y < hp; ++y) {
+        for (std::uint32_t x = 0; x < wp; ++x) {
+            float* t = tokens.data() + (std::size_t{y} * wp + x) * c4;
+            for (std::uint32_t k = 0; k < c4; ++k) {
+                const std::uint32_t c = k / 4, dy = (k / 2) % 2, dx = k % 2;
+                const float v =
+                    z[(std::size_t{c} * lh + 2 * y + dy) * lw + 2 * x + dx];
+                t[k] = (v - bn_mean_[k]) / sd[k];
+            }
+        }
+    }
+    return tokens;
 }
 
 std::vector<float> SdVaeDecoder::decode(std::span<const float> latent,

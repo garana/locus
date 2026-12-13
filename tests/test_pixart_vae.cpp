@@ -141,3 +141,113 @@ TEST_CASE("pixart vae decode matches the reference image",
         CHECK(worst <= 0.1);
     }
 }
+
+// i#1499: FLUX.2 klein's VAE (scripts/image/convert-flux2.py --vae-out)
+// decoding packed tokens as Flux2KleinPipeline ends: an 8 x 6 token grid
+// of LCG values x 4, denormalized with the latent batch norm,
+// unpatchified to 32 x 16 x 12, decoded to 3 x 128 x 96, against
+// diffusers 0.37.0 in float32 (scripts/image/make-flux2-vae-golden.py;
+// keep the grid, seed and scale in sync), on the CPU and the GPUs.
+TEST_CASE("flux2 vae decode_packed matches diffusers",
+          "[flux2][image][e2e]") {
+    const std::string path = kDir + "models/flux2-klein-vae.gguf";
+    if (!std::filesystem::exists(path)) {
+        SKIP("flux2-klein-vae.gguf absent; see scripts/image/"
+             "convert-flux2.py");
+    }
+    constexpr std::uint32_t kHp = 8, kWp = 6;
+    auto g = locus::gguf::GgufFile::open(path);
+    const auto vae = SdVaeDecoder::load(g);
+    REQUIRE(vae.latent_channels() == 32);
+    REQUIRE(vae.has_latent_bn());
+    const std::size_t n = std::size_t{kHp} * kWp * 4 * 32;
+    std::vector<float> tokens(n);
+    std::uint32_t s = 2024;
+    for (float& x : tokens) {
+        s = s * 1664525u + 1013904223u;
+        x = (static_cast<float>(s >> 8) / 16777216.0f - 0.5f) * 0.5f * 4.0f;
+    }
+    const auto ref = read_f32(kDir + "golden/flux2_klein_vae_decode.f32");
+    REQUIRE(ref.size() == std::size_t{3} * 128 * 96);
+    std::vector<std::pair<const char*, const locus::backend::Ops*>> legs = {
+        {"cpu", &locus::backend::best_backend().ops}};
+    if (locus::backend::vulkan_backend_usable()) {
+        legs.push_back({"vulkan", &locus::backend::vulkan_image_ops()});
+    }
+    if (locus::backend::metal::Context::usable()) {
+        legs.push_back({"metal", &locus::backend::metal::image_ops()});
+    }
+    for (const auto& [name, op] : legs) {
+        INFO(name);
+        const auto img = vae.decode_packed(tokens, kHp, kWp, *op);
+        REQUIRE(img.size() == ref.size());
+        double err = 0.0, norm = 0.0;
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+            err += (double{img[i]} - ref[i]) * (double{img[i]} - ref[i]);
+            norm += double{ref[i]} * ref[i];
+        }
+        err = std::sqrt(err / static_cast<double>(ref.size()));
+        norm = std::sqrt(norm / static_cast<double>(ref.size()));
+        WARN("flux2 vae " << name << ": error rms " << err
+                          << ", reference rms " << norm << ", max diff / rms "
+                          << rel_error(img, ref));
+        CHECK(err <= 1e-4 * norm);
+    }
+    // A token count that does not fit the grid is refused.
+    REQUIRE_THROWS_AS(vae.decode_packed(tokens, kHp, kWp + 1,
+                                        locus::backend::best_backend().ops),
+                      std::invalid_argument);
+}
+
+// i#1499: the encode side, as Flux2KleinPipeline._encode_vae_image (the
+// mode, patchified, normalized) then _pack_latents: a 128 x 96 LCG image
+// (x 4, in [-1, 1)) to 8 x 6 tokens of 128, against diffusers 0.37.0
+// (make-flux2-vae-golden.py; keep the seed and size in sync), on the
+// CPU and the GPUs.
+TEST_CASE("flux2 vae encode_packed matches diffusers",
+          "[flux2][image][e2e]") {
+    const std::string path = kDir + "models/flux2-klein-vae.gguf";
+    if (!std::filesystem::exists(path)) {
+        SKIP("flux2-klein-vae.gguf absent; see scripts/image/"
+             "convert-flux2.py");
+    }
+    constexpr std::uint32_t kH = 128, kW = 96;
+    auto g = locus::gguf::GgufFile::open(path);
+    const auto vae = SdVaeDecoder::load(g);
+    REQUIRE(vae.has_encoder());
+    std::vector<float> image(std::size_t{3} * kH * kW);
+    std::uint32_t s = 2025;
+    for (float& x : image) {
+        s = s * 1664525u + 1013904223u;
+        x = (static_cast<float>(s >> 8) / 16777216.0f - 0.5f) * 0.5f * 4.0f;
+    }
+    const auto ref = read_f32(kDir + "golden/flux2_klein_vae_encode.f32");
+    REQUIRE(ref.size() == std::size_t{8} * 6 * 128);
+    std::vector<std::pair<const char*, const locus::backend::Ops*>> legs = {
+        {"cpu", &locus::backend::best_backend().ops}};
+    if (locus::backend::vulkan_backend_usable()) {
+        legs.push_back({"vulkan", &locus::backend::vulkan_image_ops()});
+    }
+    if (locus::backend::metal::Context::usable()) {
+        legs.push_back({"metal", &locus::backend::metal::image_ops()});
+    }
+    for (const auto& [name, op] : legs) {
+        INFO(name);
+        const auto tok = vae.encode_packed(image, kH, kW, *op);
+        REQUIRE(tok.size() == ref.size());
+        double err = 0.0, norm = 0.0;
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+            err += (double{tok[i]} - ref[i]) * (double{tok[i]} - ref[i]);
+            norm += double{ref[i]} * ref[i];
+        }
+        err = std::sqrt(err / static_cast<double>(ref.size()));
+        norm = std::sqrt(norm / static_cast<double>(ref.size()));
+        WARN("flux2 vae encode " << name << ": error rms " << err
+                                 << ", reference rms " << norm);
+        CHECK(err <= 1e-4 * norm);
+    }
+    REQUIRE_THROWS_AS(
+        vae.encode_packed(image, kH, kW - 16,
+                          locus::backend::best_backend().ops),
+        std::invalid_argument);
+}
