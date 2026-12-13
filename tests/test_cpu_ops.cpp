@@ -1277,6 +1277,10 @@ TEST_CASE("matvec_batch_sse4_q8k matches the per-token and scalar q8k "
         // Tails of 3, 2 and 1 tokens after the four-token steps.
         check(Mat{t, w.data(), rows, 800}, 7);
         check(Mat{t, w.data(), rows, 800}, 6);
+        // The token tile is 122 at 800 columns: 125 tokens end on a
+        // second tile of 3, 245 on a third tile of 1 (the lone token).
+        check(Mat{t, w.data(), rows, 800}, 125);
+        check(Mat{t, w.data(), rows, 800}, 245);
         std::vector<std::byte> w2(std::size_t{rows} * 44 * bytes);
         for (auto& by : w2) {
             by = static_cast<std::byte>(byte_d(rng));

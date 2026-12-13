@@ -1308,102 +1308,32 @@ void rows4_block32_sse4(const std::byte* row0, std::size_t row_bytes,
 }
 
 /**
- * One row of block-32 weights dotted with four tokens' Q8_0 activations
- * (row_q8_0_q8_0_sse4_xt<4> for any block-32 type): each block decoded
- * once, the four tokens' exact dots in one vector, then lane t does
- * token t's multiply and add. out[t] has the one-row kernel's bits.
+ * One row of block-32 weights dotted with four tokens' Q8_0 activations,
+ * its scales made ahead: wd[b] is block b's weight scale as a float, and
+ * xd4[4 * b + t] token t's activation scale of block b. Each block is
+ * decoded once, the four tokens' exact dots go in one vector, then lane
+ * t does token t's multiply (by the product wd[b] * xd4[4 * b + t]) and
+ * add. out[t] has the one-row kernel's bits.
  */
 template <class Dec>
-void row_block32_xt4_sse4(const std::byte* row, const float* const* xd,
-                          const std::int8_t* const* xq, std::size_t nb,
-                          const Dec& dec, float* out) {
+void row_block32_xt4s_sse4(const std::byte* row, const float* wd,
+                           const float* xd4, const std::int8_t* const* xq,
+                           std::size_t nb, const Dec& dec, float* out) {
     constexpr std::size_t kBlk = Dec::kBlk;
     __m128 sum = _mm_setzero_ps();
     for (std::size_t b = 0; b < nb; ++b) {
-        const std::byte* blk = row + b * kBlk;
-        const float w = f16_to_f32(load_u16(blk));
-        const Blk32 v = dec(blk);
+        const Blk32 v = dec(row + b * kBlk);
+        const std::size_t o = b * 32;
         const __m128i p = _mm_hadd_epi32(
-            _mm_hadd_epi32(blk32_lanes(v, xq[0] + b * 32),
-                           blk32_lanes(v, xq[1] + b * 32)),
-            _mm_hadd_epi32(blk32_lanes(v, xq[2] + b * 32),
-                           blk32_lanes(v, xq[3] + b * 32)));
-        const __m128 d = _mm_set_ps(w * xd[3][b], w * xd[2][b], w * xd[1][b],
-                                    w * xd[0][b]);
+            _mm_hadd_epi32(blk32_lanes(v, xq[0] + o),
+                           blk32_lanes(v, xq[1] + o)),
+            _mm_hadd_epi32(blk32_lanes(v, xq[2] + o),
+                           blk32_lanes(v, xq[3] + o)));
+        const __m128 d =
+            _mm_mul_ps(_mm_set1_ps(wd[b]), _mm_loadu_ps(xd4 + 4 * b));
         sum = _mm_add_ps(sum, _mm_mul_ps(_mm_cvtepi32_ps(p), d));
     }
     _mm_storeu_ps(out, sum);
-}
-
-/**
- * row_q8_0_q8_0_sse4 for kT tokens: each weight block and its absolute
- * values are loaded once and dotted with every token's quants; each
- * token's exact block dot and float steps keep the one-token order, so
- * out[t] is the bits row_q8_0_q8_0_sse4 gives for token t.
- */
-template <int kT>
-void row_q8_0_q8_0_sse4_xt(const std::byte* row, const float* const* xd,
-                           const std::int8_t* const* xq, std::size_t nb,
-                           float* out) {
-    constexpr std::size_t kBlk = 34;
-    // A block's 32 weights and their absolute values, taken once.
-    struct W16 {
-        __m128i q[2], abs_q[2];
-    };
-    const auto widen = [](const std::byte* blk) {
-        const auto* q = reinterpret_cast<const __m128i*>(blk + 2);
-        const __m128i a = _mm_loadu_si128(q);
-        const __m128i b = _mm_loadu_si128(q + 1);
-        return W16{{a, b}, {_mm_abs_epi8(a), _mm_abs_epi8(b)}};
-    };
-    // The lane sums block32_lanes_sse4 gives, from the loaded weights.
-    const auto lanes = [](const W16& w, const std::int8_t* x) {
-        const __m128i xa =
-            _mm_loadu_si128(reinterpret_cast<const __m128i*>(x));
-        const __m128i xb =
-            _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + 16));
-        return _mm_add_epi32(lanes16_sse4(w.abs_q[0], w.q[0], xa),
-                             lanes16_sse4(w.abs_q[1], w.q[1], xb));
-    };
-    if constexpr (kT == 4) {
-        // The four tokens' exact block dots in one vector (hadd of the
-        // lane sums), then lane t does token t's float steps: the same
-        // multiply and add as the one-token loop, so the same bits.
-        __m128 sum = _mm_setzero_ps();
-        for (std::size_t b = 0; b < nb; ++b) {
-            const std::byte* blk = row + b * kBlk;
-            const float w = f16_to_f32(load_u16(blk));
-            const W16 v = widen(blk);
-            const __m128i p = _mm_hadd_epi32(
-                _mm_hadd_epi32(lanes(v, xq[0] + b * 32),
-                               lanes(v, xq[1] + b * 32)),
-                _mm_hadd_epi32(lanes(v, xq[2] + b * 32),
-                               lanes(v, xq[3] + b * 32)));
-            const __m128 d = _mm_set_ps(w * xd[3][b], w * xd[2][b],
-                                        w * xd[1][b], w * xd[0][b]);
-            sum = _mm_add_ps(sum, _mm_mul_ps(_mm_cvtepi32_ps(p), d));
-        }
-        _mm_storeu_ps(out, sum);
-    } else {
-        float sum[kT];
-        for (int t = 0; t < kT; ++t) {
-            sum[t] = 0.0f;
-        }
-        for (std::size_t b = 0; b < nb; ++b) {
-            const std::byte* blk = row + b * kBlk;
-            const float w = f16_to_f32(load_u16(blk));
-            const W16 v = widen(blk);
-            for (int t = 0; t < kT; ++t) {
-                const float d = w * xd[t][b];
-                const int p = hsum_epi32_sse4(lanes(v, xq[t] + b * 32));
-                const float m = static_cast<float>(p) * d;
-                sum[t] = sum[t] + m;
-            }
-        }
-        for (int t = 0; t < kT; ++t) {
-            out[t] = sum[t];
-        }
-    }
 }
 
 /** A row's Q8_K-quantized activation: one token's d, qs and bsums. */
@@ -2757,85 +2687,84 @@ void matvec_q8k_batch_pre_sse4(const Mat& w, const QuantBatch& b,
     const std::uint32_t tile = static_cast<std::uint32_t>(
         std::max<std::size_t>(1, (std::size_t{96} << 10) / cols));
     const std::size_t row_bytes = mat_row_bytes(w);
-    if (path == Q8Path::kBlock32Nib || path == Q8Path::kBlock32Q5) {
-        // Q4_0 / IQ4_NL / Q5_0: each row over a tile of tokens while it
-        // is in cache, four tokens a decoded block
-        // (row_block32_xt4_sse4), the rest one by one.
+    if (path == Q8Path::kBlock32 || path == Q8Path::kBlock32Nib ||
+        path == Q8Path::kBlock32Q5) {
+        // Q8_0 / Q4_0 / IQ4_NL / Q5_0: each row over a tile of tokens
+        // while it is in cache, four tokens a decoded block
+        // (row_block32_xt4s_sse4), a lone last token by the one-token
+        // kernel. A tail of 2 or 3 (an MoE expert's few tokens) repeats
+        // its last token to make four, each lane being one token's own
+        // dot. Each group's four activation scales sit side by side
+        // (xd4), made once a tile for every row, and a row's weight
+        // scales are decoded once (wd) for every group of the tile.
         const bool q5 = path == Q8Path::kBlock32Q5;
+        const bool q8 = path == Q8Path::kBlock32;
+        const bool iq4nl = w.type == gguf::TensorType::kIQ4_NL;
+        const std::size_t blk =
+            q8 ? DecQ8_0::kBlk : (q5 ? DecQ5_0::kBlk : DecNib32::kBlk);
         const std::size_t nb = cols / 32;
         const std::vector<float>& xd = b.d;
         const std::vector<std::int8_t>& xq = b.qs;
-        const bool iq4nl = w.type == gguf::TensorType::kIQ4_NL;
+        constexpr std::uint32_t kT = 4;
+        thread_local std::vector<float> xd4, wd;
+        wd.resize(nb);
         for (std::uint32_t t0 = 0; t0 < n; t0 += tile) {
             const std::uint32_t t1 = std::min(n, t0 + tile);
-            for (std::uint32_t r = 0; r < w.rows; ++r) {
-                const std::byte* row = w.data + r * row_bytes;
-                float* o = out_batch.data() + std::size_t{r} * n;
-                std::uint32_t t = t0;
-                // Four tokens a decoded block; a tail of 2 or 3 (an MoE
-                // expert's few tokens) repeats its last token to make
-                // four, each lane being one token's own dot.
-                for (; t + 2 <= t1; t += 4) {
-                    const std::uint32_t m = std::min<std::uint32_t>(4, t1 - t);
-                    const float* d4[4];
-                    const std::int8_t* q4[4];
-                    for (std::uint32_t k = 0; k < 4; ++k) {
-                        const std::uint32_t tk = t + std::min(k, m - 1);
-                        d4[k] = xd.data() + tk * nb;
-                        q4[k] = xq.data() + tk * cols;
+            std::size_t groups = 0;
+            for (std::uint32_t t = t0; t + 2 <= t1; t += kT) {
+                ++groups;
+            }
+            xd4.resize(groups * nb * kT);
+            for (std::size_t g = 0; g < groups; ++g) {
+                const auto t = static_cast<std::uint32_t>(t0 + g * kT);
+                const std::uint32_t m = std::min(kT, t1 - t);
+                float* dst = xd4.data() + g * nb * kT;
+                for (std::uint32_t k = 0; k < kT; ++k) {
+                    const float* src =
+                        xd.data() + (t + std::min(k, m - 1)) * nb;
+                    for (std::size_t j = 0; j < nb; ++j) {
+                        dst[j * kT + k] = src[j];
                     }
-                    float o4[4];
-                    if (q5) {
-                        row_block32_xt4_sse4(row, d4, q4, nb, DecQ5_0{}, o4);
-                    } else {
-                        row_block32_xt4_sse4(row, d4, q4, nb,
-                                             DecNib32{iq4nl}, o4);
-                    }
-                    std::copy_n(o4, m, o + t);
-                }
-                t = std::min(t, t1);
-                for (; t < t1; ++t) {
-                    o[t] = q5 ? row_q5_0_q8_0_sse4(row, xd.data() + t * nb,
-                                                   xq.data() + t * cols, nb)
-                              : row_nibble32_q8_0_sse4(iq4nl, row,
-                                                       xd.data() + t * nb,
-                                                       xq.data() + t * cols,
-                                                       nb);
                 }
             }
-        }
-        return;
-    }
-    if (path == Q8Path::kBlock32) {
-        const std::size_t nb = cols / 32;
-        const std::vector<float>& xd = b.d;
-        const std::vector<std::int8_t>& xq = b.qs;
-        for (std::uint32_t t0 = 0; t0 < n; t0 += tile) {
-            const std::uint32_t t1 = std::min(n, t0 + tile);
             for (std::uint32_t r = 0; r < w.rows; ++r) {
                 const std::byte* row = w.data + r * row_bytes;
                 float* o = out_batch.data() + std::size_t{r} * n;
+                if (groups != 0) {
+                    for (std::size_t j = 0; j < nb; ++j) {
+                        wd[j] = f16_to_f32(load_u16(row + j * blk));
+                    }
+                }
                 std::uint32_t t = t0;
-                // Four tokens per widened block; a tail of 2 or 3
-                // repeats its last token, as the block-32 types above.
-                constexpr std::uint32_t kT = 4;
-                for (; t + 2 <= t1; t += kT) {
+                for (std::size_t g = 0; t + 2 <= t1; t += kT, ++g) {
                     const std::uint32_t m = std::min(kT, t1 - t);
-                    const float* d4[kT];
                     const std::int8_t* q4[kT];
                     for (std::uint32_t k = 0; k < kT; ++k) {
                         const std::uint32_t tk = t + std::min(k, m - 1);
-                        d4[k] = xd.data() + tk * nb;
                         q4[k] = xq.data() + tk * cols;
                     }
+                    const float* d4 = xd4.data() + g * nb * kT;
                     float o4[kT];
-                    row_q8_0_q8_0_sse4_xt<kT>(row, d4, q4, nb, o4);
+                    if (q8) {
+                        row_block32_xt4s_sse4(row, wd.data(), d4, q4, nb,
+                                              DecQ8_0{}, o4);
+                    } else if (q5) {
+                        row_block32_xt4s_sse4(row, wd.data(), d4, q4, nb,
+                                              DecQ5_0{}, o4);
+                    } else {
+                        row_block32_xt4s_sse4(row, wd.data(), d4, q4, nb,
+                                              DecNib32{iq4nl}, o4);
+                    }
                     std::copy_n(o4, m, o + t);
                 }
                 t = std::min(t, t1);
                 for (; t < t1; ++t) {
-                    o[t] = row_q8_0_q8_0_sse4(row, xd.data() + t * nb,
-                                              xq.data() + t * cols, nb);
+                    const float* d1 = xd.data() + t * nb;
+                    const std::int8_t* q1 = xq.data() + t * cols;
+                    o[t] = q8   ? row_q8_0_q8_0_sse4(row, d1, q1, nb)
+                           : q5 ? row_q5_0_q8_0_sse4(row, d1, q1, nb)
+                                : row_nibble32_q8_0_sse4(iq4nl, row, d1, q1,
+                                                         nb);
                 }
             }
         }
