@@ -277,6 +277,64 @@ TEST_CASE("gqa_attend_batch equals gqa_attend per token", "[threads]") {
     }
 }
 
+// i#1494: with a horizon, every token of the batch sees positions
+// 0..horizon (a bidirectional chunk); each must equal its own gqa_attend
+// call at that position bit for bit, whatever the block size, on the
+// default kernels and (on a CPU with FMA) the FMA ones, with and without
+// a head-size tail.
+TEST_CASE("gqa_attend_batch with a horizon equals gqa_attend there",
+          "[threads]") {
+    using locus::model::AttendIsa;
+    std::uint32_t s = 5;
+    auto rnd = [&s] {
+        s = s * 1664525u + 1013904223u;
+        return static_cast<float>(s >> 8) / (1u << 24) - 0.5f;
+    };
+    struct Shape {
+        std::uint32_t heads, group, hd, n, base;
+    };
+    for (const Shape& sh : {Shape{8, 4, 20, 13, 5}, Shape{8, 4, 64, 20, 0},
+                            Shape{32, 4, 128, 37, 11}}) {
+        const std::uint32_t heads = sh.heads, group = sh.group, hd = sh.hd;
+        const std::uint32_t n = sh.n, base = sh.base;
+        const std::uint32_t kv = heads / group * hd;
+        const std::uint32_t total = base + n, horizon = total - 1;
+        std::vector<float> q(std::size_t{n} * heads * hd),
+            k(std::size_t{total} * kv), v(std::size_t{total} * kv);
+        for (auto* vec : {&q, &k, &v}) {
+            for (auto& x : *vec) x = rnd();
+        }
+        auto krow = [&](std::uint32_t t) { return k.data() + t * kv; };
+        auto vrow = [&](std::uint32_t t) { return v.data() + t * kv; };
+        const std::size_t qs = std::size_t{heads} * hd;
+        // kFma runs AVX2 / FMA code on x86: only where the CPU has it.
+        std::vector<AttendIsa> isas = {AttendIsa::kAuto};
+        if (locus::model::attend_fma_cpu()) isas.push_back(AttendIsa::kFma);
+        for (const AttendIsa isa : isas) {
+            std::vector<float> want(q.size(), -1.0f);
+            for (std::uint32_t t = 0; t < n; ++t) {
+                locus::model::gqa_attend(q.data() + t * qs,
+                                         want.data() + t * qs, heads, hd,
+                                         group, horizon, 0.25f, krow, vrow,
+                                         0, isa);
+            }
+            for (const char* th : {"1", "4", "16"}) {
+                DYNAMIC_SECTION("hd " << hd << " n " << n << " isa "
+                                      << static_cast<int>(isa) << " threads "
+                                      << th) {
+                    setenv("LOCUS_THREADS", th, 1);
+                    std::vector<float> got(q.size(), -1.0f);
+                    locus::model::gqa_attend_batch(
+                        q.data(), got.data(), qs, n, base, heads, hd, group,
+                        0.25f, krow, vrow, isa, horizon);
+                    unsetenv("LOCUS_THREADS");
+                    REQUIRE(got == want);
+                }
+            }
+        }
+    }
+}
+
 // i#618: on an AVX CPU the attention kernels run their 8-wide build;
 // it must give the 4-wide build's bits, decode and batched, with head
 // sizes that leave a tail (hd % 8 != 0) and that do not. i#1456: the

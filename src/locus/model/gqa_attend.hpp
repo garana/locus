@@ -779,9 +779,11 @@ template <int W, class KRow, class VRow>
     const float* q, float* out, std::size_t q_stride, std::uint32_t t0,
     std::uint32_t t1, std::uint32_t base, std::uint32_t g, std::uint32_t hd,
     std::uint32_t group, float kq_scale, const KRow& krow_at,
-    const VRow& vrow_at) {
+    const VRow& vrow_at, std::uint32_t horizon = 0) {
     const std::uint32_t nq = (t1 - t0) * group;
-    const std::uint32_t last = base + t1 - 1;  // the furthest position
+    // The furthest position: the block's last token's, or the horizon
+    // every query sees (gqa_attend_batch).
+    const std::uint32_t last = horizon != 0 ? horizon : base + t1 - 1;
     const std::size_t stride = std::size_t{last} + 1;
     thread_local std::vector<float> att_buf;
     att_buf.resize(nq * stride);
@@ -796,7 +798,7 @@ template <int W, class KRow, class VRow>
     for (std::uint32_t j = 0; j < nq; ++j) {
         qoff_buf[j] = std::size_t{t0 + j / group} * q_stride +
                       std::size_t{g * group + j % group} * hd;
-        pos_buf[j] = base + t0 + j / group;
+        pos_buf[j] = horizon != 0 ? horizon : base + t0 + j / group;
     }
     const std::size_t* qoff = qoff_buf.data();
     const std::uint32_t* qpos = pos_buf.data();
@@ -951,14 +953,14 @@ template <class KRow, class VRow>
     const float* q, float* out, std::size_t q_stride, std::uint32_t t0,
     std::uint32_t t1, std::uint32_t base, std::uint32_t g, std::uint32_t hd,
     std::uint32_t group, float kq_scale, const KRow& krow_at,
-    const VRow& vrow_at) {
+    const VRow& vrow_at, std::uint32_t horizon = 0) {
     if (hd % 8 != 0) {
         gqa_kv_block<8>(q, out, q_stride, t0, t1, base, g, hd, group,
-                        kq_scale, krow_at, vrow_at);
+                        kq_scale, krow_at, vrow_at, horizon);
         return;
     }
     const std::uint32_t nq = (t1 - t0) * group;
-    const std::uint32_t last = base + t1 - 1;  // the furthest position
+    const std::uint32_t last = horizon != 0 ? horizon : base + t1 - 1;
     const std::size_t stride = std::size_t{last} + 1;
     thread_local std::vector<float> att_buf;
     att_buf.resize(nq * stride);
@@ -972,7 +974,7 @@ template <class KRow, class VRow>
     for (std::uint32_t j = 0; j < nq; ++j) {
         qp_buf[j] = q + std::size_t{t0 + j / group} * q_stride +
                     std::size_t{g * group + j % group} * hd;
-        pos_buf[j] = base + t0 + j / group;
+        pos_buf[j] = horizon != 0 ? horizon : base + t0 + j / group;
     }
     const float* const* qp = qp_buf.data();
     const std::uint32_t* qpos = pos_buf.data();
@@ -1049,9 +1051,9 @@ template <class KRow, class VRow>
     const float* q, float* out, std::size_t q_stride, std::uint32_t t0,
     std::uint32_t t1, std::uint32_t base, std::uint32_t g, std::uint32_t hd,
     std::uint32_t group, float kq_scale, const KRow& krow_at,
-    const VRow& vrow_at) {
+    const VRow& vrow_at, std::uint32_t horizon = 0) {
     const std::uint32_t nq = (t1 - t0) * group;
-    const std::uint32_t last = base + t1 - 1;  // the furthest position
+    const std::uint32_t last = horizon != 0 ? horizon : base + t1 - 1;
     const std::size_t stride = std::size_t{last} + 1;
     thread_local std::vector<float> att_buf;
     att_buf.resize(nq * stride);
@@ -1065,7 +1067,7 @@ template <class KRow, class VRow>
     for (std::uint32_t j = 0; j < nq; ++j) {
         qp_buf[j] = q + std::size_t{t0 + j / group} * q_stride +
                     std::size_t{g * group + j % group} * hd;
-        pos_buf[j] = base + t0 + j / group;
+        pos_buf[j] = horizon != 0 ? horizon : base + t0 + j / group;
     }
     const float* const* qp = qp_buf.data();
     const auto qrow = [&](std::uint32_t j) { return qp[j]; };
@@ -1151,9 +1153,9 @@ void gqa_kv_block_fma(const float* q, float* out, std::size_t q_stride,
                       std::uint32_t t0, std::uint32_t t1, std::uint32_t base,
                       std::uint32_t g, std::uint32_t hd, std::uint32_t group,
                       float kq_scale, const KRow& krow_at,
-                      const VRow& vrow_at) {
+                      const VRow& vrow_at, std::uint32_t horizon = 0) {
     const std::uint32_t nq = (t1 - t0) * group;
-    const std::uint32_t last = base + t1 - 1;  // the furthest position
+    const std::uint32_t last = horizon != 0 ? horizon : base + t1 - 1;
     const std::size_t kvh = std::size_t{g} * hd;
     thread_local std::vector<float> att_buf;  // [nq][kVTile]
     thread_local std::vector<const float*> qp_buf;
@@ -1167,7 +1169,7 @@ void gqa_kv_block_fma(const float* q, float* out, std::size_t q_stride,
     for (std::uint32_t j = 0; j < nq; ++j) {
         qp_buf[j] = q + std::size_t{t0 + j / group} * q_stride +
                     std::size_t{g * group + j % group} * hd;
-        pos_buf[j] = base + t0 + j / group;
+        pos_buf[j] = horizon != 0 ? horizon : base + t0 + j / group;
         float* oh = out + (qp_buf[j] - q);
         for (std::uint32_t i = 0; i < hd; ++i) {
             oh[i] = 0.0f;
@@ -1338,6 +1340,10 @@ void gqa_kv_block_fma(const float* q, float* out, std::size_t q_stride,
  * for all the block's queries of that head, not once per query. The
  * result is bit-identical to n gqa_attend calls with the same isa.
  * Same threading rule as gqa_attend.
+ *
+ * @param horizon 0: causal, as above. Otherwise every token sees
+ *     positions 0..horizon (a bidirectional chunk, i#1494), the same
+ *     bits as n calls with n = 1 and base = horizon.
  */
 template <class KRow, class VRow>
 void gqa_attend_batch(const float* q, float* out, std::size_t q_stride,
@@ -1345,7 +1351,8 @@ void gqa_attend_batch(const float* q, float* out, std::size_t q_stride,
                       std::uint32_t n_heads, std::uint32_t hd,
                       std::uint32_t group, float kq_scale,
                       const KRow& krow_at, const VRow& vrow_at,
-                      AttendIsa isa = AttendIsa::kAuto) {
+                      AttendIsa isa = AttendIsa::kAuto,
+                      std::uint32_t horizon = 0) {
     // f32 rows, or (attend_f16_rows) an f16 cache's halves.
     constexpr bool f32_rows = std::is_same_v<
         std::remove_cv_t<std::remove_pointer_t<
@@ -1383,7 +1390,8 @@ void gqa_attend_batch(const float* q, float* out, std::size_t q_stride,
 #if defined(__aarch64__)
         if (fma) {
             gqa_kv_block_fma(q, out, q_stride, t0, std::min(n, t0 + block),
-                             base, g, hd, group, kq_scale, krow_at, vrow_at);
+                             base, g, hd, group, kq_scale, krow_at, vrow_at,
+                             horizon);
             return;
         }
 #endif
@@ -1394,20 +1402,21 @@ void gqa_attend_batch(const float* q, float* out, std::size_t q_stride,
             if (fma) {
                 gqa_kv_block_fma(q, out, q_stride, t0,
                                  std::min(n, t0 + block), base, g, hd, group,
-                                 kq_scale, krow_at, vrow_at);
+                                 kq_scale, krow_at, vrow_at, horizon);
                 return;
             }
             if (avx) {
                 gqa_kv_block_avx(q, out, q_stride, t0,
                                  std::min(n, t0 + block), base, g, hd, group,
-                                 kq_scale, krow_at, vrow_at);
+                                 kq_scale, krow_at, vrow_at, horizon);
                 return;
             }
 #endif
             (void)avx;
             (void)fma;
             gqa_kv_block<4>(q, out, q_stride, t0, std::min(n, t0 + block),
-                            base, g, hd, group, kq_scale, krow_at, vrow_at);
+                            base, g, hd, group, kq_scale, krow_at, vrow_at,
+                            horizon);
         } else {
             (void)avx;
             (void)fma;

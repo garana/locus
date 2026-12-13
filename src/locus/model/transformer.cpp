@@ -2109,23 +2109,14 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                                    {vmat.data() + o, kv_dim});
                 });
             }
-            // Causal: token t sees the rows up to base + t, all tokens in
-            // one dispatch. Bidirectional: every token sees the chunk's
-            // rows too, up to base + n - 1, one query a dispatch.
+            // Causal: token t sees the rows up to base + t. Bidirectional:
+            // every token sees the chunk's rows too, up to base + n - 1
+            // (the horizon, i#1494). All tokens in one dispatch.
             const auto attend = [&](const auto& krow, const auto& vrow) {
-                if (!bidirectional) {
-                    gqa_attend_batch(qk, ak, q_dim, keep, base + t0,
-                                     hp_.n_heads, hd, group, hp_.kq_scale,
-                                     krow, vrow, attend_isa(op));
-                    return;
-                }
-                for (std::uint32_t t = 0; t < keep; ++t) {
-                    gqa_attend_batch(qk + std::size_t{t} * q_dim,
-                                     ak + std::size_t{t} * q_dim, q_dim, 1,
-                                     base + n - 1, hp_.n_heads, hd, group,
-                                     hp_.kq_scale, krow, vrow,
-                                     attend_isa(op));
-                }
+                gqa_attend_batch(qk, ak, q_dim, keep, base + t0, hp_.n_heads,
+                                 hd, group, hp_.kq_scale, krow, vrow,
+                                 attend_isa(op),
+                                 bidirectional ? base + n - 1 : 0u);
             };
             if (keep == 0 || on_device) {
                 // No output of this layer is read, or done on the GPU.
