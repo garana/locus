@@ -704,12 +704,17 @@ void qwen2_hparams(const gguf::GgufFile&, const std::string&,
 // 24, 0). A text token's three positions are equal, so a text-only
 // prompt is plain qwen2. ----
 
-void qwen2vl_hparams(const gguf::GgufFile& g, const std::string& p,
-                     Hparams& hp) {
-    qwen2_hparams(g, p, hp);
+/**
+ * Reads M-RoPE's rope.dimension_sections (t, h, w, then a 0) into
+ * hp.rope_sections and checks that they cover head_dim / 2 pairs.
+ * @param name The arch, for the error messages.
+ */
+void read_rope_sections(const gguf::GgufFile& g, const std::string& p,
+                        Hparams& hp, const char* name) {
     const auto* sec = g.get_array(p + "rope.dimension_sections");
     if (sec == nullptr || sec->size() < 3) {
-        throw gguf::Error("qwen2vl: missing rope.dimension_sections");
+        throw gguf::Error(std::string(name) +
+                          ": missing rope.dimension_sections");
     }
     std::uint32_t sum = 0;
     for (std::size_t i = 0; i < sec->size(); ++i) {
@@ -718,14 +723,22 @@ void qwen2vl_hparams(const gguf::GgufFile& g, const std::string& p,
                                    ? v.i
                                    : static_cast<std::int64_t>(v.u);
         if (x < 0 || (i >= 3 && x != 0)) {
-            throw gguf::Error("qwen2vl: unsupported rope sections");
+            throw gguf::Error(std::string(name) +
+                              ": unsupported rope sections");
         }
         if (i < 3) hp.rope_sections[i] = static_cast<std::uint32_t>(x);
         sum += static_cast<std::uint32_t>(x);
     }
     if (sum != hp.head_dim / 2 || hp.rope_sections[0] == 0) {
-        throw gguf::Error("qwen2vl: rope sections do not cover head_dim");
+        throw gguf::Error(std::string(name) +
+                          ": rope sections do not cover head_dim");
     }
+}
+
+void qwen2vl_hparams(const gguf::GgufFile& g, const std::string& p,
+                     Hparams& hp) {
+    qwen2_hparams(g, p, hp);
+    read_rope_sections(g, p, hp, "qwen2vl");
 }
 
 void qwen2moe_attention_tensors(const gguf::GgufFile& g,
@@ -852,6 +865,24 @@ void qwen3moe_hparams(const gguf::GgufFile& g, const std::string& p,
     hp.rope_neox = true;             // read by GPU backends
     hp.kq_scale =
         1.0f / std::sqrt(static_cast<float>(hp.head_dim));
+}
+
+// ---- qwen3vl (Qwen3-VL's LM, i#1476): dense qwen3 plus M-RoPE's
+// sections, which Qwen3-VL interleaves (pair s takes h when s % 3 == 1,
+// w when s % 3 == 2, each below 3 x its section; t otherwise). A text
+// token's three positions are equal, so every pair rotates by its
+// position: plain qwen3, as the reference does (HiDream-O1-Image's
+// apply_interleaved_mrope keeps t on the pairs past the h / w slots;
+// llama.cpp's [p, p, p, 0] leaves two of them unrotated). Image-token
+// positions come with the HiDream denoiser. ----
+
+void qwen3vl_hparams(const gguf::GgufFile& g, const std::string& p,
+                     Hparams& hp) {
+    qwen3moe_hparams(g, p, hp);
+    if (hp.n_expert != 0) {
+        throw gguf::Error("qwen3vl: experts are not supported");
+    }
+    read_rope_sections(g, p, hp, "qwen3vl");
 }
 
 void qwen3moe_attention_tensors(const gguf::GgufFile& g,
@@ -1739,6 +1770,12 @@ const ArchSpec kArchs[] = {
     {"qwen3",
      "Qwen3 dense (GQA + per-head q/k norm, NEOX rope)",
      &qwen3moe_hparams, &qwen3moe_attention_tensors,
+     &qwen3moe_attention, &llama_kv_dim, nullptr, nullptr, nullptr, false,
+     false, nullptr, true},
+    {"qwen3vl",
+     "Qwen3-VL language model (qwen3 + interleaved M-RoPE; text "
+     "positions)",
+     &qwen3vl_hparams, &qwen3moe_attention_tensors,
      &qwen3moe_attention, &llama_kv_dim, nullptr, nullptr, nullptr, false,
      false, nullptr, true},
     {"dbrx",
