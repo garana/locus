@@ -89,6 +89,9 @@ struct Hparams {
      * token with a 3D position turns pair i by the position of its
      * section; without one, every section takes the cache slot. */
     std::uint32_t rope_sections[3] = {0, 0, 0};
+    /** The M-RoPE sections' pairs interleave (qwen3vl, i#1476): see
+     * backend::rope_mrope. */
+    bool rope_interleaved = false;
     /** YARN rope correction (freq_scale 1 = off). */
     backend::Yarn yarn;
     /** The arch REQUIRES the quantized-activation (R16) mode on every

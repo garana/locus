@@ -9,6 +9,7 @@
 
 #include "catch_amalgamated.hpp"
 #include "locus/gguf/gguf.hpp"
+#include "locus/backend/cpu_ops.hpp"
 #include "locus/model/transformer.hpp"
 #include "qwen_tiny.hpp"
 
@@ -167,4 +168,74 @@ TEST_CASE("qwen2vl mrope positions are checked", "[qwen2vl][mrope]") {
     REQUIRE_THROWS_AS(run(qwen2, ids, {}, pos), std::invalid_argument);
     const auto two = locus::model::mrope_positions(2, 0, 0, 0);
     REQUIRE_THROWS_AS(run(vl, ids, {}, two), std::invalid_argument);
+}
+
+// i#1476: Qwen3-VL's interleaved M-RoPE against transformers'
+// Qwen3VLTextRotaryEmbedding + apply_rotary_pos_emb
+// (scripts/image/make-qwen3vl-mrope-golden.py; keep the positions, sizes
+// and seed in sync): HiDream-O1-Image's layout (head_dim 128, theta 5e6,
+// sections 24 / 20 / 20), two text tokens and a 2 x 3 image at (4096,
+// 4096 + r, 4096 + c). Angles near 4100 rad are computed in float32 in
+// another order than torch's (an ulp there is ~2.4e-4 rad), so the bound
+// is 2e-4 of the values' RMS (3.1e-5 seen on the M4 Max), not bits.
+TEST_CASE("qwen3vl interleaved mrope matches transformers",
+          "[qwen3vl][mrope]") {
+    constexpr std::uint32_t kHd = 128, kHeads = 2;
+    const std::uint32_t sections[3] = {24, 20, 20};
+    std::vector<MropePos> pos = {{0, 0, 0}, {7, 7, 7}};
+    for (std::uint32_t r = 0; r < 2; ++r) {
+        for (std::uint32_t c = 0; c < 3; ++c) {
+            pos.push_back({4096, 4096 + r, 4096 + c});
+        }
+    }
+    std::ifstream f(std::string(LOCUS_SOURCE_DIR) +
+                        "/tests/golden/qwen3vl_imrope.f32",
+                    std::ios::binary);
+    REQUIRE(f.good());
+    const std::size_t n = pos.size() * kHeads * kHd;
+    std::vector<float> want(n);
+    f.read(reinterpret_cast<char*>(want.data()),
+           static_cast<std::streamsize>(n * 4));
+    REQUIRE(f.gcount() == static_cast<std::streamsize>(n * 4));
+    std::uint32_t state = 777;
+    auto got = lcg(state, n);
+    for (std::size_t p = 0; p < pos.size(); ++p) {
+        locus::backend::rope_mrope(
+            std::span(got).subspan(p * kHeads * kHd, kHeads * kHd), kHeads,
+            kHd, pos[p].data(), sections, 5e6f, true);
+    }
+    double err = 0.0, norm = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        err += (double{got[i]} - want[i]) * (double{got[i]} - want[i]);
+        norm += double{want[i]} * want[i];
+    }
+    err = std::sqrt(err / static_cast<double>(n));
+    norm = std::sqrt(norm / static_cast<double>(n));
+    WARN("error rms " << err << ", reference rms " << norm);
+    CHECK(err <= 2e-4 * norm);
+}
+
+// i#1476: qwen3vl takes forward_batch's M-RoPE positions: text positions
+// (t = h = w = the slot) give the plain-RoPE logits bit for bit, and an
+// image's (t, h, w) change them (so positions are not ignored).
+TEST_CASE("qwen3vl forward_batch takes mrope positions",
+          "[qwen3vl][mrope]") {
+    const auto img = qwen_tiny::qwen3_lm("qwen3vl");
+    const auto g = locus::gguf::GgufFile::parse(img);
+    const auto vl = TransformerModel::load(g);
+    REQUIRE(vl.hparams().rope_interleaved);
+    const std::vector<locus::tok::TokenId> ids = {3, 17, 42, 9, 30, 1};
+    const auto n = static_cast<std::uint32_t>(ids.size());
+    std::vector<MropePos> text(n);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        text[i] = {i, i, i};
+    }
+    const auto plain = run(vl, ids, {}, {});
+    REQUIRE(run(vl, ids, {}, text) == plain);
+    // The last four as a 2 x 2 image at HiDream's base 4096.
+    auto image = text;
+    for (std::uint32_t k = 0; k < 4; ++k) {
+        image[2 + k] = {4096, 4096 + k / 2, 4096 + k % 2};
+    }
+    REQUIRE(run(vl, ids, {}, image) != plain);
 }

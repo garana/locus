@@ -321,10 +321,15 @@ void rope_neox_table(std::uint32_t head_dim, std::uint32_t pos,
  *
  * @param pos The token's (t, h, w) position.
  * @param sections Pairs per section; they sum to head_dim / 2.
+ * @param interleaved Qwen3-VL's layout (i#1476): pair i takes pos[1]
+ *     when i % 3 == 1 and i < 3 sections[1], pos[2] when i % 3 == 2 and
+ *     i < 3 sections[2], pos[0] otherwise (transformers'
+ *     apply_interleaved_mrope).
  */
 void rope_mrope(std::span<float> x, std::uint32_t n_heads,
                 std::uint32_t head_dim, const std::uint32_t* pos,
-                const std::uint32_t* sections, float freq_base);
+                const std::uint32_t* sections, float freq_base,
+                bool interleaved = false);
 
 /**
  * Interleaved-pair RoPE with YARN corrections: pairs

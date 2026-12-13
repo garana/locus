@@ -2054,18 +2054,27 @@ void rope_neox_table(std::uint32_t head_dim, std::uint32_t pos,
 
 void rope_mrope(std::span<float> x, std::uint32_t n_heads,
                 std::uint32_t head_dim, const std::uint32_t* pos,
-                const std::uint32_t* sections, float freq_base) {
+                const std::uint32_t* sections, float freq_base,
+                bool interleaved) {
     assert(x.size() ==
            static_cast<std::size_t>(n_heads) * head_dim);
     const std::uint32_t half = head_dim / 2;
     assert(sections[0] + sections[1] + sections[2] == half);
+    auto axis = [&](std::uint32_t i) -> std::uint32_t {
+        if (interleaved) {
+            if (i % 3 == 1 && i < 3 * sections[1]) return 1;
+            if (i % 3 == 2 && i < 3 * sections[2]) return 2;
+            return 0;
+        }
+        return i < sections[0]                 ? 0
+               : i < sections[0] + sections[1] ? 1
+                                               : 2;
+    };
     for (std::uint32_t h = 0; h < n_heads; ++h) {
         float* v =
             x.data() + static_cast<std::size_t>(h) * head_dim;
         for (std::uint32_t i = 0; i < half; ++i) {
-            const std::uint32_t s = i < sections[0]                 ? 0
-                                    : i < sections[0] + sections[1] ? 1
-                                                                    : 2;
+            const std::uint32_t s = axis(i);
             // The same float steps as yarn_theta without YARN, so equal
             // positions give rope_neox_yarn's bits.
             const float theta =
