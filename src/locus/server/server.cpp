@@ -1495,10 +1495,19 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
     }
     // HiDream-O1-Image (i#1489): a --model GGUF with hidream.* is its
     // denoiser; one that has the keys but fails to load stops the server.
+    // A backend that cannot run its two-way attention leaves it unloaded
+    // (images answer 503) with a warning, not a 400 per request (i#1492).
     if (!opt_.model_path.empty()) {
         auto mg = std::make_unique<gguf::GgufFile>(
             gguf::GgufFile::open(opt_.model_path));
-        if (mg->find("hidream.patch_size") != nullptr) {
+        if (mg->find("hidream.patch_size") != nullptr &&
+            !m.supports_bidirectional()) {
+            std::fprintf(stderr,
+                         "warning: the %s backend cannot run HiDream-O1's "
+                         "image tokens (they need a CPU backend); "
+                         "/v1/images/generations will answer 503\n",
+                         std::string(m.active_backend().name).c_str());
+        } else if (mg->find("hidream.patch_size") != nullptr) {
             hidream_ = std::make_unique<image::HiDreamO1>(
                 image::HiDreamO1::load(*mg, m));
             hidream_gguf_ = std::move(mg);

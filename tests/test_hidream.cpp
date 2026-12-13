@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "locus/backend/registry.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/image/hidream.hpp"
 #include "locus/image/hidream_sampler.hpp"
@@ -123,6 +124,33 @@ TEST_CASE("forward_batch bidirectional chunk sees its later tokens",
     const std::vector<locus::tok::TokenId> four = {9, 30, 1, 5};
     const auto causal = run(four, false), both = run(four, true);
     CHECK(!std::equal(causal.begin(), causal.begin() + E, both.begin()));
+}
+
+// i#1492: supports_bidirectional is true on the CPU backend; on Vulkan
+// (where the build and the host have it) it is false and forward_batch
+// refuses a bidirectional chunk, so the server can skip HiDream at start.
+TEST_CASE("supports_bidirectional follows the backend",
+          "[hidream][model]") {
+    const auto img = qwen_tiny::qwen3_lm("qwen3vl");
+    const auto g = locus::gguf::GgufFile::parse(img);
+    auto m = TransformerModel::load(g);
+    CHECK(m.supports_bidirectional());
+    const auto* vk = locus::backend::find_backend("vulkan");
+    if (vk == nullptr || !vk->available) {
+        SKIP("no Vulkan device");
+    }
+    m.use_backend(*vk);
+    CHECK_FALSE(m.supports_bidirectional());
+    auto cache = m.make_cache();
+    auto ws = m.make_workspace();
+    Seq seq;
+    REQUIRE(cache.ensure_capacity(seq, 2));
+    std::vector<float> h(std::size_t{2} * m.hparams().n_embd);
+    const std::vector<locus::tok::TokenId> two = {9, 30};
+    CHECK_THROWS_AS(
+        m.forward_batch(two, cache, seq, ws, h, false, {}, {}, true, true),
+        std::invalid_argument);
+    cache.release(seq);
 }
 
 // i#1484: one denoiser evaluation (prefill once, then the timestep token
