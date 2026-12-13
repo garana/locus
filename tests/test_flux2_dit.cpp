@@ -1,0 +1,116 @@
+// FLUX.2's DiT (i#1501).
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "catch_amalgamated.hpp"
+#include "locus/backend/registry.hpp"
+#include "locus/gguf/gguf.hpp"
+#include "locus/image/flux2_dit.hpp"
+
+using locus::image::Flux2Dit;
+
+namespace {
+
+const std::string kDir = std::string(LOCUS_SOURCE_DIR) + "/tests/";
+
+std::vector<float> read_f32(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    REQUIRE(f.good());
+    std::vector<char> b((std::istreambuf_iterator<char>(f)),
+                        std::istreambuf_iterator<char>());
+    std::vector<float> v(b.size() / 4);
+    std::memcpy(v.data(), b.data(), v.size() * 4);
+    return v;
+}
+
+/** The tests' LCG (qwen_tiny::lcg) times scale. */
+std::vector<float> lcg(std::uint32_t state, std::size_t n, float scale) {
+    std::vector<float> v(n);
+    for (float& x : v) {
+        state = state * 1664525u + 1013904223u;
+        x = (static_cast<float>(state >> 8) / 16777216.0f - 0.5f) * 0.5f *
+            scale;
+    }
+    return v;
+}
+
+/** Checks got against ref: the error's RMS within bound x ref's RMS. */
+void check_close(const char* what, std::span<const float> got,
+                 std::span<const float> ref, double bound) {
+    REQUIRE(got.size() == ref.size());
+    double err = 0.0, norm = 0.0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+        err += (double{got[i]} - ref[i]) * (double{got[i]} - ref[i]);
+        norm += double{ref[i]} * ref[i];
+    }
+    err = std::sqrt(err / static_cast<double>(ref.size()));
+    norm = std::sqrt(norm / static_cast<double>(ref.size()));
+    WARN(what << ": error rms " << err << ", reference rms " << norm);
+    CHECK(err <= bound * norm);
+}
+
+}  // namespace
+
+// i#1501: FLUX.2 klein's DiT cut to its first double and single block
+// (convert-flux2.py --dit-out --blocks 1,1, BF16) against diffusers
+// 0.37.0 on the same weights in float32
+// (scripts/image/make-flux2-dit-golden.py; keep the grid, text length,
+// seeds and sigma in sync): the rows after each block, then the
+// velocity, on the CPU.
+TEST_CASE("flux2 dit matches diffusers on a real double and single block",
+          "[flux2][image][e2e]") {
+    const std::string path = kDir + "models/flux2-klein-1x1-bf16.gguf";
+    if (!std::filesystem::exists(path)) {
+        SKIP("flux2-klein-1x1-bf16.gguf absent; see scripts/image/"
+             "convert-flux2.py --blocks 1,1");
+    }
+    constexpr std::uint32_t kGh = 4, kGw = 6, kTxt = 5;
+    constexpr std::uint32_t n_img = kGh * kGw;
+    const auto g = locus::gguf::GgufFile::open(path);
+    const auto d = Flux2Dit::load(g);
+    REQUIRE(d.double_blocks() == 1);
+    REQUIRE(d.single_blocks() == 1);
+    REQUIRE(d.width() == 3072);
+    REQUIRE(d.channels() == 128);
+    REQUIRE(d.text_width() == 7680);
+    REQUIRE_FALSE(d.guidance_embeds());
+    const auto x = lcg(777, std::size_t{n_img} * d.channels(), 4.0f);
+    const auto text = lcg(999, std::size_t{kTxt} * d.text_width(), 4.0f);
+    std::vector<float> img_ids, txt_ids;
+    for (std::uint32_t r = 0; r < kGh; ++r) {
+        for (std::uint32_t c = 0; c < kGw; ++c) {
+            img_ids.insert(img_ids.end(),
+                           {0.0f, float(r), float(c), 0.0f});
+        }
+    }
+    for (std::uint32_t l = 0; l < kTxt; ++l) {
+        txt_ids.insert(txt_ids.end(), {0.0f, 0.0f, 0.0f, float(l)});
+    }
+    const std::uint32_t w = d.width();
+    const std::size_t ni = std::size_t{n_img} * w, nt = std::size_t{kTxt} * w;
+    const std::size_t nj = ni + nt, nv = std::size_t{n_img} * d.channels();
+    const auto ref = read_f32(kDir + "golden/flux2_klein_dit_1x1.f32");
+    REQUIRE(ref.size() == ni + nt + nj + nv);
+    const std::span<const float> r(ref);
+
+    Flux2Dit::Trace trace;
+    const auto v =
+        d.forward(x, img_ids, n_img, text, txt_ids, kTxt, 0.5f, 0.0f,
+                  locus::backend::best_backend().ops, &trace);
+    check_close("double0 img", trace.double0_img, r.first(ni), 1e-4);
+    check_close("double0 txt", trace.double0_txt, r.subspan(ni, nt), 1e-4);
+    check_close("single0", trace.single0, r.subspan(ni + nt, nj), 1e-4);
+    check_close("velocity", v, r.subspan(ni + nt + nj), 1e-4);
+
+    // Wrong sizes are refused.
+    REQUIRE_THROWS_AS(d.forward(x, img_ids, n_img - 1, text, txt_ids, kTxt,
+                                0.5f, 0.0f,
+                                locus::backend::best_backend().ops),
+                      std::invalid_argument);
+}

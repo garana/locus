@@ -240,6 +240,7 @@ void linear1(const backend::Ops& op, const backend::Mat& w,
              std::span<const float> b, std::span<const float> x,
              std::span<float> out) {
     op.matvec(w, x, out);
+    if (b.empty()) return;  // no bias (FLUX.2, i#1501)
     for (std::uint32_t r = 0; r < w.rows; ++r) out[r] += b[r];
 }
 

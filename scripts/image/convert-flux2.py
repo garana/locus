@@ -11,6 +11,11 @@ to GGUFs locus reads. So far (i#1499):
   FLUX.2 normalizes the latents with that batch norm, not with a
   scaling and shift factor, so those are written as 1 and 0 (the
   decoder's x / scaling + shift then changes nothing).
+- --dit-out (i#1501): the transformer (Flux2Transformer2DModel) as a
+  "flux2" GGUF, image::Flux2Dit's layout: diffusers' tensor names, the
+  2-D weights BF16 (or Q8_0 with --dit-type q8_0), the norms F32; the
+  sizes as flux2.* keys. --blocks D,S keeps the first D double and S
+  single blocks (a small real-weight model for tests).
 
 Run it only in a hash-locked venv (scripts/pyenv), offline:
 
@@ -24,6 +29,7 @@ import pathlib
 import sys
 
 import gguf
+import numpy as np
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -112,21 +118,107 @@ def write_vae(path, mdir, f1):
     f1.finish(w)
 
 
+def write_dit(path, mdir, f1, q8, blocks):
+    """The transformer as a "flux2" GGUF: diffusers' tensor names, 2-D
+    weights BF16 (or Q8_0), vectors F32. blocks: (doubles, singles) to
+    keep, or None for all."""
+    from gguf import GGMLQuantizationType, quants
+    t = f1.config(mdir / "transformer")
+    if t.get("_class_name") != "Flux2Transformer2DModel":
+        sys.exit("expected a Flux2Transformer2DModel")
+    if t.get("patch_size", 1) != 1:
+        sys.exit("expected patch_size 1 (the pipeline packs 2 x 2)")
+    width = t["num_attention_heads"] * t["attention_head_dim"]
+    ffn = int(width * t["mlp_ratio"])
+    n_double, n_single = t["num_layers"], t["num_single_layers"]
+    if blocks is not None:
+        n_double, n_single = blocks
+        if not (0 < n_double <= t["num_layers"] and
+                0 < n_single <= t["num_single_layers"]):
+            sys.exit("--blocks out of range")
+    axes = [int(x) for x in t["axes_dims_rope"]]
+    if sum(axes) != t["attention_head_dim"]:
+        sys.exit("the RoPE axes must sum to attention_head_dim")
+
+    w = gguf.GGUFWriter(str(path), "flux2")
+    w.add_name(f1.hf_source.model_name(mdir))
+    f1.hf_source.add_source(w, mdir)
+    k = "flux2."
+    w.add_uint32(k + "block_count", n_double)
+    w.add_uint32(k + "single_block_count", n_single)
+    w.add_uint32(k + "attention.head_count", t["num_attention_heads"])
+    w.add_uint32(k + "attention.key_length", t["attention_head_dim"])
+    w.add_uint32(k + "feed_forward_length", ffn)
+    w.add_uint32(k + "in_channels", t["in_channels"])
+    w.add_uint32(k + "out_channels",
+                 t.get("out_channels") or t["in_channels"])
+    w.add_uint32(k + "joint_attention_dim", t["joint_attention_dim"])
+    w.add_uint32(k + "timestep.channels", t["timestep_guidance_channels"])
+    w.add_float32(k + "norm_epsilon", float(t["eps"]))
+    w.add_float32(k + "rope.theta", float(t["rope_theta"]))
+    w.add_array(k + "rope.axes", axes)
+    w.add_bool(k + "guidance_embeds", bool(t["guidance_embeds"]))
+
+    def kept(name):
+        for pre, n in (("transformer_blocks.", n_double),
+                       ("single_transformer_blocks.", n_single)):
+            if name.startswith(pre):
+                return int(name[len(pre):].split(".")[0]) < n
+        return True
+
+    n = 0
+    for name, a in float_tensors(mdir / "transformer", f1):
+        if not kept(name):
+            continue
+        if a.ndim == 2 and q8:
+            w.add_tensor(name, quants.quantize(f1.to_f32(a),
+                                               GGMLQuantizationType.Q8_0),
+                         raw_dtype=GGMLQuantizationType.Q8_0)
+        elif a.ndim == 2 and a.dtype == np.uint16:
+            w.add_tensor(name, a, raw_dtype=GGMLQuantizationType.BF16)
+        elif a.ndim == 2:
+            w.add_tensor(name, quants.quantize(f1.to_f32(a),
+                                               GGMLQuantizationType.BF16),
+                         raw_dtype=GGMLQuantizationType.BF16)
+        else:
+            w.add_tensor(name, f1.to_f32(a))
+        n += 1
+    if n == 0:
+        sys.exit("no transformer tensors")
+    f1.finish(w)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True,
                     help="the diffusers pipeline directory")
     ap.add_argument("--vae-out", help="the VAE GGUF")
+    ap.add_argument("--dit-out", help="the transformer GGUF")
+    ap.add_argument("--dit-type", choices=("bf16", "q8_0"), default="bf16",
+                    help="the transformer's 2-D weight type (default bf16)")
+    ap.add_argument("--blocks", metavar="D,S",
+                    help="keep the first D double and S single blocks "
+                         "(tests)")
     a = ap.parse_args()
-    if not a.vae_out:
-        sys.exit("give --vae-out")
+    if not (a.vae_out or a.dit_out):
+        sys.exit("give --vae-out, --dit-out or both")
     mdir = pathlib.Path(a.model)
     idx = json.loads((mdir / "model_index.json").read_text())
     if idx.get("_class_name") not in ("Flux2KleinPipeline", "Flux2Pipeline"):
         sys.exit("expected a Flux2KleinPipeline or Flux2Pipeline")
     f1 = flux1()
-    write_vae(pathlib.Path(a.vae_out), mdir, f1)
-    print("wrote", a.vae_out)
+    if a.vae_out:
+        write_vae(pathlib.Path(a.vae_out), mdir, f1)
+        print("wrote", a.vae_out)
+    if a.dit_out:
+        blocks = None
+        if a.blocks:
+            blocks = tuple(int(x) for x in a.blocks.split(","))
+            if len(blocks) != 2:
+                sys.exit("--blocks takes D,S")
+        write_dit(pathlib.Path(a.dit_out), mdir, f1, a.dit_type == "q8_0",
+                  blocks)
+        print("wrote", a.dit_out)
 
 
 if __name__ == "__main__":
