@@ -279,20 +279,27 @@ TEST_CASE("gqa_attend_batch equals gqa_attend per token", "[threads]") {
 
 // i#618: on an AVX CPU the attention kernels run their 8-wide build;
 // it must give the 4-wide build's bits, decode and batched, with head
-// sizes that leave a tail (hd % 8 != 0) and that do not.
+// sizes that leave a tail (hd % 8 != 0) and that do not. i#1456: the
+// batched build for hd % 8 == 0 scores eight queries a key row and runs
+// the values in 64-position tiles, so also a group of 7 (Qwen2.5's)
+// over 169 positions (three tiles, the last partial).
 TEST_CASE("gqa attention AVX build gives the 4-wide bits", "[threads]") {
     if (!locus::model::attend_avx()) {
         SKIP("CPU lacks AVX (or not x86-64)");
     }
-    constexpr std::uint32_t heads = 8, group = 4;
     std::uint32_t s = 11;
     auto rnd = [&s] {
         s = s * 1664525u + 1013904223u;
         return static_cast<float>(s >> 8) / (1u << 24) - 0.5f;
     };
-    for (const std::uint32_t hd : {20u, 64u}) {
+    struct Shape {
+        std::uint32_t heads, group, hd, n, base;
+    };
+    for (const Shape& sh : {Shape{8, 4, 20, 13, 40}, Shape{8, 4, 64, 13, 40},
+                            Shape{14, 7, 64, 19, 150}}) {
+        const std::uint32_t heads = sh.heads, group = sh.group, hd = sh.hd;
         const std::uint32_t kv = heads / group * hd;
-        const std::uint32_t n = 13, base = 40, total = base + n;
+        const std::uint32_t n = sh.n, base = sh.base, total = base + n;
         std::vector<float> q(std::size_t{n} * heads * hd),
             k(std::size_t{total} * kv), v(std::size_t{total} * kv);
         for (auto* vec : {&q, &k, &v}) {
@@ -321,7 +328,7 @@ TEST_CASE("gqa attention AVX build gives the 4-wide bits", "[threads]") {
         std::vector<float> dec4, bat4, dec8, bat8;
         run(true, dec4, bat4);
         run(false, dec8, bat8);
-        INFO("hd " << hd);
+        INFO("hd " << hd << " group " << group << " base " << base);
         REQUIRE(std::memcmp(dec8.data(), dec4.data(),
                             dec4.size() * sizeof(float)) == 0);
         REQUIRE(std::memcmp(bat8.data(), bat4.data(),
