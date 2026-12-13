@@ -204,28 +204,30 @@ CUDA's per-op path on models that do not fit the 2 GB card. The
 `backend:` line at startup says which and why.
 
 Against llama.cpp (e8e6c7a, built here: CUDA for sm_50 with `-ngl 99`,
-and CPU-only, 4 threads; 2026-12-12), main bddf5db2 (the CUDA prefill
-rows with the float4 dequantize of i#1440 and i#1444 and the last layer
-past its K / V rows only for tokens with logits, i#1446 and i#1448),
-`--backend cuda` and `--backend sse4`. tok/s:
+and CPU-only, 4 threads; 2026-12-13), main 1736f8d1 (the CPU rows with
+the SSE4 f16 scale decode of i#1454, the AVX prefill attention of
+i#1456 and the block-32 batch scales of i#1458), `--backend cuda` and
+`--backend sse4`. tok/s:
 
 | model                      | phase                   | CUDA   | llama.cpp CUDA | share | CPU (sse4) | llama.cpp CPU | share |
 |----------------------------|-------------------------|--------|----------------|-------|------------|---------------|-------|
-| llama-3.2-1b-q8_0          | prefill 512 (501 tok)   | 557.9  | 503.8          | 1.11x | 42.9       | 41.8          | 1.03x |
-| llama-3.2-1b-q8_0          | decode 128              | 46.4   | 36.1           | 1.29x | 9.6        | 10.4          | 0.92x |
-| llama-3.2-1b-q8_0          | prefill 2048 (2121 tok) | 465.8  | 447.6          | 1.04x | 38.9       | 38.3          | 1.02x |
-| llama-3.2-1b-q4_k_m        | prefill 512 (501 tok)   | 554.3  | 496.0          | 1.12x | 55.3       | 44.2          | 1.25x |
-| llama-3.2-1b-q4_k_m        | decode 128              | 36.8   | 31.4           | 1.17x | 15.7       | 16.0          | 0.98x |
-| llama-3.2-1b-q4_k_m        | prefill 2048 (2121 tok) | 465.6  | 448.5          | 1.04x | 45.9       | 40.7          | 1.13x |
-| qwen2.5-0.5b-instruct-q8_0 | prefill 512 (501 tok)   | 1338.8 | 1192.7         | 1.12x | 107.7      | 108.3         | 0.99x |
-| qwen2.5-0.5b-instruct-q8_0 | decode 128              | 82.2   | 80.7           | 1.02x | 21.7       | 24.1          | 0.90x |
-| qwen2.5-0.5b-instruct-q8_0 | prefill 2048 (2154 tok) | 1000.3 | 993.0          | 1.01x | 84.7       | 95.2          | 0.89x |
+| llama-3.2-1b-q8_0          | prefill 512 (501 tok)   | 558.4  | 501.4          | 1.11x | 52.0       | 36.8          | 1.41x |
+| llama-3.2-1b-q8_0          | decode 128              | 46.4   | 36.2           | 1.28x | 9.3        | 8.5           | 1.09x |
+| llama-3.2-1b-q8_0          | prefill 2048 (2121 tok) | 466.3  | 449.0          | 1.04x | 45.2       | 34.0          | 1.33x |
+| llama-3.2-1b-q4_k_m        | prefill 512 (501 tok)   | 556.0  | 496.6          | 1.12x | 48.7       | 40.4          | 1.21x |
+| llama-3.2-1b-q4_k_m        | decode 128              | 36.9   | 31.4           | 1.17x | 13.5       | 12.9          | 1.05x |
+| llama-3.2-1b-q4_k_m        | prefill 2048 (2121 tok) | 465.0  | 448.5          | 1.04x | 42.5       | 37.8          | 1.12x |
+| qwen2.5-0.5b-instruct-q8_0 | prefill 512 (501 tok)   | 1343.3 | 1189.2         | 1.13x | 124.9      | 93.3          | 1.34x |
+| qwen2.5-0.5b-instruct-q8_0 | decode 128              | 82.0   | 80.3           | 1.02x | 18.8       | 19.5          | 0.96x |
+| qwen2.5-0.5b-instruct-q8_0 | prefill 2048 (2154 tok) | 1000.2 | 995.2          | 1.01x | 100.8      | 83.3          | 1.21x |
 
 On CUDA the long prompt's prefill leads a little (1.01x to 1.04x), the
-512-token one leads (1.11x to 1.12x), and decode leads even though
+512-token one leads (1.11x to 1.13x), and decode leads even though
 locus decodes after its 501-token prompt and llama-bench from an empty
-context. On the CPU, decode trails by 2% to 10%, and so does Qwen2.5's
-long prompt (0.89x).
+context. On the CPU, prefill leads by 1.12x to 1.41x and decode by up
+to 1.09x; only Qwen2.5's decode trails (0.96x). Both programs ran about
+12% slower on the CPU than on 2026-12-12 with the same builds, so
+compare the shares, not the tok/s, across dates.
 
 | workload                         | default (CPU) | llama.cpp CPU | `--backend cuda` | llama.cpp CUDA | source      |
 |----------------------------------|---------------|---------------|------------------|----------------|-------------|
