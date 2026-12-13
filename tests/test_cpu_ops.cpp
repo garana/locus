@@ -1397,6 +1397,44 @@ TEST_CASE("matvec_batch_sse4_q8k matches the per-token and scalar q8k "
         }
     }
 }
+
+TEST_CASE("sse4 block-32 four-row step takes rare f16 scales as the "
+          "scalar does",
+          "[ops][sse4]") {
+    if (!locus::sys::detect().sse4) {
+        SKIP("CPU lacks SSE4.1");
+    }
+    // The four-row step converts its four scales in one vector: zeros of
+    // both signs, subnormals, negatives and the largest normal give the
+    // scalar kernel's bits.
+    const std::uint16_t scales[] = {0x0000, 0x8000, 0x0001, 0x83ff,
+                                    0x03ff, 0x0400, 0xbc00, 0x7bff,
+                                    0x1c00, 0xa155, 0x0200, 0x8001};
+    constexpr std::uint32_t rows = 8, nb = 6;
+    std::mt19937 rng(509);
+    std::uniform_int_distribution<int> byte_d(0, 255);
+    std::uniform_real_distribution<float> xd(-1.0f, 1.0f);
+    std::vector<std::byte> w(std::size_t{rows} * nb * 34);
+    for (auto& by : w) {
+        by = static_cast<std::byte>(byte_d(rng));
+    }
+    for (std::size_t bl = 0; bl < w.size() / 34; ++bl) {
+        std::memcpy(w.data() + bl * 34, &scales[bl % std::size(scales)], 2);
+    }
+    std::vector<float> x(nb * 32);
+    for (auto& v : x) {
+        v = xd(rng);
+    }
+    const Mat m{TensorType::kQ8_0, w.data(), rows, nb * 32};
+    std::vector<float> ref(rows), got(rows);
+    matvec_q8k(m, x, ref);
+    matvec_sse4_q8k(m, x, got);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        INFO("row " << r);
+        REQUIRE(std::bit_cast<std::uint32_t>(got[r]) ==
+                std::bit_cast<std::uint32_t>(ref[r]));
+    }
+}
 #endif
 
 // Per-token CUDA device kernels vs the scalar reference, across every
