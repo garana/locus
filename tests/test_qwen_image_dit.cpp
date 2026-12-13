@@ -252,3 +252,14 @@ TEST_CASE("qwen image 2512 dit matches diffusers on a real block",
     check_real_block("qwen-image-2512-1block-bf16.gguf",
                      "qwen_image_2512_dit_real.f32", 5e-4);
 }
+
+// i#1474: Qwen/Qwen-Image-Edit-2511 at 6f3ccc0b (Apache-2.0;
+// zero_cond_t: the reference segment's image modulation takes the
+// timestep-0 conditioning), against diffusers 0.37.0
+// (scripts/pyenv/qwen2511.lock). The second segment of the input is a
+// reference, so block 0's image rows check both modulations.
+TEST_CASE("qwen image edit 2511 dit matches diffusers on a real block",
+          "[qwen-image][image][e2e]") {
+    check_real_block("qwen-image-edit-2511-1block-bf16.gguf",
+                     "qwen_image_edit_2511_dit_real.f32", 1e-4);
+}

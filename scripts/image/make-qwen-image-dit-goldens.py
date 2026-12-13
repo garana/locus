@@ -32,7 +32,11 @@ blocks are read, 00001 and 00009), it writes instead:
                              --blocks 1 (BF16) on the same shards.
 
 --out NAME.f32 after --model names that file instead (i#1468:
-qwen_image_2512_dit_real.f32 from Qwen/Qwen-Image-2512 at 25468b98).
+qwen_image_2512_dit_real.f32 from Qwen/Qwen-Image-2512 at 25468b98;
+i#1474: qwen_image_edit_2511_dit_real.f32 from
+Qwen/Qwen-Image-Edit-2511 at 6f3ccc0b, shards 00001 and 00005, which
+needs diffusers 0.37.0 for zero_cond_t: run it in the qwen2511 venv,
+scripts/pyenv/qwen2511.lock).
 
 Tested with Python 3.12, torch 2.5.1, diffusers 0.35.1, gguf 0.17.1 and
 numpy 2.1.3. With those, the outputs' sha256 (on an M4 Max, CPU):
@@ -45,6 +49,9 @@ numpy 2.1.3. With those, the outputs' sha256 (on an M4 Max, CPU):
     72704fe3783f77bb9bb0441fc8b7cff0c1cc1203f600dbf009e34f1c3661fe88
   qwen_image_2512_dit_real.f32 (--model, Qwen-Image-2512)
     94318dd52bb409ef644c1ebf2731060e86b0208cbe3368de8336990e36819a40
+  qwen_image_edit_2511_dit_real.f32 (--model, Qwen-Image-Edit-2511;
+  the qwen2511 venv: torch 2.10.0, diffusers 0.37.0)
+    5196ca1902f897c03fe8591a05854e46eadd59a5b2a0acdbb52542dc9e9d16d1
 """
 import hashlib
 import json

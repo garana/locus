@@ -145,6 +145,8 @@ QwenImageDit QwenImageDit::load(const gguf::GgufFile& g) {
     if (g.get_string(p + "activation") != "gelu_tanh") {
         throw gguf::Error("qwen_image: only the gelu_tanh FFN is supported");
     }
+    // Absent: false (the GGUFs made before 2511).
+    d.zero_cond_t_ = g.get_bool(p + "zero_cond_t").value_or(false);
     const gguf::Value* ax = g.find(p + "rope.axes");
     if (ax == nullptr || ax->type != gguf::ValueType::kArray ||
         ax->arr.size() != 3) {
@@ -248,11 +250,21 @@ std::vector<float> QwenImageDit::forward(std::span<const float> x,
     const std::uint32_t w = width_, hd = head_dim_, nh = heads_;
 
     // The conditioning vector, then silu of it for every modulation.
-    std::vector<float> h1(w), temb(w), st(w);
-    linear1(op, t1_.w, t1_.b, timestep_features(sigma, t_ch_), h1);
-    for (float& v : h1) v = silu(v);
-    linear1(op, t2_.w, t2_.b, h1, temb);
-    for (std::uint32_t i = 0; i < w; ++i) st[i] = silu(temb[i]);
+    // zero_cond_t with reference segments (i#1474): a second one at
+    // timestep 0 after it, for the reference rows' image modulation.
+    const std::uint32_t n_ref =
+        zero_cond_t_ ? n_img - segs[0].frames * segs[0].rows * segs[0].cols
+                     : 0;
+    std::vector<float> st(std::size_t{n_ref > 0 ? 2u : 1u} * w);
+    const auto cond = [&](float s, std::span<float> out) {
+        std::vector<float> h1(w), temb(w);
+        linear1(op, t1_.w, t1_.b, timestep_features(s, t_ch_), h1);
+        for (float& v : h1) v = silu(v);
+        linear1(op, t2_.w, t2_.b, h1, temb);
+        for (std::uint32_t i = 0; i < w; ++i) out[i] = silu(temb[i]);
+    };
+    cond(sigma, std::span<float>(st).first(w));
+    if (n_ref > 0) cond(0.0f, std::span<float>(st).subspan(w, w));
 
     std::vector<float> cosv, sinv;
     rope(segs, n_txt, cosv, sinv);
@@ -267,9 +279,11 @@ std::vector<float> QwenImageDit::forward(std::span<const float> x,
         const char* env = std::getenv("LOCUS_QWEN_IMAGE_GPU");
         if (env == nullptr || std::string(env) != "0") {
             return vk ? forward_gpu<backend::VulkanSeq>(x, n_img, tn, n_txt, st,
-                                                        cosv, sinv, trace)
+                                                        n_ref, cosv, sinv,
+                                                        trace)
                       : forward_gpu<backend::metal::Seq>(x, n_img, tn, n_txt,
-                                                         st, cosv, sinv, trace);
+                                                         st, n_ref, cosv, sinv,
+                                                         trace);
         }
     }
 
@@ -277,7 +291,7 @@ std::vector<float> QwenImageDit::forward(std::span<const float> x,
     linear(op, img_in_.w, img_in_.b, x, n_img, img);
     linear(op, txt_in_.w, txt_in_.b, tn, n_txt, txt);
 
-    const mmdit::CpuShape sh{n_txt, n_img, w, nh, hd, ffn_, eps_};
+    const mmdit::CpuShape sh{n_txt, n_img, w, nh, hd, ffn_, eps_, n_ref};
     mmdit::CpuBufs bufs(sh);
     const auto lin = [&](const Linear& l, std::span<const float> in,
                          std::uint32_t rows, std::span<float> out) {
@@ -301,7 +315,8 @@ std::vector<float> QwenImageDit::forward(std::span<const float> x,
     // norm_out (AdaLayerNormContinuous: scale, then shift) on the image
     // rows, then proj_out.
     std::vector<float> ss(std::size_t{2} * w);
-    linear1(op, norm_out_.w, norm_out_.b, st, ss);
+    linear1(op, norm_out_.w, norm_out_.b, std::span<const float>(st).first(w),
+            ss);
     auto ni = std::span<float>(bufs.nrm).subspan(0, std::size_t{n_img} * w);
     ln_modulate(img, n_img, w, eps_, &ss[w], &ss[0], ni);
     std::vector<float> out(std::size_t{n_img} * out_);
@@ -313,6 +328,13 @@ void qwen_image_check_pipeline(const gguf::GgufFile& dit,
                                std::string_view want) {
     const auto got = dit.get_string("qwen_image.pipeline");
     if (!got || *got == want) return;
+    if (*got == "edit-plus") {
+        throw gguf::Error(
+            "qwen image: the transformer GGUF is a Qwen-Image-Edit-2509 / "
+            "2511 checkpoint (qwen_image.pipeline \"edit-plus\", "
+            "QwenImageEditPlusPipeline), which locus does not run yet "
+            "(i#1496)");
+    }
     if (*got != "edit" && *got != "text-to-image") {
         throw gguf::Error("qwen image: unknown qwen_image.pipeline \"" +
                           std::string(*got) +

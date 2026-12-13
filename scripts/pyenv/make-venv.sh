@@ -8,7 +8,8 @@
 # --only-binary=:all: (wheels only, so no setup.py runs). The locks
 # hold macOS arm64 wheels (pin_by_date.py).
 #
-# Usage: make-venv.sh <name>  (vl, lora, antigravity, piper, hidream)
+# Usage: make-venv.sh <name>  (vl, lora, antigravity, piper, hidream,
+#   qwen2511)
 # PYTHON overrides the interpreter (default: pyenv's 3.12.13; e.g.
 # Homebrew's /opt/homebrew/bin/python3.12 where there is no pyenv).
 set -eu
