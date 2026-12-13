@@ -345,6 +345,42 @@ TEST_CASE("vulkan forward_batch with input embeddings tracks the CPU",
     cX.release(sX);
 }
 
+// i#1476: qwen3vl on text runs qwen3's forward. A text token's t, h and
+// w positions are equal, so Qwen3-VL's interleaved M-RoPE rotates every
+// pair by its position (the reference keeps t on the pairs past the h /
+// w slots): the same weights give qwen3's logits bit for bit, decode and
+// batch. Its sections are read into the hparams.
+TEST_CASE("qwen3vl text logits equal qwen3's", "[model][batch]") {
+    const auto img3 = qwen_tiny::qwen3_lm();
+    const auto imgv = qwen_tiny::qwen3_lm("qwen3vl");
+    const auto g3 = locus::gguf::GgufFile::parse(img3);
+    const auto gv = locus::gguf::GgufFile::parse(imgv);
+    auto m3 = TransformerModel::load(g3);
+    auto mv = TransformerModel::load(gv);
+    REQUIRE(mv.hparams().rope_sections[0] == 6);
+    REQUIRE(mv.hparams().rope_sections[1] == 5);
+    REQUIRE(mv.hparams().rope_sections[2] == 5);
+    const std::uint32_t V = m3.hparams().n_vocab;
+    const std::vector<locus::tok::TokenId> toks = {3, 17, 9, 30, 1, 22};
+    const auto n = static_cast<std::uint32_t>(toks.size());
+    auto logits = [&](TransformerModel& m) {
+        auto c = m.make_cache(16);
+        auto w = m.make_workspace();
+        Seq s;
+        std::vector<float> out(std::size_t{n} * V);
+        REQUIRE(c.ensure_capacity(s, n));
+        m.forward_batch(toks, c, s, w, out, true);
+        // One decode step after the batch.
+        std::vector<float> next(V);
+        REQUIRE(c.ensure_capacity(s, 1));
+        m.forward(7, c, s, w, next);
+        out.insert(out.end(), next.begin(), next.end());
+        c.release(s);
+        return out;
+    };
+    REQUIRE(logits(mv) == logits(m3));
+}
+
 // i#1106: dense qwen3 batches its projections in forward_batch, with the
 // per-head q / k norms and q wider than the residual; a chunk equals one
 // forward() per position (qwen3moe_attention per token) bit for bit.

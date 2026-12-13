@@ -109,10 +109,18 @@ inline std::vector<std::byte> lm(const std::string& arch = "qwen2vl",
     });
 }
 
-/** A tiny dense Qwen3 (i#1106): no q / k / v biases, a per-head RMS norm
- *  on q and k, and q wider than the residual (kHeads * 32 = 128 against
- *  kE = 64), as Qwen3-0.6B's 16 * 128 against 1024. */
-inline std::vector<std::byte> qwen3_lm() {
+// qwen3vl's M-RoPE sections at the tiny head size (32: 16 pairs), as
+// Qwen3-VL-8B's 24 / 20 / 20 cover its 64.
+constexpr std::int32_t kQwen3VlSections[] = {6, 5, 5, 0};
+
+/**
+ * A tiny dense Qwen3 (i#1106): no q / k / v biases, a per-head RMS norm
+ * on q and k, and q wider than the residual (kHeads * 32 = 128 against
+ * kE = 64), as Qwen3-0.6B's 16 * 128 against 1024.
+ * @param arch "qwen3", or "qwen3vl" (i#1476), which adds the M-RoPE
+ *     sections kQwen3VlSections; the weights are the same either way.
+ */
+inline std::vector<std::byte> qwen3_lm(const std::string& arch = "qwen3") {
     constexpr std::uint64_t hd = 32, q_dim = kHeads * hd;
     std::map<std::string, Shape> shapes;
     shapes["token_embd.weight"] = {kVocab, kE};
@@ -132,18 +140,23 @@ inline std::vector<std::byte> qwen3_lm() {
         shapes[b + "ffn_up.weight"] = {kFf, kE};
         shapes[b + "ffn_down.weight"] = {kE, kFf};
     }
-    return build(shapes, 11, [&](GgufBuilder& g) {
-        g.kv_string("general.architecture", "qwen3");
-        g.kv_u32("qwen3.embedding_length", kE);
-        g.kv_u32("qwen3.block_count", kLayers);
-        g.kv_u32("qwen3.attention.head_count", kHeads);
-        g.kv_u32("qwen3.attention.head_count_kv", kKv);
-        g.kv_u32("qwen3.attention.key_length", hd);
-        g.kv_u32("qwen3.attention.value_length", hd);
-        g.kv_u32("qwen3.feed_forward_length", kFf);
-        g.kv_u32("qwen3.context_length", 128);
-        g.kv_f32("qwen3.attention.layer_norm_rms_epsilon", 1e-6f);
-        g.kv_f32("qwen3.rope.freq_base", 1000000.0f);
+    const bool vl = arch == "qwen3vl";
+    return build(shapes, vl ? 12 : 11, [&](GgufBuilder& g) {
+        g.kv_string("general.architecture", arch);
+        g.kv_u32(arch + ".embedding_length", kE);
+        g.kv_u32(arch + ".block_count", kLayers);
+        g.kv_u32(arch + ".attention.head_count", kHeads);
+        g.kv_u32(arch + ".attention.head_count_kv", kKv);
+        g.kv_u32(arch + ".attention.key_length", hd);
+        g.kv_u32(arch + ".attention.value_length", hd);
+        g.kv_u32(arch + ".feed_forward_length", kFf);
+        g.kv_u32(arch + ".context_length", 128);
+        g.kv_f32(arch + ".attention.layer_norm_rms_epsilon", 1e-6f);
+        g.kv_f32(arch + ".rope.freq_base", 1000000.0f);
+        if (vl) {
+            g.kv_i32_array(arch + ".rope.dimension_sections",
+                           kQwen3VlSections);
+        }
     });
 }
 
