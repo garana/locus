@@ -27,6 +27,11 @@ namespace locus::image {
  * - downsample: zero pad right and bottom, 3 x 3 stride 2; upsample:
  *   nearest x 2, then a 3 x 3 conv to half the channels.
  *
+ * Qwen-Image 2.1's VAE (AutoencoderKLQwenImage21, i#1519; is_residual)
+ * has 2D kernels, 4 image channels (RGB and alpha), a wider decoder
+ * (decoder_base_dim) and residual up and down blocks: each adds a
+ * Shortcut of its input, and its upsampler keeps the width.
+ *
  * Weights are the qwen_image_vae GGUF (diffusers names, F32, Conv3d
  * kernels as [out][in][kt * kh * kw]). The kernels are copied out at
  * load, so the GgufFile may close after it.
@@ -45,13 +50,18 @@ class QwenVae {
     std::uint32_t scale() const;
     /** @returns Whether the GGUF holds the encoder. */
     bool has_encoder() const { return !enc_.empty(); }
+    /** @returns The encoder's image channels: 3, or 4 (RGB and alpha)
+     *  for Qwen-Image 2.1's VAE. */
+    std::uint32_t in_channels() const { return in_ch_; }
+    /** @returns The decoder's image channels (3, or 4). */
+    std::uint32_t out_channels() const { return out_ch_; }
 
     /**
      * The encoder's mean (the posterior's mode, as the edit pipeline
      * takes it), before latents_mean / latents_std.
      *
-     * @param chw [3][h][w] pixels in [-1, 1]; h and w multiples of
-     *     scale().
+     * @param chw [in_channels()][h][w] pixels in [-1, 1]; h and w
+     *     multiples of scale().
      * @returns [z_dim][h / scale()][w / scale()].
      * @throws std::invalid_argument on a bad size or no encoder.
      */
@@ -65,7 +75,7 @@ class QwenVae {
      *
      * @param z [z_dim][h][w] latents, after latents_mean / latents_std
      *     are undone (denormalize()).
-     * @returns [3][h * scale()][w * scale()].
+     * @returns [out_channels()][h * scale()][w * scale()].
      */
     std::vector<float> decode(std::span<const float> z, std::uint32_t h,
                               std::uint32_t w,
@@ -92,12 +102,25 @@ class QwenVae {
         std::vector<float> g;
         Conv qkv, proj;
     };
+    /** A residual up or down block's shortcut (Qwen-Image 2.1, i#1519):
+     *  the block's input with each factor_s x factor_s pixel group and
+     *  factor_t time slots folded into channels (down: averaged into
+     *  out groups, the single frame in the last slot behind zeros) or
+     *  unfolded from them (up: each input channel repeated, the last
+     *  time slot kept). */
+    struct Shortcut {
+        std::uint32_t in = 0, out = 0, ft = 1, fs = 1;
+    };
     /** One layer of the encoder's or decoder's sequence. */
     struct Layer {
-        enum class Kind { kRes, kAttn, kDown, kUp } kind;
+        /** kSave keeps the block's input for the kDupUp / kAvgDown
+         *  that ends the block. */
+        enum class Kind { kRes, kAttn, kDown, kUp, kSave, kDupUp, kAvgDown }
+            kind;
         Res res;
         Attn attn;
         Conv conv;  ///< the resampler's conv
+        Shortcut sc;
     };
 
     QwenVae() = default;
@@ -138,6 +161,7 @@ class QwenVae {
     mutable Flag gpu_used_;
 
     std::uint32_t z_ = 0, downs_ = 0;
+    std::uint32_t in_ch_ = 3, out_ch_ = 3;  ///< image channels
     std::vector<float> mean_, std_;
     // encoder: conv_in, layers (down blocks, then the mid block),
     // norm_out, conv_out, quant_conv

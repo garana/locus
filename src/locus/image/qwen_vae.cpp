@@ -100,12 +100,12 @@ struct Reader {
 
     Layer res_layer(const std::string& p, std::uint32_t in,
                     std::uint32_t out) const {
-        Layer l{Layer::Kind::kRes, res(p, in, out), {}, {}};
+        Layer l{Layer::Kind::kRes, res(p, in, out), {}, {}, {}};
         return l;
     }
 
     Layer attn_layer(const std::string& p, std::uint32_t c) const {
-        Layer l{Layer::Kind::kAttn, {}, {}, {}};
+        Layer l{Layer::Kind::kAttn, {}, {}, {}, {}};
         l.attn.g = vec(p + ".norm.gamma", c);
         l.attn.qkv = conv(p + ".to_qkv", c, 3 * c, 1);
         l.attn.proj = conv(p + ".proj", c, c, 1);
@@ -237,6 +237,67 @@ std::vector<float> attn_block(const QwenVae::Attn& a,
     return out;
 }
 
+/**
+ * QwenImage21DupUp3D on one frame (first_chunk): [in][h][w] to
+ * [out][h * fs][w * fs]. Each input channel is repeated, the result
+ * read as [out][ft][fs][fs] per pixel, and the last time slot kept.
+ */
+std::vector<float> dup_up(const QwenVae::Shortcut& s,
+                          std::span<const float> x, std::uint32_t h,
+                          std::uint32_t w) {
+    const std::uint32_t f = s.fs, oh = h * f, ow = w * f;
+    const std::uint32_t repeats = s.out * s.ft * f * f / s.in;
+    std::vector<float> out(std::size_t{s.out} * oh * ow);
+    parallel(s.out, [&](std::size_t o) {
+        for (std::uint32_t a = 0; a < f; ++a) {
+            for (std::uint32_t b = 0; b < f; ++b) {
+                const std::size_t e =
+                    ((o * s.ft + (s.ft - 1)) * f + a) * f + b;
+                const float* src = &x[e / repeats * std::size_t{h} * w];
+                for (std::uint32_t y = 0; y < h; ++y) {
+                    for (std::uint32_t xx = 0; xx < w; ++xx) {
+                        out[(o * oh + y * f + a) * ow + xx * f + b] =
+                            src[std::size_t{y} * w + xx];
+                    }
+                }
+            }
+        }
+    });
+    return out;
+}
+
+/**
+ * QwenImage21AvgDown3D on one frame: [in][h][w] to [out][h / fs][w /
+ * fs]. The frame is padded in front with ft - 1 zero frames; each
+ * pixel group and its time slots become channels c * factor + (t * fs
+ * + a) * fs + b, and every run of in * factor / out of them averages
+ * into one output channel (the zero slots count).
+ */
+std::vector<float> avg_down(const QwenVae::Shortcut& s,
+                            std::span<const float> x, std::uint32_t h,
+                            std::uint32_t w) {
+    const std::uint32_t f = s.fs, oh = h / f, ow = w / f;
+    const std::uint32_t factor = s.ft * f * f;
+    const std::uint32_t group = s.in * factor / s.out;
+    std::vector<float> out(std::size_t{s.out} * oh * ow);
+    parallel(s.out, [&](std::size_t o) {
+        for (std::uint32_t y = 0; y < oh; ++y) {
+            for (std::uint32_t xx = 0; xx < ow; ++xx) {
+                float sum = 0.0f;
+                for (std::uint32_t j = 0; j < group; ++j) {
+                    const std::size_t e = o * group + j;
+                    const std::size_t c = e / factor, r = e % factor;
+                    if (r / (f * f) != s.ft - 1) continue;  // a zero frame
+                    const std::uint32_t a = r / f % f, b = r % f;
+                    sum += x[(c * h + y * f + a) * w + xx * f + b];
+                }
+                out[(o * oh + y) * ow + xx] = sum / static_cast<float>(group);
+            }
+        }
+    });
+    return out;
+}
+
 }  // namespace
 
 QwenVae QwenVae::load(const gguf::GgufFile& g) {
@@ -260,6 +321,106 @@ QwenVae QwenVae::load(const gguf::GgufFile& g) {
     if (mult.size() < 2) throw gguf::Error("qwen vae: bad dim_mult");
     v.downs_ = static_cast<std::uint32_t>(mult.size() - 1);
     const Reader r{g};
+    // Qwen-Image 2.1's keys (i#1519); absent, Qwen-Image's VAE.
+    const auto u_or = [&](const std::string& k, std::uint32_t d) {
+        const auto x = g.get_uint(p + k);
+        return x && *x != 0 ? static_cast<std::uint32_t>(*x) : d;
+    };
+    v.in_ch_ = u_or("in_channels", 3);
+    v.out_ch_ = u_or("out_channels", 3);
+    const std::uint32_t dec_base = u_or("decoder_base_dim", base);
+    const gguf::Value* res_key = g.find(p + "is_residual");
+    const bool residual = res_key != nullptr &&
+                          res_key->type == gguf::ValueType::kBool &&
+                          res_key->b;
+    if (residual) {
+        // AutoencoderKLQwenImage21: residual up / down blocks, each
+        // ending in a Shortcut of its input.
+        const auto* ta = g.get_array(p + "temperal_downsample");
+        if (ta == nullptr || ta->size() + 1 != mult.size()) {
+            throw gguf::Error("qwen vae: temperal_downsample needs "
+                              "len(dim_mult) - 1 values");
+        }
+        std::vector<bool> tdown;
+        for (const auto& x : *ta) tdown.push_back(x.i != 0 || x.u != 0);
+        const std::size_t nb = mult.size();
+        Layer save{Layer::Kind::kSave, {}, {}, {}, {}};
+        if (g.find_tensor("encoder.conv_in.weight") != nullptr) {
+            std::vector<std::uint32_t> dims = {base};
+            for (auto m : mult) dims.push_back(base * m);
+            v.enc_in_ = r.conv("encoder.conv_in", v.in_ch_, dims[0], 3);
+            for (std::size_t i = 0; i < nb; ++i) {
+                const std::string b =
+                    "encoder.down_blocks." + std::to_string(i);
+                const bool down = i + 1 != nb;
+                std::uint32_t in = dims[i];
+                const std::uint32_t out = dims[i + 1];
+                v.enc_.push_back(save);
+                for (std::uint32_t j = 0; j < nres; ++j) {
+                    v.enc_.push_back(r.res_layer(
+                        b + ".resnets." + std::to_string(j), in, out));
+                    in = out;
+                }
+                if (down) {
+                    Layer l{Layer::Kind::kDown, {}, {}, {}, {}};
+                    l.conv = r.conv(b + ".downsampler.resample.1", out, out,
+                                    3);
+                    v.enc_.push_back(std::move(l));
+                }
+                Layer s{Layer::Kind::kAvgDown, {}, {}, {}, {}};
+                s.sc = {dims[i], out, down && tdown[i] ? 2u : 1u,
+                        down ? 2u : 1u};
+                v.enc_.push_back(s);
+            }
+            const std::uint32_t top = dims.back();
+            v.enc_.push_back(
+                r.res_layer("encoder.mid_block.resnets.0", top, top));
+            v.enc_.push_back(
+                r.attn_layer("encoder.mid_block.attentions.0", top));
+            v.enc_.push_back(
+                r.res_layer("encoder.mid_block.resnets.1", top, top));
+            v.enc_norm_ = r.vec("encoder.norm_out.gamma", top);
+            v.enc_out_ = r.conv("encoder.conv_out", top, 2 * v.z_, 3);
+            v.quant_ = r.conv("quant_conv", 2 * v.z_, 2 * v.z_, 1);
+        }
+        // Decoder: dim_mult reversed at decoder_base_dim; the time
+        // flags reversed (temperal_upsample).
+        std::vector<std::uint32_t> dims = {dec_base * mult.back()};
+        for (auto it = mult.rbegin(); it != mult.rend(); ++it) {
+            dims.push_back(dec_base * *it);
+        }
+        v.post_quant_ = r.conv("post_quant_conv", v.z_, v.z_, 1);
+        v.dec_in_ = r.conv("decoder.conv_in", v.z_, dims[0], 3);
+        v.dec_.push_back(
+            r.res_layer("decoder.mid_block.resnets.0", dims[0], dims[0]));
+        v.dec_.push_back(
+            r.attn_layer("decoder.mid_block.attentions.0", dims[0]));
+        v.dec_.push_back(
+            r.res_layer("decoder.mid_block.resnets.1", dims[0], dims[0]));
+        for (std::size_t i = 0; i < nb; ++i) {
+            const std::string b = "decoder.up_blocks." + std::to_string(i);
+            const bool up = i + 1 != nb;
+            std::uint32_t in = dims[i];
+            const std::uint32_t out = dims[i + 1];
+            if (up) v.dec_.push_back(save);
+            for (std::uint32_t j = 0; j <= nres; ++j) {
+                v.dec_.push_back(r.res_layer(
+                    b + ".resnets." + std::to_string(j), in, out));
+                in = out;
+            }
+            if (up) {
+                Layer l{Layer::Kind::kUp, {}, {}, {}, {}};
+                l.conv = r.conv(b + ".upsampler.resample.1", out, out, 3);
+                v.dec_.push_back(std::move(l));
+                Layer s{Layer::Kind::kDupUp, {}, {}, {}, {}};
+                s.sc = {dims[i], out, tdown[nb - 2 - i] ? 2u : 1u, 2u};
+                v.dec_.push_back(s);
+            }
+        }
+        v.dec_norm_ = r.vec("decoder.norm_out.gamma", dims.back());
+        v.dec_out_ = r.conv("decoder.conv_out", dims.back(), v.out_ch_, 3);
+        return v;
+    }
 
     // Encoder, when present (a decoder-only GGUF is allowed).
     if (g.find_tensor("encoder.conv_in.weight") != nullptr) {
@@ -283,7 +444,7 @@ QwenVae QwenVae::load(const gguf::GgufFile& g) {
                 in = out;
             }
             if (i + 1 != mult.size()) {
-                Layer l{Layer::Kind::kDown, {}, {}, {}};
+                Layer l{Layer::Kind::kDown, {}, {}, {}, {}};
                 l.conv = r.conv("encoder.down_blocks." +
                                     std::to_string(idx++) + ".resample.1",
                                 out, out, 3);
@@ -323,7 +484,7 @@ QwenVae QwenVae::load(const gguf::GgufFile& g) {
             in = out;
         }
         if (i + 1 != mult.size()) {
-            Layer l{Layer::Kind::kUp, {}, {}, {}};
+            Layer l{Layer::Kind::kUp, {}, {}, {}, {}};
             l.conv = r.conv(b + ".upsamplers.0.resample.1", out, out / 2, 3);
             v.dec_.push_back(std::move(l));
         }
@@ -375,8 +536,27 @@ std::vector<float> QwenVae::run(const std::vector<Layer>& layers,
                                 std::vector<float> x, std::uint32_t& c,
                                 std::uint32_t& h, std::uint32_t& w,
                                 const backend::Ops& op) const {
+    // A residual block's input, for the Shortcut that ends it.
+    std::vector<float> saved;
+    std::uint32_t sh = 0, sw = 0;
     for (const Layer& l : layers) {
         switch (l.kind) {
+            case Layer::Kind::kSave:
+                saved = x;
+                sh = h;
+                sw = w;
+                break;
+            case Layer::Kind::kDupUp:
+            case Layer::Kind::kAvgDown: {
+                const auto s = l.kind == Layer::Kind::kDupUp
+                                   ? dup_up(l.sc, saved, sh, sw)
+                                   : avg_down(l.sc, saved, sh, sw);
+                if (s.size() != x.size()) {
+                    throw std::logic_error("qwen vae: shortcut size");
+                }
+                for (std::size_t i = 0; i < x.size(); ++i) x[i] += s[i];
+                break;
+            }
             case Layer::Kind::kRes:
                 x = res_block(l.res, x, h, w, op);
                 c = l.res.c2.out;
@@ -430,9 +610,10 @@ std::vector<float> QwenVae::encode(std::span<const float> chw,
         throw std::invalid_argument("qwen vae: this GGUF has no encoder");
     }
     if (h == 0 || w == 0 || h % scale() != 0 || w % scale() != 0 ||
-        chw.size() != std::size_t{3} * h * w) {
+        chw.size() != std::size_t{in_ch_} * h * w) {
         throw std::invalid_argument(
-            "qwen vae: need [3][h][w], sides multiples of scale()");
+            "qwen vae: need [in_channels][h][w], sides multiples of "
+            "scale()");
     }
     if (&op == &backend::vulkan_image_ops()) gpu_used_.v.store(true);
     std::uint32_t c = enc_in_.out;
