@@ -27,17 +27,18 @@ that locus's image path is compared against (i#221 section 6).
           janus_understand.txt (the expanded prompt ids, the answer
           ids, then the RMS of the whole vision and aligner outputs).
 
-    python3 scripts/image/make-janus-goldens.py synth
-    python3 scripts/image/make-janus-goldens.py tokens --janus SRC --model DIR
-    python3 scripts/image/make-janus-goldens.py decode --janus SRC --model DIR
-    python3 scripts/image/make-janus-goldens.py vision --janus SRC --model DIR
+    run-offline.sh janus scripts/image/make-janus-goldens.py synth
+    run-offline.sh janus scripts/image/make-janus-goldens.py tokens --model DIR
+    run-offline.sh janus scripts/image/make-janus-goldens.py decode --model DIR
+    run-offline.sh janus scripts/image/make-janus-goldens.py vision --model DIR
 
-SRC is a checkout of github.com/deepseek-ai/Janus and DIR the
-deepseek-ai/Janus-Pro-1B snapshot (pytorch_model.bin, loaded with
-torch's weights_only default). Tested with Python 3.10, torch 2.14.1,
-transformers 4.47.1, numpy 2.2.6, Janus commit 1daa72f, Janus-Pro-1B
-revision 960ab33191f61342a4c60ae74d8dc356a39fafcb. With those, the
-outputs' sha256 (on an M2 Pro, CPU):
+DIR is the deepseek-ai/Janus-Pro-1B snapshot (pytorch_model.bin, read
+weights-only: transformers' from_pretrained under torch >= 2.6). The
+janus lock (scripts/pyenv/janus.lock: torch 2.14.1, transformers
+4.47.1, numpy 2.2.6) and the Janus package vendored in janus_ref
+(commit 1daa72f, unchanged) are the versions the goldens were made
+with, Janus-Pro-1B revision 960ab33191f61342a4c60ae74d8dc356a39fafcb.
+The outputs' sha256 (on an M2 Pro, CPU):
 
   janus_tokens.txt
     0ce2d1d59db0d0d99471cd275c0ce37be9eceb824eb9f9e1820bf1bf122df703
@@ -51,7 +52,10 @@ outputs' sha256 (on an M2 Pro, CPU):
     6f91da23cbd9ceade9a62e416fa5934bf7b3c8e7ce45fd99256a628501279105
 
 The tokens are an f32 CPU argmax, so another machine can tip a near
-tie; regenerate there and compare before trusting a mismatch.
+tie; regenerate there and compare before trusting a mismatch. On an M4
+Max with the janus lock, janus_tokens.txt and the prompt and answer ids
+come out the same; the float outputs move by rounding (decode 4.4e-7,
+vision 4.1e-6, synth 1.1e-6 relative RMS).
 """
 import argparse
 import pathlib
@@ -105,16 +109,22 @@ def lcg_fill(tensors):
         flat.copy_(torch.from_numpy(vals))
 
 
-def import_janus(src):
-    sys.path.insert(0, str(pathlib.Path(src).resolve()))
+def janus_path():
+    """The vendored Janus package (scripts/image/janus_ref, commit
+    1daa72f, unchanged) first on sys.path, by absolute path, so the
+    import also works under run-offline.sh's python -I."""
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent /
+                           "janus_ref"))
+
+
+def import_janus():
+    janus_path()
     from janus.models import vq_model  # noqa: E402
     return vq_model
 
 
 def cmd_synth(args):
-    vq = import_janus(args.janus) if args.janus else None
-    if vq is None:
-        sys.exit("synth needs --janus SRC (for the reference Decoder class)")
+    vq = import_janus()
     torch.manual_seed(0)
     dec = vq.Decoder(**SYNTH).eval()
     post = torch.nn.Conv2d(SYNTH_CODEBOOK[1], SYNTH["z_channels"], 1)
@@ -139,7 +149,7 @@ def cmd_synth(args):
 
 
 def load_janus(args):
-    sys.path.insert(0, str(pathlib.Path(args.janus).resolve()))
+    janus_path()
     from janus.models import MultiModalityCausalLM, VLChatProcessor  # noqa
     proc = VLChatProcessor.from_pretrained(args.model)
     model = MultiModalityCausalLM.from_pretrained(
@@ -267,11 +277,10 @@ def cmd_vision(args):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("stage", choices=["synth", "tokens", "decode", "vision"])
-    ap.add_argument("--janus", help="checkout of deepseek-ai/Janus")
     ap.add_argument("--model", help="Janus-Pro-1B snapshot directory")
     args = ap.parse_args()
-    if args.stage != "synth" and not (args.janus and args.model):
-        sys.exit("tokens / decode need --janus and --model")
+    if args.stage != "synth" and not args.model:
+        sys.exit("tokens / decode / vision need --model")
     {"synth": cmd_synth, "tokens": cmd_tokens, "decode": cmd_decode,
      "vision": cmd_vision}[args.stage](args)
 

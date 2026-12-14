@@ -15,11 +15,11 @@ locus's decoder and resize are compared against (i#241).
   long side to 32, pad to a square with the mean's gray) of src.png
   and of its transpose, as HWC bytes.
 
-    python3 scripts/image/make-image-goldens.py --janus SRC
+    run-offline.sh janus scripts/image/make-image-goldens.py
 
-SRC is a checkout of github.com/deepseek-ai/Janus. Tested with Python
-3.10, Pillow 12.3.0, numpy 2.2.6, torchvision 0.29.1, Janus commit
-1daa72f.
+The janus lock (scripts/pyenv/janus.lock: Pillow 12.3.0, numpy 2.2.6,
+torchvision 0.29.1) and the Janus package vendored in janus_ref
+(commit 1daa72f) reproduce every committed file byte for byte.
 """
 import argparse
 import pathlib
@@ -48,10 +48,11 @@ def pattern():
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--janus", required=True, help="Janus checkout")
-    args = ap.parse_args()
-    sys.path.insert(0, str(pathlib.Path(args.janus).resolve()))
+    argparse.ArgumentParser().parse_args()
+    # The vendored Janus package (janus_ref, commit 1daa72f, unchanged),
+    # by absolute path so python -I finds it.
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent /
+                           "janus_ref"))
     from janus.models.image_processing_vlm import VLMImageProcessor  # noqa
 
     OUT.mkdir(parents=True, exist_ok=True)

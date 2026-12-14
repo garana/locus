@@ -13,16 +13,16 @@ into a fresh Janus VQModel decoder and compares decode_code() with the
 checkpoint's own on fixed random codes; it exits non-zero if they
 differ by more than 1e-5.
 
-Dev-time tool: needs a checkout of github.com/deepseek-ai/Janus (for
-the reference classes) and the Janus-Pro snapshot (pytorch_model.bin,
-loaded with torch's weights_only default). Tested with Python 3.10,
-torch 2.14.1, gguf 0.19.0, numpy 2.2.6, Janus commit 1daa72f,
-Janus-Pro-1B revision 960ab33191f61342a4c60ae74d8dc356a39fafcb:
+Dev-time tool: needs the Janus-Pro snapshot (pytorch_model.bin, read
+weights-only), Janus-Pro-1B revision
+960ab33191f61342a4c60ae74d8dc356a39fafcb. The reference classes come
+from the Janus package vendored in janus_ref (commit 1daa72f), and the
+janus lock pins torch 2.14.1, gguf 0.19.0 and numpy 2.2.6:
 
-    python3 scripts/image/convert-janus-vq16.py --janus SRC --model DIR \\
+    run-offline.sh janus scripts/image/convert-janus-vq16.py --model DIR \\
         --out tests/models/janus-vq16-decoder.gguf
 
-With those versions the output (197 tensors, 170 MB) has sha256
+The output (197 tensors, 170 MB) has sha256
 3d243856e4f917b37d2731e9ae85543a193b96b6bce3148ec46d65904f20b672.
 """
 import argparse
@@ -41,12 +41,14 @@ KEEP = ("quantize.embedding.weight", "post_quant_conv.", "decoder.")
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--janus", required=True, help="Janus checkout")
     ap.add_argument("--model", required=True, help="Janus-Pro snapshot")
     ap.add_argument("--out", required=True, help="output .gguf path")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
-    sys.path.insert(0, str(pathlib.Path(args.janus).resolve()))
+    # The vendored Janus package (janus_ref, commit 1daa72f, unchanged),
+    # by absolute path so python -I finds it.
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent /
+                           "janus_ref"))
     from janus.models import vq_model  # noqa: E402
 
     # weights_only: tensors only, never the pickle's code (i#1540).
