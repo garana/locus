@@ -62,6 +62,35 @@ class QwenImage21Dit {
     Prefix prefill(std::span<const float> text, std::uint32_t n_text,
                    const backend::Ops& op) const;
 
+    /** A latent grid: rows x columns of 64-channel tokens. */
+    struct Grid {
+        std::uint32_t h = 0, w = 0;
+    };
+
+    /**
+     * The prefix with condition images (i#1528), as the reference's
+     * forward lays it out: the text states with each image's run of pad
+     * rows (h w / 4 rows: each pad stands for 2 x 2 latent tokens)
+     * replaced by its h x w latent tokens through img_in, as one image
+     * block. Text attends causally; an image block sees everything
+     * before it and all of itself. RoPE: text counts up on all three
+     * axes; a block's frame axis takes the next position and its grid
+     * is centred on zero, and the position then moves on by max(h, w).
+     *
+     * @param text n_text rows of context_dim() floats (the pads' rows
+     *     are replaced, so their values do not matter).
+     * @param pad_rows The pads' row indices, increasing, image by image.
+     * @param latents The images' tokens, image by image, row-major,
+     *     channels() floats each.
+     * @param grids Each image's latent grid (even sides).
+     * @throws std::invalid_argument on mismatched sizes.
+     */
+    Prefix prefill_edit(std::span<const float> text, std::uint32_t n_text,
+                        std::span<const std::uint32_t> pad_rows,
+                        std::span<const float> latents,
+                        std::span<const Grid> grids,
+                        const backend::Ops& op) const;
+
     /**
      * One evaluation of the target: img_in on its latent tokens, every
      * block at t with full attention over the prefix and the target,
@@ -95,15 +124,24 @@ class QwenImage21Dit {
     void rope(std::span<const std::int32_t> pos, std::uint32_t n,
               std::vector<float>& c, std::vector<float>& s) const;
     /** One block on n tokens x: the attention reads the given extra keys
-     *  and values (kv_n rows, may be 0) before the tokens' own; causal
-     *  makes the tokens' own part causal. k_out / v_out, when set, get
-     *  the tokens' keys and values. */
+     *  and values (kv_n rows, may be 0) before the tokens' own. horizon,
+     *  when set, holds one count per token: token i sees the extra rows
+     *  and its tokens 0 .. horizon[i] - 1 (block-causal); empty, every
+     *  token sees all. k_out / v_out, when set, get the tokens' keys and
+     *  values. */
     void block(const Block& b, std::span<float> x, std::uint32_t n,
                std::span<const float> mod, std::span<const float> c,
                std::span<const float> s, std::span<const float> kv_k,
-               std::span<const float> kv_v, std::uint32_t kv_n, bool causal,
+               std::span<const float> kv_v, std::uint32_t kv_n,
+               std::span<const std::uint32_t> horizon,
                const backend::Ops& op, std::vector<float>* k_out,
                std::vector<float>* v_out) const;
+    /** The prefix pass on x (n rows of width) at RoPE positions pos,
+     *  block-causal by horizon. */
+    Prefix run_prefix(std::vector<float> x, std::uint32_t n,
+                      std::span<const std::int32_t> pos,
+                      std::span<const std::uint32_t> horizon,
+                      std::uint32_t next, const backend::Ops& op) const;
 
     std::uint32_t width_ = 0, heads_ = 0, head_dim_ = 0, ffn_ = 0,
                   in_ch_ = 0, out_ch_ = 0, ctx_ = 0, t_ch_ = 0;

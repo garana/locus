@@ -237,6 +237,19 @@ and several give 1024 x 1024. A request goes to it when its `model`
 starts with `hidream`, or always when no other edit model is loaded.
 CPU backends only, as its generations.
 
+A Qwen-Image 2.1 folder whose text encoder GGUF holds the vision tower
+(`scripts/image/convert-qwen-image-21.py --text-out`; Qwen Research
+License, non-commercial use only) makes `/v1/images/edits` run its
+edits, as QwenImage21Pipeline does with `image`: `image` is one base64
+PNG or JPEG (or `data:` URL) or an array of up to 10; each is resized
+to about `resolution` x `resolution` pixels (default 1024, from 256 to
+2048), read by the text encoder through its vision tower, and its VAE
+latents join the transformer's prefix. `prompt`, `steps` (40, 2 to
+100) and `seed` are as for its generations; without `size` the output
+takes the last image's aspect at that area. A request goes to it when
+its `model` starts with `qwen-image-2.1`, or always unless HiDream-O1's
+edits are loaded.
+
 A Qwen-Image directory (the same GGUFs without the mmproj, and the
 text-to-image transformer, Qwen/Qwen-Image's or Qwen/Qwen-Image-2512's,
 whose VAE and text encoder are Qwen-Image's) makes

@@ -5,10 +5,13 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "locus/backend/registry.hpp"
 #include "locus/gguf/gguf.hpp"
+#include "locus/image/image_input.hpp"
+#include "locus/image/qwen3_vision.hpp"
 #include "locus/image/qwen_image_21_dit.hpp"
 #include "locus/image/qwen_image_sampler.hpp"
 #include "locus/image/qwen_vae.hpp"
@@ -85,8 +88,56 @@ class QwenImage21Pipeline {
     /** @throws std::invalid_argument on a bad request. */
     static void validate(const Request& r);
 
+    /** @returns Whether the text GGUF holds the vision tower (edits). */
+    bool may_edit() const { return vision_ != nullptr; }
+
+    /**
+     * The pipeline's calculate_dimensions: (width, height) of about
+     * area pixels at aspect ratio (width / height), each rounded (half
+     * to even, as Python's round) to a multiple of 32.
+     */
+    static std::pair<std::uint32_t, std::uint32_t> dimensions(
+        double area, double ratio);
+
+    /**
+     * An edit (i#1528), as __call__ with `image`: each reference resized
+     * (LANCZOS) to dimensions(resolution^2, its aspect), its RGBA copy
+     * (alpha 1: the references are opaque RGB) VAE-encoded (the mode,
+     * normalized) and its RGB copy through the vision tower; the
+     * image-conditioned prompt (qwen_image_21_text::prompt_ids_edit);
+     * the transformer's prefix with each reference as an image block
+     * (QwenImage21Dit::prefill_edit); then generate_from's loop.
+     *
+     * @param refs One or more opaque references.
+     * @param resolution The pipeline's output_resolution (1024).
+     * @returns [4][h][w] in [-1, 1]; empty when stopped.
+     * @throws std::invalid_argument on a bad request or no vision tower.
+     */
+    std::vector<float> edit_from(std::span<const float> noise,
+                                 const Request& r, std::span<const Rgb8> refs,
+                                 std::uint32_t resolution,
+                                 const backend::Ops& op,
+                                 const std::function<bool()>& alive) const;
+
+    /** edit_from with locus's seeded noise, as RGB bytes (generate's
+     *  form). */
+    std::vector<std::uint8_t> edit(const Request& r, std::span<const Rgb8> refs,
+                                   std::uint32_t resolution,
+                                   const backend::Ops& op,
+                                   const std::function<bool()>& alive) const;
+
   private:
     QwenImage21Pipeline() = default;
+    /** The loop and the decode from a filled prefix. */
+    std::vector<float> denoise(const QwenImage21Dit::Prefix& prefix,
+                               std::span<const float> noise,
+                               const Request& r, const backend::Ops& op,
+                               const std::function<bool()>& alive) const;
+    /** locus's seeded start noise, packed. */
+    std::vector<float> start_noise(const Request& r) const;
+    /** h x w x 3 bytes from [4][h][w]. */
+    static std::vector<std::uint8_t> to_rgb(std::span<const float> img,
+                                            std::uint32_t h, std::uint32_t w);
     std::vector<std::unique_ptr<gguf::GgufFile>> owned_;
     std::vector<std::string> paths_;
     std::unique_ptr<model::TransformerModel> lm_;
@@ -94,6 +145,7 @@ class QwenImage21Pipeline {
     std::unique_ptr<QwenImage21Dit> dit_;
     std::unique_ptr<QwenVae> vae_;
     std::unique_ptr<QwenImageSampler> sampler_;
+    std::unique_ptr<Qwen3Vision> vision_;  ///< null without a tower
 };
 
 }  // namespace locus::image

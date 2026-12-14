@@ -4188,3 +4188,80 @@ TEST_CASE("images edits endpoint serves hidream-o1",
         CHECK(got.h == 96);
     }
 }
+
+// i#1528: Qwen-Image 2.1 behind /v1/images/edits (the small parts; the
+// text GGUF with its vision tower): bad requests are 400s; one image or
+// two at resolution 256 give a PNG of the asked size with the model name
+// (the pipeline's edits are checked against diffusers in
+// test_qwen_image_21.cpp).
+TEST_CASE("images edits endpoint serves qwen image 2.1",
+          "[server][image][qwen-image-21]") {
+    const std::string m = std::string(LOCUS_SOURCE_DIR) + "/tests/models/";
+    const std::vector<std::string> parts = {"qwen-image-21-text-2l-bf16.gguf",
+                                            "qwen-image-21-2b-bf16.gguf",
+                                            "qwen-image-21-vae.gguf"};
+    for (const auto& f : parts) {
+        if (!std::filesystem::exists(m + f)) SKIP(f + " absent");
+    }
+    if (!locus::image::Qwen3Vision::present(
+            locus::gguf::GgufFile::open(m + parts[0]))) {
+        SKIP("the text GGUF has no vision tower; reconvert it with "
+             "--vision-blocks 9");
+    }
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("locus-qi21e-dir-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    for (const auto& f : parts) {
+        std::filesystem::create_symlink(m + f, dir / f);
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    locus::server::OpenAiServer::Options o;
+    o.image_model_dir = dir.string();
+    TestServer ts(model, tok, o);
+    httplib::Client c("127.0.0.1", ts.port);
+    c.set_read_timeout(600, 0);
+    auto post = [&](const json& j) {
+        return c.Post("/v1/images/edits", j.dump(), "application/json");
+    };
+    const std::string prompt = "Make the apple blue";
+    const std::string img = golden_png_b64();
+    json eleven = json::array();
+    for (int i = 0; i < 11; ++i) eleven.push_back(img);
+    for (const json& bad :
+         {json{{"prompt", prompt}},
+          json{{"prompt", prompt}, {"image", eleven}},
+          json{{"prompt", prompt}, {"image", img}, {"resolution", 100}},
+          json{{"prompt", prompt}, {"image", img}, {"size", "100x64"}},
+          json{{"prompt", prompt}, {"image", img}, {"steps", 1}}}) {
+        INFO(bad.dump().substr(0, 120));
+        auto res = post(bad);
+        REQUIRE_RES(res);
+        REQUIRE(res->status == 400);
+    }
+    for (const json& images : {json(img), json::array({img, img})}) {
+        auto res = post({{"prompt", prompt},
+                         {"image", images},
+                         {"resolution", 256},
+                         {"size", "96x64"},
+                         {"steps", 2},
+                         {"seed", 6}});
+        REQUIRE_RES(res);
+        INFO(res->body.substr(0, 300));
+        REQUIRE(res->status == 200);
+        CHECK(res->get_header_value("X-Image-Seed") == "6");
+        CHECK(res->get_header_value("X-Model") == "qwen-image-2.1");
+        const json body = json::parse(res->body);
+        REQUIRE(body["data"].size() == 1);
+        const auto got = png_test::parse_stored_png(
+            unbase64(body["data"][0]["b64_json"].get<std::string>()));
+        CHECK(got.w == 96);
+        CHECK(got.h == 64);
+    }
+    std::filesystem::remove_all(dir);
+}
