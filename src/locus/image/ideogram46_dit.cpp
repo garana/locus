@@ -241,6 +241,26 @@ std::vector<float> Ideogram46Dit::forward(
     linear1(op, adaln_proj_.w, adaln_proj_.b, tc, c);
     for (float& v : c) v = silu(v);
 
+    std::vector<float> cosv, sinv;
+    rope(pos, n, cosv, sinv);
+
+    // On the Vulkan or Metal image ops every block runs on the GPU
+    // (i#1556), which builds the stream itself (i#1559);
+    // LOCUS_FLUX_GPU=0 keeps it on the CPU, as for FLUX.
+    const bool vk = &op == &backend::vulkan_image_ops() &&
+                    backend::VulkanSeq::available();
+    const bool mt = &op == &backend::metal::image_ops() &&
+                    backend::metal::Seq::available();
+    const char* env = std::getenv("LOCUS_FLUX_GPU");
+    if ((vk || mt) && (env == nullptr || std::string(env) != "0")) {
+        return vk ? forward_gpu<backend::VulkanSeq>(text, n_txt, ref, n_ref,
+                                                    x, n_img, c, cosv, sinv,
+                                                    op, trace)
+                  : forward_gpu<backend::metal::Seq>(text, n_txt, ref, n_ref,
+                                                     x, n_img, c, cosv, sinv,
+                                                     op, trace);
+    }
+
     // The stream: each kind's projection, plus both indicator rows.
     std::vector<float> h(std::size_t{n} * w);
     if (n_txt > 0) {
@@ -258,25 +278,6 @@ std::vector<float> Ideogram46Dit::forward(
         const float* b = ref_ind_.data() + (rf ? w : 0);
         float* o = h.data() + std::size_t{r} * w;
         for (std::uint32_t i = 0; i < w; ++i) o[i] += a[i] + b[i];
-    }
-
-    std::vector<float> cosv, sinv;
-    rope(pos, n, cosv, sinv);
-
-    // On the Vulkan or Metal image ops every block runs on the GPU
-    // (i#1556); LOCUS_FLUX_GPU=0 keeps it on the CPU, as for FLUX.
-    const bool vk = &op == &backend::vulkan_image_ops() &&
-                    backend::VulkanSeq::available();
-    const bool mt = &op == &backend::metal::image_ops() &&
-                    backend::metal::Seq::available();
-    const char* env = std::getenv("LOCUS_FLUX_GPU");
-    if ((vk || mt) && (env == nullptr || std::string(env) != "0")) {
-        return vk ? forward_gpu<backend::VulkanSeq>(text, n_txt, ref, n_ref,
-                                                    x, n_img, c, cosv, sinv,
-                                                    op, trace)
-                  : forward_gpu<backend::metal::Seq>(text, n_txt, ref, n_ref,
-                                                     x, n_img, c, cosv, sinv,
-                                                     op, trace);
     }
 
     std::vector<float> nrm(std::size_t{n} * w), q(nrm.size()), k(nrm.size()),
