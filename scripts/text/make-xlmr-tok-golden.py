@@ -6,9 +6,10 @@ tests/test_t5_tokenizer.cpp (i#502). The vocab is bge-m3's, so the test
 needs bge-m3-q8_0.gguf (ggml-org/bge-m3-Q8_0-GGUF, commit 9eba04c).
 
 Needs llama.cpp's llama-tokenize (tested with build 12110, commit
-cd959bae9). Python's standard library only:
+cd959bae9; build 12977 gives the same file). Python's standard library
+only, run offline in the lora lock:
 
-    python3 -I scripts/text/make-xlmr-tok-golden.py \\
+    run-offline.sh lora scripts/text/make-xlmr-tok-golden.py \\
         --model tests/models/bge-m3-q8_0.gguf \\
         --llama-tokenize /opt/homebrew/bin/llama-tokenize \\
         --out tests/golden/xlmr_tokenizer.jsonl

@@ -5,18 +5,24 @@ pairs, from one of:
 
 - llama.cpp's llama-server --rerank (tested with build 12110, commit
   cd959bae9; run on the CPU) on a GGUF from
-  scripts/text/convert-xlmr-reranker.py; Python's standard library only:
+  scripts/text/convert-xlmr-reranker.py; Python's standard library only.
+  The script starts llama-server and talks to it over HTTP, so it runs
+  in run-loopback.sh (127.0.0.1 only), not run-offline.sh. The scores
+  depend on the llama.cpp build: build 12977 moves the second query's
+  by up to 0.057.
 
-    python3 -I scripts/text/make-rerank-golden.py \\
+    run-loopback.sh lora scripts/text/make-rerank-golden.py \\
         --model tests/models/bge-reranker-v2-m3-q8_0.gguf \\
         --llama-server /opt/homebrew/bin/llama-server \\
         --out tests/golden/bge_rerank.json
 
 - transformers' XLMRobertaForSequenceClassification (4.46.3, torch
   2.5.1, float32) on the original weights, BAAI/bge-reranker-v2-m3 at
-  commit 953dc6f (model.safetensors sha256 d9e3e081...edb5286):
+  commit 953dc6f (model.safetensors sha256 d9e3e081...edb5286); the
+  lora lock pins those versions and gives the committed file byte for
+  byte:
 
-    python3 -I scripts/text/make-rerank-golden.py --hf DIR \\
+    run-offline.sh lora scripts/text/make-rerank-golden.py --hf DIR \\
         --out tests/golden/bge_rerank_hf.json
 """
 import argparse
