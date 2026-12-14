@@ -157,7 +157,10 @@ std::vector<float> qwen_edit_denoise(
     std::vector<float> x(noise.begin(), noise.end());
     x.insert(x.end(), ref.begin(), ref.end());
     const std::span<float> lat(x.data(), n_noise * ch);
-    for (std::uint32_t i = 0; i < steps; ++i) {
+    // As many steps as the schedule holds: a stored schedule
+    // (sample_sigmas, i#1530) fixes the count whatever steps asks.
+    const auto n_steps = static_cast<std::uint32_t>(sig.size() - 1);
+    for (std::uint32_t i = 0; i < n_steps; ++i) {
         if (alive && !alive()) return {};
         const float t = FluxSampler::model_sigma(sig[i]);
         auto v = dit.forward(x, seg_span, prompt.rows, prompt.n, t, op);

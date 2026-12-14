@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "gguf_builder.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/image/qwen_image_dit.hpp"
 #include "locus/image/qwen_vae.hpp"
@@ -157,4 +158,34 @@ TEST_CASE("qwen edit denoising matches the pipeline",
             {1, kRefH / 8, kRefW / 8}, QwenEditText{pos, kTxt},
             QwenEditText{neg, kNeg}, kCfg, kSteps),
         std::invalid_argument);
+
+    // i#1530: a stored schedule (sample_sigmas) fixes the step count, so
+    // a request for 40 steps runs its 2 and reads no sigma past the end.
+    GgufBuilder b;
+    const std::string p = "qwen_image.sampler.";
+    const std::vector<float> stored = {1.0f, 0.5f};
+    b.header(0, 8)
+        .kv_bool(p + "use_dynamic_shifting", false)
+        .kv_f64(p + "shift", 1.0)
+        .kv_f64(p + "base_shift", 0.5)
+        .kv_f64(p + "max_shift", 0.9)
+        .kv_f64(p + "shift_terminal", 0.0)
+        .kv_u32(p + "base_image_seq_len", 256)
+        .kv_u32(p + "max_image_seq_len", 8192)
+        .kv_f32_array(p + "sample_sigmas", stored);
+    const std::vector<std::byte> img_s(b.bytes().begin(), b.bytes().end());
+    const auto gs = locus::gguf::GgufFile::parse(img_s);
+    const auto fixed = QwenImageSampler::load(gs);
+    REQUIRE(fixed.fixed_steps() == 2);
+    std::uint32_t polls = 0;
+    const auto lat2 = locus::image::qwen_edit_denoise(
+        dit, fixed, noise, {1, kOutH / 8, kOutW / 8}, ref,
+        {1, kRefH / 8, kRefW / 8}, QwenEditText{pos, kTxt},
+        QwenEditText{neg, kNeg}, kCfg, 40, locus::backend::best_backend().ops,
+        [&] {
+            ++polls;
+            return true;
+        });
+    CHECK(polls == 2);
+    CHECK(lat2.size() == n_lat);
 }

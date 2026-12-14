@@ -99,6 +99,8 @@ struct QwenEditText {
  *     dit.channels() values.
  * @param ref The reference image's packed latents
  *     (qwen_edit_reference_latents), ref_seg's tokens.
+ * @param steps The steps asked for; a stored schedule (the sampler's
+ *     fixed_steps()) runs its own count instead.
  * @param op The backend ops for the MMDiT.
  * @param alive When set, polled before each step; false cancels.
  * @returns The final packed latents, noise's size, or empty when
