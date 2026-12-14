@@ -1,6 +1,6 @@
 # locus
 
-Pure C/C++ LLM inference server: CPU, Vulkan and CUDA backends,
+Pure C/C++ LLM inference server: CPU, Vulkan, CUDA and Metal backends,
 paged KV cache, continuous batching, OpenAI and Anthropic APIs, with a
 minimal vendored dependency surface. Design and rationale:
 docs/DESIGN.md. Current state: README.md.

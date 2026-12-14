@@ -1,9 +1,10 @@
 # locus
 
 A pure C/C++ LLM inference server. It runs on the CPU, on any Vulkan
-GPU (Apple GPUs through MoltenVK included) and on CUDA, and it can run
-models larger than RAM by streaming weights from disk. It serves the
-OpenAI and Anthropic HTTP APIs, with a small, vendored dependency set.
+GPU (Apple GPUs through MoltenVK included), on CUDA and on Apple GPUs
+through Metal, and it can run models larger than RAM by streaming
+weights from disk. It serves the OpenAI and Anthropic HTTP APIs, with a
+small, vendored dependency set.
 
 - Design and rationale: [docs/DESIGN.md](docs/DESIGN.md)
 - Supported clients and endpoints: [docs/CLIENTS.md](docs/CLIENTS.md)
@@ -271,11 +272,10 @@ UD-IQ1_S, 203 GB, streamed on a 32 GB machine) and Moonlight-16B-A3B
   time needs about 82). docs/COMPARISON.md compares the speech, image
   and video models with other tools on the same weights; on the x86
   CPU a video DiT step takes about 8x PyTorch's (#982).
-- Performance: prefill on Apple GPUs at 44% of Metal's (#10:
-  MoltenVK exposes no cooperative matrix, so a native Metal backend is
-  being built, #865 to #868), CPU prefill on an M2 Pro with
-  `LOCUS_CPU_FAST` at 66% of llama.cpp's on a 561-token prompt (both
-  use Accelerate; 110% of it at 1680 tokens).
+- Performance: CPU prefill on an M2 Pro with `LOCUS_CPU_FAST` at 66%
+  of llama.cpp's on a 561-token prompt (both use Accelerate; 110% of
+  it at 1680 tokens). The Metal backend runs Llama 1B and Qwen2.5 0.5B
+  at 0.89x to 0.97x of llama.cpp Metal on an M2 Pro (#1074).
 - Multi-server inference, pipeline and expert parallel (#409, #24).
 - Waiting on hardware: the multi-GPU weight pager needs several GPUs
   (#62).
@@ -429,7 +429,12 @@ measurements behind each choice: [docs/HOSTS.md](docs/HOSTS.md).
 | scalar  | portable reference, every weight type                                                              |
 | vulkan  | the whole forward pass on the GPU: matmuls, norms, RoPE, paged attention, MoE routing              |
 | cuda    | matvec and attention on the GPU (paged weight pool, f32 or f16 KV cache copy); the rest on the CPU |
-| metal   | Apple GPUs (#10): llama, qwen2, qwen3 and MoE on the GPU, else CPU; no image DiTs yet              |
+| metal   | Apple GPUs (#10): llama, qwen2, qwen3 and MoE on the GPU, else CPU; the FLUX and PixArt DiTs       |
+
+The Qwen-Image DiT and Janus's vision tower have Metal paths too,
+tested against the CPU, but the server runs them on Vulkan where the
+device shares host memory, else on the CPU (`diffusion_engine()` and
+`vision_engine()` in `server.cpp`).
 
 Without `--backend` or `LOCUS_BACKEND`, a Mac runs a model on metal
 when metal's whole-token forward takes it (an f32 or f16 KV cache),
