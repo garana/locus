@@ -41,6 +41,8 @@ import snac as snac_mod
 import torch
 import torch.nn.functional as F
 
+import snac_weights
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import hf_source  # noqa: E402
 
@@ -253,7 +255,8 @@ def main():
     # The shipped decoder adds random noise (NoiseBlock); locus runs it
     # without, so compare against the same deterministic graph.
     snac_mod.layers.NoiseBlock.forward = lambda self, x: x
-    model = snac_mod.SNAC.from_pretrained(a.repo).eval()
+    # Weights-only, unlike SNAC.from_pretrained (i#1540).
+    model = snac_weights.load(a.repo).eval()
     check_layout(model)
     sd = model.state_dict()
 

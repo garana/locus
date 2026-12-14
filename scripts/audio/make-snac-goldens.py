@@ -34,6 +34,8 @@ import snac as snac_mod
 import torch
 from torch.nn.utils import parametrize
 
+import snac_weights
+
 GOLDEN = pathlib.Path(__file__).resolve().parents[2] / "tests" / "golden"
 # The rate lists tests/test_snac.cpp decodes, and its frame count.
 SYNTH_RATES = ([2, 2], [4, 2, 2, 2])
@@ -201,7 +203,8 @@ def cmd_speech(a):
         layers[2] += [c[2], c[3], c[5], c[6]]
 
     no_noise()
-    model = snac_mod.SNAC.from_pretrained("hubertsiuzdak/snac_24khz").eval()
+    # Weights-only, unlike SNAC.from_pretrained (i#1540).
+    model = snac_weights.load("hubertsiuzdak/snac_24khz").eval()
     wav = decode(model, layers)
     rms = float(np.sqrt(np.mean(wav ** 2)))
     peak = float(np.max(np.abs(wav)))

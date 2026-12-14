@@ -342,9 +342,9 @@ of these hold:
   them in a sandbox with no network; the older ones record the
   versions they were tested with (#1540 moves them over).
   Model weights are read from safetensors or GGUF files, except
-  Janus's and SNAC's, published only as pickles: their scripts still
-  unpickle `pytorch_model.bin`, and Janus's import its repo's code from
-  a checkout (#1540).
+  Janus's and SNAC's, published only as pickles, which load through
+  torch's weights-only mode; Janus's scripts import its repo's code
+  from a checkout (#1540).
 
 ## Run
 

@@ -81,7 +81,9 @@ def main():
     if [p["type"] for p in pre] != ["Split"] * 5 + ["Digits", "ByteLevel"]:
         sys.exit("pre-tokenizer is not the deepseek-llm sequence")
 
-    sd = torch.load(d / "pytorch_model.bin", map_location="cpu")
+    # weights_only: tensors only, never the pickle's code (i#1540).
+    sd = torch.load(d / "pytorch_model.bin", map_location="cpu",
+                    weights_only=True)
     n_vocab = cfg["vocab_size"]
     n_head = cfg["num_attention_heads"]
     n_kv = cfg.get("num_key_value_heads", n_head)
