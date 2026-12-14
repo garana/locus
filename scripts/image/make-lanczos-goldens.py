@@ -5,10 +5,12 @@ for a downscale, an upscale and a one-axis change. locus's
 resize_lanczos must match them exactly (i#372: VaeImageProcessor's
 resample for the FLUX Kontext reference image).
 
-    python3 -I scripts/image/make-lanczos-goldens.py \\
+    run-offline.sh qwen21 scripts/image/make-lanczos-goldens.py \\
         --dir tests/golden/image_input
 
-Tested with Python 3.12, Pillow 13.0.0, numpy.
+The qwen21 lock (Pillow 13.0.0) reproduces the committed files byte for
+byte; these sizes take the horizontal-first pass, which Pillow 12 shares
+(i#1553).
 """
 import argparse
 import pathlib
