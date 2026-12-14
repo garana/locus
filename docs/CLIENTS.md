@@ -16,7 +16,7 @@ own docs.
 | GET  /v1/models (and /{id})   | OpenAI    | model discovery                             |
 | POST /v1/audio/speech         | OpenAI    | Orpheus-TTS; needs `--audio-decoder`        |
 | POST /v1/images/generations   | OpenAI    | Janus, PixArt, FLUX, Qwen-Image, HiDream    |
-| POST /v1/images/edits         | OpenAI    | Qwen-Image-Edit, Kontext, HiDream; JSON     |
+| POST /v1/images/edits         | OpenAI    | Qwen-Image-Edit, FLUX, HiDream; JSON        |
 | POST /v1/videos               | OpenAI    | LTX-Video job; see Video output             |
 | GET  /v1/videos/{id}          | OpenAI    | the job: status, progress, error            |
 | GET  /v1/videos/{id}/content  | OpenAI    | the MP4 of a completed job                  |
@@ -251,6 +251,18 @@ latents join the transformer's prefix. `prompt`, `steps` (40, 2 to
 takes the last image's aspect at that area. A request goes to it when
 its `model` starts with `qwen-image-2.1`, or always unless HiDream-O1's
 edits are loaded.
+
+A FLUX.2 klein folder (its VAE GGUF holds the encoder, as
+`convert-flux2.py --vae-out` writes it) makes `/v1/images/edits` run
+its edits, as Flux2KleinPipeline does with `image`: `image` is one
+base64 PNG or JPEG (or `data:` URL) or an array of up to 10, each 64
+pixels a side or more with an aspect ratio up to 8. Each is resized
+down to about 1024 x 1024 pixels when larger, cropped to multiples of
+16, and its VAE latents join the image tokens in every DiT call.
+`prompt`, `steps` and `seed` are as for its generations; without
+`size` the output takes the first image's prepared size. A request goes
+to it when its `model` starts with `flux2`, or always unless
+HiDream-O1's edits are loaded.
 
 A Qwen-Image directory (the same GGUFs without the mmproj, and the
 text-to-image transformer, Qwen/Qwen-Image's or Qwen/Qwen-Image-2512's,

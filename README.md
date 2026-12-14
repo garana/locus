@@ -89,8 +89,9 @@ OpenAI and Anthropic HTTP APIs, with a small, vendored dependency set.
   the same character or scene in a new picture, or HiDream-O1-Image on
   one to eight reference images (its Qwen3-VL vision tower reads them;
   their patches join the target's), or Qwen-Image 2.1 on one to ten
-  (its text encoder reads them; their latents join its prefix). On a
-  Vulkan GPU with
+  (its text encoder reads them; their latents join its prefix), or
+  FLUX.2 klein on one to ten (their VAE latents join the image
+  tokens). On a Vulkan GPU with
   unified memory, whatever backend the language model uses, the
   PixArt and FLUX DiTs run each whole step on the GPU with their
   activations resident, and the VAE convolutions run on the GPU
@@ -141,7 +142,7 @@ OpenAI and Anthropic HTTP APIs, with a small, vendored dependency set.
 | From \ To | Text                                         | Image                                                                               | Video                                    |
 |-----------|----------------------------------------------|-------------------------------------------------------------------------------------|------------------------------------------|
 | Text      | completions, chat, messages, responses       | `/v1/images/generations`: Janus-Pro, PixArt, FLUX.1, FLUX.2, Qwen-Image, HiDream-O1 | `/v1/videos`: LTX-Video                  |
-| Image     | chat with an image: Janus-Pro-1B, Qwen2.5-VL | `/v1/images/edits`: Qwen-Image-Edit, FLUX.1 Kontext, HiDream-O1                     | `/v1/videos` with `input_reference`: LTX |
+| Image     | chat with an image: Janus-Pro-1B, Qwen2.5-VL | `/v1/images/edits`: Qwen-Image-Edit, FLUX.1 Kontext, FLUX.2, HiDream-O1             | `/v1/videos` with `input_reference`: LTX |
 | Video     | no                                           | no                                                                                  | no                                       |
 
 Speech (text to audio) is `/v1/audio/speech`. How these run together:

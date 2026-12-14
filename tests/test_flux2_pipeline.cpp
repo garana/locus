@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,42 @@ std::vector<float> read_f32(const std::string& path) {
     std::vector<float> v(b.size() / 4);
     std::memcpy(v.data(), b.data(), v.size() * 4);
     return v;
+}
+
+/** make-flux2-pipeline-golden.py's pattern(): byte (x, y, c) is
+ *  (7 x + 13 y + 50 c + (x y) % 31) % 256. */
+locus::image::Rgb8 pattern(std::uint32_t w, std::uint32_t h) {
+    locus::image::Rgb8 img;
+    img.w = w;
+    img.h = h;
+    img.rgb.resize(std::size_t{w} * h * 3);
+    for (std::uint32_t y = 0; y < h; ++y) {
+        for (std::uint32_t x = 0; x < w; ++x) {
+            for (std::uint32_t c = 0; c < 3; ++c) {
+                img.rgb[(std::size_t{y} * w + x) * 3 + c] =
+                    static_cast<std::uint8_t>(
+                        (7 * x + 13 * y + 50 * c + (x * y) % 31) % 256);
+            }
+        }
+    }
+    return img;
+}
+
+/** The pipeline's postprocess of img ([3][h][w]) against want
+ *  ([h][w][3] in [0, 1]): the rms error over the reference's rms. */
+double rel_rms(const std::vector<float>& img, const float* want,
+               std::size_t plane) {
+    double err = 0.0, norm = 0.0;
+    for (std::size_t px = 0; px < plane; ++px) {
+        for (std::size_t c = 0; c < 3; ++c) {
+            const double got =
+                std::clamp(img[c * plane + px] / 2.0f + 0.5f, 0.0f, 1.0f);
+            const double w = want[px * 3 + c];
+            err += (got - w) * (got - w);
+            norm += w * w;
+        }
+    }
+    return std::sqrt(err / norm);
 }
 
 }  // namespace
@@ -128,4 +165,112 @@ TEST_CASE("flux2 pipeline matches diffusers on small real parts",
     REQUIRE_THROWS_AS(
         p->generate_from(noise, req, locus::backend::best_backend().ops, {}),
         std::invalid_argument);
+}
+
+// i#1516: prepare_reference on a 1100 x 1000 pattern (over 1024 x 1024
+// pixels: the LANCZOS resize to the target area, then the crop to
+// multiples of 16) against Flux2KleinPipeline.__call__'s preprocessing
+// (make-flux2-pipeline-golden.py --edit): the size, and every 97th byte
+// exactly; then the refusals check_image_input makes.
+TEST_CASE("flux2 reference preprocessing matches diffusers",
+          "[flux2][image]") {
+    std::ifstream f(kDir + "golden/flux2_reference_prep.u8",
+                    std::ios::binary);
+    REQUIRE(f.good());
+    const std::vector<unsigned char> blob(
+        (std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    REQUIRE(blob.size() > 8);
+    std::uint32_t w = 0, h = 0;
+    std::memcpy(&w, blob.data(), 4);
+    std::memcpy(&h, blob.data() + 4, 4);
+    const auto r = Flux2Pipeline::prepare_reference(pattern(1100, 1000));
+    REQUIRE(r.w == w);
+    REQUIRE(r.h == h);
+    REQUIRE(r.w == 1072);
+    REQUIRE(r.h == 976);
+    const std::size_t plane = std::size_t{r.w} * r.h;
+    std::size_t bad = 0, n = 0;
+    for (std::size_t i = 0; i < plane * 3; i += 97, ++n) {
+        const std::size_t px = i / 3, c = i % 3;
+        const float v = r.chw[c * plane + px];
+        // Undo 2 x / 255 - 1 to the byte, as the script does.
+        const auto b =
+            static_cast<int>(std::lround((v + 1.0f) / 2.0f * 255.0f));
+        if (b != blob[8 + n]) ++bad;
+    }
+    REQUIRE(8 + n == blob.size());
+    CHECK(bad == 0);
+
+    // Under the area: only the crop, the first pixel at (left, top).
+    const auto small = pattern(100, 70);
+    const auto s = Flux2Pipeline::prepare_reference(small);
+    CHECK(s.w == 96);
+    CHECK(s.h == 64);
+    CHECK(s.chw[0] == 2.0f * (small.rgb[(3 * 100 + 2) * 3] / 255.0f) - 1.0f);
+
+    REQUIRE_THROWS_AS(Flux2Pipeline::prepare_reference(pattern(63, 100)),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(Flux2Pipeline::prepare_reference(pattern(64, 520)),
+                      std::invalid_argument);
+}
+
+// i#1516: edits on the small real parts against Flux2KleinPipeline
+// .__call__ with `image` set to one, then two, synthetic references
+// (pattern() at 100 x 70 and 72 x 136; make-flux2-pipeline-golden.py
+// --edit), the start noise and the request as the text to image test's.
+TEST_CASE("flux2 edits match diffusers on small real parts",
+          "[flux2][image][e2e]") {
+    const std::string text_p = kDir + "models/flux2-klein-text-10l-bf16.gguf";
+    const std::string dit_p = kDir + "models/flux2-klein-1x1-bf16.gguf";
+    const std::string vae_p = kDir + "models/flux2-klein-vae.gguf";
+    for (const auto* p : {&text_p, &dit_p, &vae_p}) {
+        if (!std::filesystem::exists(*p)) {
+            SKIP(*p + " absent; see scripts/image/convert-flux2.py");
+        }
+    }
+    const auto tg = locus::gguf::GgufFile::open(text_p);
+    const auto dg = locus::gguf::GgufFile::open(dit_p);
+    const auto vg = locus::gguf::GgufFile::open(vae_p);
+    const auto p = Flux2Pipeline::from_parts(tg, dg, vg);
+    REQUIRE(p->may_edit());
+
+    Flux2Pipeline::Request req;
+    req.prompt = "A red fox sitting in fresh snow, morning light";
+    req.width = 96;
+    req.height = 64;
+    req.steps = 2;
+    req.max_sequence_length = 32;
+    req.text_taps = {3, 6, 9};
+    const std::size_t plane = std::size_t{64} * 96;
+    const auto ref = read_f32(kDir + "golden/flux2_klein_edit.f32");
+    REQUIRE(ref.size() == 2 + 2 * plane * 3);
+    REQUIRE(ref[0] == 64.0f);
+    REQUIRE(ref[1] == 96.0f);
+
+    const std::uint32_t n_img = (64 / 16) * (96 / 16);
+    std::vector<float> noise(std::size_t{n_img} * p->channels());
+    std::uint32_t s = 4242;
+    for (float& x : noise) {
+        s = s * 1664525u + 1013904223u;
+        x = (static_cast<float>(s >> 8) / 16777216.0f - 0.5f) * 0.5f * 4.0f;
+    }
+    const std::vector<Flux2Pipeline::Reference> refs = {
+        Flux2Pipeline::prepare_reference(pattern(100, 70)),
+        Flux2Pipeline::prepare_reference(pattern(72, 136))};
+    for (std::size_t n = 1; n <= 2; ++n) {
+        const auto img = p->edit_from(
+            noise, req, std::span(refs.data(), n),
+            locus::backend::best_backend().ops, {});
+        REQUIRE(img.size() == 3 * plane);
+        const double rel = rel_rms(img, ref.data() + 2 + (n - 1) * plane * 3,
+                                   plane);
+        WARN(n << " reference(s): error " << rel << " relative rms");
+        CHECK(rel <= 1e-4);
+    }
+    // The references change the image: without them the result is far
+    // from the one-reference golden.
+    const auto plain = p->generate_from(noise, req,
+                                        locus::backend::best_backend().ops,
+                                        {});
+    CHECK(rel_rms(plain, ref.data() + 2, plane) > 1e-2);
 }

@@ -18,8 +18,17 @@ The start noise is given: H / 16 x W / 16 tokens of 128 LCG values
 The matching GGUFs: convert-flux2.py --text-out --text-layers 10,
 --dit-out --blocks 1,1, --vae-out.
 
+With --edit (i#1516) it writes flux2_klein_edit.f32 instead: the same
+call with `image` set to one, then two, synthetic references (pattern()
+at 100 x 70 and 72 x 136, so the crop to multiples of 16 runs), as H, W,
+then both images. It also writes flux2_reference_prep.u8: the
+preprocessing of a 1100 x 1000 pattern (over 1024 x 1024 pixels, so the
+LANCZOS resize to the target area runs), as the prepared width and
+height (uint32 LE), then every 97th byte of its RGB, before the scaling
+to [-1, 1].
+
     run-offline.sh qwen2511 scripts/image/make-flux2-pipeline-golden.py \\
-        --model DIR
+        --model DIR [--edit]
 
 The sha256 is printed.
 """
@@ -29,6 +38,7 @@ import json
 import pathlib
 
 import numpy as np
+import PIL.Image
 import torch
 from diffusers import (AutoencoderKLFlux2, FlowMatchEulerDiscreteScheduler,
                        Flux2KleinPipeline, Flux2Transformer2DModel)
@@ -50,9 +60,40 @@ def lcg(state, n):
     return out, state
 
 
+def pattern(w, h):
+    """A synthetic RGB image the C++ test rebuilds: byte (x, y, c) is
+    (7 x + 13 y + 50 c + (x y) % 31) % 256."""
+    y, x = np.mgrid[0:h, 0:w]
+    img = np.stack([(7 * x + 13 * y + 50 * c + (x * y) % 31) % 256
+                    for c in range(3)], axis=-1).astype(np.uint8)
+    return PIL.Image.fromarray(img, "RGB")
+
+
+def reference_prep(pipe):
+    """__call__'s preprocessing of one image, before the normalize."""
+    img = pattern(1100, 1000)
+    pipe.image_processor.check_image_input(img)
+    w, h = img.size
+    if w * h > 1024 * 1024:
+        img = pipe.image_processor._resize_to_target_area(img, 1024 * 1024)
+        w, h = img.size
+    m = pipe.vae_scale_factor * 2
+    w, h = (w // m) * m, (h // m) * m
+    t = pipe.image_processor.preprocess(img, height=h, width=w,
+                                        resize_mode="crop")
+    # preprocess ends with 2 x / 255 - 1; undo it to the bytes.
+    rgb = np.rint((t[0].permute(1, 2, 0).numpy() + 1.0) / 2.0 * 255.0)
+    data = np.array([w, h], "<u4").tobytes() + \
+        rgb.astype(np.uint8).ravel()[::97].tobytes()
+    out = GOLDEN / "flux2_reference_prep.u8"
+    out.write_bytes(data)
+    print(out.name, hashlib.sha256(data).hexdigest(), w, h)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
+    ap.add_argument("--edit", action="store_true")
     a = ap.parse_args()
     mdir = pathlib.Path(a.model)
 
@@ -88,6 +129,26 @@ def main():
     x, _ = lcg(SEED, hp * wp * 128)
     tokens = torch.from_numpy(x * np.float32(4.0)).view(hp * wp, 128)
     latents = tokens.T.reshape(1, 128, hp, wp).contiguous()
+    if a.edit:
+        reference_prep(pipe)
+        refs = [pattern(100, 70), pattern(72, 136)]
+        imgs = []
+        for n in (1, 2):
+            with torch.no_grad():
+                img = pipe(prompt=PROMPT, image=refs[:n], height=H, width=W,
+                           num_inference_steps=STEPS,
+                           latents=latents.clone(),
+                           max_sequence_length=MAX_LEN,
+                           text_encoder_out_layers=TAPS,
+                           output_type="np").images
+            assert img.shape == (1, H, W, 3), img.shape
+            imgs.append(np.asarray(img, np.float32).ravel())
+        blob = np.concatenate([np.array([H, W], np.float32)] + imgs)
+        data = blob.astype("<f4").tobytes()
+        out = GOLDEN / "flux2_klein_edit.f32"
+        out.write_bytes(data)
+        print(out.name, hashlib.sha256(data).hexdigest())
+        return
     with torch.no_grad():
         img = pipe(prompt=PROMPT, height=H, width=W,
                    num_inference_steps=STEPS, latents=latents,

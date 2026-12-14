@@ -2496,7 +2496,8 @@ void OpenAiServer::install_routes() {
                 kinds.push_back("image");
             }
             if ((flux_ && flux_->may_edit()) || qwen_edit_ ||
-                hidream_vision_ || (qwen21_ && qwen21_->may_edit())) {
+                hidream_vision_ || (qwen21_ && qwen21_->may_edit()) ||
+                (flux2_ && flux2_->may_edit())) {
                 kinds.push_back("image-edit");
             }
             if (ltxv_) kinds.push_back("video");
@@ -5259,12 +5260,111 @@ void OpenAiServer::install_routes() {
         }
     };
 
+    // FLUX.2 klein edits (i#1516): image is one base64 PNG or JPEG (or a
+    // data: URL), or an array of up to 10. Without size, the output takes
+    // the first reference's prepared size (the pipeline's default).
+    auto handle_flux2_edit = [this](const http::Request& req,
+                                    http::ServerResponse& res,
+                                    const http::RequestContext& ctx) {
+        try {
+            const json body = http::parse_json(req.body);
+            image::Flux2Pipeline::Request p;
+            p.prompt = require_prompt(body);
+            require_one_image(body);
+            require_b64_json(body);
+            if (!body.contains("image") ||
+                !(body["image"].is_string() ||
+                  (body["image"].is_array() && !body["image"].empty() &&
+                   body["image"].size() <= 10))) {
+                throw std::invalid_argument(
+                    "image must be a base64 PNG or JPEG, a data: URL of one, "
+                    "or an array of 1 to 10 of them");
+            }
+            image::DecodeLimits lim;
+            lim.max_bytes = opt_.max_body_bytes;
+            std::vector<image::Flux2Pipeline::Reference> refs;
+            const json list = body["image"].is_array()
+                                  ? body["image"]
+                                  : json::array({body["image"]});
+            for (const auto& im : list) {
+                refs.push_back(image::Flux2Pipeline::prepare_reference(
+                    image::decode_image(
+                        image_input_bytes(im, opt_.max_body_bytes), lim)));
+            }
+            p.width = refs.front().w;
+            p.height = refs.front().h;
+            if (body.contains("size")) {
+                std::tie(p.width, p.height) =
+                    parse_size_wxh(body_string(body, "size"));
+                if (p.width < 64 || p.height < 64 || p.width > 2048 ||
+                    p.height > 2048 || p.width % 16 != 0 ||
+                    p.height % 16 != 0) {
+                    throw std::invalid_argument(
+                        "size sides must be multiples of 16 from 64 to "
+                        "2048");
+                }
+            }
+            if (body.contains("steps")) {
+                const auto& v = body["steps"];
+                if (!v.is_number_integer() || v.get<std::int64_t>() < 1 ||
+                    v.get<std::int64_t>() > 50) {
+                    throw std::invalid_argument(
+                        "steps must be an integer from 1 to 50");
+                }
+                p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
+            }
+            p.seed = read_seed(body);
+            const auto& op = *diffusion_engine().ops;
+            image::Flux2Pipeline::Timing took;
+            std::vector<std::uint8_t> rgb;
+            {
+                const auto lk = try_image_lock(image_mu_, res, 60);
+                if (!lk.owns_lock()) return;
+                rgb = flux2_->edit(p, refs, op, ctx.client_alive, &took);
+            }
+            if (rgb.empty()) {
+                res.status = 499;  // the client went away
+                return;
+            }
+            const auto png =
+                image::encode_png(rgb, {.w = p.width, .h = p.height});
+            res.set_header("X-Image-Seed", std::to_string(p.seed));
+            set_model_headers(res, image_headers_);
+            res.set_header("Server-Timing",
+                           "encode;dur=" + std::to_string(took.encode) +
+                               ", denoise;dur=" +
+                               std::to_string(took.denoise) +
+                               ", decode;dur=" + std::to_string(took.decode));
+            set_png_reply(res, png);
+        } catch (const std::exception& e) {
+            set_error(res, e);
+        }
+    };
+
     auto handle_edits = [this, handle_flux, handle_qwen_edit,
-                         handle_hidream_edit,
-                         handle_qwen21_edit](const http::Request& req,
-                                             http::ServerResponse& res,
-                                             const http::RequestContext& ctx) {
+                         handle_hidream_edit, handle_qwen21_edit,
+                         handle_flux2_edit](const http::Request& req,
+                                            http::ServerResponse& res,
+                                            const http::RequestContext& ctx) {
         auth_event("create", "images.edits", ctx.identity);
+        // FLUX.2 klein (its VAE GGUF with the encoder): a model that
+        // starts with "flux2", or every edit when HiDream-O1's tower is
+        // not loaded.
+        const bool flux2_edits = flux2_ && flux2_->may_edit();
+        if (flux2_edits) {
+            bool named = false;
+            try {
+                const json b = http::parse_json(req.body);
+                named = b.contains("model") && b["model"].is_string() &&
+                        b["model"].get<std::string>().rfind("flux2", 0) == 0;
+            } catch (const std::exception&) {
+                // handle_flux2_edit reports the parse error
+            }
+            if (named || !hidream_vision_) {
+                handle_flux2_edit(req, res, ctx);
+                return;
+            }
+        }
         // Qwen-Image 2.1 (its text GGUF with the vision tower): a model
         // that starts with "qwen-image-2.1", or every edit when
         // HiDream-O1's tower is not loaded.
@@ -5298,7 +5398,7 @@ void OpenAiServer::install_routes() {
                 // handle_hidream_edit reports the parse error
             }
             if (named || (!qwen_edit_ && !(flux_ && flux_->may_edit()) &&
-                          !qwen21_edits)) {
+                          !qwen21_edits && !flux2_edits)) {
                 handle_hidream_edit(req, res, ctx);
                 return;
             }

@@ -11,6 +11,7 @@
 #include "locus/gguf/gguf.hpp"
 #include "locus/image/flux2_dit.hpp"
 #include "locus/image/flux2_text.hpp"
+#include "locus/image/image_input.hpp"
 #include "locus/image/sd_vae.hpp"
 #include "locus/model/transformer.hpp"
 #include "locus/tok/tokenizer.hpp"
@@ -100,6 +101,54 @@ class Flux2Pipeline {
                                      const std::function<bool()>& alive,
                                      Timing* timing = nullptr) const;
 
+    /** A reference image as the pipeline hands it to the VAE. */
+    struct Reference {
+        std::vector<float> chw;  ///< [3][h][w] in [-1, 1]
+        std::uint32_t w = 0, h = 0;  ///< multiples of 16
+    };
+
+    /**
+     * __call__'s preprocessing of one `image` (i#1516): each side 64 or
+     * more and an aspect ratio up to 8 (Flux2ImageProcessor's
+     * check_image_input); over 1024 x 1024 pixels, a LANCZOS resize to
+     * int(side x sqrt(2^20 / area)) a side; each side floored to a
+     * multiple of 16 by a center crop (no resample); then x / 255 x 2 - 1
+     * in float32.
+     *
+     * @throws std::invalid_argument on a size the reference refuses.
+     */
+    static Reference prepare_reference(const Rgb8& img);
+
+    /** @returns Whether the VAE GGUF holds the encoder (edits). */
+    bool may_edit() const { return vae_->has_encoder(); }
+
+    /**
+     * An edit (i#1516), as __call__ with `image`: each reference's VAE
+     * latents (encode_packed) follow the noise tokens in every DiT call,
+     * with position ids (10 + 10 k, row, column, 0) for reference k; the
+     * velocity of the noise tokens alone steps them. The schedule's mu
+     * counts the noise tokens only, as the reference's does. With no
+     * reference this is generate_from.
+     *
+     * @param refs prepare_reference's results.
+     * @throws std::invalid_argument on a bad request, or references
+     *     without may_edit().
+     */
+    std::vector<float> edit_from(std::span<const float> noise,
+                                 const Request& req,
+                                 std::span<const Reference> refs,
+                                 const backend::Ops& op,
+                                 const std::function<bool()>& alive,
+                                 Timing* timing = nullptr) const;
+
+    /** edit_from with generate's seeded noise, as RGB bytes; empty when
+     *  cancelled. */
+    std::vector<std::uint8_t> edit(const Request& req,
+                                   std::span<const Reference> refs,
+                                   const backend::Ops& op,
+                                   const std::function<bool()>& alive,
+                                   Timing* timing = nullptr) const;
+
     /** @returns The packed latent channels per token (128). */
     std::uint32_t channels() const { return dit_->channels(); }
     /** @returns The GGUFs load_dir used, by name. */
@@ -107,6 +156,9 @@ class Flux2Pipeline {
 
   private:
     Flux2Pipeline() = default;
+
+    /** generate's seeded start noise, packed. */
+    std::vector<float> seeded_noise(const Request& req) const;
 
     std::vector<std::unique_ptr<gguf::GgufFile>> files_;
     std::vector<std::string> paths_;

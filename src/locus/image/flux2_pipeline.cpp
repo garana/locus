@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -105,9 +106,65 @@ std::unique_ptr<Flux2Pipeline> Flux2Pipeline::load_dir(
     return p;
 }
 
+Flux2Pipeline::Reference Flux2Pipeline::prepare_reference(const Rgb8& img) {
+    if (img.w < 64 || img.h < 64 ||
+        std::max(static_cast<double>(img.w) / img.h,
+                 static_cast<double>(img.h) / img.w) > 8.0) {
+        throw std::invalid_argument(
+            "flux2: reference images need sides of 64 or more and an "
+            "aspect ratio up to 8");
+    }
+    Rgb8 src = img;
+    constexpr double kArea = 1024.0 * 1024.0;
+    const double area = static_cast<double>(img.w) * img.h;
+    if (area > kArea) {
+        // _resize_to_target_area: int() truncates, as in Python.
+        const double s = std::sqrt(kArea / area);
+        src = resize_lanczos(img, static_cast<std::uint32_t>(img.w * s),
+                             static_cast<std::uint32_t>(img.h * s));
+    }
+    Reference r;
+    r.w = src.w / 16 * 16;
+    r.h = src.h / 16 * 16;
+    // _resize_and_crop: a center crop, left and top floored.
+    const std::uint32_t left = (src.w - r.w) / 2, top = (src.h - r.h) / 2;
+    const std::size_t plane = std::size_t{r.w} * r.h;
+    r.chw.resize(3 * plane);
+    for (std::uint32_t y = 0; y < r.h; ++y) {
+        for (std::uint32_t x = 0; x < r.w; ++x) {
+            const std::size_t s =
+                (std::size_t{top + y} * src.w + left + x) * 3;
+            for (std::size_t c = 0; c < 3; ++c) {
+                // pil_to_numpy then normalize, in float32.
+                const float v = static_cast<float>(src.rgb[s + c]) / 255.0f;
+                r.chw[c * plane + std::size_t{y} * r.w + x] = 2.0f * v - 1.0f;
+            }
+        }
+    }
+    return r;
+}
+
 std::vector<float> Flux2Pipeline::generate_from(
     std::span<const float> noise, const Request& req, const backend::Ops& op,
     const std::function<bool()>& alive, Timing* timing) const {
+    return edit_from(noise, req, {}, op, alive, timing);
+}
+
+std::vector<float> Flux2Pipeline::edit_from(
+    std::span<const float> noise, const Request& req,
+    std::span<const Reference> refs, const backend::Ops& op,
+    const std::function<bool()>& alive, Timing* timing) const {
+    if (!refs.empty() && !may_edit()) {
+        throw std::invalid_argument(
+            "flux2: edits need the VAE's encoder (convert-flux2.py "
+            "--vae-out writes it)");
+    }
+    for (const auto& r : refs) {
+        if (r.w == 0 || r.h == 0 || r.w % 16 != 0 || r.h % 16 != 0 ||
+            r.chw.size() != std::size_t{3} * r.w * r.h) {
+            throw std::invalid_argument("flux2: reference size");
+        }
+    }
     if (req.width == 0 || req.height == 0 || req.width % 16 != 0 ||
         req.height % 16 != 0 || req.steps == 0 || req.steps > 100) {
         throw std::invalid_argument(
@@ -135,27 +192,45 @@ std::vector<float> Flux2Pipeline::generate_from(
     for (std::uint32_t l = 0; l < n_txt; ++l) {
         txt_ids[std::size_t{l} * 4 + 3] = static_cast<float>(l);
     }
-    std::vector<float> img_ids(std::size_t{n_img} * 4, 0.0f);
-    for (std::uint32_t r = 0; r < hp; ++r) {
-        for (std::uint32_t c = 0; c < wp; ++c) {
-            const std::size_t k = (std::size_t{r} * wp + c) * 4;
-            img_ids[k + 1] = static_cast<float>(r);
-            img_ids[k + 2] = static_cast<float>(c);
+    // The noise tokens' ids (0, row, column, 0), then each reference's
+    // (prepare_image_latents: _prepare_image_ids with scale 10) after its
+    // packed latents.
+    std::vector<float> img_ids;
+    std::vector<float> x(noise.begin(), noise.end());
+    const auto add_ids = [&](float t, std::uint32_t rows,
+                             std::uint32_t cols) {
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            for (std::uint32_t c = 0; c < cols; ++c) {
+                img_ids.insert(img_ids.end(), {t, static_cast<float>(r),
+                                               static_cast<float>(c), 0.0f});
+            }
         }
+    };
+    add_ids(0.0f, hp, wp);
+    std::uint32_t n_all = n_img;
+    for (std::size_t k = 0; k < refs.size(); ++k) {
+        if (alive && !alive()) return {};
+        const auto& r = refs[k];
+        const auto lat = vae_->encode_packed(r.chw, r.h, r.w, op);
+        x.insert(x.end(), lat.begin(), lat.end());
+        add_ids(10.0f + 10.0f * static_cast<float>(k), r.h / 16, r.w / 16);
+        n_all += (r.h / 16) * (r.w / 16);
     }
     if (timing != nullptr) timing->encode = ms_since(t0);
 
     t0 = std::chrono::steady_clock::now();
     const auto sig = FluxSampler::dynamic_sigmas(
         req.steps, FluxSampler::empirical_mu(n_img, req.steps));
-    std::vector<float> x(noise.begin(), noise.end());
+    // The noise tokens lead x; the references' stay fixed.
+    const std::span<float> lat(x.data(), std::size_t{n_img} * ch);
     for (std::uint32_t i = 0; i < req.steps; ++i) {
         if (alive && !alive()) return {};
-        const auto v = dit_->forward(x, img_ids, n_img, text, txt_ids, n_txt,
-                                     FluxSampler::model_sigma(sig[i]), 0.0f,
-                                     op);
-        FluxSampler::step(x, v, sig[i], sig[i + 1]);
+        auto v = dit_->forward(x, img_ids, n_all, text, txt_ids, n_txt,
+                               FluxSampler::model_sigma(sig[i]), 0.0f, op);
+        v.resize(std::size_t{n_img} * ch);
+        FluxSampler::step(lat, v, sig[i], sig[i + 1]);
     }
+    x.resize(std::size_t{n_img} * ch);
     if (timing != nullptr) timing->denoise = ms_since(t0);
 
     t0 = std::chrono::steady_clock::now();
@@ -164,9 +239,7 @@ std::vector<float> Flux2Pipeline::generate_from(
     return img;
 }
 
-std::vector<std::uint8_t> Flux2Pipeline::generate(
-    const Request& req, const backend::Ops& op,
-    const std::function<bool()>& alive, Timing* timing) const {
+std::vector<float> Flux2Pipeline::seeded_noise(const Request& req) const {
     if (req.width % 16 != 0 || req.height % 16 != 0 || req.width == 0 ||
         req.height == 0) {
         throw std::invalid_argument("flux2: width and height multiples of 16");
@@ -183,7 +256,23 @@ std::vector<std::uint8_t> Flux2Pipeline::generate(
             noise[std::size_t{t} * ch + c] = chw[std::size_t{c} * n_img + t];
         }
     }
-    const auto img = generate_from(noise, req, op, alive, timing);
+    return noise;
+}
+
+std::vector<std::uint8_t> Flux2Pipeline::generate(
+    const Request& req, const backend::Ops& op,
+    const std::function<bool()>& alive, Timing* timing) const {
+    const auto img = generate_from(seeded_noise(req), req, op, alive, timing);
+    if (img.empty()) return {};
+    return SdVaeDecoder::to_rgb8(img, req.height, req.width);
+}
+
+std::vector<std::uint8_t> Flux2Pipeline::edit(
+    const Request& req, std::span<const Reference> refs,
+    const backend::Ops& op, const std::function<bool()>& alive,
+    Timing* timing) const {
+    const auto img =
+        edit_from(seeded_noise(req), req, refs, op, alive, timing);
     if (img.empty()) return {};
     return SdVaeDecoder::to_rgb8(img, req.height, req.width);
 }
