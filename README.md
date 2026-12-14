@@ -351,7 +351,7 @@ of these hold:
   Model weights are read from safetensors or GGUF files, except
   Janus's and SNAC's, published only as pickles, which load through
   torch's weights-only mode; Janus's scripts import its repo's code
-  from a checkout (#1540).
+  from a vendored copy at a pinned commit.
 
 ## Run
 

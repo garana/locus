@@ -26,12 +26,12 @@ so every weight is exact (F16 would round the smallest ones); --outtype
 f16 / f32 are the alternatives. Norms, biases, the patch-embed conv,
 the position table and the janus.* tensors are F32.
 
-Dev-time tool: needs the Janus-Pro snapshot (pytorch_model.bin,
-loaded with torch's weights_only default, tokenizer.json, config.json).
-Tested with Python 3.10, torch 2.14.1, gguf 0.19.0, numpy 2.2.6,
-Janus-Pro-1B revision 960ab33191f61342a4c60ae74d8dc356a39fafcb:
+Dev-time tool: needs the Janus-Pro snapshot (pytorch_model.bin, read
+weights-only, tokenizer.json, config.json), Janus-Pro-1B revision
+960ab33191f61342a4c60ae74d8dc356a39fafcb; the janus lock pins torch
+2.14.1, gguf 0.19.0 and numpy 2.2.6:
 
-    python3 scripts/image/convert-janus.py --model DIR \\
+    run-offline.sh janus scripts/image/convert-janus.py --model DIR \\
         --out tests/models/janus-pro-1b-f16.gguf
 
 With those versions the F16 output (3.5 GB, written before the vit.*
