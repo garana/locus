@@ -39,11 +39,18 @@ double bilinear(double x) {
     return 0.0;
 }
 
+/** Pillow's box kernel, support 0.5. */
+double box(double x) {
+    if (x > -0.5 && x <= 0.5) return 1.0;
+    return 0.0;
+}
+
 /** A resampling kernel and its support at scale 1. */
 struct Filter {
     double (*fn)(double);
     double support;
 };
+constexpr Filter kBox{&box, 0.5};
 constexpr Filter kBicubic{&bicubic, 2.0};
 constexpr Filter kLanczos{&lanczos, 3.0};
 constexpr Filter kBilinear{&bilinear, 1.0};
@@ -209,6 +216,10 @@ Rgb8 resize_lanczos(const Rgb8& in, std::uint32_t w, std::uint32_t h) {
 
 Rgb8 resize_bilinear(const Rgb8& in, std::uint32_t w, std::uint32_t h) {
     return resample(in, w, h, kBilinear);
+}
+
+Rgb8 resize_box(const Rgb8& in, std::uint32_t w, std::uint32_t h) {
+    return resample(in, w, h, kBox);
 }
 
 Rgb8 fit_square(const Rgb8& in, std::uint32_t side, std::uint32_t min_size,

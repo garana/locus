@@ -462,3 +462,131 @@ TEST_CASE("hidream-o1 edit step matches the reference on 2 layers",
     CHECK(with <= 1e-4);
     CHECK(without >= 10 * with);
 }
+
+namespace {
+
+/** The test image of make-hidream-edit-image-golden.py. */
+locus::image::Rgb8 edit_test_image(std::uint32_t w, std::uint32_t h) {
+    locus::image::Rgb8 im{w, h, {}};
+    im.rgb.resize(std::size_t{w} * h * 3);
+    for (std::uint32_t y = 0; y < h; ++y) {
+        for (std::uint32_t x = 0; x < w; ++x) {
+            for (std::uint32_t c = 0; c < 3; ++c) {
+                im.rgb[(std::size_t{y} * w + x) * 3 + c] =
+                    static_cast<std::uint8_t>(
+                        (x * 3 + y * 5 + c * 101 + (x * y) % 7) % 256);
+            }
+        }
+    }
+    return im;
+}
+
+}  // namespace
+
+// i#1513: the reference images' preprocessing against Pillow running
+// the reference's resize_pilimage (BOX halving, BICUBIC, center crop)
+// and calculate_dimensions with LANCZOS
+// (scripts/image/make-hidream-edit-image-golden.py; keep CASES and the
+// image in sync): the resized bytes exactly, the condition copy's size
+// and hash.
+TEST_CASE("hidream-o1 edit preprocessing matches Pillow",
+          "[hidream][image]") {
+    std::ifstream f(kGolden + "hidream_o1_edit_refs.u8", std::ios::binary);
+    REQUIRE(f.good());
+    const std::vector<char> b((std::istreambuf_iterator<char>(f)),
+                              std::istreambuf_iterator<char>());
+    std::size_t at = 0;
+    const auto u32 = [&] {
+        REQUIRE(at + 4 <= b.size());
+        std::uint32_t v = 0;
+        std::memcpy(&v, b.data() + at, 4);
+        at += 4;
+        return v;
+    };
+    const auto fnv1a = [](const std::vector<std::uint8_t>& v) {
+        std::uint64_t h = 0xcbf29ce484222325ull;
+        for (const std::uint8_t c : v) h = (h ^ c) * 0x100000001b3ull;
+        return h;
+    };
+    const std::uint32_t cases[3][3] = {
+        {300, 200, 256}, {900, 500, 192}, {64, 400, 128}};
+    for (const auto& c : cases) {
+        INFO(c[0] << " x " << c[1] << " at " << c[2]);
+        const auto r = locus::image::hidream_resize_ref(
+            edit_test_image(c[0], c[1]), c[2], 32);
+        CHECK(r.w == u32());
+        CHECK(r.h == u32());
+        REQUIRE(at + r.rgb.size() <= b.size());
+        CHECK(std::memcmp(r.rgb.data(), b.data() + at, r.rgb.size()) == 0);
+        at += r.rgb.size();
+        const auto [cw, ch] = locus::image::hidream_cond_size(
+            384, static_cast<double>(r.w) / static_cast<double>(r.h));
+        CHECK(cw == u32());
+        CHECK(ch == u32());
+        const auto cond = locus::image::resize_lanczos(r, cw, ch);
+        std::uint64_t want = 0;
+        REQUIRE(at + 8 <= b.size());
+        std::memcpy(&want, b.data() + at, 8);
+        at += 8;
+        CHECK(fnv1a(cond.rgb) == want);
+    }
+    CHECK(at == b.size());
+    REQUIRE_THROWS_AS(
+        locus::image::hidream_resize_ref(edit_test_image(4, 400), 16, 32),
+        std::invalid_argument);
+}
+
+// i#1513: an edit end to end on the small parts (the 2-layer language
+// model, the 9-block vision tower): the output size, the same bits from
+// the same seed, a cancel, keep_aspect taking the reference's aspect.
+// The numbers of each part are checked against the reference above and
+// in test_qwen3_vision.cpp; the loop is hidream_generate's.
+TEST_CASE("hidream-o1 edit runs end to end on small parts",
+          "[hidream][image][e2e]") {
+    const std::string lm = std::string(LOCUS_SOURCE_DIR) +
+                           "/tests/models/hidream-o1-2block-bf16.gguf";
+    const std::string vis = std::string(LOCUS_SOURCE_DIR) +
+                            "/tests/models/hidream-o1-vision-9b-bf16.gguf";
+    for (const auto* p : {&lm, &vis}) {
+        if (!std::filesystem::exists(*p)) SKIP(*p + " absent");
+    }
+    const auto g = locus::gguf::GgufFile::open(lm);
+    const auto gv = locus::gguf::GgufFile::open(vis);
+    auto model = TransformerModel::load(g);
+    const auto hd = locus::image::HiDreamO1::load(g, model);
+    const auto tok = locus::tok::tokenizer_from_gguf(g);
+    const auto vision = locus::image::Qwen3Vision::load(gv);
+    const std::vector<locus::image::Rgb8> refs = {edit_test_image(96, 64)};
+
+    locus::image::HiDreamEditParams p;
+    p.base.width = 64;
+    p.base.height = 96;
+    p.base.steps = 2;
+    p.base.guidance = 2.0f;
+    p.base.seed = 9;
+    std::uint32_t w = 0, h = 0, w2 = 0, h2 = 0;
+    const auto a = locus::image::hidream_edit(hd, model, vision, *tok,
+                                              "Make it blue", refs, p, w, h);
+    CHECK(w == 64);
+    CHECK(h == 96);
+    REQUIRE(a.size() == std::size_t{64} * 96 * 3);
+    const auto again = locus::image::hidream_edit(
+        hd, model, vision, *tok, "Make it blue", refs, p, w2, h2);
+    CHECK(again == a);
+    CHECK(locus::image::hidream_edit(hd, model, vision, *tok, "Make it blue",
+                                     refs, p, w2, h2, {},
+                                     [] { return false; })
+              .empty());
+
+    p.keep_aspect = true;
+    p.aspect_side = 80;
+    const auto k = locus::image::hidream_edit(hd, model, vision, *tok,
+                                              "Make it blue", refs, p, w, h);
+    // resize_pilimage(96 x 64, 80, 32): 96 x 64 at 80 x 80 pixels.
+    CHECK(w == 96);
+    CHECK(h == 64);
+    CHECK(k.size() == std::size_t{w} * h * 3);
+    REQUIRE_THROWS_AS(
+        locus::image::hidream_edit(hd, model, vision, *tok, "x", {}, p, w, h),
+        std::invalid_argument);
+}

@@ -3,9 +3,13 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "locus/image/hidream.hpp"
+#include "locus/image/image_input.hpp"
+#include "locus/image/qwen3_vision.hpp"
 
 namespace locus::image {
 
@@ -100,5 +104,62 @@ std::vector<std::uint8_t> hidream_generate(
 std::vector<std::uint8_t> hidream_to_rgb(std::span<const float> z,
                                          std::uint32_t gh, std::uint32_t gw,
                                          std::uint32_t patch);
+
+/**
+ * The reference's resize_pilimage (i#1513): halve with BOX while the
+ * shorter side is at least 2 x side; pick the largest of the four
+ * round / floor combinations of the sides at side x side pixels,
+ * multiples of `patch`, that fits that area; resize with BICUBIC so
+ * the tighter side matches, then center-crop the other.
+ *
+ * @throws std::invalid_argument on an image too small for one patch.
+ */
+Rgb8 hidream_resize_ref(const Rgb8& in, std::uint32_t side,
+                        std::uint32_t patch);
+
+/**
+ * The reference's calculate_dimensions: the (width, height) of about
+ * side x side pixels at aspect `ratio` (width / height), each side
+ * rounded down to a multiple of 32.
+ */
+std::pair<std::uint32_t, std::uint32_t> hidream_cond_size(std::uint32_t side,
+                                                          double ratio);
+
+/** Image-edit settings (i#1513). */
+struct HiDreamEditParams {
+    /** The target's size, steps, guidance, shift, noise and seed. */
+    HiDreamParams base;
+    /** With one reference: the target takes the reference's aspect, at
+     *  about aspect_side x aspect_side pixels (the reference's
+     *  keep_original_aspect, which uses 2048); base's size is then
+     *  ignored. */
+    bool keep_aspect = false;
+    std::uint32_t aspect_side = 2048;
+};
+
+/**
+ * Edits images (i#1513): generate_image's reference-image loop. Each
+ * reference is resized to max_size (the target's longer side, smaller
+ * with more references) for its patches, and a copy of about 384 x 384
+ * pixels (smaller past 4 references, LANCZOS) goes through the vision
+ * tower once. Both prompts (the instruction and " ") hold the
+ * condition images; every step predicts the target with the
+ * references' patches beside it (HiDreamO1::predict_edit), then steps
+ * as hidream_generate.
+ *
+ * @param refs One or more reference images.
+ * @param out_w Out: the image's width (base.width, or the reference's
+ *     with keep_aspect).
+ * @param out_h Out: its height.
+ * @returns out_h x out_w x 3 bytes; empty when stopped.
+ * @throws std::invalid_argument on bad sizes or no references.
+ */
+std::vector<std::uint8_t> hidream_edit(
+    const HiDreamO1& hd, const model::TransformerModel& m,
+    const Qwen3Vision& vision, const tok::Tokenizer& tok,
+    std::string_view instruction, std::span<const Rgb8> refs,
+    const HiDreamEditParams& p, std::uint32_t& out_w, std::uint32_t& out_h,
+    const std::function<void(std::uint32_t, std::uint32_t)>& on_step = {},
+    const std::function<bool()>& alive = {});
 
 }  // namespace locus::image

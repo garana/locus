@@ -31,6 +31,7 @@ class SnacDecoder;
 namespace locus::image {
 class ImageClassifier;
 class HiDreamO1;
+class Qwen3Vision;
 class JanusImageGen;
 class JanusVision;
 class QwenVision;
@@ -479,6 +480,8 @@ class OpenAiServer {
     // hidream_gguf_'s mapping (declared first, destroyed last).
     std::unique_ptr<gguf::GgufFile> hidream_gguf_;
     std::unique_ptr<image::HiDreamO1> hidream_;
+    // Its vision tower, for edits (i#1513); null in an older GGUF.
+    std::unique_ptr<image::Qwen3Vision> hidream_vision_;
     // The FLUX LoRAs (--lora-dir; null when not given).
     std::unique_ptr<image::LoraLibrary> loras_;
     std::mutex image_mu_;
