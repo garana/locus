@@ -1,0 +1,368 @@
+#include "locus/image/qwen_image_21_dit.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "locus/image/dense.hpp"
+#include "locus/image/tensor_read.hpp"
+
+namespace locus::image {
+
+namespace {
+
+constexpr const char* kName = "qwen_image_21";
+
+float silu(float x) { return x / (1.0f + std::exp(-x)); }
+
+/** RMSNorm over each of n rows of width d: x * rsqrt(mean(x^2) + eps) *
+ *  (w + add), in place (add 1 for the zero-centered norm). */
+void rms_rows(float* x, std::size_t n, std::uint32_t d,
+              std::span<const float> w, float eps, float add) {
+    for (std::size_t r = 0; r < n; ++r) {
+        float* row = x + r * d;
+        float ss = 0.0f;
+        for (std::uint32_t i = 0; i < d; ++i) ss += row[i] * row[i];
+        const float rr = 1.0f / std::sqrt(ss / static_cast<float>(d) + eps);
+        for (std::uint32_t i = 0; i < d; ++i) {
+            row[i] = row[i] * rr * (w[i] + add);
+        }
+    }
+}
+
+}  // namespace
+
+QwenImage21Dit QwenImage21Dit::load(const gguf::GgufFile& g) {
+    if (g.get_string("general.architecture") != kName) {
+        throw gguf::Error("qwen image 21: architecture is not qwen_image_21");
+    }
+    QwenImage21Dit d;
+    const auto key = [](const char* k) { return std::string(kName) + "." + k; };
+    const auto u = [&](const char* k) -> std::uint32_t {
+        const auto v = g.get_uint(key(k));
+        if (!v || *v == 0) {
+            throw gguf::Error("qwen image 21: missing " + key(k));
+        }
+        return static_cast<std::uint32_t>(*v);
+    };
+    const auto f = [&](const char* k) -> float {
+        const gguf::Value* v = g.find(key(k));
+        if (v == nullptr || v->type != gguf::ValueType::kFloat32) {
+            throw gguf::Error("qwen image 21: missing " + key(k));
+        }
+        return static_cast<float>(v->f);
+    };
+    const std::uint32_t n_blocks = u("block_count");
+    d.width_ = u("embedding_length");
+    d.heads_ = u("attention.head_count");
+    d.head_dim_ = u("attention.key_length");
+    d.ffn_ = u("feed_forward_length");
+    d.in_ch_ = u("in_channels");
+    d.out_ch_ = u("out_channels");
+    d.ctx_ = u("context_in_dim");
+    d.t_ch_ = u("timestep.channels");
+    d.eps_ = f("norm_epsilon");
+    d.theta_ = f("rope.theta");
+    const auto* ax = g.get_array(key("rope.axes"));
+    if (ax == nullptr || ax->empty()) {
+        throw gguf::Error("qwen image 21: missing rope.axes");
+    }
+    std::uint32_t sum = 0;
+    for (const auto& e : *ax) {
+        using VT = gguf::ValueType;
+        const std::int64_t a = e.type == VT::kInt32 || e.type == VT::kInt64
+                                   ? e.i
+                                   : static_cast<std::int64_t>(e.u);
+        if (a <= 0 || a % 2 != 0 || a > 1024) {
+            throw gguf::Error("qwen image 21: bad rope.axes entry");
+        }
+        d.axes_.push_back(static_cast<std::uint32_t>(a));
+        sum += d.axes_.back();
+    }
+    if (sum != d.head_dim_ || d.heads_ * d.head_dim_ != d.width_ ||
+        d.t_ch_ % 2 != 0 || d.out_ch_ != d.in_ch_) {
+        throw gguf::Error("qwen image 21: inconsistent sizes");
+    }
+
+    const auto mat = [&](const std::string& name, std::uint32_t rows,
+                         std::uint32_t cols) {
+        const gguf::TensorInfo* ti = require_tensor(g, "qwen image 21", name);
+        if (ti->n_dims != 2 || ti->ne[0] != cols || ti->ne[1] != rows) {
+            throw gguf::Error("qwen image 21: " + name + " is not " +
+                              std::to_string(rows) + " x " +
+                              std::to_string(cols));
+        }
+        return Linear{backend::Mat{ti->type, g.tensor_data(*ti).data(), rows,
+                                   cols}};
+    };
+    const auto vec = [&](const std::string& name, std::size_t n) {
+        const gguf::TensorInfo* ti = require_tensor(g, "qwen image 21", name);
+        if (ti->type != gguf::TensorType::kF32 || ti->nelements() != n) {
+            throw gguf::Error("qwen image 21: " + name + " must be F32 with " +
+                              std::to_string(n) + " values");
+        }
+        return std::span<const float>(
+            reinterpret_cast<const float*>(g.tensor_data(*ti).data()), n);
+    };
+    const std::uint32_t w = d.width_;
+    d.txt_norm_ = vec("txt_in.text_norm.weight", d.ctx_);
+    d.txt_in_ = mat("txt_in.in_layer.weight", w, d.ctx_);
+    d.txt_out_ = mat("txt_in.out_layer.weight", w, w);
+    d.img_in_ = mat("img_in.weight", w, d.in_ch_);
+    d.t1_ = mat("time_text_embed.timestep_embedder.linear_1.weight", w,
+                d.t_ch_);
+    d.t2_ = mat("time_text_embed.timestep_embedder.linear_2.weight", w, w);
+    d.mod_ = mat("modulation.1.weight", 4 * w, w);
+    d.norm_out_ = mat("norm_out.linear.weight", w, w);
+    d.proj_out_ = mat("proj_out.weight", d.out_ch_, w);
+    for (std::uint32_t i = 0; i < n_blocks; ++i) {
+        const std::string b = "transformer_blocks." + std::to_string(i) + ".";
+        Block k;
+        k.norm_q = vec(b + "attn.norm_q.weight", d.head_dim_);
+        k.norm_k = vec(b + "attn.norm_k.weight", d.head_dim_);
+        k.q = mat(b + "attn.to_q.weight", w, w);
+        k.k = mat(b + "attn.to_k.weight", w, w);
+        k.v = mat(b + "attn.to_v.weight", w, w);
+        k.o = mat(b + "attn.to_out.0.weight", w, w);
+        k.gate = mat(b + "img_mlp.gate_layer.weight", d.ffn_, w);
+        k.up = mat(b + "img_mlp.proj.weight", d.ffn_, w);
+        k.down = mat(b + "img_mlp.out.weight", w, d.ffn_);
+        d.blocks_.push_back(k);
+    }
+    return d;
+}
+
+void QwenImage21Dit::modulation(float t, const backend::Ops& op,
+                                std::vector<float>& mod,
+                                std::vector<float>& out_scale) const {
+    // QwenImage21TemporalTimesteps: cos then sin of (1000 t) * freqs,
+    // freqs = exp(-ln(10000) * i / half), in float32.
+    const std::uint32_t half = t_ch_ / 2;
+    std::vector<float> s(t_ch_);
+    const float arg_t = 1000.0f * t;
+    for (std::uint32_t i = 0; i < half; ++i) {
+        const float fr = std::exp(-std::log(10000.0f) * static_cast<float>(i) /
+                                  static_cast<float>(half));
+        const float a = arg_t * fr;
+        s[i] = std::cos(a);
+        s[half + i] = std::sin(a);
+    }
+    std::vector<float> h(width_), temb(width_);
+    dense::linear1(op, t1_.w, {}, s, h);
+    for (float& v : h) v = silu(v);
+    dense::linear1(op, t2_.w, {}, h, temb);
+    for (float& v : temb) v = silu(v);  // both heads take SiLU(temb)
+    mod.assign(std::size_t{4} * width_, 0.0f);
+    dense::linear1(op, mod_.w, {}, temb, mod);
+    out_scale.assign(width_, 0.0f);
+    dense::linear1(op, norm_out_.w, {}, temb, out_scale);
+}
+
+void QwenImage21Dit::rope(std::span<const std::int32_t> pos, std::uint32_t n,
+                          std::vector<float>& c, std::vector<float>& s) const {
+    const std::uint32_t pairs = head_dim_ / 2;
+    c.assign(std::size_t{n} * pairs, 0.0f);
+    s.assign(c.size(), 0.0f);
+    // QwenImage21Rope.rope_params: 1 / theta^(2j / d) in float32; the
+    // angle is the (possibly negative) index times it.
+    std::vector<float> inv;
+    std::vector<std::uint32_t> axis_of;
+    for (std::uint32_t a = 0; a < axes_.size(); ++a) {
+        const std::uint32_t d = axes_[a];
+        for (std::uint32_t j = 0; j < d / 2; ++j) {
+            inv.push_back(1.0f / std::pow(theta_, static_cast<float>(2 * j) /
+                                                      static_cast<float>(d)));
+            axis_of.push_back(a);
+        }
+    }
+    for (std::uint32_t t = 0; t < n; ++t) {
+        for (std::uint32_t p = 0; p < pairs; ++p) {
+            const std::int32_t idx = pos[std::size_t{t} * 3 + axis_of[p]];
+            const float ang = static_cast<float>(idx) * inv[p];
+            c[std::size_t{t} * pairs + p] = std::cos(ang);
+            s[std::size_t{t} * pairs + p] = std::sin(ang);
+        }
+    }
+}
+
+void QwenImage21Dit::block(const Block& b, std::span<float> x, std::uint32_t n,
+                           std::span<const float> mod, std::span<const float> c,
+                           std::span<const float> s,
+                           std::span<const float> kv_k,
+                           std::span<const float> kv_v, std::uint32_t kv_n,
+                           bool causal, const backend::Ops& op,
+                           std::vector<float>* k_out,
+                           std::vector<float>* v_out) const {
+    const std::uint32_t w = width_, hd = head_dim_, pairs = hd / 2;
+    const std::size_t nw = std::size_t{n} * w;
+    const std::vector<float> zero(w, 0.0f);
+    const float* scale1 = mod.data();
+    const float* gate1 = mod.data() + w;
+    const float* scale2 = mod.data() + 2 * w;
+    const float* gate2 = mod.data() + 3 * w;
+
+    std::vector<float> h(nw), q(nw), k(nw), v(nw);
+    dense::ln_modulate(x, n, w, eps_, zero.data(), scale1, h);
+    dense::linear(op, b.q.w, {}, h, n, q);
+    dense::linear(op, b.k.w, {}, h, n, k);
+    dense::linear(op, b.v.w, {}, h, n, v);
+    // Per-head RMS norms, then RoPE on interleaved pairs (2p, 2p + 1).
+    dense::parallel(n, [&](std::size_t t) {
+        rms_rows(&q[t * w], heads_, hd, b.norm_q, eps_, 0.0f);
+        rms_rows(&k[t * w], heads_, hd, b.norm_k, eps_, 0.0f);
+        for (std::uint32_t hh = 0; hh < heads_; ++hh) {
+            for (float* base : {&q[t * w + hh * hd], &k[t * w + hh * hd]}) {
+                for (std::uint32_t p = 0; p < pairs; ++p) {
+                    const float cc = c[t * pairs + p], ss = s[t * pairs + p];
+                    const float x0 = base[2 * p], x1 = base[2 * p + 1];
+                    base[2 * p] = x0 * cc - x1 * ss;
+                    base[2 * p + 1] = x0 * ss + x1 * cc;
+                }
+            }
+        }
+    });
+    if (k_out != nullptr) *k_out = k;
+    if (v_out != nullptr) *v_out = v;
+
+    std::vector<float> att(nw);
+    const std::uint32_t nk = kv_n + n;
+    if (!causal) {
+        // The target: full attention over the prefix and itself.
+        std::vector<float> kk(std::size_t{nk} * w), vv(kk.size());
+        std::copy(kv_k.begin(), kv_k.end(), kk.begin());
+        std::copy(kv_v.begin(), kv_v.end(), vv.begin());
+        std::copy(k.begin(), k.end(),
+                  kk.begin() + static_cast<std::ptrdiff_t>(kv_k.size()));
+        std::copy(v.begin(), v.end(),
+                  vv.begin() + static_cast<std::ptrdiff_t>(kv_v.size()));
+        dense::attention(op, q, n, kk, vv, nk, heads_, hd, att);
+    } else {
+        // The text prefix: token i sees the extra rows and tokens 0..i.
+        const float sc = 1.0f / std::sqrt(static_cast<float>(hd));
+        dense::parallel(std::size_t{n} * heads_, [&](std::size_t item) {
+            const std::size_t t = item / heads_, hh = item % heads_;
+            const float* qi = &q[t * w + hh * hd];
+            const std::size_t m = kv_n + t + 1;
+            std::vector<float> p(m);
+            float mx = -INFINITY;
+            for (std::size_t j = 0; j < m; ++j) {
+                const float* kj = j < kv_n ? &kv_k[j * w + hh * hd]
+                                           : &k[(j - kv_n) * w + hh * hd];
+                float dot = 0.0f;
+                for (std::uint32_t i = 0; i < hd; ++i) dot += qi[i] * kj[i];
+                p[j] = dot * sc;
+                mx = std::max(mx, p[j]);
+            }
+            float sum = 0.0f;
+            for (float& e : p) {
+                e = std::exp(e - mx);
+                sum += e;
+            }
+            float* o = &att[t * w + hh * hd];
+            std::fill(o, o + hd, 0.0f);
+            for (std::size_t j = 0; j < m; ++j) {
+                const float* vj = j < kv_n ? &kv_v[j * w + hh * hd]
+                                           : &v[(j - kv_n) * w + hh * hd];
+                const float pj = p[j] / sum;
+                for (std::uint32_t i = 0; i < hd; ++i) o[i] += pj * vj[i];
+            }
+        });
+    }
+    std::vector<float> o(nw);
+    dense::linear(op, b.o.w, {}, att, n, o);
+    for (std::size_t i = 0; i < nw; ++i) {
+        x[i] += std::tanh(gate1[i % w]) * o[i];
+    }
+
+    dense::ln_modulate(x, n, w, eps_, zero.data(), scale2, h);
+    std::vector<float> g(std::size_t{n} * ffn_), up(g.size());
+    dense::linear(op, b.gate.w, {}, h, n, g);
+    dense::linear(op, b.up.w, {}, h, n, up);
+    for (std::size_t i = 0; i < g.size(); ++i) g[i] = silu(g[i]) * up[i];
+    dense::linear(op, b.down.w, {}, g, n, o);
+    for (std::size_t i = 0; i < nw; ++i) {
+        x[i] += std::tanh(gate2[i % w]) * o[i];
+    }
+}
+
+QwenImage21Dit::Prefix QwenImage21Dit::prefill(std::span<const float> text,
+                                               std::uint32_t n_text,
+                                               const backend::Ops& op) const {
+    if (n_text == 0 || text.size() != std::size_t{n_text} * ctx_) {
+        throw std::invalid_argument("qwen image 21: need n_text text rows");
+    }
+    // txt_in: zero-centered RMS norm, Linear, tanh GELU, Linear.
+    std::vector<float> tn(text.begin(), text.end());
+    rms_rows(tn.data(), n_text, ctx_, txt_norm_, eps_, 1.0f);
+    std::vector<float> h(std::size_t{n_text} * width_),
+        x(std::size_t{n_text} * width_);
+    dense::linear(op, txt_in_.w, {}, tn, n_text, h);
+    dense::gelu_tanh(h);
+    dense::linear(op, txt_out_.w, {}, h, n_text, x);
+
+    std::vector<float> mod, out_scale;
+    modulation(0.0f, op, mod, out_scale);
+    std::vector<std::int32_t> pos(std::size_t{n_text} * 3);
+    for (std::uint32_t i = 0; i < n_text; ++i) {
+        pos[i * 3] = pos[i * 3 + 1] = pos[i * 3 + 2] =
+            static_cast<std::int32_t>(i);
+    }
+    std::vector<float> c, s;
+    rope(pos, n_text, c, s);
+    Prefix p;
+    p.n = n_text;
+    p.next = n_text;
+    p.k.resize(blocks_.size());
+    p.v.resize(blocks_.size());
+    for (std::size_t l = 0; l < blocks_.size(); ++l) {
+        block(blocks_[l], x, n_text, mod, c, s, {}, {}, 0, true, op, &p.k[l],
+              &p.v[l]);
+    }
+    return p;
+}
+
+void QwenImage21Dit::step(const Prefix& p, std::span<const float> latents,
+                          std::uint32_t gh, std::uint32_t gw, float t,
+                          const backend::Ops& op, std::span<float> out) const {
+    const std::uint32_t n = gh * gw;
+    if (n == 0 || latents.size() != std::size_t{n} * in_ch_ ||
+        out.size() != std::size_t{n} * out_ch_ ||
+        p.k.size() != blocks_.size()) {
+        throw std::invalid_argument(
+            "qwen image 21: step needs gh * gw latents and a prefix");
+    }
+    std::vector<float> x(std::size_t{n} * width_);
+    dense::linear(op, img_in_.w, {}, latents, n, x);
+    std::vector<float> mod, out_scale;
+    modulation(t, op, mod, out_scale);
+    // The block freezes the frame axis at the prefix's end and centres
+    // its grid: rows -(gh - gh / 2) .. gh / 2 - 1, columns likewise.
+    std::vector<std::int32_t> pos(std::size_t{n} * 3);
+    const auto h0 = static_cast<std::int32_t>(gh - gh / 2);
+    const auto w0 = static_cast<std::int32_t>(gw - gw / 2);
+    for (std::uint32_t r = 0; r < gh; ++r) {
+        for (std::uint32_t cc = 0; cc < gw; ++cc) {
+            const std::size_t i = std::size_t{r} * gw + cc;
+            pos[i * 3] = static_cast<std::int32_t>(p.next);
+            pos[i * 3 + 1] = static_cast<std::int32_t>(r) - h0;
+            pos[i * 3 + 2] = static_cast<std::int32_t>(cc) - w0;
+        }
+    }
+    std::vector<float> c, s;
+    rope(pos, n, c, s);
+    for (std::size_t l = 0; l < blocks_.size(); ++l) {
+        block(blocks_[l], x, n, mod, c, s, p.k[l], p.v[l], p.n, false, op,
+              nullptr, nullptr);
+    }
+    // norm_out: LayerNorm scaled by (1 + scale), then proj_out.
+    const std::vector<float> zero(width_, 0.0f);
+    std::vector<float> h(x.size());
+    dense::ln_modulate(x, n, width_, eps_, zero.data(), out_scale.data(), h);
+    dense::linear(op, proj_out_.w, {}, h, n, out);
+}
+
+}  // namespace locus::image

@@ -143,6 +143,7 @@ add_executable(locus_tests
     test_janus.cpp
     test_janus_vision.cpp
     test_qwen_vae.cpp
+    test_qwen_image_21.cpp
     test_qwen_image_dit.cpp
     test_qwen_vision.cpp
     test_qwen3_vision.cpp
