@@ -39,7 +39,7 @@ void attention(const backend::Ops& op, std::span<const float> q,
 /** Runs fn(i) for i in [0, n) on the thread pool. */
 void parallel(std::size_t n, const std::function<void(std::size_t)>& fn);
 
-/** One vector: out = w x + b. */
+/** One vector: out = w x + b (b may be empty for no bias). */
 void linear1(const backend::Ops& op, const backend::Mat& w,
              std::span<const float> b, std::span<const float> x,
              std::span<float> out);
