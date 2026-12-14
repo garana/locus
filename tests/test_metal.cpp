@@ -1733,11 +1733,14 @@ TEST_CASE("metal::Seq ops match CPU references", "[metal]") {
         }
     }
     SECTION("attention and cross attention") {
-        // Heads of 64 (4 = d / 64) and of 72 (3 heads, PixArt's width).
+        // Heads of 64 (4 = d / 64) and of 72 (3 heads, PixArt's width);
+        // one of 256 (Ideogram 4.6's, the 16-position-chunk kernel,
+        // i#1542), position counts off the chunk.
         for (const auto& [heads, hd, n_q, n_kv] :
              {std::tuple<std::uint32_t, std::uint32_t, std::uint32_t,
                          std::uint32_t>{4, 64, n, n},
-              {3, 72, 37, n}, {2, 128, n, 40}}) {
+              {3, 72, 37, n}, {2, 128, n, 40}, {1, 256, n, n},
+              {1, 256, 37, 40}}) {
             CAPTURE(heads, hd, n_q, n_kv);
             const auto kv = rnd(slot_n);
             q.write(0, 0, x);
@@ -2015,39 +2018,47 @@ TEST_CASE("metal decode head norm with RoPE matches the two kernels",
 }
 
 // i#1012: metal::Seq's unmasked attention at FLUX's 1024 px shape (4096
-// image and 512 text tokens, 24 heads of 128), timed over 3 runs.
+// image and 512 text tokens, 24 heads of 128), and at Ideogram 4.6's
+// (4096 image and about 100 text tokens, 18 heads of 256; i#1542), each
+// timed over 3 runs.
 TEST_CASE("bench: metal seq attention at the FLUX 1024 px shape",
           "[.bench][metal]") {
     if (!locus::backend::metal::Seq::available()) {
         SKIP("no Metal device");
     }
     using Seq = locus::backend::metal::Seq;
-    const std::uint32_t n = 4608, heads = 24, hd = 128, w = heads * hd;
-    std::vector<float> v(std::size_t{n} * w);
-    std::mt19937 rng(7);
-    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-    for (auto& x : v) {
-        x = dist(rng);
-    }
-    Seq q;
-    for (Seq::Slot s = 0; s < 4; ++s) {
-        q.reserve(s, v.size());
-        q.write(s, 0, v);
-    }
-    const Seq::Rows r0{0, 0, w}, r1{1, 0, w}, r2{2, 0, w}, r3{3, 0, w};
-    q.attention(r0, r1, r2, r3, n, heads, hd, 4, 5, 6);
-    q.flush();
-    double best = 1e30;
-    for (int i = 0; i < 3; ++i) {
-        const auto t0 = std::chrono::steady_clock::now();
+    struct Shape {
+        std::uint32_t n, heads, hd;
+    };
+    for (const Shape s : {Shape{4608, 24, 128}, Shape{4200, 18, 256}}) {
+        const std::uint32_t n = s.n, heads = s.heads, hd = s.hd,
+                            w = heads * hd;
+        std::vector<float> v(std::size_t{n} * w);
+        std::mt19937 rng(7);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        for (auto& x : v) {
+            x = dist(rng);
+        }
+        Seq q;
+        for (Seq::Slot sl = 0; sl < 4; ++sl) {
+            q.reserve(sl, v.size());
+            q.write(sl, 0, v);
+        }
+        const Seq::Rows r0{0, 0, w}, r1{1, 0, w}, r2{2, 0, w}, r3{3, 0, w};
         q.attention(r0, r1, r2, r3, n, heads, hd, 4, 5, 6);
         q.flush();
-        const std::chrono::duration<double, std::milli> dt =
-            std::chrono::steady_clock::now() - t0;
-        best = std::min(best, dt.count());
+        double best = 1e30;
+        for (int i = 0; i < 3; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            q.attention(r0, r1, r2, r3, n, heads, hd, 4, 5, 6);
+            q.flush();
+            const std::chrono::duration<double, std::milli> dt =
+                std::chrono::steady_clock::now() - t0;
+            best = std::min(best, dt.count());
+        }
+        std::printf("seq attention %u x %u heads x %u: %.1f ms\n", n, heads,
+                    hd, best);
     }
-    std::printf("seq attention %u x %u heads x %u: %.1f ms\n", n, heads, hd,
-                best);
 }
 
 // i#1084: the decode norm fold (#1073's _pn matvecs) is on by default only

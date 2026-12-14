@@ -99,8 +99,9 @@ class Seq {
      * Unmasked multi-head attention, n queries over n keys and values:
      * softmax(q k^T / sqrt(hd)) v into out, on the simdgroup matrices.
      * kh, vt and scores are VulkanSeq's scratch slots, unused here.
+     * Heads past 128 run a kernel with half the key chunk (i#1542).
      * @throws std::invalid_argument unless hd is a multiple of 8 up to
-     *     128.
+     *     256.
      */
     void attention(Rows q, Rows k, Rows v, Rows out, std::uint32_t n,
                    std::uint32_t heads, std::uint32_t hd, Slot kh, Slot vt,

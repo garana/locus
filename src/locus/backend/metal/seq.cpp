@@ -300,7 +300,7 @@ void Seq::attention(Rows q, Rows k, Rows v, Rows out, std::uint32_t n,
 void Seq::cross_attention(Rows q, std::uint32_t n_q, Rows k, Rows v,
                           std::uint32_t n_kv, Rows out, std::uint32_t heads,
                           std::uint32_t hd, Slot, Slot, Slot) {
-    if (n_q == 0 || n_kv == 0 || hd == 0 || hd % 8 != 0 || hd > 128) {
+    if (n_q == 0 || n_kv == 0 || hd == 0 || hd % 8 != 0 || hd > 256) {
         throw std::invalid_argument("metal::Seq::attention: bad sizes");
     }
     const SeqAttnParams p{n_q,      n_kv,     heads,   hd,
@@ -312,9 +312,10 @@ void Seq::cross_attention(Rows q, std::uint32_t n_q, Rows k, Rows v,
                               {&im_->slot(v.slot), 0},
                               {&im_->slot(out.slot), 0}};
     // 64 queries of a head a threadgroup of 256 (kSeqAttnSg in
-    // kernels.metal).
-    im_->ctx.dispatch("seq_attn_mma", a, bytes_of(p),
-                      ((n_q + 63) / 64) * heads * 256, 256);
+    // kernels.metal); heads past 128 take the 16-position-chunk variant
+    // (i#1542).
+    im_->ctx.dispatch(hd > 128 ? "seq_attn_mma_h256" : "seq_attn_mma", a,
+                      bytes_of(p), ((n_q + 63) / 64) * heads * 256, 256);
 }
 
 void Seq::gelu_tanh(Rows x, std::uint32_t n, std::uint32_t d) {
