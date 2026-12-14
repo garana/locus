@@ -790,7 +790,11 @@ TEST_CASE("vulkan seq attention matches the reference", "[vulkan]") {
     const Case cases[] = {{70, 70, 3, 128, false},
                           {130, 45, 2, 72, false},
                           {65, 65, 4, 64, true},
-                          {33, 33, 2, 6, false}};
+                          {33, 33, 2, 6, false},
+                          // Ideogram 4.6's heads (i#1542): past the flash
+                          // kernel's 128, so the score-matrix path.
+                          {70, 70, 2, 256, false},
+                          {37, 37, 2, 256, true}};
     std::mt19937 rng(640);
     for (const Case& c : cases) {
         CAPTURE(c.n_q, c.n_kv, c.heads, c.hd, c.fused);
