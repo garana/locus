@@ -430,6 +430,11 @@ measurements behind each choice: [docs/HOSTS.md](docs/HOSTS.md).
 | cuda    | matvec and attention on the GPU (paged weight pool, f32 or f16 KV cache copy); the rest on the CPU |
 | metal   | Apple GPUs (#10): llama, qwen2, qwen3 and MoE on the GPU, else CPU; the FLUX and PixArt DiTs       |
 
+The Qwen-Image DiT and Janus's vision tower have Metal paths too,
+tested against the CPU, but the server runs them on Vulkan where the
+device shares host memory, else on the CPU (`diffusion_engine()` and
+`vision_engine()` in `server.cpp`).
+
 Without `--backend` or `LOCUS_BACKEND`, a Mac runs a model on metal
 when metal's whole-token forward takes it (an f32 or f16 KV cache),
 else on vulkan where usable, else on neon (#867). A host with a usable
