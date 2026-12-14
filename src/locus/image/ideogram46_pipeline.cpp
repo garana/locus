@@ -161,8 +161,10 @@ Ideogram46Pipeline::Reference Ideogram46Pipeline::encode_reference(
             "ideogram46: a reference image's snapped size is outside the "
             "sizes the model and the VAE support");
     }
-    const Rgb8 snapped =
-        (w == image.w && h == image.h) ? image : resize_bicubic(image, w, h);
+    // The reference ran under Pillow 13 (the qwen21 lock, i#1553).
+    const Rgb8 snapped = (w == image.w && h == image.h)
+                             ? image
+                             : resize_bicubic(image, w, h, Pillow::v13);
     // x / 127.5 - 1 in float32, [3][h][w].
     const std::size_t plane = std::size_t{w} * h;
     std::vector<float> x(3 * plane);

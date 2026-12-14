@@ -5513,7 +5513,9 @@ void OpenAiServer::install_routes() {
             std::uint32_t w = p.width, h = p.height;
             if (out_w != 0 && (out_w != w || out_h != h)) {
                 image::Rgb8 made{w, h, std::move(rgb)};
-                rgb = image::resize_bicubic(made, out_w, out_h).rgb;
+                rgb = image::resize_bicubic(made, out_w, out_h,
+                                            image::Pillow::v13)
+                          .rgb;
                 w = out_w;
                 h = out_h;
             }

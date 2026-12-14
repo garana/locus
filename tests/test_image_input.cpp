@@ -189,6 +189,42 @@ TEST_CASE("resize_lanczos is bit-exact with Pillow", "[image][decode]") {
     }
 }
 
+// i#1553: Pillow 13 runs the vertical pass first when the height shrinks
+// by more than twice as many pixels as the width
+// (scripts/image/make-pillow13-resize-goldens.py, Pillow 13.0.0). Both
+// sizes take that path; Pillow 12's order gives different bytes there,
+// and the same bytes on the older goldens' sizes.
+TEST_CASE("resize matches Pillow 13's pass order", "[image][decode]") {
+    using locus::image::Pillow;
+    using Fn = Rgb8 (*)(const Rgb8&, std::uint32_t, std::uint32_t, Pillow);
+    const Rgb8 src = source();
+    const std::pair<const char*, Fn> filters[] = {
+        {"bicubic", &locus::image::resize_bicubic},
+        {"lanczos", &locus::image::resize_lanczos},
+        {"bilinear", &locus::image::resize_bilinear}};
+    for (const auto& [name, fn] : filters) {
+        for (const auto& [w, h] :
+             {std::pair<std::uint32_t, std::uint32_t>{57, 20}, {59, 30}}) {
+            INFO(name << " " << w << " x " << h);
+            const auto want = read_rgb(std::string("p13_") + name + "_" +
+                                           std::to_string(w) + "x" +
+                                           std::to_string(h) + ".rgb",
+                                       std::size_t{w} * h * 3);
+            const auto r = fn(src, w, h, Pillow::v13);
+            REQUIRE(r.w == w);
+            REQUIRE(r.h == h);
+            require_same(r.rgb, want);
+            CHECK(fn(src, w, h, Pillow::v12).rgb != want);
+        }
+        // The horizontal-first sizes: both orders agree.
+        for (const auto& [w, h] :
+             {std::pair<std::uint32_t, std::uint32_t>{23, 17}, {97, 59}}) {
+            CHECK(fn(src, w, h, Pillow::v13).rgb ==
+                  fn(src, w, h, Pillow::v12).rgb);
+        }
+    }
+}
+
 TEST_CASE("fit_square matches the Janus reference preprocessing",
           "[image][decode]") {
     const Rgb8 src = source();
