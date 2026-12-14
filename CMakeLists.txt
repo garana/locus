@@ -126,6 +126,7 @@ add_library(locus
     src/locus/image/flux2_dit_vulkan.cpp
     src/locus/image/ideogram46_dit.cpp
     src/locus/image/ideogram46_dit_vulkan.cpp
+    src/locus/image/snapback.cpp
     src/locus/image/ideogram46_sampler.cpp
     src/locus/image/ideogram46_text.cpp
     src/locus/image/ideogram46_pipeline.cpp

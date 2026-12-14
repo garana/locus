@@ -1,0 +1,8 @@
+# Pinned by scripts' pin_by_date.py, cutoff 2026-03-01; install with --require-hashes --only-binary=:all:.
+numpy==2.4.2 \
+    --hash=sha256:40397bda92382fcec844066efb11f13e1c9a3e2a8e8f318fb72ed8b6db9f60f1 \
+    --hash=sha256:b3a24467af63c67829bfaa61eecf18d5432d4f11992688537be59ecd6ad32f5e
+opencv-python-headless==4.13.0.92 \
+    --hash=sha256:1a7d040ac656c11b8c38677cc8cccdc149f98535089dbe5b081e80a4e5903209
+pillow==12.1.1 \
+    --hash=sha256:adebb5bee0f0af4909c30db0d890c773d1a92ffe83da908e2e9e720f8edf3984

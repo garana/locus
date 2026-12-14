@@ -293,9 +293,12 @@ limit, and its VAE latents join the sequence as 4 x 4-patch tokens,
 20480 at most in all. `prompt`, `steps` and `seed` are as for its
 generations. Without `size` the image is made at the first reference's
 size snapped to that grid, then resized to the reference's exact size.
-The reference's snapback post-process (restoring unchanged pixels) is
-not run (#1552). A request goes to it when its `model` starts with
-`ideogram`, or always unless HiDream-O1's edits are loaded.
+An output of the first reference's size then gets the reference's
+snapback post-process: the pixels the edit did not change are restored
+from that reference, after a Lab color match (`snapback`, default
+true; false returns the model's output). A request goes to it when its
+`model` starts with `ideogram`, or always unless HiDream-O1's edits are
+loaded.
 
 A Qwen-Image directory (the same GGUFs without the mmproj, and the
 text-to-image transformer, Qwen/Qwen-Image's or Qwen/Qwen-Image-2512's,
