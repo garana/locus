@@ -8,7 +8,8 @@ So far (i#1544):
   to_out.0, which the reference fuses into qkv and o at load), the 2-D
   weights BF16 (or Q8_0 with --dit-type q8_0), the vectors F32; the
   sizes as ideogram46.* keys. --blocks N keeps the first N blocks (a
-  small real-weight model for tests).
+  small real-weight model for tests). The sampler's preset and schedule
+  constants go in ideogram46.sampler.* (i#1545).
 Run it only in the hash-locked venv (scripts/pyenv), offline:
     run-offline.sh qwen21 scripts/image/convert-ideogram46.py \\
         --model DIR --dit-out FILE.gguf
@@ -73,6 +74,18 @@ def write_dit(path, mdir, q, q8, blocks):
     w.add_float32(k + "final_norm_epsilon", FINAL_NORM_EPS)
     w.add_float32(k + "rope.theta", float(t["rope_theta"]))
     w.add_array(k + "rope.mrope_section", sec)
+    # The sampler (i#1545): the reference's only preset, V4_6_TURBO_12
+    # (sampler_configs.py; it is code, not in the checkpoint), and
+    # LogitNormalSchedule's defaults (scheduler.py); float64, as the
+    # pipeline computes in Python floats.
+    p = k + "sampler."
+    w.add_uint32(p + "steps", 12)
+    w.add_float64(p + "mu", 1.25)
+    w.add_float64(p + "std", 2.25)
+    w.add_float64(p + "alpha", 0.25)
+    w.add_float64(p + "logsnr_min", -15.0)
+    w.add_float64(p + "logsnr_max", 18.0)
+    w.add_uint32(p + "known_side", 512)
 
     def kept(name):
         pre = "layers."
