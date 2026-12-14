@@ -14,6 +14,13 @@ non-commercial; the epic i#1473) to GGUFs locus reads. So far (i#1519):
   (or Q8_0 with --dit-type q8_0), the norms F32; the sizes as
   qwen_image_21.* keys. --blocks N keeps the first N blocks (a small
   real-weight model for tests).
+- --text-out (i#1523): the text encoder (Qwen3-VL-8B,
+  Qwen3VLForConditionalGeneration) as a "qwen3vl" GGUF, HiDream-O1's
+  converter's layout (convert-hidream-o1.py: llama.cpp's qwen3vl names,
+  the 2-D weights BF16, norms F32, the M-RoPE sections), with the BPE
+  tokenizer of processor/ and the vision tower (v.*, for edits).
+  --text-layers N keeps the first N language-model layers and
+  --vision-blocks N the first N vision blocks (tests).
 
 Run it only in the hash-locked venv (scripts/pyenv), offline:
 
@@ -148,6 +155,124 @@ def write_dit(path, mdir, q, q8, blocks):
     o.finish()
 
 
+def hidream():
+    """convert-hidream-o1.py as a module: its Qwen3-VL writer pieces."""
+    spec = importlib.util.spec_from_file_location(
+        "convert_hidream_o1", HERE / "convert-hidream-o1.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def write_text(path, mdir, n_layers, vision_blocks):
+    """The Qwen3-VL text encoder as a "qwen3vl" GGUF (the language model,
+    its tokenizer, the vision tower). n_layers / vision_blocks: the first
+    layers / vision blocks to keep (None: all)."""
+    h = hidream()
+    tdir = mdir / "text_encoder"
+    cfg = json.loads((tdir / "config.json").read_text())
+    if cfg.get("architectures") != ["Qwen3VLForConditionalGeneration"]:
+        sys.exit("expected a Qwen3VLForConditionalGeneration text encoder")
+    t = cfg["text_config"]
+    rs = t.get("rope_scaling") or {}
+    if not rs.get("mrope_interleaved"):
+        sys.exit("expected interleaved M-RoPE")
+    sections = [int(x) for x in rs["mrope_section"]]
+    hd = t.get("head_dim") or t["hidden_size"] // t["num_attention_heads"]
+    if len(sections) != 3 or sum(sections) != hd // 2:
+        sys.exit("expected three M-RoPE sections covering head_dim / 2")
+    nl = t["num_hidden_layers"] if n_layers is None else n_layers
+    if not 0 < nl <= t["num_hidden_layers"]:
+        sys.exit("--text-layers out of range")
+
+    sd = h.load_dir(tdir)
+    lm = "model.language_model."
+
+    def need(name):
+        if name not in sd:
+            sys.exit("missing " + name)
+        return sd[name]
+
+    n_vocab = need(lm + "embed_tokens.weight").shape[0]
+    out = h.Out(path)
+    out.mdir = mdir / "processor"  # add_vision reads its preprocessor
+    w = out.w
+    w.add_name("Qwen-Image-2.1 text encoder")
+    w.add_context_length(int(t.get("max_position_embeddings", 32768)))
+    w.add_embedding_length(t["hidden_size"])
+    w.add_block_count(nl)
+    w.add_feed_forward_length(t["intermediate_size"])
+    w.add_head_count(t["num_attention_heads"])
+    w.add_head_count_kv(t["num_key_value_heads"])
+    w.add_key_length(hd)
+    w.add_value_length(hd)
+    w.add_rope_freq_base(float(t["rope_theta"]))
+    w.add_layer_norm_rms_eps(float(t["rms_norm_eps"]))
+    w.add_vocab_size(n_vocab)
+    w.add_array(h.ARCH + ".rope.dimension_sections", sections + [0])
+    add_tokenizer(w, mdir, n_vocab)
+
+    out.add("token_embd.weight", need(lm + "embed_tokens.weight"), "bf16")
+    for i in range(nl):
+        p, b = "%slayers.%d." % (lm, i), "blk.%d." % i
+        out.add(b + "attn_norm.weight", need(p + "input_layernorm.weight"),
+                "f32")
+        for src, dst in (("q_proj", "attn_q"), ("k_proj", "attn_k"),
+                         ("v_proj", "attn_v"), ("o_proj", "attn_output")):
+            out.add(b + dst + ".weight",
+                    need(p + "self_attn." + src + ".weight"), "bf16")
+        out.add(b + "attn_q_norm.weight",
+                need(p + "self_attn.q_norm.weight"), "f32")
+        out.add(b + "attn_k_norm.weight",
+                need(p + "self_attn.k_norm.weight"), "f32")
+        out.add(b + "ffn_norm.weight",
+                need(p + "post_attention_layernorm.weight"), "f32")
+        for src, dst in (("gate_proj", "ffn_gate"), ("up_proj", "ffn_up"),
+                         ("down_proj", "ffn_down")):
+            out.add(b + dst + ".weight", need(p + "mlp." + src + ".weight"),
+                    "bf16")
+    out.add("output_norm.weight", need(lm + "norm.weight"), "f32")
+    out.add("output.weight", need("lm_head.weight"), "bf16")
+    h.add_vision(out, sd, cfg, "bf16", vision_blocks)
+    out.finish()
+
+
+def add_tokenizer(w, mdir, n_vocab):
+    """The BPE tokenizer of processor/ (gpt2 model, qwen2 pre) and the
+    text encoder's eos (text_encoder/generation_config.json)."""
+    from gguf import TokenType
+    tok = json.loads((mdir / "processor" / "tokenizer.json").read_text())
+    if tok["model"]["type"] != "BPE":
+        sys.exit("expected a BPE tokenizer")
+    tokens = [""] * n_vocab
+    types = [TokenType.UNUSED] * n_vocab
+    for s, i in tok["model"]["vocab"].items():
+        tokens[i] = s
+        types[i] = TokenType.NORMAL
+    for a in tok["added_tokens"]:
+        tokens[a["id"]] = a["content"]
+        types[a["id"]] = (TokenType.CONTROL if a["special"]
+                          else TokenType.USER_DEFINED)
+    for i in range(n_vocab):
+        if tokens[i] == "":
+            tokens[i] = "[PAD%d]" % i
+    merges = tok["model"]["merges"]
+    if merges and not isinstance(merges[0], str):
+        merges = [" ".join(m) for m in merges]
+    gen = json.loads((mdir / "text_encoder" /
+                      "generation_config.json").read_text())
+    eos = gen.get("eos_token_id")
+    eos = eos[0] if isinstance(eos, list) else eos
+    w.add_tokenizer_model("gpt2")
+    w.add_tokenizer_pre("qwen2")
+    w.add_token_list(tokens)
+    w.add_token_types(types)
+    w.add_token_merges(merges)
+    if eos is not None:
+        w.add_eos_token_id(int(eos))
+    w.add_add_bos_token(False)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True,
@@ -158,9 +283,14 @@ def main():
                     help="the transformer's 2-D weight type (default bf16)")
     ap.add_argument("--blocks", type=int,
                     help="keep the transformer's first N blocks (tests)")
+    ap.add_argument("--text-out", help="the text encoder GGUF (qwen3vl)")
+    ap.add_argument("--text-layers", type=int,
+                    help="keep the text encoder's first N layers (tests)")
+    ap.add_argument("--vision-blocks", type=int,
+                    help="keep the vision tower's first N blocks (tests)")
     a = ap.parse_args()
-    if not (a.vae_out or a.dit_out):
-        sys.exit("give --vae-out, --dit-out or both")
+    if not (a.vae_out or a.dit_out or a.text_out):
+        sys.exit("give one or more of --vae-out, --dit-out, --text-out")
     mdir = pathlib.Path(a.model)
     idx = json.loads((mdir / "model_index.json").read_text())
     if idx.get("_class_name") != "QwenImage21Pipeline":
@@ -173,6 +303,10 @@ def main():
         write_dit(pathlib.Path(a.dit_out), mdir, q, a.dit_type == "q8_0",
                   a.blocks)
         print("wrote", a.dit_out)
+    if a.text_out:
+        write_text(pathlib.Path(a.text_out), mdir, a.text_layers,
+                   a.vision_blocks)
+        print("wrote", a.text_out)
 
 
 if __name__ == "__main__":
