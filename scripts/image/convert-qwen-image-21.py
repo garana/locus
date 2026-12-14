@@ -9,6 +9,11 @@ non-commercial; the epic i#1473) to GGUFs locus reads. So far (i#1519):
   in_channels and out_channels (4: RGB and alpha), is_residual (its
   up and down blocks add a channel-shuffled copy of their input). Its
   convolutions are 2-D already ([out, in, kh, kw]).
+- --dit-out (i#1521): the transformer (QwenImage21Transformer2DModel)
+  as a "qwen_image_21" GGUF under its own names, the 2-D weights BF16
+  (or Q8_0 with --dit-type q8_0), the norms F32; the sizes as
+  qwen_image_21.* keys. --blocks N keeps the first N blocks (a small
+  real-weight model for tests).
 
 Run it only in the hash-locked venv (scripts/pyenv), offline:
 
@@ -79,21 +84,95 @@ def write_vae(path, mdir, q):
     o.finish()
 
 
+def write_dit(path, mdir, q, q8, blocks):
+    """The transformer: its names, 2-D weights BF16 (or Q8_0), vectors
+    F32. blocks: the first blocks to keep (None: all)."""
+    import numpy as np
+    t = q.config(mdir / "transformer")
+    if t.get("_class_name") != "QwenImage21Transformer2DModel":
+        sys.exit("expected a QwenImage21Transformer2DModel")
+    if t.get("patch_size", 1) != 1:
+        sys.exit("expected patch_size 1")
+    if not t.get("causal_condition", False):
+        sys.exit("expected causal_condition (the prefix cache needs it)")
+    n = t["num_layers"] if blocks is None else blocks
+    if not 0 < n <= t["num_layers"]:
+        sys.exit("--blocks out of range")
+    axes = [int(x) for x in t["axes_dims_rope"]]
+    if sum(axes) != t["attention_head_dim"]:
+        sys.exit("the RoPE axes must sum to attention_head_dim")
+    width = t["num_attention_heads"] * t["attention_head_dim"]
+
+    o = q.Out(path, "qwen_image_21")
+    w = o.w
+    w.add_name("qwen-image-2.1")
+    q.hf_source.add_source(w, mdir)
+    k = "qwen_image_21."
+    w.add_uint32(k + "block_count", n)
+    w.add_uint32(k + "embedding_length", width)
+    w.add_uint32(k + "attention.head_count", t["num_attention_heads"])
+    w.add_uint32(k + "attention.key_length", t["attention_head_dim"])
+    w.add_uint32(k + "feed_forward_length", width * t["mlp_ratio"])
+    w.add_uint32(k + "in_channels", t["in_channels"])
+    w.add_uint32(k + "out_channels",
+                 t.get("out_channels") or t["in_channels"])
+    w.add_uint32(k + "context_in_dim", t["context_in_dim"])
+    w.add_uint32(k + "timestep.channels", 256)  # QwenImage21TemporalTimesteps
+    w.add_float32(k + "norm_epsilon", float(t["eps"]))
+    w.add_float32(k + "rope.theta", 10000.0)  # QwenImage21Rope(theta=10000)
+    w.add_array(k + "rope.axes", axes)
+
+    def kept(name):
+        pre = "transformer_blocks."
+        if name.startswith(pre):
+            return int(name[len(pre):].split(".")[0]) < n
+        return True
+
+    count = 0
+    for name, a in q.load_dir(mdir / "transformer", "diffusion_pytorch_model"):
+        if not kept(name):
+            continue
+        shape = list(a.shape)
+        if len(shape) == 2 and q8 and shape[1] % 32 == 0:
+            o.add(name, shape, "q8_0",
+                  lambda a=a: q.gguf.quants.quantize(q.to_f32(a), q.Q8))
+        elif len(shape) == 2:
+            o.add(name, shape, "bf16",
+                  lambda a=a: np.asarray(a) if a.dtype == np.uint16
+                  else q.gguf.quants.quantize(q.to_f32(a), q.BF16))
+        else:
+            o.add(name, shape, "f32", lambda a=a: q.to_f32(a))
+        count += 1
+    if count == 0:
+        sys.exit("no transformer tensors")
+    o.finish()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True,
                     help="the diffusers pipeline directory")
     ap.add_argument("--vae-out", help="the VAE GGUF")
+    ap.add_argument("--dit-out", help="the transformer GGUF")
+    ap.add_argument("--dit-type", choices=("bf16", "q8_0"), default="bf16",
+                    help="the transformer's 2-D weight type (default bf16)")
+    ap.add_argument("--blocks", type=int,
+                    help="keep the transformer's first N blocks (tests)")
     a = ap.parse_args()
-    if not a.vae_out:
-        sys.exit("give --vae-out")
+    if not (a.vae_out or a.dit_out):
+        sys.exit("give --vae-out, --dit-out or both")
     mdir = pathlib.Path(a.model)
     idx = json.loads((mdir / "model_index.json").read_text())
     if idx.get("_class_name") != "QwenImage21Pipeline":
         sys.exit("expected a QwenImage21Pipeline")
     q = qwen_image()
-    write_vae(pathlib.Path(a.vae_out), mdir, q)
-    print("wrote", a.vae_out)
+    if a.vae_out:
+        write_vae(pathlib.Path(a.vae_out), mdir, q)
+        print("wrote", a.vae_out)
+    if a.dit_out:
+        write_dit(pathlib.Path(a.dit_out), mdir, q, a.dit_type == "q8_0",
+                  a.blocks)
+        print("wrote", a.dit_out)
 
 
 if __name__ == "__main__":
