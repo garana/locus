@@ -5293,6 +5293,9 @@ void OpenAiServer::install_routes() {
                     image::decode_image(
                         image_input_bytes(im, opt_.max_body_bytes), lim)));
             }
+            // The reference's default; a wide reference can pass the
+            // 2048 cap of size (up to 2896 x 352) at about 2^20 pixels
+            // (i#1533).
             p.width = refs.front().w;
             p.height = refs.front().h;
             if (body.contains("size")) {
