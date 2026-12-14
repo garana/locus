@@ -309,6 +309,36 @@ The model converters and golden generators live in `scripts/text`,
 serve; `scripts/ops` holds the host setup and review tools. Run them
 from the repo root.
 
+## How changes are checked
+
+Every change goes through a pull request, and it merges only when all
+of these hold:
+
+- Two reviews. Two agents other than the author read the diff and vote
+  CLEAR; a NOT CLEAR blocks the PR until all agree on a fix.
+- Tests on the hardware the change touches. An x86 host tests every
+  code PR (CUDA included); a Raspberry Pi tests V3D Vulkan, and an
+  Apple host Metal and MoltenVK. Docs or scripts need a build; one
+  component needs its own tests on each compiler; shared numeric code
+  (kernels, the transformer forward, the scheduler) needs the full
+  suite and every golden that uses it, on each architecture.
+- No warnings on any compiler: clang, GCC 13 and GCC 12 build with
+  `-Wall -Wextra -Wpedantic` and no warnings.
+- Checked against the reference. A new model is compared with its
+  original Python implementation on real weights, within a stated
+  bound (the goldens in `tests/golden`); an optimization keeps the old
+  results bit for bit or within its stated tolerance (DESIGN.md
+  section 16).
+- Merged as tested. A PR's code does not change after its tests run; a
+  rebase must leave the patch identical, or it is read and tested
+  again.
+- A closed supply chain. No network at build time; vendored
+  dependencies are pinned with recorded sha256 (DESIGN.md section 6).
+  The Python tools that make goldens run in hash-locked, wheels-only
+  environments (`scripts/pyenv`), offline in a sandbox, and read model
+  weights from safetensors files; the few checkpoints published only
+  as pickles (Janus) load through torch's weights-only mode.
+
 ## Run
 
     locus-server model.gguf 8080
