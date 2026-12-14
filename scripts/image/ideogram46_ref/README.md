@@ -1,0 +1,25 @@
+# Ideogram 4.6 reference modules
+
+Unchanged copies of the reference implementation's modules that the
+Ideogram 4.6 golden scripts import (i#1471), so the goldens need no
+checkout of the upstream repo (DESIGN.md section 6, i#1540).
+
+- Upstream: https://github.com/ideogram-oss/ideogram4.6
+- Commit: 8d4685de27e2ba222dee8c757842c923f4cbb67d
+- License: Apache-2.0 (`LICENSE.md`, copied unchanged; upstream has no
+  NOTICE file). The model weights are under a separate license, the
+  Ideogram 4.6 Non-Commercial license.
+
+| file                    | upstream path                           | sha256                                                           |
+|-------------------------|-----------------------------------------|------------------------------------------------------------------|
+| modeling_ideogram4_6.py | src/ideogram4/modeling_ideogram4_6.py   | ba1157c8d99c27796f136caaa6a2f3a4a2ba353605ac6129c3bde961fa41085a |
+| constants.py            | src/ideogram4/constants.py              | ad63a4ae60061cf5a6f9bafe8756795ca0c33c9776b34ce3b818c94ca2de8757 |
+| LICENSE.md              | LICENSE.md                              | 43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1 |
+
+To re-verify: `shasum -a 256` each file here and compare with the
+table, or with the same file at that commit upstream.
+
+The modules import each other as the package `ideogram4`
+(`from ideogram4.constants import ...`). The golden scripts register
+that package from this folder with importlib, by path, so they also run
+under `scripts/pyenv/run-offline.sh` (`python -I`).
