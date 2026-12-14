@@ -319,16 +319,18 @@ of these hold:
 - Tests on the hardware the change touches. An x86 host tests every
   code PR (CUDA included); a Raspberry Pi tests V3D Vulkan, and an
   Apple host Metal and MoltenVK. Docs or scripts need a build; one
-  component needs its own tests on each compiler; shared numeric code
-  (kernels, the transformer forward, the scheduler) needs the full
-  suite and every golden that uses it, on each architecture.
-- No warnings on any compiler: clang, GCC 13 and GCC 12 build with
-  `-Wall -Wextra -Wpedantic` and no warnings.
+  component needs a warning-free build on each compiler and its own
+  tests; shared numeric code (kernels, the transformer forward, the
+  scheduler) needs the full suite and every golden that uses it, on
+  each architecture.
+- No warnings: a code PR builds with `-Wall -Wextra -Wpedantic` and no
+  warnings on clang, GCC 13 and GCC 12.
 - Checked against the reference. A new model is compared with its
-  original Python implementation on real weights, within a stated
-  bound (the goldens in `tests/golden`); an optimization keeps the old
-  results bit for bit or within its stated tolerance (DESIGN.md
-  section 16).
+  original Python implementation within a stated bound (the goldens in
+  `tests/golden`), on real weights, or on small synthetic weights where
+  the real model does not fit the test hosts; an optimization keeps
+  the old results bit for bit or within its stated tolerance
+  (DESIGN.md section 16).
 - Merged as tested. A PR's code does not change after its tests run; a
   rebase must leave the patch identical, or it is read and tested
   again.
@@ -338,9 +340,10 @@ of these hold:
   environments (`scripts/pyenv`), and on macOS `run-offline.sh` runs
   them in a sandbox with no network; the older ones record the
   versions they were tested with (#1540 moves them over).
-  Model weights are read from safetensors files; the few checkpoints
-  published only as pickles (Janus) load through torch's weights-only
-  mode.
+  Model weights are read from safetensors files, except Janus's,
+  published only as pickles: its converters still unpickle
+  `pytorch_model.bin` and import the Janus repo's code from a checkout
+  (#1540).
 
 ## Run
 
