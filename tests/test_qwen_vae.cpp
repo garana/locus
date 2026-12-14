@@ -179,3 +179,50 @@ TEST_CASE("qwen vae matches diffusers on the real Qwen-Image VAE",
         }
     }
 }
+
+// i#1519: Qwen-Image 2.1's VAE (residual up and down blocks with their
+// channel-shuffled shortcuts, 4 image channels, decoder base 144)
+// against diffusers 0.43.0's AutoencoderKLQwenImage21 on the real
+// weights, float32 (scripts/image/make-qwen-image-21-vae-golden.py;
+// keep the latent's size, seed and scale and the image in sync): the
+// decode of a 4 x 6 latent and the encoder's mode on a 64 x 96 image.
+TEST_CASE("qwen vae matches diffusers on the real Qwen-Image 2.1 VAE",
+          "[qwen-vae][image][e2e]") {
+    const std::string path = std::string(LOCUS_SOURCE_DIR) +
+                             "/tests/models/qwen-image-21-vae.gguf";
+    if (!std::filesystem::exists(path)) {
+        SKIP("qwen-image-21-vae.gguf absent; see "
+             "scripts/image/convert-qwen-image-21.py --vae-out");
+    }
+    constexpr std::uint32_t kLh = 4, kLw = 6, kH = kLh * 16, kW = kLw * 16;
+    const auto g = locus::gguf::GgufFile::open(path);
+    const auto vae = QwenVae::load(g);
+    REQUIRE(vae.z_dim() == 64);
+    REQUIRE(vae.scale() == 16);
+    REQUIRE(vae.in_channels() == 4);
+    REQUIRE(vae.out_channels() == 4);
+    REQUIRE(vae.has_encoder());
+    const auto ref = read_f32(kGolden + "qwen_image_21_vae.f32");
+    const std::size_t n_dec = std::size_t{4} * kH * kW,
+                      n_enc = std::size_t{64} * kLh * kLw;
+    REQUIRE(ref.size() == n_dec + n_enc);
+
+    auto z = lcg(77, n_enc);
+    for (float& x : z) x *= 4.0f;
+    const auto dec = vae.decode(z, kLh, kLw);
+    check_close(dec, std::span<const float>(ref).first(n_dec), 1e-4);
+
+    std::vector<float> img(n_dec);
+    for (std::uint32_t c = 0; c < 4; ++c) {
+        for (std::uint32_t y = 0; y < kH; ++y) {
+            for (std::uint32_t x = 0; x < kW; ++x) {
+                img[(std::size_t{c} * kH + y) * kW + x] =
+                    static_cast<float>((y * 7 + x * 13 + c * 61) % 256) /
+                        127.5f -
+                    1.0f;
+            }
+        }
+    }
+    const auto enc = vae.encode(img, kH, kW);
+    check_close(enc, std::span<const float>(ref).subspan(n_dec), 1e-4);
+}
