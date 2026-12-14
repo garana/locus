@@ -2510,7 +2510,8 @@ void OpenAiServer::install_routes() {
             }
             if ((flux_ && flux_->may_edit()) || qwen_edit_ ||
                 hidream_vision_ || (qwen21_ && qwen21_->may_edit()) ||
-                (flux2_ && flux2_->may_edit())) {
+                (flux2_ && flux2_->may_edit()) ||
+                (ideogram46_ && ideogram46_->may_edit())) {
                 kinds.push_back("image-edit");
             }
             if (ltxv_) kinds.push_back("video");
@@ -5433,12 +5434,120 @@ void OpenAiServer::install_routes() {
         }
     };
 
+    // Ideogram 4.6 dev edits (i#1547): image is one base64 PNG or JPEG
+    // (or a data: URL), or an array of up to 10. Without size, the image
+    // is made at the first reference's size snapped to the 32-pixel
+    // reference grid, then resized (BICUBIC) to that reference's size,
+    // as the reference's __call__ does; its snapback post-process is not
+    // run (i#1552).
+    auto handle_ideogram46_edit = [this](const http::Request& req,
+                                         http::ServerResponse& res,
+                                         const http::RequestContext& ctx) {
+        try {
+            const json body = http::parse_json(req.body);
+            image::Ideogram46Pipeline::Request p;
+            p.prompt = require_prompt(body);
+            require_one_image(body);
+            require_b64_json(body);
+            if (!body.contains("image") ||
+                !(body["image"].is_string() ||
+                  (body["image"].is_array() && !body["image"].empty() &&
+                   body["image"].size() <= 10))) {
+                throw std::invalid_argument(
+                    "image must be a base64 PNG or JPEG, a data: URL of one, "
+                    "or an array of 1 to 10 of them");
+            }
+            image::DecodeLimits lim;
+            lim.max_bytes = opt_.max_body_bytes;
+            std::vector<image::Rgb8> refs;
+            const json list = body["image"].is_array()
+                                  ? body["image"]
+                                  : json::array({body["image"]});
+            for (const auto& im : list) {
+                refs.push_back(image::decode_image(
+                    image_input_bytes(im, opt_.max_body_bytes), lim));
+            }
+            std::uint32_t out_w = 0, out_h = 0;  // 0: req's size
+            if (body.contains("size")) {
+                std::tie(p.width, p.height) =
+                    parse_size_wxh(body_string(body, "size"));
+            } else {
+                std::tie(p.width, p.height) =
+                    image::Ideogram46Pipeline::snap_reference_size(
+                        refs.front().w, refs.front().h);
+                out_w = refs.front().w;
+                out_h = refs.front().h;
+            }
+            if (body.contains("steps")) {
+                const auto& v = body["steps"];
+                if (!v.is_number_integer() || v.get<std::int64_t>() < 1 ||
+                    v.get<std::int64_t>() > 100) {
+                    throw std::invalid_argument(
+                        "steps must be an integer from 1 to 100");
+                }
+                p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
+            }
+            p.seed = read_seed(body);
+            image::Ideogram46Pipeline::validate(p);
+            const auto& op = *diffusion_engine().ops;
+            image::Ideogram46Pipeline::Timing took;
+            std::vector<std::uint8_t> rgb;
+            {
+                const auto lk = try_image_lock(image_mu_, res, 60);
+                if (!lk.owns_lock()) return;
+                rgb = ideogram46_->edit(p, refs, op, ctx.client_alive, &took);
+            }
+            if (rgb.empty()) {
+                res.status = 499;  // the client went away
+                return;
+            }
+            std::uint32_t w = p.width, h = p.height;
+            if (out_w != 0 && (out_w != w || out_h != h)) {
+                image::Rgb8 made{w, h, std::move(rgb)};
+                rgb = image::resize_bicubic(made, out_w, out_h).rgb;
+                w = out_w;
+                h = out_h;
+            }
+            const auto png = image::encode_png(rgb, {.w = w, .h = h});
+            res.set_header("X-Image-Seed", std::to_string(p.seed));
+            set_model_headers(res, image_headers_);
+            res.set_header("Server-Timing",
+                           "encode;dur=" + std::to_string(took.encode) +
+                               ", denoise;dur=" +
+                               std::to_string(took.denoise) +
+                               ", decode;dur=" + std::to_string(took.decode));
+            set_png_reply(res, png);
+        } catch (const std::exception& e) {
+            set_error(res, e);
+        }
+    };
+
     auto handle_edits = [this, handle_flux, handle_qwen_edit,
                          handle_hidream_edit, handle_qwen21_edit,
-                         handle_flux2_edit](const http::Request& req,
-                                            http::ServerResponse& res,
-                                            const http::RequestContext& ctx) {
+                         handle_flux2_edit, handle_ideogram46_edit](
+                            const http::Request& req,
+                            http::ServerResponse& res,
+                            const http::RequestContext& ctx) {
         auth_event("create", "images.edits", ctx.identity);
+        // Ideogram 4.6 (its VAE GGUF with the encoder): a model that
+        // starts with "ideogram", or every edit when HiDream-O1's tower is
+        // not loaded.
+        const bool ideogram46_edits = ideogram46_ && ideogram46_->may_edit();
+        if (ideogram46_edits) {
+            bool named = false;
+            try {
+                const json b = http::parse_json(req.body);
+                named = b.contains("model") && b["model"].is_string() &&
+                        b["model"].get<std::string>().rfind("ideogram", 0) ==
+                            0;
+            } catch (const std::exception&) {
+                // handle_ideogram46_edit reports the parse error
+            }
+            if (named || !hidream_vision_) {
+                handle_ideogram46_edit(req, res, ctx);
+                return;
+            }
+        }
         // FLUX.2 klein (its VAE GGUF with the encoder): a model that
         // starts with "flux2", or every edit when HiDream-O1's tower is
         // not loaded.
@@ -5490,7 +5599,8 @@ void OpenAiServer::install_routes() {
                 // handle_hidream_edit reports the parse error
             }
             if (named || (!qwen_edit_ && !(flux_ && flux_->may_edit()) &&
-                          !qwen21_edits && !flux2_edits)) {
+                          !qwen21_edits && !flux2_edits &&
+                          !ideogram46_edits)) {
                 handle_hidream_edit(req, res, ctx);
                 return;
             }

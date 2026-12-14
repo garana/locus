@@ -282,6 +282,21 @@ reference does, so a wide image can give a side past the 2048 cap of
 to it when its `model` starts with `flux2`, or always unless
 HiDream-O1's edits are loaded.
 
+An Ideogram 4.6 dev folder (its VAE GGUF holds the encoder, as
+`convert-ideogram46.py --vae-out` writes it; Ideogram 4.6
+Non-Commercial license) makes `/v1/images/edits` run its edits, as the
+reference pipeline does with `reference_images`: `image` is one base64
+PNG or JPEG (or `data:` URL) or an array of up to 10. Each is scaled
+down to 4096 x 4096 pixels when larger and resized (BICUBIC) to
+multiples of 32, each side then from 256 to 2048 within the VAE's
+limit, and its VAE latents join the sequence as 4 x 4-patch tokens,
+20480 at most in all. `prompt`, `steps` and `seed` are as for its
+generations. Without `size` the image is made at the first reference's
+size snapped to that grid, then resized to the reference's exact size.
+The reference's snapback post-process (restoring unchanged pixels) is
+not run (#1552). A request goes to it when its `model` starts with
+`ideogram`, or always unless HiDream-O1's edits are loaded.
+
 A Qwen-Image directory (the same GGUFs without the mmproj, and the
 text-to-image transformer, Qwen/Qwen-Image's or Qwen/Qwen-Image-2512's,
 whose VAE and text encoder are Qwen-Image's) makes

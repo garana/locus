@@ -432,6 +432,36 @@ std::vector<float> SdVaeDecoder::encode_packed(std::span<const float> image,
     return tokens;
 }
 
+std::vector<float> SdVaeDecoder::encode_normalized(
+    std::span<const float> image, std::uint32_t h, std::uint32_t w,
+    const backend::Ops& op, PatchOrder order) const {
+    if (!has_latent_bn()) {
+        throw std::invalid_argument(
+            "vae: encode_normalized needs the latent batch-norm statistics");
+    }
+    const std::uint32_t up = upscale();
+    if (h == 0 || w == 0 || h % (2 * up) != 0 || w % (2 * up) != 0) {
+        throw std::invalid_argument(
+            "vae: encode_normalized sides must be multiples of 2 x upscale");
+    }
+    auto z = encode(image, h, w, op);
+    const std::uint32_t lh = h / up, lw = w / up;
+    const bool pm = order == PatchOrder::kPatchMajor;
+    // Value (c, y, x) sits in its 2 x 2 patch's slot (y % 2, x % 2): the
+    // statistic of that slot's index in `order`.
+    for (std::uint32_t c = 0; c < latent_; ++c) {
+        for (std::uint32_t y = 0; y < lh; ++y) {
+            for (std::uint32_t x = 0; x < lw; ++x) {
+                const std::uint32_t slot = (y % 2) * 2 + x % 2;
+                const std::uint32_t k = pm ? slot * latent_ + c : c * 4 + slot;
+                float& v = z[(std::size_t{c} * lh + y) * lw + x];
+                v = (v - bn_mean_[k]) / std::sqrt(bn_var_[k] + bn_eps_);
+            }
+        }
+    }
+    return z;
+}
+
 std::vector<float> SdVaeDecoder::decode(std::span<const float> latent,
                                         std::uint32_t h, std::uint32_t w,
                                         const backend::Ops& op) const {
