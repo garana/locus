@@ -208,6 +208,13 @@ TEST_CASE("flux2 reference preprocessing matches diffusers",
     CHECK(s.h == 64);
     CHECK(s.chw[0] == 2.0f * (small.rgb[(3 * 100 + 2) * 3] / 255.0f) - 1.0f);
 
+    // i#1533: the widest reference (aspect 8) keeps about 2^20 pixels,
+    // so its prepared size, the edit's default, passes 2048 a side:
+    // 4000 x 500 x sqrt(2^20 / 2e6) is 2896.3 x 362.0, then the crop.
+    const auto wide = Flux2Pipeline::prepare_reference(pattern(4000, 500));
+    CHECK(wide.w == 2896);
+    CHECK(wide.h == 352);
+
     REQUIRE_THROWS_AS(Flux2Pipeline::prepare_reference(pattern(63, 100)),
                       std::invalid_argument);
     REQUIRE_THROWS_AS(Flux2Pipeline::prepare_reference(pattern(64, 520)),

@@ -260,7 +260,9 @@ pixels a side or more with an aspect ratio up to 8. Each is resized
 down to about 1024 x 1024 pixels when larger, cropped to multiples of
 16, and its VAE latents join the image tokens in every DiT call.
 `prompt`, `steps` and `seed` are as for its generations; without
-`size` the output takes the first image's prepared size. A request goes
+`size` the output takes the first image's prepared size, as the
+reference does, so a wide image can give a side past the 2048 cap of
+`size` (up to 2896 x 352) at about the same pixel count. A request goes
 to it when its `model` starts with `flux2`, or always unless
 HiDream-O1's edits are loaded.
 
