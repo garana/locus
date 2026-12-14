@@ -146,8 +146,10 @@ model is loaded.
 text encoder, flux2 DiT and autoencoder_kl VAE GGUFs in one
 `--image-model` folder) runs as diffusers' Flux2KleinPipeline: 4
 distilled steps, no CFG. `size` is any "WxH" with both sides multiples
-of 16 from 64 to 2048; the default is 1024x1024. Its DiT runs on the
-CPU for now, so large images are slow. A request whose `model` starts with
+of 16 from 64 to 2048; the default is 1024x1024. Its DiT runs each step
+on the GPU where the Vulkan device shares host memory (Apple, other
+unified-memory GPUs; `LOCUS_FLUX_GPU=0` keeps it on the CPU), else on
+the CPU, where large images are slow. A request whose `model` starts with
 `flux2` goes to it, and so does every request unless both a Janus-Pro
 model and its `--image-decoder` are loaded.
 

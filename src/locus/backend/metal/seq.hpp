@@ -117,6 +117,10 @@ class Seq {
     /** The exact (erf) GELU in place on n rows of width d. */
     void gelu_erf(Rows x, std::uint32_t n, std::uint32_t d);
 
+    /** silu(x) * y in place on x's n rows of width d (FLUX.2's
+     *  feed-forward gate, i#1517). */
+    void swiglu(Rows x, Rows y, std::uint32_t n, std::uint32_t d);
+
     /**
      * LayerNorm with weight and bias (d floats each) over n rows.
      * @throws std::invalid_argument when w or b is not d long.

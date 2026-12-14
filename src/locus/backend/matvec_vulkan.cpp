@@ -5105,6 +5105,15 @@ void VulkanSeq::gelu_erf(Rows x, std::uint32_t n, std::uint32_t d) {
         std::min<std::uint32_t>((n * d + 255) / 256, 4096));
 }
 
+void VulkanSeq::swiglu(Rows x, Rows y, std::uint32_t n, std::uint32_t d) {
+    const auto xb = im_->slot(x.slot);
+    const VulkanContext::Buffer bufs[] = {im_->slot(y.slot), xb, xb};
+    const std::uint32_t push[] = {n, d, x.off, x.stride, y.off, y.stride, 0};
+    im_->s.ctx.dispatch(
+        Kernel::kSwiglu, bufs, push,
+        std::min<std::uint32_t>((n * d + 255) / 256, 4096));
+}
+
 void VulkanSeq::layer_norm(Rows x, Rows out, std::uint32_t n,
                            std::uint32_t d, std::span<const float> w,
                            std::span<const float> b, float eps) {

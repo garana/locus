@@ -9,7 +9,11 @@
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "locus/backend/metal/context.hpp"
+#include "locus/backend/metal/matvec.hpp"
 #include "locus/backend/registry.hpp"
+#include "locus/backend/variants.hpp"
+#include "locus/backend/vulkan/context.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/image/flux2_dit.hpp"
 
@@ -55,6 +59,24 @@ void check_close(const char* what, std::span<const float> got,
     CHECK(err <= bound * norm);
 }
 
+struct Leg {
+    const char* name;
+    const locus::backend::Ops* op;
+};
+
+/** The CPU, plus the whole-step GPU forward (i#1517) on each GPU API
+ *  there is a device for. */
+std::vector<Leg> legs() {
+    std::vector<Leg> v = {{"cpu", &locus::backend::best_backend().ops}};
+    if (locus::backend::vk::VulkanContext::available()) {
+        v.push_back({"vulkan", &locus::backend::vulkan_image_ops()});
+    }
+    if (locus::backend::metal::Context::usable()) {
+        v.push_back({"metal", &locus::backend::metal::image_ops()});
+    }
+    return v;
+}
+
 }  // namespace
 
 // i#1501: FLUX.2 klein's DiT cut to its first double and single block
@@ -62,7 +84,8 @@ void check_close(const char* what, std::span<const float> got,
 // 0.37.0 on the same weights in float32
 // (scripts/image/make-flux2-dit-golden.py; keep the grid, text length,
 // seeds and sigma in sync): the rows after each block, then the
-// velocity, on the CPU.
+// velocity, on the CPU and on each GPU API's whole-step forward
+// (i#1517).
 TEST_CASE("flux2 dit matches diffusers on a real double and single block",
           "[flux2][image][e2e]") {
     const std::string path = kDir + "models/flux2-klein-1x1-bf16.gguf";
@@ -99,14 +122,19 @@ TEST_CASE("flux2 dit matches diffusers on a real double and single block",
     REQUIRE(ref.size() == ni + nt + nj + nv);
     const std::span<const float> r(ref);
 
-    Flux2Dit::Trace trace;
-    const auto v =
-        d.forward(x, img_ids, n_img, text, txt_ids, kTxt, 0.5f, 0.0f,
-                  locus::backend::best_backend().ops, &trace);
-    check_close("double0 img", trace.double0_img, r.first(ni), 1e-4);
-    check_close("double0 txt", trace.double0_txt, r.subspan(ni, nt), 1e-4);
-    check_close("single0", trace.single0, r.subspan(ni + nt, nj), 1e-4);
-    check_close("velocity", v, r.subspan(ni + nt + nj), 1e-4);
+    for (const Leg& leg : legs()) {
+        DYNAMIC_SECTION(leg.name) {
+            Flux2Dit::Trace trace;
+            const auto v = d.forward(x, img_ids, n_img, text, txt_ids, kTxt,
+                                     0.5f, 0.0f, *leg.op, &trace);
+            check_close("double0 img", trace.double0_img, r.first(ni), 1e-4);
+            check_close("double0 txt", trace.double0_txt, r.subspan(ni, nt),
+                        1e-4);
+            check_close("single0", trace.single0, r.subspan(ni + nt, nj),
+                        1e-4);
+            check_close("velocity", v, r.subspan(ni + nt + nj), 1e-4);
+        }
+    }
 
     // Wrong sizes are refused.
     REQUIRE_THROWS_AS(d.forward(x, img_ids, n_img - 1, text, txt_ids, kTxt,

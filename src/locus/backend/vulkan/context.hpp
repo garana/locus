@@ -151,6 +151,8 @@ enum class Kernel {
     kGeluTanh,
     /** The Janus tower's exact GELU and affine LayerNorm. */
     kGeluErf,
+    /** FLUX.2's feed-forward gate: silu(x) * y (i#1517). */
+    kSwiglu,
     kLayerNorm,
     /** conv2d as a tiled implicit GEMM (groups == 1). */
     kConv2dGemm,

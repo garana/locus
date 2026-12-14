@@ -327,6 +327,11 @@ void Seq::gelu_erf(Rows x, std::uint32_t n, std::uint32_t d) {
     im_->elt(x, x, n, d, {&xb, 0}, 0, 3);
 }
 
+void Seq::swiglu(Rows x, Rows y, std::uint32_t n, std::uint32_t d) {
+    const auto& xb = im_->slot(x.slot);
+    im_->elt(x, y, n, d, {&xb, 0}, 0, 4);
+}
+
 void Seq::add(Rows x, Rows y, std::uint32_t n, std::uint32_t d) {
     const auto& xb = im_->slot(x.slot);
     im_->elt(x, y, n, d, {&xb, 0}, 0, 1);

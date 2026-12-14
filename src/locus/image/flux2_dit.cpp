@@ -4,10 +4,15 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
+#include "locus/backend/metal/matvec.hpp"
+#include "locus/backend/metal/seq.hpp"
+#include "locus/backend/variants.hpp"
+#include "locus/backend/vulkan_seq.hpp"
 #include "locus/image/dense.hpp"
 #include "locus/image/pixart_dit.hpp"
 #include "locus/image/tensor_read.hpp"
@@ -243,6 +248,27 @@ std::vector<float> Flux2Dit::forward(std::span<const float> x,
               ids.begin() + std::size_t{n_txt} * na);
     std::vector<float> cosv, sinv;
     rope(ids, n, cosv, sinv);
+
+    // On the Vulkan or Metal image ops, every block runs on the GPU
+    // (i#1517); LOCUS_FLUX_GPU=0 keeps it on the CPU, as for FLUX.1.
+    const bool vk = &op == &backend::vulkan_image_ops() &&
+                    backend::VulkanSeq::available();
+    const bool mt = &op == &backend::metal::image_ops() &&
+                    backend::metal::Seq::available();
+    const char* env = std::getenv("LOCUS_FLUX_GPU");
+    if ((vk || mt) && (env == nullptr || std::string(env) != "0")) {
+        std::vector<float> mods(std::size_t{17} * w);
+        std::copy(m_img.begin(), m_img.end(), mods.begin());
+        std::copy(m_txt.begin(), m_txt.end(), mods.begin() + 6 * w);
+        std::copy(m_single.begin(), m_single.end(), mods.begin() + 12 * w);
+        std::vector<float> ss(std::size_t{2} * w);
+        linear1(op, norm_out_, {}, st, ss);
+        std::copy(ss.begin(), ss.end(), mods.begin() + 15 * w);
+        return vk ? forward_gpu<backend::VulkanSeq>(x, n_img, text, n_txt,
+                                                    mods, cosv, sinv, trace)
+                  : forward_gpu<backend::metal::Seq>(x, n_img, text, n_txt,
+                                                     mods, cosv, sinv, trace);
+    }
 
     // The joined hidden rows: text first, then image.
     std::vector<float> h(std::size_t{n} * w);
