@@ -17,15 +17,20 @@ tests/test_snac.cpp compares locus against.
           the codes plus the waveform, so the decoder is checked on
           real speech and not only on the near-silent greedy golden.
 
-The NoiseBlock is replaced by identity in both, as locus does. Tested
-with Python 3.10, torch 2.14.1, snac 1.2.1, numpy 2.2.6 (speech also
-llama-cpp-python 0.3.x):
+The NoiseBlock is replaced by identity in both, as locus does. synth
+runs in the snac lock (torch 2.14.1, snac 1.2.1, numpy 2.2.6), offline;
+on an M4 Max it gives the committed r2-2 file byte for byte and r4-2-2-2
+within float rounding (1.4e-7 relative RMS). speech also needs
+llama-cpp-python 0.3.x, which PyPI ships only as a source archive (a
+wheels-only lock refuses it), and the real checkpoint from the Hub, so
+it stays outside a lock:
 
-    python3 scripts/audio/make-snac-goldens.py synth
+    run-offline.sh snac scripts/audio/make-snac-goldens.py synth
     python3 scripts/audio/make-snac-goldens.py speech --gguf \\
         tests/models/orpheus-3b-0.1-ft-Q4_K_M.gguf
 """
 import argparse
+import importlib.util
 import pathlib
 import sys
 
@@ -34,7 +39,13 @@ import snac as snac_mod
 import torch
 from torch.nn.utils import parametrize
 
-import snac_weights
+# snac_weights.py beside this file, by path: python -I (run-offline.sh)
+# leaves the script's directory off sys.path.
+_spec = importlib.util.spec_from_file_location(
+    "snac_weights", pathlib.Path(__file__).resolve().parent /
+    "snac_weights.py")
+snac_weights = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(snac_weights)
 
 GOLDEN = pathlib.Path(__file__).resolve().parents[2] / "tests" / "golden"
 # The rate lists tests/test_snac.cpp decodes, and its frame count.

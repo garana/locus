@@ -16,15 +16,15 @@ the folded tensors and compares it with the shipped model.decode() on
 fixed random codes (a loud signal, not near-silence). It exits non-zero
 if they differ by more than 1e-5.
 
-Dev-time tool: needs network (HuggingFace) and torch, so it is not a
-build dependency (DESIGN.md section 6). Tested with Python 3.10, torch
-2.14.1, snac 1.2.1, gguf 0.19.0, numpy 2.2.6:
+Dev-time tool, not a build dependency (DESIGN.md section 6). It runs in
+the snac lock (torch 2.14.1, snac 1.2.1, gguf 0.19.0, numpy 2.2.6),
+offline, on a local copy of hubertsiuzdak/snac_24khz (config.json and
+pytorch_model.bin, revision d73ad17):
 
-    pip install torch==2.14.1 snac==1.2.1 gguf==0.19.0 numpy==2.2.6
-    python3 scripts/audio/convert-snac.py \\
+    run-offline.sh snac scripts/audio/convert-snac.py --repo DIR \\
         --out tests/models/snac_24khz_decoder.gguf
 
-For hubertsiuzdak/snac_24khz with those versions the output sha256 is
+The output sha256 is
 2f12c040fe04e5db18596a08b0a402d01a21a7eb027885b049ff31bfe24b3048.
 
 It refuses SNAC variants locus does not run (decoder attention, not
@@ -33,6 +33,7 @@ or an odd rate; the 32 and 44 kHz models are refused), and records the
 layout flags as snac.depthwise / snac.noise / snac.attention.
 """
 import argparse
+import importlib.util
 import pathlib
 import sys
 
@@ -41,7 +42,13 @@ import snac as snac_mod
 import torch
 import torch.nn.functional as F
 
-import snac_weights
+# snac_weights.py beside this file, by path: python -I (run-offline.sh)
+# leaves the script's directory off sys.path.
+_spec = importlib.util.spec_from_file_location(
+    "snac_weights", pathlib.Path(__file__).resolve().parent /
+    "snac_weights.py")
+snac_weights = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(snac_weights)
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import hf_source  # noqa: E402

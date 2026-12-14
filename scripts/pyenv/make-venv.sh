@@ -9,7 +9,7 @@
 # hold macOS arm64 wheels (pin_by_date.py).
 #
 # Usage: make-venv.sh <name>  (vl, lora, antigravity, piper, hidream,
-#   qwen2511, qwen21, snapback, janus)
+#   qwen2511, qwen21, snapback, janus, snac)
 # PYTHON overrides the interpreter (default: pyenv's 3.12.13; e.g.
 # Homebrew's /opt/homebrew/bin/python3.12 where there is no pyenv).
 set -eu
