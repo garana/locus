@@ -250,8 +250,11 @@ def emit_gguf(model, sd, path, repo):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--repo", default="hubertsiuzdak/snac_24khz",
-                    help="HuggingFace repo id or local SNAC directory")
+    # Required: the Hub id that used to be the default can only fail
+    # under run-offline.sh, which has no network.
+    ap.add_argument("--repo", required=True,
+                    help="local SNAC directory (or a HuggingFace repo id "
+                         "outside the sandbox)")
     ap.add_argument("--out", required=True, help="output .gguf path")
     ap.add_argument("--check-frames", type=int, default=8,
                     help="frames of random codes for the fold check")
