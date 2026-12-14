@@ -10,11 +10,12 @@
   CJK characters) and the greedy longest match (subwords, unknown
   words), with CLS and SEP added and special-token text not parsed.
 
-Needs the gguf package (0.19.0) and llama.cpp's llama-tokenize (tested
-with build 12110, commit cd959bae9) and bge-small-en-v1.5-q8_0.gguf
+Needs the gguf package (0.19.0, in the lora lock), llama.cpp's
+llama-tokenize (tested with build 12110, commit cd959bae9; build 12977
+gives the same files) and bge-small-en-v1.5-q8_0.gguf
 (ggml-org/bge-small-en-v1.5-Q8_0-GGUF, commit f2068ed):
 
-    python3 -I scripts/text/make-bert-tok-golden.py \\
+    run-offline.sh lora scripts/text/make-bert-tok-golden.py \\
         --model tests/models/bge-small-en-v1.5-q8_0.gguf \\
         --llama-tokenize /opt/homebrew/bin/llama-tokenize \\
         --out-dir tests/golden

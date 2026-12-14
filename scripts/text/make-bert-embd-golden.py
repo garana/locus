@@ -8,9 +8,10 @@ tests/test_bert.cpp (i#502), from one of:
   (ggml-org/bge-small-en-v1.5-Q8_0-GGUF, commit f2068ed),
   e5-small-v2-q8_0.gguf (ggml-org/e5-small-v2-Q8_0-GGUF, commit
   14aa7ca) and bge-m3-q8_0.gguf (ggml-org/bge-m3-Q8_0-GGUF, commit
-  9eba04c):
+  9eba04c). The values depend on the llama.cpp build: build 12977 moves
+  them by up to 2.5e-3 from the committed files.
 
-    python3 -I scripts/text/make-bert-embd-golden.py \\
+    run-offline.sh lora scripts/text/make-bert-embd-golden.py \\
         --model tests/models/bge-small-en-v1.5-q8_0.gguf \\
         --llama-embedding /opt/homebrew/bin/llama-embedding \\
         --out tests/golden/bge_small_embd.json
@@ -21,9 +22,9 @@ tests/test_bert.cpp (i#502), from one of:
   sha256 3c9f3166...e21ad; CLS pooling) and intfloat/e5-small-v2 at
   commit ffb93f3 (sha256 45bfa600...c1c5116c1; mean pooling). bge-m3
   has no safetensors weights on its main branch, so it has no such
-  reference:
+  reference. The lora lock pins those versions:
 
-    python3 -I scripts/text/make-bert-embd-golden.py \\
+    run-offline.sh lora scripts/text/make-bert-embd-golden.py \\
         --hf DIR [--pooling mean] --out tests/golden/bge_small_embd_hf.json
 """
 import argparse
