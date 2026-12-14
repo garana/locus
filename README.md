@@ -78,7 +78,7 @@ OpenAI and Anthropic HTTP APIs, with a small, vendored dependency set.
   2048 a side), or with HiDream-O1-Image (an 8B Qwen3-VL that denoises
   pixel patches itself, UniPC with CFG; CPU backends, up to 2048 a
   side).
-  `/v1/images/edits` runs Qwen-Image-Edit
+  `/v1/images/edits` runs Qwen-Image-Edit, 2509 or 2511
   (instruction-based edits with true CFG) or FLUX.1 Kontext dev on a
   reference image (its VAE-encoded tokens join the image tokens), for
   the same character or scene in a new picture. On a Vulkan GPU with

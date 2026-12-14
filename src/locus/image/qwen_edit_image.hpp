@@ -59,10 +59,15 @@ struct EditReference {
  * @param img Any RGB image.
  * @param area The VAE image's pixel count to aim at
  *     (qwen_edit_dimensions).
+ * @param vision_area 0: text_image comes from vae_image
+ *     (QwenImageEditPipeline). Otherwise (QwenImageEditPlusPipeline's
+ *     CONDITION_IMAGE_SIZE, 384 x 384; i#1496) from the original image
+ *     LANCZOS-resized to qwen_edit_dimensions at that area.
  * @throws std::invalid_argument on an empty image.
  */
 EditReference qwen_edit_reference(const Rgb8& img,
-                                  std::uint64_t area = 1024 * 1024);
+                                  std::uint64_t area = 1024 * 1024,
+                                  std::uint64_t vision_area = 0);
 
 /** The reference image as the MMDiT's second segment (i#614). */
 struct EditLatents {

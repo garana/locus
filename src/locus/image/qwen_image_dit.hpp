@@ -163,9 +163,11 @@ class QwenImageDit {
 /**
  * Checks that a qwen_image GGUF holds the checkpoint a pipeline needs
  * (i#1099): Qwen-Image-Edit's and Qwen-Image's transformers share the
- * class and every shape, so only qwen_image.pipeline ("edit" or
- * "text-to-image", written by scripts/image/convert-qwen-image.py)
- * tells them apart. A GGUF without the key (converted before it) is
+ * class and every shape, so only qwen_image.pipeline ("edit",
+ * "edit-plus" or "text-to-image", written by
+ * scripts/image/convert-qwen-image.py) tells them apart. "edit-plus"
+ * (Qwen-Image-Edit-2509 / 2511) passes for an edit pipeline, which runs
+ * it in its Plus mode. A GGUF without the key (converted before it) is
  * accepted.
  *
  * @param dit The qwen_image GGUF.

@@ -83,6 +83,39 @@ TEST_CASE("qwen edit prompt matches the reference processor's ids",
                       std::invalid_argument);
 }
 
+// i#1496: QwenImageEditPlusPipeline's template ("Picture 1: " before the
+// image) with the same instruction and image, against the reference
+// processor's ids (make-qwen-edit-text-golden.py ids-plus, diffusers
+// 0.37.0's template, the same processor folder).
+TEST_CASE("qwen edit plus prompt matches the reference processor's ids",
+          "[qwen-edit][image]") {
+    const std::string model = std::string(LOCUS_SOURCE_DIR) +
+                              "/tests/models/qwen2.5-0.5b-instruct-q8_0.gguf";
+    if (!std::filesystem::exists(model)) {
+        SKIP("qwen2.5-0.5b-instruct-q8_0.gguf absent (its tokenizer)");
+    }
+    std::ifstream f(std::string(LOCUS_SOURCE_DIR) +
+                        "/tests/golden/qwen_edit_plus_prompt_ids.i32",
+                    std::ios::binary);
+    std::vector<char> c((std::istreambuf_iterator<char>(f)),
+                        std::istreambuf_iterator<char>());
+    std::vector<std::int32_t> want(c.size() / 4);
+    std::memcpy(want.data(), c.data(), want.size() * 4);
+    REQUIRE(want.size() == 94);
+
+    const auto g = locus::gguf::GgufFile::open(model);
+    const auto tok = locus::tok::tokenizer_from_gguf(g);
+    const auto p = locus::image::qwen_edit_prompt(
+        *tok, "Make the sky purple, and add a small red kite.", 6, true);
+    CHECK(p.n_image == 6);
+    REQUIRE(p.ids.size() == want.size());
+    for (std::size_t i = 0; i < want.size(); ++i) {
+        INFO("position " << i);
+        CHECK(p.ids[i] == want[i]);
+    }
+    CHECK(p.ids[p.image_at - 1] == want[p.image_at - 1]);  // vision_start
+}
+
 // i#574: the whole conditioning step on a tiny Qwen2.5-VL (the tower
 // merging to the model's width, the qwen2vl language model) against
 // transformers' Qwen2_5_VLForConditionalGeneration: the image span's

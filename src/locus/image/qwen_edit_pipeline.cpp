@@ -86,6 +86,7 @@ std::unique_ptr<QwenEditPipeline> QwenEditPipeline::from_parts(
     // The checkpoint kind first (i#1099), before any part loads.
     qwen_image_check_pipeline(dit, "edit");
     auto p = std::unique_ptr<QwenEditPipeline>(new QwenEditPipeline());
+    p->plus_ = dit.get_string("qwen_image.pipeline") == "edit-plus";
     p->tok_ = tok::tokenizer_from_gguf(tok);
     p->lm_ = std::make_unique<model::TransformerModel>(
         model::TransformerModel::load(lm));
@@ -129,7 +130,7 @@ std::pair<std::uint32_t, std::uint32_t> QwenEditPipeline::output_size(
 std::vector<float> QwenEditPipeline::text_rows(
     const std::string& prompt, std::span<const float> image_rows,
     std::uint32_t grid_h, std::uint32_t grid_w, std::uint32_t& n) const {
-    const auto p = qwen_edit_prompt(*tok_, prompt, grid_h * grid_w);
+    const auto p = qwen_edit_prompt(*tok_, prompt, grid_h * grid_w, plus_);
     if (p.ids.size() <= kEditDropTokens) {
         throw std::invalid_argument("qwen edit: the prompt is too short");
     }
@@ -157,10 +158,15 @@ std::vector<float> QwenEditPipeline::edit_from(
     auto t0 = std::chrono::steady_clock::now();
     // auto_resize false: the output's area, never more than the default
     // (a larger output would only make the reference costlier).
+    // The Plus pipeline (i#1496) sizes the vision tower's image apart:
+    // CONDITION_IMAGE_SIZE (vision_area), from the original image.
+    if (plus_ && req.vision_area == 0) {
+        throw std::invalid_argument("qwen edit: vision_area must be over 0");
+    }
     const auto r = qwen_edit_reference(
-        req.reference, req.auto_resize
-                           ? req.area
-                           : std::min(req.area, std::uint64_t{w} * h));
+        req.reference,
+        req.auto_resize ? req.area : std::min(req.area, std::uint64_t{w} * h),
+        plus_ ? req.vision_area : 0);
     const std::uint32_t ps = vision_->patch_size();
     const std::uint32_t th = r.text_image.h, tw = r.text_image.w;
     const auto patches = vision_->patches(r.text_image.rgb, th, tw);

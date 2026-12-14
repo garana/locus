@@ -125,6 +125,48 @@ TEST_CASE("qwen edit reference matches the pipeline's preprocessing",
                       std::invalid_argument);
 }
 
+// i#1496: QwenImageEditPlusPipeline's condition image for the same crop
+// (make-qwen-edit-image-golden.py --plus, diffusers 0.37.0): the
+// original LANCZOS-resized to about 384 x 384 pixels (448 x 320), then
+// BICUBIC to smart_resize's 448 x 308, sampled rows, bit for bit. The
+// VAE side is the edit pipeline's, unchanged.
+TEST_CASE("qwen edit plus condition image matches the pipeline's",
+          "[qwen-edit][image]") {
+    const auto png = png_test::parse_stored_png(
+        [] {
+            const auto c = read_bytes(kDir + "golden/janus_apple.png");
+            std::vector<std::byte> b(c.size());
+            std::memcpy(b.data(), c.data(), c.size());
+            return b;
+        }());
+    locus::image::Rgb8 crop{kCropW, kCropH, {}};
+    crop.rgb.resize(std::size_t{kCropW} * kCropH * 3);
+    for (std::uint32_t y = 0; y < kCropH; ++y) {
+        std::memcpy(&crop.rgb[std::size_t{y} * kCropW * 3],
+                    &png.rgb[std::size_t{y} * png.w * 3], kCropW * 3);
+    }
+    const auto r =
+        locus::image::qwen_edit_reference(crop, 1024 * 1024, 384 * 384);
+    REQUIRE(r.vae_image.w == 1184);
+    REQUIRE(r.vae_image.h == 896);
+    REQUIRE(r.text_image.w == 448);
+    REQUIRE(r.text_image.h == 308);
+    const auto ref = read_as<float>(kDir + "golden/qwen_edit_plus_image.f32");
+    const std::uint32_t tw = r.text_image.w, th = r.text_image.h;
+    REQUIRE(ref.size() == 9 * std::size_t{tw});
+    std::size_t i = 0;
+    for (std::uint32_t c = 0; c < 3; ++c) {
+        for (std::uint32_t y : {0u, th / 2, th - 1}) {
+            for (std::uint32_t x = 0; x < tw; ++x, ++i) {
+                INFO("text channel " << c << " row " << y << " col " << x);
+                REQUIRE(static_cast<float>(
+                            r.text_image.rgb[(std::size_t{y} * tw + x) * 3 +
+                                             c]) == ref[i]);
+            }
+        }
+    }
+}
+
 // i#614: the reference image's latents, as the pipeline's
 // _encode_vae_image (the posterior's mode, normalized) and
 // _pack_latents (scripts/image/make-qwen-edit-latents-golden.py): the

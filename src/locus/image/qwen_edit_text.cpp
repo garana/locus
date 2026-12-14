@@ -7,7 +7,7 @@ namespace locus::image {
 
 EditPrompt qwen_edit_prompt(const tok::Tokenizer& tok,
                             std::string_view instruction,
-                            std::uint32_t n_image) {
+                            std::uint32_t n_image, bool plus) {
     if (n_image == 0) {
         throw std::invalid_argument("qwen edit: no image tokens");
     }
@@ -19,6 +19,11 @@ EditPrompt qwen_edit_prompt(const tok::Tokenizer& tok,
     // One string, as the processor tokenizes it: the special tokens
     // split the text, so the pads stay one token each.
     std::string text(kEditTemplateHead);
+    if (plus) {
+        // QwenImageEditPlusPipeline: "Picture 1: " before the image.
+        constexpr std::string_view vs = "<|vision_start|>";
+        text.insert(text.size() - vs.size(), "Picture 1: ");
+    }
     for (std::uint32_t i = 0; i < n_image; ++i) text += "<|image_pad|>";
     text += kEditTemplateMid;
     text += instruction;

@@ -60,7 +60,8 @@ std::pair<std::uint32_t, std::uint32_t> qwen_smart_resize(
     return {static_cast<std::uint32_t>(hb), static_cast<std::uint32_t>(wb)};
 }
 
-EditReference qwen_edit_reference(const Rgb8& img, std::uint64_t area) {
+EditReference qwen_edit_reference(const Rgb8& img, std::uint64_t area,
+                                  std::uint64_t vision_area) {
     if (img.w == 0 || img.h == 0 ||
         img.rgb.size() != std::size_t{img.w} * img.h * 3) {
         throw std::invalid_argument("qwen edit: empty or bad image");
@@ -80,10 +81,19 @@ EditReference qwen_edit_reference(const Rgb8& img, std::uint64_t area) {
             r.vae_input[c * plane + p] = 2.0f * v - 1.0f;
         }
     }
-    const auto [th, tw] = qwen_smart_resize(vh, vw);
-    r.text_image = (tw == vw && th == vh)
-                       ? r.vae_image
-                       : resize_bicubic(r.vae_image, tw, th);
+    // The processor's input: the VAE image (QwenImageEditPipeline), or
+    // the original resized to about vision_area pixels (the Plus
+    // pipeline's condition image, i#1496).
+    Rgb8 cond;
+    if (vision_area != 0) {
+        const auto [cw, ch] = qwen_edit_dimensions(img.w, img.h, vision_area);
+        cond = (cw == img.w && ch == img.h) ? img
+                                            : resize_lanczos(img, cw, ch);
+    }
+    const Rgb8& src = vision_area != 0 ? cond : r.vae_image;
+    const auto [th, tw] = qwen_smart_resize(src.h, src.w);
+    r.text_image = (tw == src.w && th == src.h) ? src
+                                                : resize_bicubic(src, tw, th);
     return r;
 }
 
