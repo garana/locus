@@ -24,6 +24,7 @@
 #include "locus/gguf/gguf.hpp"
 #include "locus/http/base64.hpp"
 #include "locus/http/http.hpp"
+#include "locus/image/png.hpp"
 #include "locus/image/qwen3_vision.hpp"
 #include "locus/model/gbnf.hpp"
 #include "locus/model/json_schema_gbnf.hpp"
@@ -4263,5 +4264,76 @@ TEST_CASE("images edits endpoint serves qwen image 2.1",
         CHECK(got.w == 96);
         CHECK(got.h == 64);
     }
+    std::filesystem::remove_all(dir);
+}
+
+// i#1516: an --image-model folder with FLUX.2 klein's parts (its VAE GGUF
+// holds the encoder) serves /v1/images/edits and lists "image-edit": bad
+// requests are 400s (no image, 11 images, a reference under 64 pixels a
+// side, a bad size, 0 steps), and a valid one with two references reaches
+// the pipeline (whose 10-layer test text encoder cannot give the 27-layer
+// tap, so it is refused there with a 400 naming the taps; the edits are
+// checked end to end in test_flux2_pipeline.cpp).
+TEST_CASE("images edits endpoint routes to flux2 klein",
+          "[server][image][flux2]") {
+    const std::string m = std::string(LOCUS_SOURCE_DIR) + "/tests/models/";
+    const std::vector<std::string> parts = {"flux2-klein-text-10l-bf16.gguf",
+                                            "flux2-klein-1x1-bf16.gguf",
+                                            "flux2-klein-vae.gguf"};
+    for (const auto& f : parts) {
+        if (!std::filesystem::exists(m + f)) SKIP(f + " absent");
+    }
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("locus-flux2-edit-dir-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    for (const auto& f : parts) {
+        std::filesystem::create_symlink(m + f, dir / f);
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    locus::server::OpenAiServer::Options o;
+    o.image_model_dir = dir.string();
+    TestServer ts(model, tok, o);
+    httplib::Client c("127.0.0.1", ts.port);
+    c.set_read_timeout(600, 0);
+    const auto models = c.Get("/v1/models");
+    REQUIRE_RES(models);
+    const auto kinds = json::parse(models->body)["locus_kinds"];
+    CHECK(std::find(kinds.begin(), kinds.end(), "image-edit") != kinds.end());
+    auto post = [&](const json& j) {
+        return c.Post("/v1/images/edits", j.dump(), "application/json");
+    };
+    const std::string prompt = "Make the apple blue";
+    const std::string img = golden_png_b64();
+    json eleven = json::array();
+    for (int i = 0; i < 11; ++i) eleven.push_back(img);
+    const std::vector<std::uint8_t> tiny_rgb(32 * 32 * 3, 128);
+    const auto tiny_png =
+        locus::image::encode_png(tiny_rgb, {.w = 32, .h = 32});
+    const std::string tiny = locus::http::base64_encode(tiny_png);
+    for (const json& bad :
+         {json{{"prompt", prompt}},
+          json{{"prompt", prompt}, {"image", eleven}},
+          json{{"prompt", prompt}, {"image", tiny}},
+          json{{"prompt", prompt}, {"image", img}, {"size", "100x64"}},
+          json{{"prompt", prompt}, {"image", img}, {"steps", 0}}}) {
+        INFO(bad.dump().substr(0, 120));
+        auto res = post(bad);
+        REQUIRE_RES(res);
+        REQUIRE(res->status == 400);
+    }
+    auto res = post({{"prompt", prompt},
+                     {"image", json::array({img, img})},
+                     {"size", "64x64"},
+                     {"steps", 1}});
+    REQUIRE_RES(res);
+    INFO(res->body.substr(0, 300));
+    CHECK(res->status == 400);
+    CHECK(res->body.find("taps") != std::string::npos);
     std::filesystem::remove_all(dir);
 }
