@@ -1511,6 +1511,12 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
         } else if (mg->find("hidream.patch_size") != nullptr) {
             hidream_ = std::make_unique<image::HiDreamO1>(
                 image::HiDreamO1::load(*mg, m));
+            // Edits (i#1513) need the vision tower, which a GGUF converted
+            // before it was written lacks.
+            if (image::Qwen3Vision::present(*mg)) {
+                hidream_vision_ = std::make_unique<image::Qwen3Vision>(
+                    image::Qwen3Vision::load(*mg));
+            }
             hidream_gguf_ = std::move(mg);
         }
     }
@@ -4422,45 +4428,51 @@ void OpenAiServer::install_routes() {
     // HiDream-O1-Image (i#1489): the chat model is the denoiser. size
     // (multiples of 32, 64 to 2048 a side), steps, guidance_scale and
     // seed; the defaults are the full model's (1024x1024, 50, 5).
-    auto handle_hidream = [this](const http::Request& req,
-                                 http::ServerResponse& res,
-                                 const http::RequestContext& ctx) {
+    // HiDream-O1's request fields, for generations and edits: size,
+    // steps and guidance_scale (each checked), seed.
+    const auto hidream_params = [](const json& body,
+                                   image::HiDreamParams& p) {
+        if (body.contains("size")) {
+            std::tie(p.width, p.height) =
+                parse_size_wxh(body_string(body, "size"));
+            if (p.width < 64 || p.height < 64 || p.width > 2048 ||
+                p.height > 2048 || p.width % 32 != 0 || p.height % 32 != 0) {
+                throw std::invalid_argument(
+                    "size sides must be multiples of 32 from 64 to 2048");
+            }
+        }
+        if (body.contains("steps")) {
+            const auto& v = body["steps"];
+            if (!v.is_number_integer() || v.get<std::int64_t>() < 1 ||
+                v.get<std::int64_t>() > 100) {
+                throw std::invalid_argument(
+                    "steps must be an integer from 1 to 100");
+            }
+            p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
+        }
+        if (body.contains("guidance_scale")) {
+            const auto& g = body["guidance_scale"];
+            if (!g.is_number() || !std::isfinite(g.get<double>()) ||
+                g.get<double>() < 0.0 || g.get<double>() > 20.0) {
+                throw std::invalid_argument(
+                    "guidance_scale must be from 0 to 20");
+            }
+            p.guidance = static_cast<float>(g.get<double>());
+        }
+        p.seed = read_seed(body);
+    };
+
+    auto handle_hidream = [this, hidream_params](
+                              const http::Request& req,
+                              http::ServerResponse& res,
+                              const http::RequestContext& ctx) {
         try {
             const json body = http::parse_json(req.body);
             const std::string prompt = require_prompt(body);
             require_one_image(body);
             require_b64_json(body);
             image::HiDreamParams p;
-            if (body.contains("size")) {
-                std::tie(p.width, p.height) =
-                    parse_size_wxh(body_string(body, "size"));
-                if (p.width < 64 || p.height < 64 || p.width > 2048 ||
-                    p.height > 2048 || p.width % 32 != 0 ||
-                    p.height % 32 != 0) {
-                    throw std::invalid_argument(
-                        "size sides must be multiples of 32 from 64 to "
-                        "2048");
-                }
-            }
-            if (body.contains("steps")) {
-                const auto& v = body["steps"];
-                if (!v.is_number_integer() || v.get<std::int64_t>() < 1 ||
-                    v.get<std::int64_t>() > 100) {
-                    throw std::invalid_argument(
-                        "steps must be an integer from 1 to 100");
-                }
-                p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
-            }
-            if (body.contains("guidance_scale")) {
-                const auto& g = body["guidance_scale"];
-                if (!g.is_number() || !std::isfinite(g.get<double>()) ||
-                    g.get<double>() < 0.0 || g.get<double>() > 20.0) {
-                    throw std::invalid_argument(
-                        "guidance_scale must be from 0 to 20");
-                }
-                p.guidance = static_cast<float>(g.get<double>());
-            }
-            p.seed = read_seed(body);
+            hidream_params(body, p);
             const auto ids = hidream_->prompt_ids(tok_, prompt);
             const auto uncond = hidream_->prompt_ids(tok_, " ");
 
@@ -4551,6 +4563,75 @@ void OpenAiServer::install_routes() {
                                ", denoise;dur=" +
                                std::to_string(took.denoise) +
                                ", decode;dur=" + std::to_string(took.decode));
+            set_png_reply(res, png);
+        } catch (const std::exception& e) {
+            set_error(res, e);
+        }
+    };
+
+    // HiDream-O1 edits (i#1513): image is one base64 PNG or JPEG (or a
+    // data: URL), or an array of up to 8. Without size, one image keeps
+    // its aspect at about 1024 x 1024 pixels (the reference's
+    // keep_original_aspect, at 1024 rather than 2048); several give
+    // 1024 x 1024.
+    auto handle_hidream_edit = [this, hidream_params](
+                                   const http::Request& req,
+                                   http::ServerResponse& res,
+                                   const http::RequestContext& ctx) {
+        try {
+            const json body = http::parse_json(req.body);
+            const std::string prompt = require_prompt(body);
+            require_one_image(body);
+            require_b64_json(body);
+            if (!body.contains("image") ||
+                !(body["image"].is_string() ||
+                  (body["image"].is_array() && !body["image"].empty() &&
+                   body["image"].size() <= 8))) {
+                throw std::invalid_argument(
+                    "image must be a base64 PNG or JPEG, a data: URL of one, "
+                    "or an array of 1 to 8 of them");
+            }
+            image::DecodeLimits lim;
+            lim.max_bytes = opt_.max_body_bytes;
+            std::vector<image::Rgb8> refs;
+            const json list = body["image"].is_array()
+                                  ? body["image"]
+                                  : json::array({body["image"]});
+            for (const auto& im : list) {
+                refs.push_back(image::decode_image(
+                    image_input_bytes(im, opt_.max_body_bytes), lim));
+            }
+            image::HiDreamEditParams p;
+            hidream_params(body, p.base);
+            p.keep_aspect = !body.contains("size") && refs.size() == 1;
+            p.aspect_side = 1024;
+
+            using Clock = std::chrono::steady_clock;
+            std::vector<std::uint8_t> rgb;
+            std::uint32_t w = 0, h = 0;
+            Clock::time_point t0, t1;
+            {
+                const auto lk = try_image_lock(image_mu_, res, 60);
+                if (!lk.owns_lock()) return;
+                t0 = Clock::now();
+                rgb = image::hidream_edit(*hidream_, model_, *hidream_vision_,
+                                          tok_, prompt, refs, p, w, h, {},
+                                          ctx.client_alive);
+                t1 = Clock::now();
+            }
+            if (rgb.empty()) {
+                res.status = 499;  // the client went away
+                return;
+            }
+            const auto png = image::encode_png(rgb, {.w = w, .h = h});
+            res.set_header("X-Image-Seed", std::to_string(p.base.seed));
+            set_model_headers(res, hidream_headers_);
+            res.set_header(
+                "Server-Timing",
+                "denoise;dur=" +
+                    std::to_string(
+                        std::chrono::duration<double, std::milli>(t1 - t0)
+                            .count()));
             set_png_reply(res, png);
         } catch (const std::exception& e) {
             set_error(res, e);
@@ -4992,11 +5073,29 @@ void OpenAiServer::install_routes() {
     // image, as b64_json. A JSON body with the image as base64 or a
     // data: URL (OpenAI's multipart form is not parsed). 503 unless
     // --image-model loaded one of the two.
-    auto handle_edits = [this, handle_flux, handle_qwen_edit](
-                            const http::Request& req,
-                            http::ServerResponse& res,
-                            const http::RequestContext& ctx) {
+    auto handle_edits = [this, handle_flux, handle_qwen_edit,
+                         handle_hidream_edit](const http::Request& req,
+                                              http::ServerResponse& res,
+                                              const http::RequestContext& ctx) {
         auth_event("create", "images.edits", ctx.identity);
+        // HiDream-O1 (its GGUF with the vision tower): a model that
+        // starts with "hidream", or every request when no other edit
+        // model is loaded.
+        if (hidream_vision_) {
+            bool named = false;
+            try {
+                const json b = http::parse_json(req.body);
+                named = b.contains("model") && b["model"].is_string() &&
+                        b["model"].get<std::string>().rfind("hidream", 0) ==
+                            0;
+            } catch (const std::exception&) {
+                // handle_hidream_edit reports the parse error
+            }
+            if (named || (!qwen_edit_ && !(flux_ && flux_->may_edit()))) {
+                handle_hidream_edit(req, res, ctx);
+                return;
+            }
+        }
         if (qwen_edit_) {
             handle_qwen_edit(req, res, ctx);
             return;

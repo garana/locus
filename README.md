@@ -83,7 +83,9 @@ OpenAI and Anthropic HTTP APIs, with a small, vendored dependency set.
   `/v1/images/edits` runs Qwen-Image-Edit, 2509 or 2511
   (instruction-based edits with true CFG) or FLUX.1 Kontext dev on a
   reference image (its VAE-encoded tokens join the image tokens), for
-  the same character or scene in a new picture. On a Vulkan GPU with
+  the same character or scene in a new picture, or HiDream-O1-Image on
+  one to eight reference images (its Qwen3-VL vision tower reads them;
+  their patches join the target's). On a Vulkan GPU with
   unified memory, whatever backend the language model uses, the
   PixArt and FLUX DiTs run each whole step on the GPU with their
   activations resident, and the VAE convolutions run on the GPU
@@ -134,7 +136,7 @@ OpenAI and Anthropic HTTP APIs, with a small, vendored dependency set.
 | From \ To | Text                                         | Image                                                                               | Video                                    |
 |-----------|----------------------------------------------|-------------------------------------------------------------------------------------|------------------------------------------|
 | Text      | completions, chat, messages, responses       | `/v1/images/generations`: Janus-Pro, PixArt, FLUX.1, FLUX.2, Qwen-Image, HiDream-O1 | `/v1/videos`: LTX-Video                  |
-| Image     | chat with an image: Janus-Pro-1B, Qwen2.5-VL | `/v1/images/edits`: Qwen-Image-Edit, FLUX.1 Kontext                                 | `/v1/videos` with `input_reference`: LTX |
+| Image     | chat with an image: Janus-Pro-1B, Qwen2.5-VL | `/v1/images/edits`: Qwen-Image-Edit, FLUX.1 Kontext, HiDream-O1                     | `/v1/videos` with `input_reference`: LTX |
 | Video     | no                                           | no                                                                                  | no                                       |
 
 Speech (text to audio) is `/v1/audio/speech`. How these run together:

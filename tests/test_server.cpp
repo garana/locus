@@ -24,6 +24,7 @@
 #include "locus/gguf/gguf.hpp"
 #include "locus/http/base64.hpp"
 #include "locus/http/http.hpp"
+#include "locus/image/qwen3_vision.hpp"
 #include "locus/model/gbnf.hpp"
 #include "locus/model/json_schema_gbnf.hpp"
 #include "locus/model/transformer.hpp"
@@ -4043,4 +4044,80 @@ TEST_CASE("200 event-loop streams on two job threads",
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
     CHECK(free_after == free_before);
+}
+
+// i#1513: HiDream-O1 behind /v1/images/edits, on the 2-layer GGUF with
+// its 9-block vision tower (convert-hidream-o1.py --blocks 2
+// --vision-blocks 9): bad requests are refused; one image or two give a
+// PNG of the asked size with the seed and the model name. A GGUF
+// converted before the tower skips.
+TEST_CASE("images edits endpoint serves hidream-o1",
+          "[server][image][hidream][e2e]") {
+    const std::string path = std::string(LOCUS_SOURCE_DIR) +
+                             "/tests/models/hidream-o1-2block-bf16.gguf";
+    if (!std::filesystem::exists(path)) {
+        SKIP("hidream-o1-2block-bf16.gguf absent");
+    }
+    auto g = locus::gguf::GgufFile::open(path);
+    if (!locus::image::Qwen3Vision::present(g)) {
+        SKIP("hidream-o1-2block-bf16.gguf has no vision tower; reconvert "
+             "it with --vision-blocks 9");
+    }
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::tokenizer_from_gguf(g);
+    locus::server::OpenAiServer::Options o;
+    o.model_path = path;
+    locus::server::OpenAiServer server(model, *tok, o);
+    const int port = server.bind_any_port("127.0.0.1");
+    REQUIRE(port > 0);
+    std::jthread th([&] { server.listen_after_bind(); });
+    struct Join {
+        locus::server::OpenAiServer& s;
+        std::jthread& t;
+        ~Join() {
+            s.stop();
+            t.join();
+        }
+    } join{server, th};
+    httplib::Client c("127.0.0.1", port);
+    c.set_read_timeout(600, 0);
+    auto post = [&](const json& j) {
+        return c.Post("/v1/images/edits", j.dump(), "application/json");
+    };
+    const std::string prompt = "Make the apple blue";
+    const std::string img = golden_png_b64();
+    json nine = json::array();
+    for (int i = 0; i < 9; ++i) nine.push_back(img);
+    for (const json& bad :
+         {json{{"prompt", prompt}},
+          json{{"prompt", ""}, {"image", img}},
+          json{{"prompt", prompt}, {"image", 7}},
+          json{{"prompt", prompt}, {"image", json::array()}},
+          json{{"prompt", prompt}, {"image", nine}},
+          json{{"prompt", prompt}, {"image", "not base64!"}},
+          json{{"prompt", prompt}, {"image", img}, {"size", "100x64"}},
+          json{{"prompt", prompt}, {"image", img}, {"n", 2}}}) {
+        INFO(bad.dump().substr(0, 120));
+        auto res = post(bad);
+        REQUIRE_RES(res);
+        REQUIRE(res->status == 400);
+    }
+    for (const json& images : {json(img), json::array({img, img})}) {
+        auto res = post({{"prompt", prompt},
+                         {"image", images},
+                         {"size", "64x96"},
+                         {"steps", 1},
+                         {"seed", 3}});
+        REQUIRE_RES(res);
+        INFO(res->body.substr(0, 200));
+        REQUIRE(res->status == 200);
+        CHECK(res->get_header_value("X-Image-Seed") == "3");
+        CHECK(res->get_header_value("X-Model") == "hidream-o1");
+        const json body = json::parse(res->body);
+        REQUIRE(body["data"].size() == 1);
+        const auto got = png_test::parse_stored_png(
+            unbase64(body["data"][0]["b64_json"].get<std::string>()));
+        CHECK(got.w == 64);
+        CHECK(got.h == 96);
+    }
 }

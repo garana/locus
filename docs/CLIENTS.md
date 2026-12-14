@@ -16,7 +16,7 @@ own docs.
 | GET  /v1/models (and /{id})   | OpenAI    | model discovery                             |
 | POST /v1/audio/speech         | OpenAI    | Orpheus-TTS; needs `--audio-decoder`        |
 | POST /v1/images/generations   | OpenAI    | Janus, PixArt, FLUX, Qwen-Image, HiDream    |
-| POST /v1/images/edits         | OpenAI    | Qwen-Image-Edit, FLUX.1 Kontext; JSON body  |
+| POST /v1/images/edits         | OpenAI    | Qwen-Image-Edit, Kontext, HiDream; JSON     |
 | POST /v1/videos               | OpenAI    | LTX-Video job; see Video output             |
 | GET  /v1/videos/{id}          | OpenAI    | the job: status, progress, error            |
 | GET  /v1/videos/{id}/content  | OpenAI    | the MP4 of a completed job                  |
@@ -211,6 +211,19 @@ denoises in 344 s instead of 1104 s (7.9 s per MMDiT pass instead of
 the MMDiT and the VAE run on the GPU where it maps host memory. The
 start noise is locus's seeded sampler, not torch's, so a seed gives
 a different (but repeatable) image than diffusers.
+
+A HiDream-O1-Image `--model` GGUF converted with its vision tower
+(`scripts/image/convert-hidream-o1.py`; older conversions lack it and
+do not edit) makes `/v1/images/edits` run its edits, as the reference's
+generate_image does with reference images: `image` is one base64 PNG
+or JPEG (or `data:` URL) or an array of up to 8; each goes through the
+Qwen3-VL vision tower at about 384 x 384 pixels and its patches sit
+beside the target's. The fields are as for its generations (`prompt`,
+`size`, `steps`, `guidance_scale`, `seed`). Without `size`, one image
+keeps its aspect at about 1024 x 1024 pixels (the reference uses 2048)
+and several give 1024 x 1024. A request goes to it when its `model`
+starts with `hidream`, or always when no other edit model is loaded.
+CPU backends only, as its generations.
 
 A Qwen-Image directory (the same GGUFs without the mmproj, and the
 text-to-image transformer, Qwen/Qwen-Image's or Qwen/Qwen-Image-2512's,

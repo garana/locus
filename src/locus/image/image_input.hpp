@@ -64,6 +64,15 @@ Rgb8 resize_lanczos(const Rgb8& in, std::uint32_t w, std::uint32_t h);
 Rgb8 resize_bilinear(const Rgb8& in, std::uint32_t w, std::uint32_t h);
 
 /**
+ * Pillow's Image.resize((w, h), BOX), the same way as resize_bicubic
+ * with the box kernel (support 0.5): HiDream-O1's halving of large
+ * reference images (resize_pilimage).
+ *
+ * @throws std::invalid_argument on a zero size.
+ */
+Rgb8 resize_box(const Rgb8& in, std::uint32_t w, std::uint32_t h);
+
+/**
  * The Janus reference preprocessing up to the normalization
  * (VLMImageProcessor.resize): resize so the longer side is `side`,
  * each side max(int(side_px / max_side * side), min_size), with
