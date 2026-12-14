@@ -49,8 +49,9 @@ def main():
     sys.path.insert(0, str(pathlib.Path(args.janus).resolve()))
     from janus.models import vq_model  # noqa: E402
 
+    # weights_only: tensors only, never the pickle's code (i#1540).
     sd = torch.load(pathlib.Path(args.model) / "pytorch_model.bin",
-                    map_location="cpu")
+                    map_location="cpu", weights_only=True)
     tensors = {}
     for k, v in sd.items():
         if not k.startswith(PREFIX):
