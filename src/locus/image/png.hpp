@@ -22,18 +22,29 @@ std::vector<std::uint8_t> to_rgb8(std::span<const float> chw,
                                   std::uint32_t h, std::uint32_t w);
 
 /**
+ * An image's sides (i#1509). Callers name them,
+ * `{.w = width, .h = height}`, so a call shows which value is which; a
+ * pair given out of order fails on GCC and warns on clang
+ * (-Wreorder-init-list), as C++20 wants declaration order.
+ */
+struct ImageSize {
+    std::uint32_t w = 0;  ///< columns
+    std::uint32_t h = 0;  ///< rows
+};
+
+/**
  * An 8-bit RGB PNG with no compression: IHDR, one IDAT holding a zlib
  * stream of stored deflate blocks (filter 0 per row), IEND, with the
  * CRC-32 and Adler-32 the format needs. No dependency; larger than a
  * compressed PNG (about 3 bytes per pixel), which is fine for an API
  * response.
  *
- * @param rgb h * w * 3 bytes, row-major.
- * @param h Image height (rows); height first, as in to_rgb8.
- * @param w Image width.
+ * @param rgb size.h * size.w * 3 bytes, row-major.
+ * @param size The image's sides, named.
  * @returns The PNG file bytes.
+ * @throws std::invalid_argument on a zero side or a wrong byte count.
  */
 std::vector<std::byte> encode_png(std::span<const std::uint8_t> rgb,
-                                  std::uint32_t h, std::uint32_t w);
+                                  ImageSize size);
 
 }  // namespace locus::image

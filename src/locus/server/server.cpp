@@ -4164,7 +4164,8 @@ void OpenAiServer::install_routes() {
                     res.status = 499;  // the client went away
                     return;
                 }
-                const auto png = image::encode_png(rgb, side, side);
+                const auto png =
+                    image::encode_png(rgb, {.w = side, .h = side});
                 res.set_header("X-Image-Seed", std::to_string(p.seed));
                 set_model_headers(res, image_headers_);
                 res.set_header(
@@ -4309,8 +4310,8 @@ void OpenAiServer::install_routes() {
                     res.status = 499;  // the client went away
                     return;
                 }
-                // encode_png takes the height first (i#1507).
-                const auto png = image::encode_png(rgb, p.height, p.width);
+                const auto png =
+                    image::encode_png(rgb, {.w = p.width, .h = p.height});
                 res.set_header("X-Image-Seed", std::to_string(p.seed));
                 set_model_headers(res, image_headers_);
                 if (!picks.empty()) {
@@ -4404,8 +4405,7 @@ void OpenAiServer::install_routes() {
                 res.status = 499;  // the client went away
                 return;
             }
-            // encode_png takes the height first (i#1507).
-            const auto png = image::encode_png(rgb, h, w);
+            const auto png = image::encode_png(rgb, {.w = w, .h = h});
             res.set_header("X-Image-Seed", std::to_string(p.seed));
             set_model_headers(res, image_headers_);
             res.set_header("Server-Timing",
@@ -4479,8 +4479,8 @@ void OpenAiServer::install_routes() {
                 res.status = 499;  // the client went away
                 return;
             }
-            // encode_png takes the height first.
-            const auto png = image::encode_png(rgb, p.height, p.width);
+            const auto png =
+                image::encode_png(rgb, {.w = p.width, .h = p.height});
             res.set_header("X-Image-Seed", std::to_string(p.seed));
             set_model_headers(res, hidream_headers_);
             res.set_header(
@@ -4542,8 +4542,8 @@ void OpenAiServer::install_routes() {
                 res.status = 499;  // the client went away
                 return;
             }
-            // encode_png takes the height first.
-            const auto png = image::encode_png(rgb, p.height, p.width);
+            const auto png =
+                image::encode_png(rgb, {.w = p.width, .h = p.height});
             res.set_header("X-Image-Seed", std::to_string(p.seed));
             set_model_headers(res, image_headers_);
             res.set_header("Server-Timing",
@@ -4714,8 +4714,8 @@ void OpenAiServer::install_routes() {
                     return;
                 }
                 const auto png =
-                    image::encode_png(image::to_rgb8(chw, side, side), side,
-                                      side);
+                    image::encode_png(image::to_rgb8(chw, side, side),
+                                      {.w = side, .h = side});
                 const auto ms = [](auto a, auto b) {
                     return std::to_string(
                         std::chrono::duration<double, std::milli>(b - a)
@@ -4973,8 +4973,7 @@ void OpenAiServer::install_routes() {
                 res.status = 499;  // the client went away
                 return;
             }
-            // encode_png takes the height first (i#1507).
-            const auto png = image::encode_png(rgb, h, w);
+            const auto png = image::encode_png(rgb, {.w = w, .h = h});
             res.set_header("X-Image-Seed", std::to_string(p.seed));
             set_model_headers(res, image_headers_);
             res.set_header("Server-Timing",
