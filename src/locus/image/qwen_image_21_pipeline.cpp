@@ -137,9 +137,11 @@ std::vector<float> QwenImage21Pipeline::denoise(
     const std::function<bool()>& alive) const {
     const std::uint32_t gh = r.height / 16, gw = r.width / 16, n = gh * gw;
     const std::uint32_t ch = dit_->channels();
+    // A stored schedule (Turbo's sample_sigmas) fixes the step count.
     const auto sig = sampler_->sigmas(r.steps, n);
+    const auto steps = static_cast<std::uint32_t>(sig.size() - 1);
     std::vector<float> x(noise.begin(), noise.end()), v(x.size());
-    for (std::uint32_t i = 0; i < r.steps; ++i) {
+    for (std::uint32_t i = 0; i < steps; ++i) {
         if (alive && !alive()) return {};
         dit_->step(prefix, x, gh, gw, FluxSampler::model_sigma(sig[i]), op,
                    v);

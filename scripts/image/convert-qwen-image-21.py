@@ -147,6 +147,12 @@ def write_dit(path, mdir, q, q8, blocks):
                   float(s.get("shift_terminal") or 0.0))
     w.add_uint32(p + "base_image_seq_len", s.get("base_image_seq_len", 256))
     w.add_uint32(p + "max_image_seq_len", s.get("max_image_seq_len", 4096))
+    # The pipeline's own schedule (Turbo's sample_sigmas, i#1530): it
+    # replaces the linspace and fixes the step count.
+    idx = json.loads((mdir / "model_index.json").read_text())
+    if idx.get("sample_sigmas"):
+        w.add_array(p + "sample_sigmas",
+                    [float(x) for x in idx["sample_sigmas"]])
 
     def kept(name):
         pre = "transformer_blocks."
