@@ -334,10 +334,13 @@ of these hold:
   again.
 - A closed supply chain. No network at build time; vendored
   dependencies are pinned with recorded sha256 (DESIGN.md section 6).
-  The Python tools that make goldens run in hash-locked, wheels-only
-  environments (`scripts/pyenv`), offline in a sandbox, and read model
-  weights from safetensors files; the few checkpoints published only
-  as pickles (Janus) load through torch's weights-only mode.
+  The newer golden generators run in hash-locked, wheels-only
+  environments (`scripts/pyenv`), and on macOS `run-offline.sh` runs
+  them in a sandbox with no network; the older ones record the
+  versions they were tested with (#1540 moves them over).
+  Model weights are read from safetensors files; the few checkpoints
+  published only as pickles (Janus) load through torch's weights-only
+  mode.
 
 ## Run
 
