@@ -96,6 +96,7 @@ add_library(locus
     src/locus/image/hidream_sampler.cpp
     src/locus/image/qwen_vae.cpp
     src/locus/image/qwen_image_21_dit.cpp
+    src/locus/image/qwen_image_21_text.cpp
     src/locus/image/qwen_image_dit.cpp
     src/locus/image/qwen_image_dit_vulkan.cpp
     src/locus/image/qwen_image_sampler.cpp
