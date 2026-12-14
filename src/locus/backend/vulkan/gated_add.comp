@@ -5,7 +5,8 @@
 // + i]. With GELU_TANH it is instead torch's tanh-approximate GELU in
 // place on x's rows (y and g unused), with GELU_ERF the exact GELU,
 // 0.5 v (1 + erf(v / sqrt(2))), erf to 1.5e-7 (Abramowitz and Stegun
-// 7.1.26). Grid-stride over n * dim.
+// 7.1.26). With SWIGLU it is silu(x) * y in place on x's rows (g unused;
+// FLUX.2's feed-forward, i#1517). Grid-stride over n * dim.
 
 layout(local_size_x = 256) in;
 
@@ -45,6 +46,9 @@ void main() {
         // Clamped: a large argument can overflow a fast tanh.
         float a = clamp(kC * (v + 0.044715 * v * v * v), -15.0, 15.0);
         x[at] = 0.5 * v * (1.0 + tanh(a));
+#elif defined(SWIGLU)
+        float v = x[at];
+        x[at] = v / (1.0 + exp(-v)) * y[pc.y_off + t * pc.y_stride + i];
 #else
         x[at] += g[pc.g_off + i] * y[pc.y_off + t * pc.y_stride + i];
 #endif

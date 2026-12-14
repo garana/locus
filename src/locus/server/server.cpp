@@ -4553,8 +4553,10 @@ void OpenAiServer::install_routes() {
                 p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
             }
             p.seed = read_seed(body);
-            // The DiT and the VAE run on the diffusion engine's ops; the
-            // text encoder on the CPU.
+            // The DiT and the VAE run on the diffusion engine's ops (the
+            // DiT a whole step on the GPU there, i#1517); the text
+            // encoder on the CPU. M4 Max, BF16, 1024 x 1024, 4 steps:
+            // Vulkan denoises in 27.7 s, Metal in 49.0 s.
             const auto& op = *diffusion_engine().ops;
             image::Flux2Pipeline::Timing took;
             std::vector<std::uint8_t> rgb;

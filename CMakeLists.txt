@@ -123,6 +123,7 @@ add_library(locus
     src/locus/image/clip_text.cpp
     src/locus/image/flux_dit.cpp
     src/locus/image/flux2_dit.cpp
+    src/locus/image/flux2_dit_vulkan.cpp
     src/locus/image/flux2_text.cpp
     src/locus/image/flux2_pipeline.cpp
     src/locus/image/flux_dit_vulkan.cpp
@@ -459,6 +460,7 @@ if(Vulkan_FOUND)
             flash_attn_small=flash_attn:SMALL
             gelu_tanh=gated_add:GELU_TANH
             gelu_erf=gated_add:GELU_ERF
+            swiglu=gated_add:SWIGLU
             layer_norm=ln_mod:AFFINE
             matmul_q8_0_id_small=matmul:TYPE_Q8,MOE_ID,BK16
             matmul_paged_f32_small=matmul:TYPE_F32,PAGED,BK16

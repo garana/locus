@@ -3298,7 +3298,8 @@ kernel void seq_head_norm_rope(device float* x [[buffer(0)]],
 
 struct SeqEltParams {
     uint n, d, x_off, x_stride, y_off, y_stride, g_off;
-    uint op;  // 0 gated add (g[i] y), 1 add, 2 tanh GELU, 3 erf GELU
+    uint op;  // 0 gated add (g[i] y), 1 add, 2 tanh GELU, 3 erf GELU,
+              // 4 silu(x) * y (SwiGLU)
 };
 
 // Elementwise over n rows of width d: x += g y, x += y, or a GELU of x
@@ -3319,6 +3320,10 @@ kernel void seq_elt(device float* x [[buffer(0)]],
         return;
     }
     const float v = *xa;
+    if (p.op == 4) {
+        *xa = v / (1.0f + exp(-v)) * y[p.y_off + ulong(t) * p.y_stride + i];
+        return;
+    }
     if (p.op == 2) {
         const float kC = 0.79788456080286535588f;  // sqrt(2 / pi)
         const float a = clamp(kC * (v + 0.044715f * v * v * v), -15.0f,

@@ -1776,11 +1776,11 @@ TEST_CASE("metal::Seq ops match CPU references", "[metal]") {
             }
         }
     }
-    SECTION("gelu, add and gated_add") {
+    SECTION("gelu, add, gated_add and swiglu") {
         const auto gate = rnd(d + 5);
         q.reserve(3, gate.size());
         q.write(3, 0, gate);
-        for (int op = 0; op < 4; ++op) {
+        for (int op = 0; op < 5; ++op) {
             CAPTURE(op);
             q.write(0, 0, x);
             q.write(1, 0, y);
@@ -1790,8 +1790,10 @@ TEST_CASE("metal::Seq ops match CPU references", "[metal]") {
                 q.gelu_erf(xr, n, d);
             } else if (op == 2) {
                 q.add(xr, yr, n, d);
-            } else {
+            } else if (op == 3) {
                 q.gated_add(xr, yr, n, d, 3, 5);
+            } else {
+                q.swiglu(xr, yr, n, d);
             }
             q.read(0, 0, got);
             for (std::uint32_t t = 0; t < n; ++t) {
@@ -1803,7 +1805,8 @@ TEST_CASE("metal::Seq ops match CPU references", "[metal]") {
                         op == 0   ? 0.5 * v * (1 + std::tanh(u))
                         : op == 1 ? 0.5 * v * (1 + std::erf(v / std::sqrt(2.0)))
                         : op == 2 ? v + w
-                                  : v + gate[5 + i] * w;
+                        : op == 3 ? v + gate[5 + i] * w
+                                  : v / (1 + std::exp(-v)) * w;
                     REQUIRE(near(got[at(t, i)], static_cast<float>(want)));
                 }
             }

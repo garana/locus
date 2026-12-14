@@ -109,6 +109,21 @@ class Flux2Dit {
               std::vector<float>& sin_out) const;
 
   private:
+    /** forward() with every block on the GPU sequence Seq
+     *  (backend::VulkanSeq or backend::metal::Seq; flux2_dit_vulkan.cpp,
+     *  i#1517): mods holds the image, text and single-block modulations
+     *  and norm_out's (6 w, 6 w, 3 w, 2 w floats), cosv / sinv the RoPE
+     *  tables of the joined sequence. */
+    template <class Seq>
+    std::vector<float> forward_gpu(std::span<const float> x,
+                                   std::uint32_t n_img,
+                                   std::span<const float> text,
+                                   std::uint32_t n_txt,
+                                   const std::vector<float>& mods,
+                                   const std::vector<float>& cosv,
+                                   const std::vector<float>& sinv,
+                                   Trace* trace) const;
+
     struct Stream {
         backend::Mat q, k, v, out, ff_in, ff_out;
         std::vector<float> q_norm, k_norm;
