@@ -15,6 +15,9 @@ So far (i#1544):
   qwen3vl names, 2-D weights BF16, norms F32, the M-RoPE sections) with
   the BPE tokenizer of tokenizer/, without the vision tower or a head.
   --text-layers N keeps the first N layers (tests).
+- --vae-out (i#1546): the VAE (AutoencoderKLFlux2) as convert-flux2.py
+  writes FLUX.2's: an "autoencoder_kl" GGUF with the encoder, decoder
+  and latent batch norm.
 Run it only in the hash-locked venv (scripts/pyenv), offline:
     run-offline.sh qwen21 scripts/image/convert-ideogram46.py \\
         --model DIR --dit-out FILE.gguf
@@ -117,6 +120,19 @@ def write_dit(path, mdir, q, q8, blocks):
     if count == 0:
         sys.exit("no transformer tensors")
     o.finish()
+
+
+def write_vae(path, mdir):
+    """The VAE: FLUX.2's (AutoencoderKLFlux2), so convert-flux2.py's
+    writer, unchanged. Its batch norm statistics are the reference's
+    latent_norm.py LATENT_SHIFT / LATENT_SCALE (the same values, by
+    token value index); Ideogram reads the 4 values of a 2 x 2 patch in
+    another order than FLUX.2 (SdVaeDecoder::PatchOrder)."""
+    spec = importlib.util.spec_from_file_location(
+        "convert_flux2", HERE / "convert-flux2.py")
+    f2 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(f2)
+    f2.write_vae(pathlib.Path(path), mdir, f2.flux1())
 
 
 def hidream():
@@ -244,12 +260,13 @@ def main():
                     help="the transformer's 2-D weights")
     ap.add_argument("--blocks", type=int,
                     help="keep the first N transformer blocks (tests)")
+    ap.add_argument("--vae-out", help="the VAE GGUF (autoencoder_kl)")
     ap.add_argument("--text-out", help="the text encoder GGUF (qwen3vl)")
     ap.add_argument("--text-layers", type=int,
                     help="keep the text encoder's first N layers (tests)")
     a = ap.parse_args()
-    if not a.dit_out and not a.text_out:
-        sys.exit("give --dit-out, --text-out or both")
+    if not (a.dit_out or a.text_out or a.vae_out):
+        sys.exit("give --dit-out, --text-out, --vae-out or several")
     mdir = pathlib.Path(a.model)
     if a.dit_out:
         q = qwen_image()
@@ -258,6 +275,9 @@ def main():
     if a.text_out:
         write_text(a.text_out, mdir, a.text_layers)
         print("wrote", a.text_out)
+    if a.vae_out:
+        write_vae(a.vae_out, mdir)
+        print("wrote", a.vae_out)
 
 
 if __name__ == "__main__":

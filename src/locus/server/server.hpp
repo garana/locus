@@ -38,6 +38,7 @@ class QwenVision;
 class PixArtPipeline;
 class FluxPipeline;
 class Flux2Pipeline;
+class Ideogram46Pipeline;
 class QwenImage21Pipeline;
 class QwenEditPipeline;
 class QwenImagePipeline;
@@ -470,6 +471,8 @@ class OpenAiServer {
     std::unique_ptr<image::FluxPipeline> flux_;
     // FLUX.2 klein (--image-model with a flux2 GGUF, i#1506).
     std::unique_ptr<image::Flux2Pipeline> flux2_;
+    // Ideogram 4.6 dev (--image-model with an ideogram46 GGUF, i#1546).
+    std::unique_ptr<image::Ideogram46Pipeline> ideogram46_;
     // Qwen-Image 2.1 (--image-model with a qwen_image_21 GGUF, i#1526).
     std::unique_ptr<image::QwenImage21Pipeline> qwen21_;
     // Qwen-Image-Edit (--image-model with a qwen_image GGUF and the

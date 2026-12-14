@@ -61,6 +61,7 @@ struct Ideogram46Sampler {
     template <class Model>
     static bool run(std::vector<float>& z, std::span<const float> times,
                     const Model& model) {
+        if (times.size() < 2) return true;  // no step to take
         for (std::size_t i = times.size() - 1; i-- > 0;) {
             const float t = times[i + 1], s = times[i];
             const auto v = model(z, t);

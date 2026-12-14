@@ -84,7 +84,10 @@ small, vendored dependency set.
   side), or with Qwen-Image 2.1 (Qwen3-VL-8B text encoder, the 7B
   single-stream DiT with a once-filled text prefix, the RGBA VAE; CPU
   for now, up to 2048 a side; Qwen Research License, non-commercial),
-  or its Turbo checkpoint (its stored 8-step schedule).
+  or its Turbo checkpoint (its stored 8-step schedule), or with
+  Ideogram 4.6 dev (13 Qwen3-VL-8B layers, the 9.3B single-stream DiT,
+  12 CFG-free steps, the FLUX.2 VAE; CPU for now; Ideogram 4.6
+  Non-Commercial license).
   `/v1/images/edits` runs Qwen-Image-Edit, 2509 or 2511
   (instruction-based edits with true CFG) or FLUX.1 Kontext dev on a
   reference image (its VAE-encoded tokens join the image tokens), for
@@ -141,11 +144,11 @@ small, vendored dependency set.
 
 ### Media: from what to what
 
-| From \ To | Text                                         | Image                                                                               | Video                                    |
-|-----------|----------------------------------------------|-------------------------------------------------------------------------------------|------------------------------------------|
-| Text      | completions, chat, messages, responses       | `/v1/images/generations`: Janus-Pro, PixArt, FLUX.1, FLUX.2, Qwen-Image, HiDream-O1 | `/v1/videos`: LTX-Video                  |
-| Image     | chat with an image: Janus-Pro-1B, Qwen2.5-VL | `/v1/images/edits`: Qwen-Image-Edit, FLUX.1 Kontext, FLUX.2, HiDream-O1             | `/v1/videos` with `input_reference`: LTX |
-| Video     | no                                           | no                                                                                  | no                                       |
+| From \ To | Text                                         | Image                                                                                         | Video                                    |
+|-----------|----------------------------------------------|-----------------------------------------------------------------------------------------------|------------------------------------------|
+| Text      | completions, chat, messages, responses       | `/v1/images/generations`: Janus-Pro, PixArt, FLUX.1, FLUX.2, Qwen-Image, HiDream-O1, Ideogram | `/v1/videos`: LTX-Video                  |
+| Image     | chat with an image: Janus-Pro-1B, Qwen2.5-VL | `/v1/images/edits`: Qwen-Image-Edit, FLUX.1 Kontext, FLUX.2, HiDream-O1                       | `/v1/videos` with `input_reference`: LTX |
+| Video     | no                                           | no                                                                                            | no                                       |
 
 Speech (text to audio) is `/v1/audio/speech`. How these run together:
 

@@ -356,7 +356,8 @@ std::vector<float> SdVaeDecoder::encode(std::span<const float> image,
 std::vector<float> SdVaeDecoder::decode_packed(std::span<const float> tokens,
                                                std::uint32_t hp,
                                                std::uint32_t wp,
-                                               const backend::Ops& op) const {
+                                               const backend::Ops& op,
+                                               PatchOrder order) const {
     if (!has_latent_bn()) {
         throw std::invalid_argument(
             "vae: decode_packed needs the latent batch-norm statistics");
@@ -368,7 +369,9 @@ std::vector<float> SdVaeDecoder::decode_packed(std::span<const float> tokens,
     }
     // x * sqrt(var + eps) + mean in float32, as the pipeline's tensors;
     // then _unpatchify_latents: channel k = c * 4 + dy * 2 + dx of token
-    // (y, x) lands at [c][2 y + dy][2 x + dx].
+    // (y, x) lands at [c][2 y + dy][2 x + dx] (kPatchMajor: k =
+    // (dy * 2 + dx) * latent_channels() + c).
+    const bool pm = order == PatchOrder::kPatchMajor;
     std::vector<float> sd(c4);
     for (std::uint32_t k = 0; k < c4; ++k) {
         sd[k] = std::sqrt(bn_var_[k] + bn_eps_);
@@ -380,7 +383,9 @@ std::vector<float> SdVaeDecoder::decode_packed(std::span<const float> tokens,
             const float* t =
                 tokens.data() + (std::size_t{y} * wp + x) * c4;
             for (std::uint32_t k = 0; k < c4; ++k) {
-                const std::uint32_t c = k / 4, dy = (k / 2) % 2, dx = k % 2;
+                const std::uint32_t c = pm ? k % latent_ : k / 4;
+                const std::uint32_t slot = pm ? k / latent_ : k % 4;
+                const std::uint32_t dy = slot / 2, dx = slot % 2;
                 latent[(std::size_t{c} * h + 2 * y + dy) * w + 2 * x + dx] =
                     t[k] * sd[k] + bn_mean_[k];
             }

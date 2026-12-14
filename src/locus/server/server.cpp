@@ -46,6 +46,7 @@
 #include "locus/image/qwen_vision.hpp"
 #include "locus/image/qwen_vl_chat.hpp"
 #include "locus/image/flux2_pipeline.hpp"
+#include "locus/image/ideogram46_pipeline.hpp"
 #include "locus/image/qwen_image_21_pipeline.hpp"
 #include "locus/image/flux_pipeline.hpp"
 #include "locus/image/ltxv_pipeline.hpp"
@@ -1529,7 +1530,7 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
     // whose error names both sets.
     if (!opt_.image_model_dir.empty()) {
         bool flux = false, flux2 = false, qwen21 = false, qwen = false,
-             clip = false;
+             clip = false, ideogram46 = false;
         std::error_code ec;
         for (const auto& e : std::filesystem::directory_iterator(
                  opt_.image_model_dir, ec)) {
@@ -1541,6 +1542,7 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
             const auto arch = g.get_string("general.architecture");
             if (arch == "flux" || arch == "clip_text") flux = true;
             if (arch == "flux2") flux2 = true;
+            if (arch == "ideogram46") ideogram46 = true;
             if (arch == "qwen_image_21") qwen21 = true;
             if (arch == "qwen_image") qwen = true;
             if (arch == "clip") clip = true;
@@ -1549,6 +1551,11 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
             // FLUX.2 klein: a flux2, a qwen3 and an autoencoder_kl GGUF
             // (convert-flux2.py).
             flux2_ = image::Flux2Pipeline::load_dir(opt_.image_model_dir);
+        } else if (ideogram46) {
+            // Ideogram 4.6 dev: an ideogram46, a qwen3vl and an
+            // autoencoder_kl GGUF (convert-ideogram46.py).
+            ideogram46_ =
+                image::Ideogram46Pipeline::load_dir(opt_.image_model_dir);
         } else if (qwen21) {
             // Qwen-Image 2.1: a qwen_image_21, a qwen3vl and a
             // qwen_image_vae GGUF (convert-qwen-image-21.py).
@@ -1725,6 +1732,9 @@ void OpenAiServer::build_model_headers() {
                           flux_->file_paths());
     } else if (flux2_) {
         image_headers_ = model_headers("flux2-klein", flux2_->file_paths());
+    } else if (ideogram46_) {
+        image_headers_ =
+            model_headers("ideogram-4.6", ideogram46_->file_paths());
     } else if (qwen21_) {
         image_headers_ =
             model_headers("qwen-image-2.1", qwen21_->file_paths());
@@ -1784,6 +1794,10 @@ std::vector<std::pair<std::string, std::string>> OpenAiServer::engines()
     if (qwen_image_) {
         out.emplace_back("images (Qwen-Image)",
                          diffusion + "; its language model on the CPU");
+    }
+    if (ideogram46_) {
+        out.emplace_back("images (Ideogram 4.6)",
+                         diffusion + "; its text encoder on the CPU");
     }
     if (qwen_edit_) {
         out.emplace_back("image edits (Qwen-Image-Edit)",
@@ -2491,8 +2505,7 @@ void OpenAiServer::install_routes() {
             // Qwen-Image-Edit edits only, Janus, PixArt and Qwen-Image
             // generate only.
             if (janus_ || pixart_ || flux_ || flux2_ || qwen21_ ||
-                qwen_image_ ||
-                hidream_) {
+                qwen_image_ || hidream_ || ideogram46_) {
                 kinds.push_back("image");
             }
             if ((flux_ && flux_->may_edit()) || qwen_edit_ ||
@@ -4524,6 +4537,62 @@ void OpenAiServer::install_routes() {
     // FLUX.2 klein (i#1506): size (multiples of 16, 64 to 2048 a side, at
     // most 2048 x 2048 pixels), steps (4, 1 to 50) and seed. The
     // distilled model takes no guidance.
+    // Ideogram 4.6 dev text to image (i#1546): size any "WxH" the
+    // reference accepts (Ideogram46Pipeline::validate), steps the
+    // sampler preset's 12 unless given.
+    auto handle_ideogram46 = [this](const http::Request& req,
+                                    http::ServerResponse& res,
+                                    const http::RequestContext& ctx) {
+        try {
+            const json body = http::parse_json(req.body);
+            image::Ideogram46Pipeline::Request p;
+            p.prompt = require_prompt(body);
+            require_one_image(body);
+            require_b64_json(body);
+            if (body.contains("size")) {
+                std::tie(p.width, p.height) =
+                    parse_size_wxh(body_string(body, "size"));
+            }
+            if (body.contains("steps")) {
+                const auto& v = body["steps"];
+                if (!v.is_number_integer() || v.get<std::int64_t>() < 1 ||
+                    v.get<std::int64_t>() > 100) {
+                    throw std::invalid_argument(
+                        "steps must be an integer from 1 to 100");
+                }
+                p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
+            }
+            p.seed = read_seed(body);
+            image::Ideogram46Pipeline::validate(p);
+            // The DiT and the VAE run on the diffusion engine's ops; the
+            // text encoder on the CPU.
+            const auto& op = *diffusion_engine().ops;
+            image::Ideogram46Pipeline::Timing took;
+            std::vector<std::uint8_t> rgb;
+            {
+                const auto lk = try_image_lock(image_mu_, res, 60);
+                if (!lk.owns_lock()) return;
+                rgb = ideogram46_->generate(p, op, ctx.client_alive, &took);
+            }
+            if (rgb.empty()) {
+                res.status = 499;  // the client went away
+                return;
+            }
+            const auto png =
+                image::encode_png(rgb, {.w = p.width, .h = p.height});
+            res.set_header("X-Image-Seed", std::to_string(p.seed));
+            set_model_headers(res, image_headers_);
+            res.set_header("Server-Timing",
+                           "encode;dur=" + std::to_string(took.encode) +
+                               ", denoise;dur=" +
+                               std::to_string(took.denoise) +
+                               ", decode;dur=" + std::to_string(took.decode));
+            set_png_reply(res, png);
+        } catch (const std::exception& e) {
+            set_error(res, e);
+        }
+    };
+
     auto handle_flux2 = [this](const http::Request& req,
                                http::ServerResponse& res,
                                const http::RequestContext& ctx) {
@@ -4715,10 +4784,28 @@ void OpenAiServer::install_routes() {
 
     auto handle_images = [this, handle_pixart, handle_flux,
                           handle_qwen_image, handle_hidream, handle_flux2,
-                          handle_qwen21](const http::Request& req,
-                                         http::ServerResponse& res,
-                                         const http::RequestContext& ctx) {
+                          handle_qwen21, handle_ideogram46](
+                             const http::Request& req,
+                             http::ServerResponse& res,
+                             const http::RequestContext& ctx) {
             auth_event("create", "images.generations", ctx.identity);
+            // Ideogram 4.6, as FLUX.2: a model that starts with
+            // "ideogram", or every request when Janus is not loaded.
+            if (ideogram46_) {
+                bool named = false;
+                try {
+                    const json b = http::parse_json(req.body);
+                    named = b.contains("model") && b["model"].is_string() &&
+                            b["model"].get<std::string>().rfind("ideogram",
+                                                                0) == 0;
+                } catch (const std::exception&) {
+                    // handle_ideogram46 reports the parse error
+                }
+                if (named || !vq16_ || !janus_) {
+                    handle_ideogram46(req, res, ctx);
+                    return;
+                }
+            }
             // Qwen-Image 2.1, as FLUX.2: a model that starts with
             // "qwen-image-2.1", or every request when Janus is not loaded.
             if (qwen21_) {
@@ -4766,7 +4853,7 @@ void OpenAiServer::install_routes() {
                     // handle_hidream reports the parse error
                 }
                 if (named || (!qwen_image_ && !flux_ && !flux2_ &&
-                              !qwen21_ && !pixart_ &&
+                              !qwen21_ && !ideogram46_ && !pixart_ &&
                               !(vq16_ && janus_))) {
                     handle_hidream(req, res, ctx);
                     return;
