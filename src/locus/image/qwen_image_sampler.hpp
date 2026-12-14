@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "locus/backend/registry.hpp"
@@ -28,9 +29,13 @@ class QwenImageSampler {
   public:
     /**
      * @param g A "qwen_image" GGUF; reads its qwen_image.sampler.* keys.
+     * @param prefix The keys' prefix: "qwen_image_21.sampler." for
+     *     Qwen-Image 2.1's transformer GGUF (i#1526).
      * @throws gguf::Error on a missing or bad key.
      */
-    static QwenImageSampler load(const gguf::GgufFile& g);
+    static QwenImageSampler load(const gguf::GgufFile& g,
+                                 std::string_view prefix =
+                                     "qwen_image.sampler.");
 
     /**
      * @param steps Denoising steps: 1 or more, 2 or more with a

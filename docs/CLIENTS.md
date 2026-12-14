@@ -30,7 +30,7 @@ images, video) says which model ran, in two headers. `X-Model` is
 one token: the GGUF's architecture for a single model (`llama`,
 `qwen2vl`, `bert`), or the pipeline (`janus-pro`, `pixart`, `flux`,
 `flux-kontext`, `flux2-klein`, `qwen-image`, `qwen-image-edit`, `hidream-o1`,
-`ltx-video`).
+`qwen-image-2.1`, `ltx-video`).
 `X-Model-Files` lists each GGUF it uses (for a pipeline, the GGUFs it
 loaded from its folder, not others kept there), in the RFC 8941 style:
 the file name, then `name` (`general.name`), `version`
@@ -118,6 +118,7 @@ model the server loaded:
 | FLUX.1       | `--image-model <dir>`         | WxH (*)             | `steps` (28, 4 for schnell; up to 100), `guidance_scale` (3.5), `max_sequence_length` (512), `seed`, `lora`, `lora_scale` |
 | HiDream-O1   | `--model <hidream.gguf>`      | WxH (**)            | `steps` (50, up to 100), `guidance_scale` (5, up to 20; 1 or less: no CFG), `seed` (random)                               |
 | FLUX.2 klein | `--image-model <dir>`         | WxH (***)           | `steps` (4, up to 50), `seed` (random); the distilled model takes no guidance                                             |
+| Qwen-Img 2.1 | `--image-model <dir>`         | WxH (****)          | `steps` (40, 2 to 100), `seed` (random); no guidance, as the reference pipeline's default                                 |
 
 (*) `size` is any "WxH" with both sides multiples of 16, up to 2048 a
 side and 1024 x 1024 pixels in all; the default is 1024x1024. On
@@ -149,6 +150,17 @@ of 16 from 64 to 2048; the default is 1024x1024. Its DiT runs on the
 CPU for now, so large images are slow. A request whose `model` starts with
 `flux2` goes to it, and so does every request unless both a Janus-Pro
 model and its `--image-decoder` are loaded.
+
+(****) Qwen-Image 2.1 (`scripts/image/convert-qwen-image-21.py`: its
+qwen3vl text encoder, qwen_image_21 transformer and qwen_image_vae
+GGUFs in one `--image-model` folder; Qwen Research License,
+non-commercial use only) runs as diffusers' QwenImage21Pipeline
+without guidance: the prompt's states fill the transformer's prefix
+once, then each step runs the image tokens. `size` is any "WxH" with
+both sides multiples of 32 from 64 to 2048; the default is 1024x1024.
+It runs on the CPU for now. A request whose `model` starts with
+`qwen-image-2.1` goes to it, and so does every request unless both a
+Janus-Pro model and its `--image-decoder` are loaded.
 
 A request whose `model` starts with `pixart` (or `flux`) goes to the
 pipeline in `--image-model`, and so does every request unless both a

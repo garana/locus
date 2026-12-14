@@ -128,6 +128,25 @@ def write_dit(path, mdir, q, q8, blocks):
     w.add_float32(k + "norm_epsilon", float(t["eps"]))
     w.add_float32(k + "rope.theta", 10000.0)  # QwenImage21Rope(theta=10000)
     w.add_array(k + "rope.axes", axes)
+    # The scheduler (FlowMatchEulerDiscreteScheduler) as image::
+    # QwenImageSampler reads it (i#1526); its dynamic shift is the
+    # exponential one.
+    s = json.loads((mdir / "scheduler" /
+                    "scheduler_config.json").read_text())
+    if s.get("time_shift_type", "exponential") != "exponential":
+        sys.exit("expected the exponential time shift")
+    p = k + "sampler."
+    w.add_uint32(p + "num_train_timesteps", s["num_train_timesteps"])
+    w.add_bool(p + "use_dynamic_shifting",
+               bool(s.get("use_dynamic_shifting", False)))
+    # Float64: the pipeline computes the shift in double from these.
+    w.add_float64(p + "shift", float(s.get("shift", 1.0)))
+    w.add_float64(p + "base_shift", float(s.get("base_shift", 0.5)))
+    w.add_float64(p + "max_shift", float(s.get("max_shift", 1.15)))
+    w.add_float64(p + "shift_terminal",
+                  float(s.get("shift_terminal") or 0.0))
+    w.add_uint32(p + "base_image_seq_len", s.get("base_image_seq_len", 256))
+    w.add_uint32(p + "max_image_seq_len", s.get("max_image_seq_len", 4096))
 
     def kept(name):
         pre = "transformer_blocks."
