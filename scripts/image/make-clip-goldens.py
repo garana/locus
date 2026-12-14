@@ -26,7 +26,13 @@ clip_pooled.f32 (4 x 768) and clip_pooled.json (the ids).
         --tokenizer DIR/tokenizer --out tests/golden/flux
 
 Tested with Python 3.12, torch 2.5.1 (CPU), transformers 4.46.3,
-ftfy 6.3.1, on black-forest-labs/FLUX.1-Kontext-dev at 24e9ded.
+ftfy 6.3.1, on black-forest-labs/FLUX.1-Kontext-dev at 24e9ded. The
+lora lock pins those versions; run each stage there, offline, as
+`run-offline.sh lora scripts/image/make-clip-goldens.py <stage> ...`.
+On an M4 Max, tok gives the committed file byte for byte (with
+FLUX.1-schnell's tokenizer folder, the same CLIP tokenizer) and synth
+gives it within float rounding (7.9e-8 relative RMS); real was not
+rerun there (no CLIP-L weights on that host).
 """
 import argparse
 import json
