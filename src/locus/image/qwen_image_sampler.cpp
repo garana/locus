@@ -9,8 +9,9 @@
 
 namespace locus::image {
 
-QwenImageSampler QwenImageSampler::load(const gguf::GgufFile& g) {
-    const std::string p = "qwen_image.sampler.";
+QwenImageSampler QwenImageSampler::load(const gguf::GgufFile& g,
+                                        std::string_view prefix) {
+    const std::string p(prefix);
     const auto f = [&](const std::string& k) {
         const gguf::Value* v = g.find(p + k);
         if (v == nullptr || (v->type != gguf::ValueType::kFloat64 &&

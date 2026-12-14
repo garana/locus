@@ -3366,6 +3366,73 @@ TEST_CASE("images endpoint routes to flux2 klein", "[server][image][flux2]") {
     std::filesystem::remove_all(dir);
 }
 
+// i#1526: an --image-model folder with a qwen_image_21 GGUF serves
+// Qwen-Image 2.1 (links to the small test parts: the text encoder cut to
+// 2 layers, the transformer to 2 blocks, the whole VAE): bad requests are
+// 400s; a 64 x 96, 2-step request returns a PNG of that size with the
+// seed and the model name (the pipeline itself is checked against
+// diffusers in test_qwen_image_21.cpp).
+TEST_CASE("images endpoint serves qwen image 2.1",
+          "[server][image][qwen-image-21]") {
+    const std::string m = std::string(LOCUS_SOURCE_DIR) + "/tests/models/";
+    const std::vector<std::string> parts = {"qwen-image-21-text-2l-bf16.gguf",
+                                            "qwen-image-21-2b-bf16.gguf",
+                                            "qwen-image-21-vae.gguf"};
+    for (const auto& f : parts) {
+        if (!std::filesystem::exists(m + f)) SKIP(f + " absent");
+    }
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("locus-qi21-dir-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    for (const auto& f : parts) {
+        std::filesystem::create_symlink(m + f, dir / f);
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    locus::server::OpenAiServer::Options o;
+    o.image_model_dir = dir.string();
+    TestServer ts(model, tok, o);
+    httplib::Client c("127.0.0.1", ts.port);
+    c.set_read_timeout(600, 0);
+    auto post = [&](const json& j) {
+        return c.Post("/v1/images/generations", j.dump(),
+                      "application/json");
+    };
+    const std::string prompt = "A red fox in the snow";
+    for (const json& bad :
+         {json{{"prompt", ""}}, json{{"prompt", prompt}, {"n", 2}},
+          json{{"prompt", prompt}, {"size", "100x64"}},
+          json{{"prompt", prompt}, {"size", "4096x64"}},
+          json{{"prompt", prompt}, {"steps", 1}},
+          json{{"prompt", prompt}, {"response_format", "url"}}}) {
+        INFO(bad.dump());
+        auto res = post(bad);
+        REQUIRE_RES(res);
+        REQUIRE(res->status == 400);
+    }
+    auto res = post({{"prompt", prompt},
+                     {"size", "96x64"},
+                     {"steps", 2},
+                     {"seed", 4}});
+    REQUIRE_RES(res);
+    INFO(res->body.substr(0, 300));
+    REQUIRE(res->status == 200);
+    CHECK(res->get_header_value("X-Image-Seed") == "4");
+    CHECK(res->get_header_value("X-Model") == "qwen-image-2.1");
+    const json body = json::parse(res->body);
+    REQUIRE(body["data"].size() == 1);
+    const auto got = png_test::parse_stored_png(
+        unbase64(body["data"][0]["b64_json"].get<std::string>()));
+    CHECK(got.w == 96);
+    CHECK(got.h == 64);
+    std::filesystem::remove_all(dir);
+}
+
 namespace {
 
 /** The vision test image (tests/golden/janus_apple.png) as base64. */
