@@ -1697,6 +1697,20 @@ TEST_CASE("metal::Seq ops match CPU references", "[metal]") {
                 }
             }
         }
+        // rms_norm (i#1556): x / rms(x) * m[d + i] + m[i].
+        q.rms_norm(xr, orr, n, d, 3, 0, d, 1e-6f);
+        q.read(2, 0, got);
+        for (std::uint32_t t = 0; t < n; ++t) {
+            double ss = 0;
+            for (std::uint32_t i = 0; i < d; ++i) {
+                ss += x[at(t, i)] * x[at(t, i)];
+            }
+            const double inv = 1.0 / std::sqrt(ss / d + 1e-6);
+            for (std::uint32_t i = 0; i < d; ++i) {
+                const double want = x[at(t, i)] * inv * mod[d + i] + mod[i];
+                REQUIRE(near(got[at(t, i)], static_cast<float>(want)));
+            }
+        }
     }
     SECTION("head_norm_rope") {
         const std::uint32_t heads = 4, hd = 64;  // 4 x 64 = d
@@ -1728,6 +1742,39 @@ TEST_CASE("metal::Seq ops match CPU references", "[metal]") {
                     REQUIRE(near(got[a0 + i + 1],
                                  static_cast<float>(x1 * cs[tab + i + 1] +
                                                     x0 * sn[tab + i + 1])));
+                }
+            }
+        }
+        // Rotate-half (i#1556): pair (i, i + hd / 2), heads of 128.
+        const std::uint32_t hh = 2, hd2 = 128, h2 = hd2 / 2;
+        const auto norm2 = rnd(hd2);
+        const auto cs2 = rnd(std::size_t{row0 + n} * hd2);
+        const auto sn2 = rnd(cs2.size());
+        q.reserve(4, cs2.size());
+        q.reserve(5, cs2.size());
+        q.write(0, 0, x);
+        q.write(4, 0, cs2);
+        q.write(5, 0, sn2);
+        q.head_norm_rope(xr, n, hh, hd2, norm2, 4, 5, row0, 1e-6f, true);
+        q.read(0, 0, got);
+        for (std::uint32_t t = 0; t < n; ++t) {
+            for (std::uint32_t h = 0; h < hh; ++h) {
+                const std::size_t a0 = at(t, h * hd2);
+                double ss = 0;
+                for (std::uint32_t i = 0; i < hd2; ++i) {
+                    ss += x[a0 + i] * x[a0 + i];
+                }
+                const double inv = 1.0 / std::sqrt(ss / hd2 + 1e-6);
+                const std::size_t tab = std::size_t{row0 + t} * hd2;
+                for (std::uint32_t i = 0; i < h2; ++i) {
+                    const double x0 = x[a0 + i] * inv * norm2[i];
+                    const double x1 = x[a0 + i + h2] * inv * norm2[i + h2];
+                    REQUIRE(near(got[a0 + i], static_cast<float>(
+                                     x0 * cs2[tab + i] - x1 * sn2[tab + i])));
+                    REQUIRE(near(got[a0 + i + h2],
+                                 static_cast<float>(
+                                     x1 * cs2[tab + i + h2] +
+                                     x0 * sn2[tab + i + h2])));
                 }
             }
         }

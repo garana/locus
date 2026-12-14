@@ -4966,10 +4966,23 @@ void VulkanSeq::ln_mod(Rows x, Rows out, std::uint32_t n, std::uint32_t d,
     im_->s.ctx.dispatch(Kernel::kLnMod, bufs, push, gx, gy);
 }
 
+void VulkanSeq::rms_norm(Rows x, Rows out, std::uint32_t n, std::uint32_t d,
+                         Slot m, std::uint32_t shift_off,
+                         std::uint32_t scale_off, float eps) {
+    const VulkanContext::Buffer bufs[] = {im_->slot(x.slot), im_->slot(m),
+                                          im_->slot(out.slot)};
+    const std::uint32_t push[] = {d,         n,          x.off,
+                                  x.stride,  out.off,    out.stride,
+                                  shift_off, scale_off,  fbits(eps)};
+    const auto [gx, gy] = row_grid(n);
+    im_->s.ctx.dispatch(Kernel::kRmsMod, bufs, push, gx, gy);
+}
+
 void VulkanSeq::head_norm_rope(Rows x, std::uint32_t n, std::uint32_t heads,
                                std::uint32_t hd, std::span<const float> norm,
                                Slot cos_s, Slot sin_s,
-                               std::uint32_t rope_row0, float eps) {
+                               std::uint32_t rope_row0, float eps,
+                               bool rotate_half) {
     if (norm.size() != hd) {
         throw std::invalid_argument("VulkanSeq::head_norm_rope: norm size");
     }
@@ -4979,7 +4992,9 @@ void VulkanSeq::head_norm_rope(Rows x, std::uint32_t n, std::uint32_t heads,
     const std::uint32_t push[] = {n,  heads,     hd,       x.off,
                                   x.stride, at, rope_row0, fbits(eps)};
     const auto [gx, gy] = row_grid(n * heads);
-    im_->s.ctx.dispatch(Kernel::kHeadNormRope, bufs, push, gx, gy);
+    im_->s.ctx.dispatch(
+        rotate_half ? Kernel::kHeadNormRopeHalf : Kernel::kHeadNormRope, bufs,
+        push, gx, gy);
 }
 
 namespace {

@@ -125,6 +125,7 @@ add_library(locus
     src/locus/image/flux2_dit.cpp
     src/locus/image/flux2_dit_vulkan.cpp
     src/locus/image/ideogram46_dit.cpp
+    src/locus/image/ideogram46_dit_vulkan.cpp
     src/locus/image/ideogram46_sampler.cpp
     src/locus/image/ideogram46_text.cpp
     src/locus/image/ideogram46_pipeline.cpp
@@ -466,6 +467,8 @@ if(Vulkan_FOUND)
             gelu_erf=gated_add:GELU_ERF
             swiglu=gated_add:SWIGLU
             layer_norm=ln_mod:AFFINE
+            rms_mod=ln_mod:AFFINE,RMS
+            head_norm_rope_half=head_norm_rope:HALF
             matmul_q8_0_id_small=matmul:TYPE_Q8,MOE_ID,BK16
             matmul_paged_f32_small=matmul:TYPE_F32,PAGED,BK16
             matmul_paged_t_f32_small=matmul:TYPE_F32,PAGED_T,BK16

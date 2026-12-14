@@ -87,13 +87,21 @@ class Seq {
                 Slot mod, std::uint32_t shift_off, std::uint32_t scale_off,
                 float eps);
 
+    /** An RMS norm over n rows of width d, times and plus vectors of
+     *  slot m (i#1556): out = x / sqrt(mean(x^2) + eps) *
+     *  m[scale_off + i] + m[shift_off + i]. */
+    void rms_norm(Rows x, Rows out, std::uint32_t n, std::uint32_t d, Slot m,
+                  std::uint32_t shift_off, std::uint32_t scale_off,
+                  float eps);
+
     /** Per-head RMS norm (hd floats of norm) then RoPE in place: pair
      *  (2 i, 2 i + 1) of token t by the cos / sin rows rope_row0 + t of
-     *  slots cos_s and sin_s (hd floats a row). */
+     *  slots cos_s and sin_s (hd floats a row); with rotate_half, pair
+     *  (i, i + hd / 2) (i#1556). */
     void head_norm_rope(Rows x, std::uint32_t n, std::uint32_t heads,
                         std::uint32_t hd, std::span<const float> norm,
                         Slot cos_s, Slot sin_s, std::uint32_t rope_row0,
-                        float eps);
+                        float eps, bool rotate_half = false);
 
     /**
      * Unmasked multi-head attention, n queries over n keys and values:

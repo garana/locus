@@ -1,7 +1,10 @@
 // Ideogram 4.6 dev's DiT (i#1544).
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -10,7 +13,11 @@
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "locus/backend/metal/context.hpp"
+#include "locus/backend/metal/matvec.hpp"
 #include "locus/backend/registry.hpp"
+#include "locus/backend/variants.hpp"
+#include "locus/backend/vulkan/context.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/image/ideogram46_dit.hpp"
 
@@ -103,17 +110,74 @@ TEST_CASE("ideogram46 dit matches the reference on 2 real blocks",
     const std::size_t nb = std::size_t{n} * d.width();
     REQUIRE(gold.size() == nb + std::size_t{n_img} * d.channels());
 
-    Ideogram46Dit::Trace trace;
-    const auto v = d.forward(text, kTxt, ref, n_ref, x, n_img, pos, 0.6f,
-                             locus::backend::best_backend().ops, &trace);
-    const double e0 = rel_rms(trace.block0, std::span(gold).first(nb));
-    const double ev = rel_rms(v, std::span(gold).subspan(nb));
-    WARN("block0 " << e0 << ", velocity " << ev << " relative rms");
-    CHECK(e0 <= 1e-4);
-    CHECK(ev <= 1e-4);
+    // The CPU, then each GPU API's whole-step forward (i#1556).
+    std::vector<std::pair<const char*, const locus::backend::Ops*>> legs = {
+        {"cpu", &locus::backend::best_backend().ops}};
+    if (locus::backend::vk::VulkanContext::available()) {
+        legs.emplace_back("vulkan", &locus::backend::vulkan_image_ops());
+    }
+    if (locus::backend::metal::Context::usable()) {
+        legs.emplace_back("metal", &locus::backend::metal::image_ops());
+    }
+    for (const auto& [name, op] : legs) {
+        DYNAMIC_SECTION(name) {
+            Ideogram46Dit::Trace trace;
+            const auto v = d.forward(text, kTxt, ref, n_ref, x, n_img, pos,
+                                     0.6f, *op, &trace);
+            const double e0 = rel_rms(trace.block0, std::span(gold).first(nb));
+            const double ev = rel_rms(v, std::span(gold).subspan(nb));
+            WARN(name << ": block0 " << e0 << ", velocity " << ev
+                      << " relative rms");
+            CHECK(e0 <= 1e-4);
+            CHECK(ev <= 1e-4);
+        }
+    }
 
     // Wrong sizes are refused.
     REQUIRE_THROWS_AS(d.forward(text, kTxt, ref, n_ref, x, n_img - 1, pos,
                                 0.6f, locus::backend::best_backend().ops),
                       std::invalid_argument);
+}
+
+// i#1556: one DiT call of the 2-block test model at Ideogram's 1024 x
+// 1024 sequence (100 text and 4096 image tokens), on the CPU and each
+// GPU API, best of 2 after a warm-up; a block is the full model's 1 / 34
+// of a step, less the input and output layers.
+TEST_CASE("bench: ideogram46 dit step at 1024 px", "[.bench][ideogram46]") {
+    const std::string path = kDir + "models/ideogram46-2b-bf16.gguf";
+    if (!std::filesystem::exists(path)) SKIP("ideogram46-2b-bf16.gguf absent");
+    const auto g = locus::gguf::GgufFile::open(path);
+    const auto d = Ideogram46Dit::load(g);
+    constexpr std::uint32_t kTxt = 100, kG = 64, n_img = kG * kG;
+    const auto text = lcg(11, std::size_t{kTxt} * d.context_width(), 2.0f);
+    const auto x = lcg(33, std::size_t{n_img} * d.channels(), 2.0f);
+    std::vector<std::int32_t> pos;
+    for (std::int32_t l = 0; l < static_cast<std::int32_t>(kTxt); ++l) {
+        pos.insert(pos.end(), {l, l, l});
+    }
+    for (std::int32_t r = 0; r < static_cast<std::int32_t>(kG); ++r) {
+        for (std::int32_t c = 0; c < static_cast<std::int32_t>(kG); ++c) {
+            pos.insert(pos.end(), {65536, 65536 + r, 65536 + c});
+        }
+    }
+    std::vector<std::pair<const char*, const locus::backend::Ops*>> legs = {
+        {"cpu", &locus::backend::best_backend().ops}};
+    if (locus::backend::vk::VulkanContext::available()) {
+        legs.emplace_back("vulkan", &locus::backend::vulkan_image_ops());
+    }
+    if (locus::backend::metal::Context::usable()) {
+        legs.emplace_back("metal", &locus::backend::metal::image_ops());
+    }
+    for (const auto& [name, op] : legs) {
+        (void)d.forward(text, kTxt, {}, 0, x, n_img, pos, 0.5f, *op);
+        double best = 1e30;
+        for (int i = 0; i < 2; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            (void)d.forward(text, kTxt, {}, 0, x, n_img, pos, 0.5f, *op);
+            const std::chrono::duration<double, std::milli> dt =
+                std::chrono::steady_clock::now() - t0;
+            best = std::min(best, dt.count());
+        }
+        std::printf("ideogram46 2-block step, %s: %.0f ms\n", name, best);
+    }
 }

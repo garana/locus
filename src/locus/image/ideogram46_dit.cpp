@@ -4,11 +4,16 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "locus/backend/metal/matvec.hpp"
+#include "locus/backend/metal/seq.hpp"
+#include "locus/backend/variants.hpp"
+#include "locus/backend/vulkan_seq.hpp"
 #include "locus/image/dense.hpp"
 #include "locus/image/tensor_read.hpp"
 
@@ -257,6 +262,22 @@ std::vector<float> Ideogram46Dit::forward(
 
     std::vector<float> cosv, sinv;
     rope(pos, n, cosv, sinv);
+
+    // On the Vulkan or Metal image ops every block runs on the GPU
+    // (i#1556); LOCUS_FLUX_GPU=0 keeps it on the CPU, as for FLUX.
+    const bool vk = &op == &backend::vulkan_image_ops() &&
+                    backend::VulkanSeq::available();
+    const bool mt = &op == &backend::metal::image_ops() &&
+                    backend::metal::Seq::available();
+    const char* env = std::getenv("LOCUS_FLUX_GPU");
+    if ((vk || mt) && (env == nullptr || std::string(env) != "0")) {
+        return vk ? forward_gpu<backend::VulkanSeq>(text, n_txt, ref, n_ref,
+                                                    x, n_img, c, cosv, sinv,
+                                                    op, trace)
+                  : forward_gpu<backend::metal::Seq>(text, n_txt, ref, n_ref,
+                                                     x, n_img, c, cosv, sinv,
+                                                     op, trace);
+    }
 
     std::vector<float> nrm(std::size_t{n} * w), q(nrm.size()), k(nrm.size()),
         v(nrm.size()), att(nrm.size()), o(nrm.size()),

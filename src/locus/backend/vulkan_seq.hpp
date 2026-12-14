@@ -83,15 +83,25 @@ class VulkanSeq {
                 float eps);
 
     /**
+     * An RMS norm over n rows of width d, times and plus vectors of slot
+     * m (i#1556): out = x / sqrt(mean(x^2) + eps) * m[scale_off + i] +
+     * m[shift_off + i].
+     */
+    void rms_norm(Rows x, Rows out, std::uint32_t n, std::uint32_t d, Slot m,
+                  std::uint32_t shift_off, std::uint32_t scale_off,
+                  float eps);
+
+    /**
      * Per-head RMS norm (weight norm, hd floats) then RoPE in place on
      * n rows of heads x hd: pair (2 i, 2 i + 1) of token t rotates by
      * the angle whose cosine and sine sit in slots cos_s and sin_s at
-     * row rope_row0 + t (hd floats per row).
+     * row rope_row0 + t (hd floats per row); with rotate_half, pair
+     * (i, i + hd / 2) (i#1556).
      */
     void head_norm_rope(Rows x, std::uint32_t n, std::uint32_t heads,
                         std::uint32_t hd, std::span<const float> norm,
                         Slot cos_s, Slot sin_s, std::uint32_t rope_row0,
-                        float eps);
+                        float eps, bool rotate_half = false);
 
     /**
      * Unmasked multi-head attention: n queries over n keys and values,

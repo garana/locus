@@ -52,10 +52,21 @@ void main() {
     }
     float inv = inversesqrt(red[0] / float(pc.hd) + pc.eps);
     uint tab = (pc.rope_row0 + t) * pc.hd;
+#ifdef HALF
+    // Rotate-half (Ideogram 4.6, i#1556): i pairs with i + hd / 2.
+    uint h2 = pc.hd / 2u;
+    for (uint i = tid; i < h2; i += WG) {
+        float x0 = x[at + i] * inv * w[pc.w_off + i];
+        float x1 = x[at + i + h2] * inv * w[pc.w_off + i + h2];
+        x[at + i] = x0 * cs[tab + i] - x1 * sn[tab + i];
+        x[at + i + h2] = x1 * cs[tab + i + h2] + x0 * sn[tab + i + h2];
+    }
+#else
     for (uint i = 2u * tid; i + 1u < pc.hd; i += 2u * WG) {
         float x0 = x[at + i] * inv * w[pc.w_off + i];
         float x1 = x[at + i + 1u] * inv * w[pc.w_off + i + 1u];
         x[at + i] = x0 * cs[tab + i] - x1 * sn[tab + i];
         x[at + i + 1u] = x1 * cs[tab + i + 1u] + x0 * sn[tab + i + 1u];
     }
+#endif
 }
