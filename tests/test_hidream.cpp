@@ -116,7 +116,9 @@ TEST_CASE("forward_batch bidirectional chunk sees its later tokens",
         REQUIRE(cache.ensure_capacity(seq, 3 + n));
         m.forward_batch(prefix, cache, seq, ws, {});
         std::vector<float> h(std::size_t{n} * E);
-        m.forward_batch(chunk, cache, seq, ws, h, false, {}, {}, true, both);
+        m.forward_batch(chunk, cache, seq, ws, h, false, {}, {}, true,
+                        both ? locus::model::ChunkAttend::kBidirectional
+                             : locus::model::ChunkAttend::kCausal);
         cache.release(seq);
         return h;
     };
@@ -148,7 +150,8 @@ TEST_CASE("supports_bidirectional follows the backend",
     std::vector<float> h(std::size_t{2} * m.hparams().n_embd);
     const std::vector<locus::tok::TokenId> two = {9, 30};
     CHECK_THROWS_AS(
-        m.forward_batch(two, cache, seq, ws, h, false, {}, {}, true, true),
+        m.forward_batch(two, cache, seq, ws, h, false, {}, {}, true,
+                        locus::model::ChunkAttend::kBidirectional),
         std::invalid_argument);
     cache.release(seq);
 }
