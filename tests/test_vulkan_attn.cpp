@@ -866,3 +866,39 @@ TEST_CASE("vulkan seq attention matches the reference", "[vulkan]") {
         CHECK(worst < 1e-5);
     }
 }
+
+// i#1517: VulkanSeq::swiglu as FLUX.2 klein's DiT calls it, on rows of
+// [a, b] (a 2 f stride, b at offset f): a becomes silu(a) * b, against a
+// double-precision reference, and the b halves stay as written. Covers
+// hosts without the klein GGUF the DiT golden needs.
+TEST_CASE("vulkan seq swiglu matches the reference", "[vulkan]") {
+    if (!locus::backend::VulkanSeq::available()) {
+        SKIP("no usable Vulkan device");
+    }
+    constexpr std::uint32_t n = 37, f = 300;
+    std::mt19937 rng(1517);
+    auto rows = random_floats(std::size_t{n} * 2 * f, rng);
+    for (auto& v : rows) v *= 6.0f;  // silu's saturating tails too
+    std::vector<float> got(rows.size());
+    {
+        using Seq = locus::backend::VulkanSeq;
+        Seq seq;
+        seq.reserve(0, rows.size());
+        seq.write(0, 0, rows);
+        seq.swiglu({0, 0, 2 * f}, {0, f, 2 * f}, n, f);
+        seq.read(0, 0, got);
+    }
+    double worst = 0.0;
+    for (std::uint32_t t = 0; t < n; ++t) {
+        for (std::uint32_t i = 0; i < f; ++i) {
+            const double a = rows[std::size_t{t} * 2 * f + i];
+            const double b = rows[std::size_t{t} * 2 * f + f + i];
+            const double want = a / (1.0 + std::exp(-a)) * b;
+            const double e = std::abs(got[std::size_t{t} * 2 * f + i] - want);
+            worst = std::max(worst, e / (1.0 + std::abs(want)));
+            REQUIRE(got[std::size_t{t} * 2 * f + f + i] ==
+                    rows[std::size_t{t} * 2 * f + f + i]);
+        }
+    }
+    CHECK(worst < 1e-5);
+}
