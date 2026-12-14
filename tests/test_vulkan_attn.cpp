@@ -906,3 +906,90 @@ TEST_CASE("vulkan seq swiglu matches the reference", "[vulkan]") {
     }
     CHECK(worst < 1e-5);
 }
+
+// i#1559: Ideogram 4.6's two VulkanSeq ops against double references,
+// for hosts without the Ideogram GGUF the DiT golden needs:
+// rms_norm (rms_mod: x / rms(x) * m[scale] + m[shift], rows at an
+// offset and a stride past their width) and head_norm_rope with
+// rotate_half (head_norm_rope_half: pair (i, i + hd / 2)) at heads of
+// 256.
+TEST_CASE("vulkan seq rms_norm and rotate-half rope match the reference",
+          "[vulkan]") {
+    if (!locus::backend::VulkanSeq::available()) {
+        SKIP("no usable Vulkan device");
+    }
+    using Seq = locus::backend::VulkanSeq;
+    std::mt19937 rng(1559);
+    constexpr std::uint32_t n = 29, d = 512, off = 4, st = d + 12;
+    const auto x = random_floats(off + std::size_t{n} * st, rng);
+    const auto m = random_floats(std::size_t{2} * d, rng);  // shift, scale
+    std::vector<float> got(x.size());
+    {
+        Seq seq;
+        seq.reserve(0, x.size());
+        seq.reserve(1, x.size());
+        seq.reserve(2, m.size());
+        seq.write(0, 0, x);
+        seq.write(2, 0, m);
+        seq.rms_norm({0, off, st}, {1, off, st}, n, d, 2, 0, d, 1e-6f);
+        seq.read(1, 0, got);
+    }
+    double worst = 0.0;
+    for (std::uint32_t t = 0; t < n; ++t) {
+        const std::size_t a = off + std::size_t{t} * st;
+        double ss = 0;
+        for (std::uint32_t i = 0; i < d; ++i) ss += double{x[a + i]} * x[a + i];
+        const double inv = 1.0 / std::sqrt(ss / d + 1e-6);
+        for (std::uint32_t i = 0; i < d; ++i) {
+            const double want = x[a + i] * inv * m[d + i] + m[i];
+            worst = std::max(worst, std::abs(got[a + i] - want) /
+                                        (1.0 + std::abs(want)));
+        }
+    }
+    CHECK(worst < 1e-5);
+
+    // Rotate-half RoPE: 2 heads of 256, tables from row r0.
+    constexpr std::uint32_t heads = 2, hd = 256, h2 = hd / 2, r0 = 3;
+    const std::uint32_t w = heads * hd;
+    const auto q = random_floats(std::size_t{n} * w, rng);
+    const auto norm = random_floats(hd, rng);
+    const auto cs = random_floats(std::size_t{r0 + n} * hd, rng);
+    const auto sn = random_floats(cs.size(), rng);
+    std::vector<float> qr(q.size());
+    {
+        Seq seq;
+        seq.reserve(0, q.size());
+        seq.reserve(4, cs.size());
+        seq.reserve(5, sn.size());
+        seq.write(0, 0, q);
+        seq.write(4, 0, cs);
+        seq.write(5, 0, sn);
+        seq.head_norm_rope({0, 0, w}, n, heads, hd, norm, 4, 5, r0, 1e-6f,
+                           true);
+        seq.read(0, 0, qr);
+    }
+    worst = 0.0;
+    for (std::uint32_t t = 0; t < n; ++t) {
+        for (std::uint32_t h = 0; h < heads; ++h) {
+            const std::size_t a = std::size_t{t} * w + h * hd;
+            double ss = 0;
+            for (std::uint32_t i = 0; i < hd; ++i) {
+                ss += double{q[a + i]} * q[a + i];
+            }
+            const double inv = 1.0 / std::sqrt(ss / hd + 1e-6);
+            const std::size_t tab = std::size_t{r0 + t} * hd;
+            for (std::uint32_t i = 0; i < h2; ++i) {
+                const double x0 = q[a + i] * inv * norm[i];
+                const double x1 = q[a + i + h2] * inv * norm[i + h2];
+                const double w0 = x0 * cs[tab + i] - x1 * sn[tab + i];
+                const double w1 = x1 * cs[tab + i + h2] + x0 * sn[tab + i + h2];
+                worst = std::max({worst,
+                                  std::abs(qr[a + i] - w0) /
+                                      (1.0 + std::abs(w0)),
+                                  std::abs(qr[a + i + h2] - w1) /
+                                      (1.0 + std::abs(w1))});
+            }
+        }
+    }
+    CHECK(worst < 1e-5);
+}
