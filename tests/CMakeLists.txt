@@ -114,6 +114,7 @@ add_executable(locus_tests
     test_flux2_dit.cpp
     test_ideogram46_dit.cpp
     test_ideogram46_sampler.cpp
+    test_ideogram46_text.cpp
     test_chunk_attend.cpp
     test_flux2_text.cpp
     test_flux2_pipeline.cpp
