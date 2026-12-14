@@ -1752,6 +1752,23 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
             "forward_batch: taps need hidden_only, increasing layer counts "
             "in 1..n_layers and taps * n * n_embd outputs");
     }
+    // The deepstack (i#1512) adds to the CPU layer loop's residual rows.
+    if (!ws.deepstack_rows.empty() || !ws.deepstack_add.empty()) {
+        const std::size_t per = ws.deepstack_rows.size() * hp_.n_embd;
+        bool ok = supports_bidirectional() && per != 0 &&
+                  ws.deepstack_add.size() % per == 0 &&
+                  ws.deepstack_add.size() / per <= hp_.n_layers &&
+                  ws.deepstack_rows.back() < n;
+        for (std::size_t i = 1; ok && i < ws.deepstack_rows.size(); ++i) {
+            ok = ws.deepstack_rows[i - 1] < ws.deepstack_rows[i];
+        }
+        if (!ok) {
+            throw std::invalid_argument(
+                "forward_batch: deepstack needs the CPU layer loop, "
+                "increasing rows in the chunk and k <= n_layers blocks of "
+                "rows * n_embd floats");
+        }
+    }
     // A chunk that is not causal (both ways, or the prefix only) runs on
     // the CPU batched GQA attention only (supports_bidirectional).
     if (bidirectional && !supports_bidirectional()) {
@@ -2285,6 +2302,15 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
             lap.lap(l, Stage::kNorm);
             moe_ffn_batch(lay, l, xbf, x, n, ws);
             lap.lap(l, Stage::kMoe);
+        }
+        // The deepstack (i#1512): block l added to its rows after layer l.
+        if (const std::size_t per = ws.deepstack_rows.size() * E;
+            per != 0 && (std::size_t{l} + 1) * per <= ws.deepstack_add.size()) {
+            const float* add = ws.deepstack_add.data() + std::size_t{l} * per;
+            for (std::size_t i = 0; i < ws.deepstack_rows.size(); ++i) {
+                float* row = x.data() + std::size_t{ws.deepstack_rows[i]} * E;
+                for (std::size_t c = 0; c < E; ++c) row[c] += add[i * E + c];
+            }
         }
         // The residual after l + 1 layers, when tapped (i#1503). Past the
         // last tap no layer's output is read: stop.

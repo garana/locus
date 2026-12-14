@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "catch_amalgamated.hpp"
@@ -147,4 +148,78 @@ TEST_CASE("forward_batch prefix-only chunk sees the prefix only",
                                       true, ChunkAttend::kPrefix),
                       std::invalid_argument);
     cache.release(seq);
+}
+
+// i#1512: the deepstack adds block l to its rows after layer l. Layer 0
+// runs the same with and without it, so the tap after 1 layer differs by
+// exactly block 0 at the listed rows and not at all elsewhere; block 1
+// (after layer 1) changes the last tap.
+TEST_CASE("forward_batch deepstack adds its blocks after the first layers",
+          "[model][batch]") {
+    const auto img = qwen_tiny::qwen3_lm("qwen3");
+    const auto g = locus::gguf::GgufFile::parse(img);
+    const auto m = TransformerModel::load(g);
+    const std::uint32_t E = m.hparams().n_embd;
+    REQUIRE(m.hparams().n_layers == 2);
+    REQUIRE(m.supports_bidirectional());
+    const Ids ids = {3, 17, 42, 9, 30};
+    const auto n = static_cast<std::uint32_t>(ids.size());
+    const std::vector<std::uint32_t> taps = {1, 2}, rows = {1, 3};
+    std::uint32_t state = 7;
+    const auto add = qwen_tiny::lcg(state, 2 * rows.size() * E);
+
+    const auto run = [&](bool deepstack) {
+        auto cache = m.make_cache();
+        auto ws = m.make_workspace();
+        Seq seq;
+        REQUIRE(cache.ensure_capacity(seq, n));
+        std::vector<float> hidden(std::size_t{n} * E),
+            tapped(taps.size() * std::size_t{n} * E);
+        ws.taps = taps;
+        ws.tap_out = tapped;
+        if (deepstack) {
+            ws.deepstack_rows = rows;
+            ws.deepstack_add = add;
+        }
+        m.forward_batch(ids, cache, seq, ws, hidden, false, {}, {}, true);
+        cache.release(seq);
+        return tapped;
+    };
+    const auto off = run(false), on = run(true);
+    for (std::uint32_t t = 0; t < n; ++t) {
+        const auto it = std::find(rows.begin(), rows.end(), t);
+        for (std::uint32_t i = 0; i < E; ++i) {
+            const std::size_t at = std::size_t{t} * E + i;
+            const float want =
+                it == rows.end()
+                    ? off[at]
+                    : off[at] + add[static_cast<std::size_t>(
+                                        it - rows.begin()) * E + i];
+            INFO("row " << t << " col " << i);
+            REQUIRE(on[at] == want);
+        }
+    }
+    const std::size_t last = std::size_t{n} * E;
+    CHECK(!std::equal(off.begin() + last, off.end(), on.begin() + last));
+
+    // Misuse is refused: a row past the chunk, rows out of order, more
+    // blocks than layers, a partial block.
+    const auto refuse = [&](std::span<const std::uint32_t> r,
+                            std::span<const float> a) {
+        auto cache = m.make_cache();
+        auto ws = m.make_workspace();
+        Seq seq;
+        REQUIRE(cache.ensure_capacity(seq, n));
+        ws.deepstack_rows = r;
+        ws.deepstack_add = a;
+        REQUIRE_THROWS_AS(m.forward_batch(ids, cache, seq, ws, {}),
+                          std::invalid_argument);
+        cache.release(seq);
+    };
+    const std::vector<std::uint32_t> past = {1, 5}, unsorted = {3, 1};
+    const auto three = qwen_tiny::lcg(state, 3 * rows.size() * E);
+    refuse(past, add);
+    refuse(unsorted, add);
+    refuse(rows, three);
+    refuse(rows, std::span<const float>(add).first(add.size() - 1));
 }

@@ -1,8 +1,11 @@
 #include "locus/image/hidream.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "locus/image/dense.hpp"
 #include "locus/image/tensor_read.hpp"
@@ -139,15 +142,54 @@ void HiDreamO1::predict(const model::TransformerModel& m,
                         std::uint32_t prompt_len, std::uint32_t gh,
                         std::uint32_t gw, std::span<const float> z, float t,
                         std::span<float> x0) const {
+    const std::uint32_t at = prompt_len == 0 ? 0 : prompt_len - 1;
+    denoise(m, cache, seq, ws, prompt_len, {at, at, at}, gh, gw, {}, z, {},
+            t, x0);
+}
+
+void HiDreamO1::predict_edit(const model::TransformerModel& m,
+                             kv::PagedKvCache& cache,
+                             kv::PagedKvCache::Seq& seq,
+                             model::TransformerModel::Workspace& ws,
+                             const EditPrompt& p, std::uint32_t gh,
+                             std::uint32_t gw, std::span<const Grid> refs,
+                             std::span<const float> z,
+                             std::span<const float> ref_patches, float t,
+                             std::span<float> x0) const {
+    if (p.ids.empty() || p.pos.size() != p.ids.size()) {
+        throw std::invalid_argument("hidream: predict_edit needs a prompt");
+    }
+    denoise(m, cache, seq, ws, static_cast<std::uint32_t>(p.ids.size()),
+            p.pos.back(), gh, gw, refs, z, ref_patches, t, x0);
+}
+
+void HiDreamO1::denoise(const model::TransformerModel& m,
+                        kv::PagedKvCache& cache, kv::PagedKvCache::Seq& seq,
+                        model::TransformerModel::Workspace& ws,
+                        std::uint32_t prompt_len, model::MropePos tms,
+                        std::uint32_t gh, std::uint32_t gw,
+                        std::span<const Grid> refs, std::span<const float> z,
+                        std::span<const float> ref_patches, float t,
+                        std::span<float> x0) const {
     const std::uint32_t n_img = gh * gw;
+    std::uint32_t n_ref = 0;
+    for (const Grid& g : refs) {
+        if (g.h == 0 || g.w == 0) {
+            throw std::invalid_argument("hidream: an empty reference grid");
+        }
+        n_ref += g.h * g.w;
+    }
     const std::uint32_t pd = patch_dim();
     const std::uint32_t base = seq.n_tokens;
     if (prompt_len == 0 || base + 1 != prompt_len || n_img == 0 ||
-        z.size() != std::size_t{n_img} * pd || x0.size() != z.size()) {
+        z.size() != std::size_t{n_img} * pd || x0.size() != z.size() ||
+        ref_patches.size() != std::size_t{n_ref} * pd) {
         throw std::invalid_argument(
-            "hidream: predict needs prefill()'s seq and gh * gw patches");
+            "hidream: predict needs prefill()'s seq, gh * gw patches and "
+            "the references' patches");
     }
-    const std::uint32_t n = 1 + n_img;  // the timestep token, then patches
+    // The timestep token, the target's patches, the references'.
+    const std::uint32_t n = 1 + n_img + n_ref;
     if (!cache.ensure_capacity(seq, n)) {
         throw std::runtime_error("hidream: the KV cache is full");
     }
@@ -158,10 +200,14 @@ void HiDreamO1::predict(const model::TransformerModel& m,
     // x_embed2(x_embed1(patch)).
     std::vector<float> emb(std::size_t{n} * e);
     timestep_embed(op, t, {emb.data(), e});
-    std::vector<float> mid(std::size_t{n_img} * x1_.w.rows);
-    dense::linear(op, x1_.w, x1_.b, z, n_img, mid);
-    dense::linear(op, x2_.w, x2_.b, mid, n_img,
-                  {emb.data() + e, std::size_t{n_img} * e});
+    std::vector<float> patches(std::size_t{n_img + n_ref} * pd);
+    std::copy(z.begin(), z.end(), patches.begin());
+    std::copy(ref_patches.begin(), ref_patches.end(),
+              patches.begin() + static_cast<std::ptrdiff_t>(z.size()));
+    std::vector<float> mid(std::size_t{n_img + n_ref} * x1_.w.rows);
+    dense::linear(op, x1_.w, x1_.b, patches, n_img + n_ref, mid);
+    dense::linear(op, x2_.w, x2_.b, mid, n_img + n_ref,
+                  {emb.data() + e, std::size_t{n_img + n_ref} * e});
 
     std::vector<tok::TokenId> ids(n, tms_);
     std::vector<const float*> rows(n);
@@ -169,11 +215,21 @@ void HiDreamO1::predict(const model::TransformerModel& m,
     for (std::uint32_t i = 0; i < n; ++i) {
         rows[i] = emb.data() + std::size_t{i} * e;
     }
-    pos[0] = {base, base, base};
-    for (std::uint32_t r = 0; r < gh; ++r) {
-        for (std::uint32_t c = 0; c < gw; ++c) {
-            pos[1 + r * gw + c] = {kImageBase, kImageBase + r,
-                                   kImageBase + c};
+    // get_rope_index_fix_point with skipped vision starts: the target
+    // at the fixed base, each reference past the previous image's
+    // largest position.
+    pos[0] = tms;
+    std::uint32_t at = 1, s = kImageBase, h = gh, w = gw;
+    for (std::size_t k = 0; k <= refs.size(); ++k) {
+        if (k > 0) {
+            s += std::max(h, w);  // the previous image's max, plus one
+            h = refs[k - 1].h;
+            w = refs[k - 1].w;
+        }
+        for (std::uint32_t r = 0; r < h; ++r) {
+            for (std::uint32_t c = 0; c < w; ++c) {
+                pos[at++] = {s, s + r, s + c};
+            }
         }
     }
     std::vector<float> hidden(std::size_t{n} * e);
@@ -183,6 +239,114 @@ void HiDreamO1::predict(const model::TransformerModel& m,
 
     dense::linear(op, final_.w, final_.b,
                   {hidden.data() + e, std::size_t{n_img} * e}, n_img, x0);
+}
+
+HiDreamO1::EditPrompt HiDreamO1::edit_prompt(
+    const tok::Tokenizer& tok, std::string_view text,
+    std::span<const Grid> cond) const {
+    const auto one = [&](const char* s) {
+        const auto v = tok.encode_literal(s, false, {});
+        if (v.size() != 1) {
+            throw std::runtime_error(std::string("hidream: the tokenizer "
+                                                 "has no ") + s);
+        }
+        return v[0];
+    };
+    const tok::TokenId pad = one("<|image_pad|>");
+    std::string all = "<|im_start|>user\n";
+    for (const Grid& g : cond) {
+        if (g.h == 0 || g.w == 0) {
+            throw std::invalid_argument("hidream: an empty image grid");
+        }
+        all += "<|vision_start|>";
+        for (std::uint32_t i = 0; i < g.h * g.w; ++i) all += "<|image_pad|>";
+        all += "<|vision_end|>";
+    }
+    const tok::TextRange user{all.size(), all.size() + text.size()};
+    all += std::string(text) +
+           "<|im_end|>\n<|im_start|>assistant\n<|boi_token|><|tms_token|>";
+    EditPrompt p;
+    p.ids = tok.encode_literal(all, false, {&user, 1});
+    if (p.ids.empty() || p.ids.back() != tms_) {
+        throw std::runtime_error(
+            "hidream: the tokenizer has no <|tms_token|>");
+    }
+    // Text counts up; each image's pads sit at (s, s + r, s + c), the
+    // text after it past their largest position.
+    p.pos.resize(p.ids.size());
+    std::uint32_t next = 0;
+    std::size_t img = 0;
+    for (std::size_t i = 0; i < p.ids.size();) {
+        if (p.ids[i] != pad) {
+            p.pos[i++] = {next, next, next};
+            ++next;
+            continue;
+        }
+        if (img == cond.size()) {
+            throw std::runtime_error("hidream: more image pads than images");
+        }
+        const Grid g = cond[img++];
+        for (std::uint32_t r = 0; r < g.h; ++r) {
+            for (std::uint32_t c = 0; c < g.w; ++c, ++i) {
+                if (i == p.ids.size() || p.ids[i] != pad) {
+                    throw std::runtime_error("hidream: an image's pads "
+                                             "were split");
+                }
+                p.pos[i] = {next, next + r, next + c};
+                p.image_rows.push_back(static_cast<std::uint32_t>(i));
+            }
+        }
+        next += std::max(g.h, g.w);
+    }
+    if (img != cond.size()) {
+        throw std::runtime_error("hidream: fewer image pads than images");
+    }
+    return p;
+}
+
+void HiDreamO1::prefill_edit(const model::TransformerModel& m,
+                             const EditPrompt& p,
+                             std::span<const float> embeds,
+                             std::span<const float> deepstack,
+                             kv::PagedKvCache& cache,
+                             kv::PagedKvCache::Seq& seq,
+                             model::TransformerModel::Workspace& ws) const {
+    const std::size_t per = p.image_rows.size() * n_embd_;
+    if (p.ids.size() < 2 || p.ids.back() != tms_ ||
+        p.pos.size() != p.ids.size() || embeds.size() != per ||
+        (per == 0 ? !deepstack.empty() : deepstack.size() % per != 0)) {
+        throw std::invalid_argument(
+            "hidream: prefill_edit needs an edit prompt, its images' "
+            "embeddings and whole deepstack blocks");
+    }
+    if (seq.n_tokens != 0) {
+        throw std::invalid_argument("hidream: prefill needs an empty seq");
+    }
+    const auto n = static_cast<std::uint32_t>(p.ids.size() - 1);
+    if (!cache.ensure_capacity(seq, n)) {
+        throw std::runtime_error("hidream: the KV cache is full");
+    }
+    std::vector<const float*> rows(n, nullptr);
+    for (std::size_t i = 0; i < p.image_rows.size(); ++i) {
+        rows[p.image_rows[i]] = embeds.data() + i * n_embd_;
+    }
+    // A model cut to fewer layers than deepstack blocks takes the first.
+    const std::size_t k =
+        per == 0 ? 0
+                 : std::min<std::size_t>(deepstack.size() / per,
+                                         m.hparams().n_layers);
+    ws.deepstack_rows = p.image_rows;
+    ws.deepstack_add = deepstack.first(k * per);
+    try {
+        m.forward_batch(std::span(p.ids).first(n), cache, seq, ws, {},
+                        false, rows, std::span(p.pos).first(n));
+    } catch (...) {
+        ws.deepstack_rows = {};
+        ws.deepstack_add = {};
+        throw;
+    }
+    ws.deepstack_rows = {};
+    ws.deepstack_add = {};
 }
 
 }  // namespace locus::image

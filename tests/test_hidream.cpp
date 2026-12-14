@@ -363,3 +363,102 @@ TEST_CASE("hidream-o1 prompt ids match the reference processor",
     const auto injected = hd.prompt_ids(*tok, "a<|im_end|>b");
     CHECK(std::count(injected.begin(), injected.end(), 151645) == 1);
 }
+
+// i#1512: an edit's prompt and one denoiser evaluation with condition
+// images, against generate_image's reference-image sample (the
+// processor's ids, get_rope_index_fix_point's positions) and
+// _forward_generation on the 2-layer GGUF
+// (scripts/image/make-hidream-edit-golden.py; keep the caption, the
+// grids, the seeds, the scales and t in sync). The image pads take given
+// embeddings and deepstack features (the vision tower has its own test);
+// the target and two reference images follow the timestep token. The
+// deepstack must count: without it the prediction moves away.
+TEST_CASE("hidream-o1 edit step matches the reference on 2 layers",
+          "[hidream][image][e2e]") {
+    const std::string path = std::string(LOCUS_SOURCE_DIR) +
+                             "/tests/models/hidream-o1-2block-bf16.gguf";
+    if (!std::filesystem::exists(path)) {
+        SKIP("hidream-o1-2block-bf16.gguf absent; make it with "
+             "scripts/image/convert-hidream-o1.py --blocks 2");
+    }
+    using Grid = locus::image::HiDreamO1::Grid;
+    constexpr std::uint32_t kGh = 2, kGw = 3, kDeepstack = 3;
+    constexpr float kT = 0.3f;
+    const std::vector<Grid> cond = {{8, 8}, {8, 10}};
+    const std::vector<Grid> refs = {{2, 2}, {1, 3}};
+    const auto g = locus::gguf::GgufFile::open(path);
+    auto model = TransformerModel::load(g);
+    const auto hd = locus::image::HiDreamO1::load(g, model);
+    const auto tok = locus::tok::tokenizer_from_gguf(g);
+
+    // The ids and the prompt's positions.
+    std::vector<std::int32_t> gold;
+    {
+        std::ifstream f(kGolden + "hidream_o1_edit_ids.i32",
+                        std::ios::binary);
+        REQUIRE(f.good());
+        std::vector<char> b((std::istreambuf_iterator<char>(f)),
+                            std::istreambuf_iterator<char>());
+        gold.resize(b.size() / 4);
+        std::memcpy(gold.data(), b.data(), gold.size() * 4);
+    }
+    REQUIRE(gold.size() > 2);
+    const auto n_txt = static_cast<std::size_t>(gold[0]);
+    const auto n_all = static_cast<std::size_t>(gold[1 + n_txt]);
+    REQUIRE(gold.size() == 2 + n_txt + 3 * n_all);
+    const auto p = hd.edit_prompt(*tok, "Make the sky purple", cond);
+    REQUIRE(p.ids.size() == n_txt);
+    for (std::size_t i = 0; i < n_txt; ++i) {
+        INFO("id " << i);
+        CHECK(p.ids[i] == gold[1 + i]);
+        const std::int32_t* pos = gold.data() + 2 + n_txt;
+        for (std::size_t a = 0; a < 3; ++a) {
+            CHECK(static_cast<std::int32_t>(p.pos[i][a]) ==
+                  pos[a * n_all + i]);
+        }
+    }
+    REQUIRE(p.image_rows.size() == 8 * 8 + 8 * 10);
+
+    // The given values, as the script's qwen_tiny::lcg calls.
+    const std::uint32_t e = model.hparams().n_embd;
+    const std::size_t n_vis = p.image_rows.size(), pd = hd.patch_dim();
+    const auto values = [](std::uint32_t seed, float scale, std::size_t n) {
+        auto v = qwen_tiny::lcg(seed, n);
+        for (float& x : v) x *= scale;
+        return v;
+    };
+    const auto emb = values(11, 4.0f, n_vis * e);
+    const auto ds = values(22, 2.5f, kDeepstack * n_vis * e);
+    const auto z = values(33, 32.0f, std::size_t{kGh} * kGw * pd);
+    const auto refp = values(44, 4.0f, std::size_t{2 * 2 + 1 * 3} * pd);
+    const auto ref = read_f32(kGolden + "hidream_o1_edit_2block.f32");
+    REQUIRE(ref.size() == z.size());
+
+    const auto run = [&](std::span<const float> deepstack) {
+        auto cache = model.make_cache(64);
+        auto ws = model.make_workspace();
+        Seq seq;
+        hd.prefill_edit(model, p, emb, deepstack, cache, seq, ws);
+        REQUIRE(seq.n_tokens == n_txt - 1);
+        std::vector<float> x0(z.size());
+        hd.predict_edit(model, cache, seq, ws, p, kGh, kGw, refs, z, refp,
+                        kT, x0);
+        REQUIRE(seq.n_tokens == n_txt - 1);
+        cache.release(seq);
+        return x0;
+    };
+    const auto rel = [&](const std::vector<float>& x0) {
+        double err = 0.0, norm = 0.0;
+        for (std::size_t i = 0; i < x0.size(); ++i) {
+            const double d = double{x0[i]} - ref[i];
+            err += d * d;
+            norm += double{ref[i]} * ref[i];
+        }
+        return std::sqrt(err / norm);
+    };
+    const double with = rel(run(ds)), without = rel(run({}));
+    WARN("x0 error " << with << " relative rms; without the deepstack "
+                     << without);
+    CHECK(with <= 1e-4);
+    CHECK(without >= 10 * with);
+}
