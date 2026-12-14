@@ -4,11 +4,11 @@
 pre-tokenizer's splits, so tests/test_bpe_tokenizer.cpp can check
 locus's split token for token (i#226).
 
-Needs the Janus-Pro snapshot directory (tokenizer.json). Tested with
-Python 3.10, transformers 4.47.1, Janus-Pro-1B revision
-960ab33191f61342a4c60ae74d8dc356a39fafcb:
+Needs the Janus-Pro snapshot directory (tokenizer.json), Janus-Pro-1B
+revision 960ab33191f61342a4c60ae74d8dc356a39fafcb; the janus lock
+(transformers 4.47.1) reproduces the committed file byte for byte:
 
-    python3 scripts/image/make-janus-tok-golden.py --model DIR
+    run-offline.sh janus scripts/image/make-janus-tok-golden.py --model DIR
 """
 import argparse
 import json
