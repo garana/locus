@@ -162,7 +162,7 @@ TEST_CASE("pixart pipeline draws the reference image",
     const auto img = pipe->generate_from(x, req, op, {}, &tm, &rest);
     REQUIRE(img.size() == std::size_t{3} * 512 * 512);
     const auto rgb = locus::image::SdVaeDecoder::to_rgb8(img, 512, 512);
-    const auto png = locus::image::encode_png(rgb, 512, 512);
+    const auto png = locus::image::encode_png(rgb, {.w = 512, .h = 512});
     const fs::path out = fs::temp_directory_path() / "locus_pixart.png";
     std::ofstream(out, std::ios::binary)
         .write(reinterpret_cast<const char*>(png.data()),

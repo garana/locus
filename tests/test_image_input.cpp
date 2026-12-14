@@ -130,7 +130,8 @@ TEST_CASE("decode_image reads PNGs as Pillow does", "[image][decode]") {
         REQUIRE(gray.rgb[i * 3] == gray.rgb[i * 3 + 2]);
     }
     // locus's own stored-deflate PNG round-trips too.
-    const auto ours = locus::image::encode_png(src.rgb, src.h, src.w);
+    const auto ours =
+        locus::image::encode_png(src.rgb, {.w = src.w, .h = src.h});
     require_same(decode_image(ours).rgb, src.rgb);
 }
 
