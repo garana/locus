@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "gguf_builder.hpp"
+#include "locus/image/qwen_image_sampler.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/image/qwen_image_21_dit.hpp"
@@ -34,6 +36,125 @@ std::vector<float> read_f32(const std::string& path) {
 }
 
 }  // namespace
+
+// i#1530: a stored schedule (Qwen-Image 2.1 Turbo's sample_sigmas, its
+// scheduler without dynamic shifting or a terminal stretch) against
+// diffusers 0.43.0's FlowMatchEulerDiscreteScheduler.set_timesteps on
+// Turbo's config (revision fc13ba19): the float32 values as given, then
+// 0, whatever steps the caller asks for. Without the key the linspace
+// schedule stays.
+TEST_CASE("qwen image 21 turbo's stored schedule matches diffusers",
+          "[qwen-image-21][image]") {
+    const std::vector<float> stored = {1.0f,      0.978453f, 0.95418f,
+                                       0.926626f, 0.89508f,  0.845148f,
+                                       0.704534f, 0.414568f};
+    const auto build = [&](bool with_schedule) {
+        GgufBuilder b;
+        const std::string p = "qwen_image_21.sampler.";
+        b.header(0, with_schedule ? 8 : 7)
+            .kv_bool(p + "use_dynamic_shifting", false)
+            .kv_f64(p + "shift", 1.0)
+            .kv_f64(p + "base_shift", 0.5)
+            .kv_f64(p + "max_shift", 0.9)
+            .kv_f64(p + "shift_terminal", 0.0)
+            .kv_u32(p + "base_image_seq_len", 256)
+            .kv_u32(p + "max_image_seq_len", 8192);
+        if (with_schedule) b.kv_f32_array(p + "sample_sigmas", stored);
+        return std::vector<std::byte>(b.bytes().begin(), b.bytes().end());
+    };
+    const auto img = build(true);
+    const auto g = locus::gguf::GgufFile::parse(img);
+    const auto s =
+        locus::image::QwenImageSampler::load(g, "qwen_image_21.sampler.");
+    REQUIRE(s.fixed_steps() == 8);
+    // set_timesteps(sigmas=sample_sigmas) on Turbo's scheduler config.
+    const std::vector<float> want = {
+        1.0f,        0.97845298f, 0.95418000f, 0.92662603f, 0.89507997f,
+        0.84514803f, 0.70453399f, 0.41456801f, 0.0f};
+    CHECK(s.sigmas(40, 256) == want);
+    CHECK(s.sigmas(2, 4096) == want);
+
+    const auto plain_img = build(false);
+    const auto pg = locus::gguf::GgufFile::parse(plain_img);
+    const auto plain =
+        locus::image::QwenImageSampler::load(pg, "qwen_image_21.sampler.");
+    CHECK(plain.fixed_steps() == 0);
+    CHECK(plain.sigmas(4, 256).size() == 5);
+
+    // An increasing schedule is refused.
+    GgufBuilder bad;
+    const std::vector<float> up = {0.5f, 0.9f};
+    bad.header(0, 8)
+        .kv_bool("x.use_dynamic_shifting", false)
+        .kv_f64("x.shift", 1.0)
+        .kv_f64("x.base_shift", 0.5)
+        .kv_f64("x.max_shift", 0.9)
+        .kv_f64("x.shift_terminal", 0.0)
+        .kv_u32("x.base_image_seq_len", 256)
+        .kv_u32("x.max_image_seq_len", 8192)
+        .kv_f32_array("x.sample_sigmas", up);
+    const std::vector<std::byte> bad_img(bad.bytes().begin(),
+                                         bad.bytes().end());
+    const auto bg = locus::gguf::GgufFile::parse(bad_img);
+    REQUIRE_THROWS_AS(locus::image::QwenImageSampler::load(bg, "x."),
+                      locus::gguf::Error);
+}
+
+// i#1530: text to image with Qwen-Image-2.1-Turbo's transformer cut to 2
+// blocks (its GGUF carries the stored schedule) beside the base text
+// encoder and VAE test parts, against QwenImage21Pipeline.__call__ with
+// Turbo's scheduler and sample_sigmas
+// (scripts/image/make-qwen-image-21-pipeline-golden.py --turbo): the
+// 2 steps asked for run as Turbo's stored 8.
+TEST_CASE("qwen image 21 turbo pipeline matches diffusers on small parts",
+          "[qwen-image-21][image][e2e]") {
+    const std::string text_p = kDir + "models/qwen-image-21-text-2l-bf16.gguf";
+    const std::string dit_p =
+        kDir + "models/qwen-image-21-turbo-2b-bf16.gguf";
+    const std::string vae_p = kDir + "models/qwen-image-21-vae.gguf";
+    for (const auto* p : {&text_p, &dit_p, &vae_p}) {
+        if (!std::filesystem::exists(*p)) SKIP(*p + " absent");
+    }
+    const auto tg = locus::gguf::GgufFile::open(text_p);
+    const auto dg = locus::gguf::GgufFile::open(dit_p);
+    const auto vg = locus::gguf::GgufFile::open(vae_p);
+    const auto p = locus::image::QwenImage21Pipeline::from_parts(tg, dg, vg);
+    constexpr std::uint32_t kH = 64, kW = 96;
+    locus::image::QwenImage21Pipeline::Request r;
+    r.prompt = "A red fox in fresh snow, morning light";
+    r.width = kW;
+    r.height = kH;
+    r.steps = 2;
+    const auto ref =
+        read_f32(kDir + "golden/qwen_image_21_turbo_pipeline.f32");
+    REQUIRE(ref.size() == 2 + std::size_t{kH} * kW * 4);
+    const std::size_t n = (kH / 16) * (kW / 16);
+    std::uint32_t s = 21;
+    auto noise = qwen_tiny::lcg(s, n * 64);
+    for (float& v : noise) v *= 4.0f;
+    std::uint32_t steps_seen = 0;
+    const auto img = p->generate_from(
+        noise, r, locus::backend::best_backend().ops, [&] {
+            ++steps_seen;
+            return true;
+        });
+    CHECK(steps_seen == 8);
+    REQUIRE(img.size() == std::size_t{4} * kH * kW);
+    const std::size_t plane = std::size_t{kH} * kW;
+    double err = 0.0, norm = 0.0;
+    for (std::size_t px = 0; px < plane; ++px) {
+        for (std::size_t c = 0; c < 4; ++c) {
+            const double got =
+                std::clamp(img[c * plane + px] / 2.0f + 0.5f, 0.0f, 1.0f);
+            const double want = ref[2 + px * 4 + c];
+            err += (got - want) * (got - want);
+            norm += want * want;
+        }
+    }
+    const double rel = std::sqrt(err / norm);
+    WARN("turbo image error " << rel << " relative rms");
+    CHECK(rel <= 1e-4);
+}
 
 // i#1521: the transformer cut to 2 blocks on the real weights against
 // diffusers 0.43.0's QwenImage21Transformer2DModel forward without a

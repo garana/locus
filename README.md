@@ -81,7 +81,8 @@ OpenAI and Anthropic HTTP APIs, with a small, vendored dependency set.
   4 distilled steps, the FLUX.2 VAE; CPU DiT for now, up to 2048 a
   side), or with Qwen-Image 2.1 (Qwen3-VL-8B text encoder, the 7B
   single-stream DiT with a once-filled text prefix, the RGBA VAE; CPU
-  for now, up to 2048 a side; Qwen Research License, non-commercial).
+  for now, up to 2048 a side; Qwen Research License, non-commercial),
+  or its Turbo checkpoint (its stored 8-step schedule).
   `/v1/images/edits` runs Qwen-Image-Edit, 2509 or 2511
   (instruction-based edits with true CFG) or FLUX.1 Kontext dev on a
   reference image (its VAE-encoded tokens join the image tokens), for

@@ -44,11 +44,27 @@ QwenImageSampler QwenImageSampler::load(const gguf::GgufFile& g,
         !(s.terminal_ >= 0.0 && s.terminal_ < 1.0)) {
         throw gguf::Error("qwen image: bad sampler keys");
     }
+    // A stored schedule (the pipeline's sample_sigmas, i#1530): float32
+    // values in (0, 1], decreasing, as np.array(...).astype(float32).
+    if (const auto* a = g.get_array(p + "sample_sigmas")) {
+        for (const auto& v : *a) {
+            const auto x = static_cast<float>(v.f);
+            if (!(x > 0.0f && x <= 1.0f) ||
+                (!s.sample_.empty() && !(x < s.sample_.back()))) {
+                throw gguf::Error("qwen image: bad sample_sigmas");
+            }
+            s.sample_.push_back(x);
+        }
+        if (s.sample_.empty() || (s.sample_.size() == 1 && s.terminal_ > 0)) {
+            throw gguf::Error("qwen image: bad sample_sigmas");
+        }
+    }
     return s;
 }
 
 std::vector<float> QwenImageSampler::sigmas(std::uint32_t steps,
                                             std::uint32_t image_tokens) const {
+    if (!sample_.empty()) steps = fixed_steps();
     if (steps == 0 || (steps == 1 && terminal_ > 0.0)) {
         throw std::invalid_argument(
             "qwen image: need 2 or more steps with a shift_terminal");
@@ -67,8 +83,12 @@ std::vector<float> QwenImageSampler::sigmas(std::uint32_t steps,
     const float shift = static_cast<float>(shift_);
     std::vector<float> out(steps + 1, 0.0f);
     for (std::uint32_t i = 0; i < steps; ++i) {
-        const float s = static_cast<float>(
-            i + 1 == steps && steps > 1 ? lo : i * dstep + 1.0);
+        const float s =
+            !sample_.empty()
+                ? sample_[i]
+                : static_cast<float>(i + 1 == steps && steps > 1
+                                         ? lo
+                                         : i * dstep + 1.0);
         if (dynamic_) {
             const float r = 1.0f / s - 1.0f;
             out[i] = e / (e + r);
@@ -137,7 +157,10 @@ std::vector<float> qwen_edit_denoise(
     std::vector<float> x(noise.begin(), noise.end());
     x.insert(x.end(), ref.begin(), ref.end());
     const std::span<float> lat(x.data(), n_noise * ch);
-    for (std::uint32_t i = 0; i < steps; ++i) {
+    // As many steps as the schedule holds: a stored schedule
+    // (sample_sigmas, i#1530) fixes the count whatever steps asks.
+    const auto n_steps = static_cast<std::uint32_t>(sig.size() - 1);
+    for (std::uint32_t i = 0; i < n_steps; ++i) {
         if (alive && !alive()) return {};
         const float t = FluxSampler::model_sigma(sig[i]);
         auto v = dit.forward(x, seg_span, prompt.rows, prompt.n, t, op);

@@ -12,8 +12,14 @@ The start latents are qwen_tiny::lcg values from SEED times SCALE, as
 then the image as output_type "np" gives it: [H][W][4] in [0, 1] (RGB
 and alpha).
 
+With --turbo TURBO_DIR (Qwen/Qwen-Image-2.1-Turbo, i#1530) the
+transformer, the scheduler and the pipeline's sample_sigmas come from
+that directory (the text encoder and the VAE stay --model's, whose code
+the schedule does not touch), so the run takes Turbo's stored 8 steps
+whatever STEPS says; the file is qwen_image_21_turbo_pipeline.f32.
+
     run-offline.sh qwen21 scripts/image/make-qwen-image-21-pipeline-golden.py \\
-        --model DIR
+        --model DIR [--turbo TURBO_DIR]
 
 Tested with the qwen21 lock (torch 2.15.0, diffusers 0.43.0,
 transformers 5.24.1) on Qwen/Qwen-Image-2.1 at d26bb612; the sha256 is
@@ -54,8 +60,14 @@ def lcg(state, n):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
+    ap.add_argument("--turbo", help="Qwen-Image-2.1-Turbo's directory")
     a = ap.parse_args()
     mdir = pathlib.Path(a.model)
+    ddir = pathlib.Path(a.turbo) if a.turbo else mdir
+    out = OUT.with_name("qwen_image_21_turbo_pipeline.f32") if a.turbo \
+        else OUT
+    sample_sigmas = json.loads((ddir / "model_index.json").read_text()) \
+        .get("sample_sigmas")
 
     tcfg = AutoConfig.from_pretrained(str(mdir / "text_encoder"))
     tcfg.text_config.num_hidden_layers = TEXT_LAYERS
@@ -63,7 +75,7 @@ def main():
         str(mdir / "text_encoder"), config=tcfg,
         torch_dtype=torch.float32).eval()
 
-    tdir = mdir / "transformer"
+    tdir = ddir / "transformer"
     cfg = json.loads((tdir / "config.json").read_text())
     cfg = {k: v for k, v in cfg.items() if not k.startswith("_")}
     cfg["num_layers"] = DIT_BLOCKS
@@ -82,10 +94,10 @@ def main():
         str(mdir / "vae"), torch_dtype=torch.float32).eval()
     pipe = QwenImage21Pipeline(
         scheduler=FlowMatchEulerDiscreteScheduler.from_pretrained(
-            str(mdir / "scheduler")),
+            str(ddir / "scheduler")),
         vae=vae, text_encoder=text,
         processor=AutoProcessor.from_pretrained(str(mdir / "processor")),
-        transformer=dit)
+        transformer=dit, sample_sigmas=sample_sigmas)
 
     n = (H // 16) * (W // 16)
     lat = torch.from_numpy(lcg(SEED, n * 64) * np.float32(SCALE))
@@ -96,8 +108,8 @@ def main():
                    output_type="np").images[0]
     assert img.shape == (H, W, 4), img.shape
     blob = np.concatenate([[H, W], img.reshape(-1)]).astype("<f4").tobytes()
-    OUT.write_bytes(blob)
-    print(OUT.name, hashlib.sha256(blob).hexdigest(),
+    out.write_bytes(blob)
+    print(out.name, hashlib.sha256(blob).hexdigest(),
           "rms %.4f" % float(np.sqrt((img ** 2).mean())))
 
 

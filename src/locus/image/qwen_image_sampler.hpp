@@ -37,9 +37,18 @@ class QwenImageSampler {
                                  std::string_view prefix =
                                      "qwen_image.sampler.");
 
+    /** @returns The step count a stored schedule fixes (its
+     *  sample_sigmas, Qwen-Image 2.1 Turbo's, i#1530), or 0 without
+     *  one. */
+    std::uint32_t fixed_steps() const {
+        return static_cast<std::uint32_t>(sample_.size());
+    }
+
     /**
      * @param steps Denoising steps: 1 or more, 2 or more with a
      *     shift_terminal (diffusers' stretch divides 0 by 0 on one step).
+     *     Ignored with a stored schedule (fixed_steps()), whose values
+     *     replace the linspace, as the pipeline's sample_sigmas do.
      * @param image_tokens The noise latent's packed tokens (not the
      *     reference's), (h / 2) (w / 2).
      * @returns steps + 1 sigmas, from 1 down to 0.
@@ -54,6 +63,7 @@ class QwenImageSampler {
     double shift_ = 1.0, base_shift_ = 0.5, max_shift_ = 0.9;
     double terminal_ = 0.0;
     std::uint32_t base_seq_ = 256, max_seq_ = 8192;
+    std::vector<float> sample_;  ///< a stored schedule; empty: linspace
 };
 
 /**
@@ -89,6 +99,8 @@ struct QwenEditText {
  *     dit.channels() values.
  * @param ref The reference image's packed latents
  *     (qwen_edit_reference_latents), ref_seg's tokens.
+ * @param steps The steps asked for; a stored schedule (the sampler's
+ *     fixed_steps()) runs its own count instead.
  * @param op The backend ops for the MMDiT.
  * @param alive When set, polled before each step; false cancels.
  * @returns The final packed latents, noise's size, or empty when

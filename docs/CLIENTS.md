@@ -158,9 +158,11 @@ non-commercial use only) runs as diffusers' QwenImage21Pipeline
 without guidance: the prompt's states fill the transformer's prefix
 once, then each step runs the image tokens. `size` is any "WxH" with
 both sides multiples of 32 from 64 to 2048; the default is 1024x1024.
-It runs on the CPU for now. A request whose `model` starts with
-`qwen-image-2.1` goes to it, and so does every request unless both a
-Janus-Pro model and its `--image-decoder` are loaded.
+A Qwen-Image-2.1-Turbo folder runs the schedule its checkpoint stores
+(8 steps; `steps` is ignored). It runs on the CPU for now. A request
+whose `model` starts with `qwen-image-2.1` goes to it, and so does every
+request unless both a Janus-Pro model and its `--image-decoder` are
+loaded.
 
 A request whose `model` starts with `pixart` (or `flux`) goes to the
 pipeline in `--image-model`, and so does every request unless both a
