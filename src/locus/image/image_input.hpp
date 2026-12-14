@@ -36,14 +36,26 @@ Rgb8 decode_image(std::span<const std::byte> data,
                   const DecodeLimits& lim = {});
 
 /**
+ * The Pillow version whose resize a call matches (i#1553). Pillow 12
+ * and earlier run the horizontal pass first; Pillow 13 runs the
+ * vertical pass first when the height shrinks by more than twice as
+ * many pixels as the width. Each pass rounds to bytes, so the order
+ * changes the result. A model takes the Pillow of its reference's lock
+ * (scripts/pyenv): v13 for the qwen21 lock (Qwen-Image 2.1, Ideogram
+ * 4.6), v12 for the others.
+ */
+enum class Pillow { v12, v13 };
+
+/**
  * Pillow's Image.resize((w, h), BICUBIC) for an RGB image, bit-exact:
- * the same separable passes (horizontal, then vertical, each only when
- * that side changes), antialiased support, 22-bit fixed-point weights
- * and rounding to uint8 after each pass.
+ * the same separable passes (each only when that side changes, in
+ * pillow's order), antialiased support, 22-bit fixed-point weights and
+ * rounding to uint8 after each pass.
  *
  * @throws std::invalid_argument on a zero size.
  */
-Rgb8 resize_bicubic(const Rgb8& in, std::uint32_t w, std::uint32_t h);
+Rgb8 resize_bicubic(const Rgb8& in, std::uint32_t w, std::uint32_t h,
+                    Pillow pillow = Pillow::v12);
 
 /**
  * Pillow's Image.resize((w, h), LANCZOS), the same way as
@@ -52,7 +64,8 @@ Rgb8 resize_bicubic(const Rgb8& in, std::uint32_t w, std::uint32_t h);
  *
  * @throws std::invalid_argument on a zero size.
  */
-Rgb8 resize_lanczos(const Rgb8& in, std::uint32_t w, std::uint32_t h);
+Rgb8 resize_lanczos(const Rgb8& in, std::uint32_t w, std::uint32_t h,
+                    Pillow pillow = Pillow::v12);
 
 /**
  * Pillow's Image.resize((w, h), BILINEAR), the same way as
@@ -61,7 +74,8 @@ Rgb8 resize_lanczos(const Rgb8& in, std::uint32_t w, std::uint32_t h);
  *
  * @throws std::invalid_argument on a zero size.
  */
-Rgb8 resize_bilinear(const Rgb8& in, std::uint32_t w, std::uint32_t h);
+Rgb8 resize_bilinear(const Rgb8& in, std::uint32_t w, std::uint32_t h,
+                     Pillow pillow = Pillow::v12);
 
 /**
  * Pillow's Image.resize((w, h), BOX), the same way as resize_bicubic
@@ -70,7 +84,8 @@ Rgb8 resize_bilinear(const Rgb8& in, std::uint32_t w, std::uint32_t h);
  *
  * @throws std::invalid_argument on a zero size.
  */
-Rgb8 resize_box(const Rgb8& in, std::uint32_t w, std::uint32_t h);
+Rgb8 resize_box(const Rgb8& in, std::uint32_t w, std::uint32_t h,
+                Pillow pillow = Pillow::v12);
 
 /**
  * The Janus reference preprocessing up to the normalization

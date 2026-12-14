@@ -164,9 +164,9 @@ Rgb8 vertical(const Rgb8& in, const Taps& t, std::uint32_t out_h) {
     return o;
 }
 
-/** Pillow's ImagingResampleInner with filter f. */
+/** Pillow's ImagingResampleInner with filter f, in pillow's pass order. */
 Rgb8 resample(const Rgb8& in, std::uint32_t w, std::uint32_t h,
-              const Filter& f) {
+              const Filter& f, Pillow pillow) {
     if (w == 0 || h == 0 || in.w == 0 || in.h == 0) {
         throw std::invalid_argument("resize: zero size");
     }
@@ -174,9 +174,20 @@ Rgb8 resample(const Rgb8& in, std::uint32_t w, std::uint32_t h,
         throw std::invalid_argument("resize: need w * h * 3 bytes");
     }
     if (w == in.w && h == in.h) return in;  // Image.resize returns a copy
+    Taps vt = taps(static_cast<int>(in.h), static_cast<int>(h), f);
+    // Pillow 13: the vertical pass first when the height shrinks by more
+    // than twice as many pixels as the width.
+    const std::int64_t dh = std::int64_t{in.h} - h,
+                       dw = std::int64_t{in.w} - w;
+    if (pillow == Pillow::v13 && dh > 0 && dh > dw * 2) {
+        Rgb8 cur = vertical(in, vt, h);
+        if (w != in.w) {
+            cur = horizontal(cur, w, 0, static_cast<int>(h), f);
+        }
+        return cur;
+    }
     // The vertical taps first, to know which input rows the horizontal
     // pass must produce.
-    Taps vt = taps(static_cast<int>(in.h), static_cast<int>(h), f);
     const int y_first = vt.start[0];
     const int y_last = vt.start[h - 1] + vt.count[h - 1];
     Rgb8 cur = in;
@@ -206,20 +217,24 @@ Rgb8 decode_image(std::span<const std::byte> data, const DecodeLimits& lim) {
     throw std::invalid_argument("image: not a PNG or JPEG");
 }
 
-Rgb8 resize_bicubic(const Rgb8& in, std::uint32_t w, std::uint32_t h) {
-    return resample(in, w, h, kBicubic);
+Rgb8 resize_bicubic(const Rgb8& in, std::uint32_t w, std::uint32_t h,
+                    Pillow pillow) {
+    return resample(in, w, h, kBicubic, pillow);
 }
 
-Rgb8 resize_lanczos(const Rgb8& in, std::uint32_t w, std::uint32_t h) {
-    return resample(in, w, h, kLanczos);
+Rgb8 resize_lanczos(const Rgb8& in, std::uint32_t w, std::uint32_t h,
+                    Pillow pillow) {
+    return resample(in, w, h, kLanczos, pillow);
 }
 
-Rgb8 resize_bilinear(const Rgb8& in, std::uint32_t w, std::uint32_t h) {
-    return resample(in, w, h, kBilinear);
+Rgb8 resize_bilinear(const Rgb8& in, std::uint32_t w, std::uint32_t h,
+                     Pillow pillow) {
+    return resample(in, w, h, kBilinear, pillow);
 }
 
-Rgb8 resize_box(const Rgb8& in, std::uint32_t w, std::uint32_t h) {
-    return resample(in, w, h, kBox);
+Rgb8 resize_box(const Rgb8& in, std::uint32_t w, std::uint32_t h,
+                Pillow pillow) {
+    return resample(in, w, h, kBox, pillow);
 }
 
 Rgb8 fit_square(const Rgb8& in, std::uint32_t side, std::uint32_t min_size,

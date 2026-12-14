@@ -230,7 +230,8 @@ std::vector<float> QwenImage21Pipeline::edit_from(
                 "qwen image 21: a reference image is too thin for the "
                 "vision tower");
         }
-        const Rgb8 img = resize_lanczos(ref, iw, ih);
+        // The reference ran under Pillow 13 (the qwen21 lock, i#1553).
+        const Rgb8 img = resize_lanczos(ref, iw, ih, Pillow::v13);
         // The VAE's RGBA input: x / 255 * 2 - 1, alpha 1 (opaque).
         const std::size_t plane = std::size_t{ih} * iw;
         std::vector<float> chw(4 * plane, 1.0f);
