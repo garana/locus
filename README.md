@@ -340,10 +340,10 @@ of these hold:
   environments (`scripts/pyenv`), and on macOS `run-offline.sh` runs
   them in a sandbox with no network; the older ones record the
   versions they were tested with (#1540 moves them over).
-  Model weights are read from safetensors files, except Janus's,
-  published only as pickles: its converters still unpickle
-  `pytorch_model.bin` and import the Janus repo's code from a checkout
-  (#1540).
+  Model weights are read from safetensors or GGUF files, except
+  Janus's and SNAC's, published only as pickles: their scripts still
+  unpickle `pytorch_model.bin`, and Janus's import its repo's code from
+  a checkout (#1540).
 
 ## Run
 
