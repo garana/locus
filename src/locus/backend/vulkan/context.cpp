@@ -380,6 +380,8 @@ static_assert(locus::backend::vk::kAttnGrpDvMax ==
 #include "gelu_erf_spv.h"
 #include "swiglu_spv.h"
 #include "layer_norm_spv.h"
+#include "rms_mod_spv.h"
+#include "head_norm_rope_half_spv.h"
 #include "conv2d_gemm_spv.h"
 #include "matvec_q8_0_n_glu_spv.h"
 #include "matvec_q8_0_n_ng_spv.h"
@@ -765,6 +767,11 @@ constexpr KernelDesc kDescs[] = {
      3, 28},
     {Kernel::kLayerNorm, "layer_norm", locus_layer_norm_spv,
      sizeof(locus_layer_norm_spv), 3, 36},
+    {Kernel::kRmsMod, "rms_mod", locus_rms_mod_spv, sizeof(locus_rms_mod_spv),
+     3, 36},
+    {Kernel::kHeadNormRopeHalf, "head_norm_rope_half",
+     locus_head_norm_rope_half_spv, sizeof(locus_head_norm_rope_half_spv),
+     4, 32},
     {Kernel::kConv2dGemm, "conv2d_gemm", locus_conv2d_gemm_spv,
      sizeof(locus_conv2d_gemm_spv), 4, 48},
     {Kernel::kMatvecQ8_0NGlu, "matvec_q8_0_n_glu",

@@ -154,6 +154,10 @@ enum class Kernel {
     /** FLUX.2's feed-forward gate: silu(x) * y (i#1517). */
     kSwiglu,
     kLayerNorm,
+    /** Ideogram 4.6 (i#1556): an RMS norm times m, plus m; and the
+     *  per-head RMS norm with rotate-half RoPE. */
+    kRmsMod,
+    kHeadNormRopeHalf,
     /** conv2d as a tiled implicit GEMM (groups == 1). */
     kConv2dGemm,
     /** matvec_q8_0_n with SwiGLU: gate, up and silu_mul in one. */

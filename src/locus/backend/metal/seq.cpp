@@ -256,6 +256,18 @@ void Seq::ln_mod(Rows x, Rows out, std::uint32_t n, std::uint32_t d,
     im_->ctx.dispatch("seq_ln", a, bytes_of(p), n * kRowGroup, kRowGroup);
 }
 
+void Seq::rms_norm(Rows x, Rows out, std::uint32_t n, std::uint32_t d,
+                   Slot m, std::uint32_t shift_off, std::uint32_t scale_off,
+                   float eps) {
+    const SeqLnParams p{d,          n,          x.off,     x.stride,
+                        out.off,    out.stride, shift_off, scale_off,
+                        eps,        2};
+    const Context::Arg a[] = {{&im_->slot(x.slot), 0},
+                              {&im_->slot(m), 0},
+                              {&im_->slot(out.slot), 0}};
+    im_->ctx.dispatch("seq_ln", a, bytes_of(p), n * kRowGroup, kRowGroup);
+}
+
 void Seq::layer_norm(Rows x, Rows out, std::uint32_t n, std::uint32_t d,
                      std::span<const float> w, std::span<const float> b,
                      float eps) {
@@ -277,7 +289,7 @@ void Seq::layer_norm(Rows x, Rows out, std::uint32_t n, std::uint32_t d,
 void Seq::head_norm_rope(Rows x, std::uint32_t n, std::uint32_t heads,
                          std::uint32_t hd, std::span<const float> norm,
                          Slot cos_s, Slot sin_s, std::uint32_t rope_row0,
-                         float eps) {
+                         float eps, bool rotate_half) {
     if (norm.size() != hd) {
         throw std::invalid_argument("metal::Seq::head_norm_rope: norm size");
     }
@@ -287,8 +299,9 @@ void Seq::head_norm_rope(Rows x, std::uint32_t n, std::uint32_t heads,
                               w,
                               {&im_->slot(cos_s), 0},
                               {&im_->slot(sin_s), 0}};
-    im_->ctx.dispatch("seq_head_norm_rope", a, bytes_of(p), n * heads * 32,
-                      32);
+    im_->ctx.dispatch(
+        rotate_half ? "seq_head_norm_rope_half" : "seq_head_norm_rope", a,
+        bytes_of(p), n * heads * 32, 32);
 }
 
 void Seq::attention(Rows q, Rows k, Rows v, Rows out, std::uint32_t n,

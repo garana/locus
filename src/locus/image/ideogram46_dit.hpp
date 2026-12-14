@@ -100,6 +100,24 @@ class Ideogram46Dit {
     }
 
   private:
+    /** forward() with every block on the GPU sequence Seq
+     *  (backend::VulkanSeq or backend::metal::Seq;
+     *  ideogram46_dit_vulkan.cpp, i#1556): c is the conditioning
+     *  silu(adaln_proj(.)), cosv / sinv the RoPE tables of the
+     *  sequence; op runs the host's per-step modulation linears. */
+    template <class Seq>
+    std::vector<float> forward_gpu(std::span<const float> text,
+                                   std::uint32_t n_txt,
+                                   std::span<const float> ref,
+                                   std::uint32_t n_ref,
+                                   std::span<const float> x,
+                                   std::uint32_t n_img,
+                                   std::span<const float> c,
+                                   const std::vector<float>& cosv,
+                                   const std::vector<float>& sinv,
+                                   const backend::Ops& op,
+                                   Trace* trace) const;
+
     struct Linear {
         backend::Mat w;
         std::vector<float> b;  ///< empty: no bias

@@ -6,6 +6,10 @@
 // variance about it, as the CPU reference does. One workgroup per row.
 // With AFFINE it is a plain LayerNorm with weight and bias instead:
 // o = ln(x) * m[scale_off + i] + m[shift_off + i] (the Janus tower).
+// With RMS (and AFFINE) the mean is not taken: an RMS norm,
+// o = x / sqrt(mean(x^2) + eps) * m[scale_off + i] + m[shift_off + i]
+// (Ideogram 4.6's norms, the weight and modulation folded into m,
+// i#1556).
 
 #define WG 256u
 
@@ -52,11 +56,15 @@ void main() {
     }
     uint xa = pc.x_off + row * pc.x_stride;
     uint oa = pc.o_off + row * pc.o_stride;
+#ifdef RMS
+    float mean = 0.0;
+#else
     float s = 0.0;
     for (uint i = tid; i < pc.d; i += WG) {
         s += x[xa + i];
     }
     float mean = reduce_sum(s) / float(pc.d);
+#endif
     float v = 0.0;
     for (uint i = tid; i < pc.d; i += WG) {
         float c = x[xa + i] - mean;

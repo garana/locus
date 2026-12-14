@@ -3255,7 +3255,9 @@ kernel void seq_attn_mma_h256(device const float* q [[buffer(0)]],
 struct SeqLnParams {
     uint d, n, x_off, x_stride, o_off, o_stride, shift_off, scale_off;
     float eps;
-    uint affine;  // o = ln(x) * m[scale] + m[shift], else * (1 + m[scale])
+    // 1: o = ln(x) * m[scale] + m[shift]; 2: the same with an RMS norm
+    // (no mean; i#1556); 0: * (1 + m[scale]).
+    uint affine;
 };
 
 // LayerNorm without affine over row g (d wide), then modulated (ln_mod)
@@ -3273,11 +3275,15 @@ kernel void seq_ln(device const float* x [[buffer(0)]],
     }
     device const float* xr = x + p.x_off + ulong(row) * p.x_stride;
     device float* orow = o + p.o_off + ulong(row) * p.o_stride;
-    float s = 0.0f;
-    for (uint i = tid; i < p.d; i += nt) {
-        s += xr[i];
+    // affine 2: an RMS norm, no mean taken (uniform for the group).
+    float mean = 0.0f;
+    if (p.affine != 2) {
+        float s = 0.0f;
+        for (uint i = tid; i < p.d; i += nt) {
+            s += xr[i];
+        }
+        mean = group_sum(s, part, tid, nt) / float(p.d);
     }
-    const float mean = group_sum(s, part, tid, nt) / float(p.d);
     float v = 0.0f;
     for (uint i = tid; i < p.d; i += nt) {
         const float c = xr[i] - mean;
@@ -3299,13 +3305,11 @@ struct SeqNormRopeParams {
 // Per-head RMS norm (weight w) then RoPE on pairs (2 i, 2 i + 1) by the
 // tables' row rope_row0 + t (hd floats a row: cos at cs, sin at sn), in
 // place. A simdgroup a (token, head).
-kernel void seq_head_norm_rope(device float* x [[buffer(0)]],
-                               device const float* w [[buffer(1)]],
-                               device const float* cs [[buffer(2)]],
-                               device const float* sn [[buffer(3)]],
-                               constant SeqNormRopeParams& p [[buffer(4)]],
-                               uint g [[threadgroup_position_in_grid]],
-                               uint lane [[thread_index_in_simdgroup]]) {
+// HALF: rotate-half, pair (i, i + hd / 2) (Ideogram 4.6, i#1556).
+template <bool HALF>
+inline void seq_norm_rope(device float* x, device const float* w,
+                          device const float* cs, device const float* sn,
+                          constant SeqNormRopeParams& p, uint g, uint lane) {
     if (g >= p.n * p.heads) {
         return;
     }
@@ -3318,12 +3322,43 @@ kernel void seq_head_norm_rope(device float* x [[buffer(0)]],
     }
     const float inv = rsqrt(simd_sum(ss) / float(p.hd) + p.eps);
     const ulong tab = ulong(p.rope_row0 + t) * p.hd;
+    if (HALF) {
+        const uint h2 = p.hd / 2;
+        for (uint i = lane; i < h2; i += 32) {
+            const float x0 = xh[i] * inv * w[i];
+            const float x1 = xh[i + h2] * inv * w[i + h2];
+            xh[i] = x0 * cs[tab + i] - x1 * sn[tab + i];
+            xh[i + h2] = x1 * cs[tab + i + h2] + x0 * sn[tab + i + h2];
+        }
+        return;
+    }
     for (uint i = 2 * lane; i + 1 < p.hd; i += 64) {
         const float x0 = xh[i] * inv * w[i];
         const float x1 = xh[i + 1] * inv * w[i + 1];
         xh[i] = x0 * cs[tab + i] - x1 * sn[tab + i];
         xh[i + 1] = x1 * cs[tab + i + 1] + x0 * sn[tab + i + 1];
     }
+}
+
+kernel void seq_head_norm_rope(device float* x [[buffer(0)]],
+                               device const float* w [[buffer(1)]],
+                               device const float* cs [[buffer(2)]],
+                               device const float* sn [[buffer(3)]],
+                               constant SeqNormRopeParams& p [[buffer(4)]],
+                               uint g [[threadgroup_position_in_grid]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    seq_norm_rope<false>(x, w, cs, sn, p, g, lane);
+}
+
+kernel void seq_head_norm_rope_half(device float* x [[buffer(0)]],
+                                    device const float* w [[buffer(1)]],
+                                    device const float* cs [[buffer(2)]],
+                                    device const float* sn [[buffer(3)]],
+                                    constant SeqNormRopeParams& p
+                                        [[buffer(4)]],
+                                    uint g [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    seq_norm_rope<true>(x, w, cs, sn, p, g, lane);
 }
 
 struct SeqEltParams {
