@@ -343,8 +343,10 @@ of these hold:
 - A closed supply chain. No network at build time; vendored
   dependencies are pinned with recorded sha256 (DESIGN.md section 6).
   The newer golden generators run in hash-locked, wheels-only
-  environments (`scripts/pyenv`), and on macOS `run-offline.sh` runs
-  them in a sandbox with no network; the older ones record the
+  environments (`scripts/pyenv`), and `run-offline.sh` runs them with
+  no network (macOS's sandbox-exec, or a Linux user and network
+  namespace; it refuses a Linux host that forbids those, as Ubuntu
+  24.04 does by default); the older ones record the
   versions they were tested with (#1540 moves them over).
   Model weights are read from safetensors or GGUF files, except
   Janus's and SNAC's, published only as pickles, which load through
