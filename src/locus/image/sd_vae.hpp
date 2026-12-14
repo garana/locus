@@ -77,20 +77,30 @@ class SdVaeDecoder {
      *  statistics (bn.running_mean / running_var, i#1499). */
     bool has_latent_bn() const { return !bn_mean_.empty(); }
 
+    /** The order of a packed token's 4 latent_channels() values. */
+    enum class PatchOrder {
+        /** c * 4 + dy * 2 + dx: diffusers' _patchify_latents (FLUX.2). */
+        kChannelMajor,
+        /** (dy * 2 + dx) * latent_channels() + c: Ideogram 4.6's
+         *  _decode view (i#1546). */
+        kPatchMajor,
+    };
+
     /**
      * FLUX.2's decode (Flux2KleinPipeline's last steps, i#1499): the
      * denoiser's tokens, one per 2 x 2 latent patch, row-major over a
-     * hp x wp grid with 4 latent_channels() values each (channel major:
-     * c * 4 + dy * 2 + dx), denormalized with the batch-norm statistics
-     * (x sqrt(var + eps) + mean, per value), unpatchified to
+     * hp x wp grid with 4 latent_channels() values each (in `order`),
+     * denormalized with the batch-norm statistics by token value index
+     * (x sqrt(var + eps) + mean), unpatchified to
      * [latent_channels][2 hp][2 wp], then decode().
      *
      * @throws std::invalid_argument without the statistics, or on a
      *     wrong size.
      */
-    std::vector<float> decode_packed(std::span<const float> tokens,
-                                     std::uint32_t hp, std::uint32_t wp,
-                                     const backend::Ops& op) const;
+    std::vector<float> decode_packed(
+        std::span<const float> tokens, std::uint32_t hp, std::uint32_t wp,
+        const backend::Ops& op,
+        PatchOrder order = PatchOrder::kChannelMajor) const;
 
     /**
      * FLUX.2's encode (Flux2KleinPipeline._encode_vae_image, then

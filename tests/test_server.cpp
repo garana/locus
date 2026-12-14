@@ -4337,3 +4337,65 @@ TEST_CASE("images edits endpoint routes to flux2 klein",
     CHECK(res->body.find("taps") != std::string::npos);
     std::filesystem::remove_all(dir);
 }
+
+// i#1546: an --image-model folder with an ideogram46 GGUF serves
+// Ideogram 4.6 dev (links to the small test parts) and lists "image":
+// bad requests are 400s (no prompt, n 2, a size the reference refuses,
+// 0 steps, a url reply), and a valid one reaches the pipeline (whose
+// 4-layer test text encoder cannot give the 36-layer tap, so it is
+// refused there with a 400 naming the taps; the pipeline itself is
+// checked end to end in test_ideogram46_pipeline.cpp).
+TEST_CASE("images endpoint routes to ideogram 4.6",
+          "[server][image][ideogram46]") {
+    const std::string m = std::string(LOCUS_SOURCE_DIR) + "/tests/models/";
+    const std::vector<std::string> parts = {"ideogram46-text-4l-bf16.gguf",
+                                            "ideogram46-2b-bf16.gguf",
+                                            "ideogram46-vae.gguf"};
+    for (const auto& f : parts) {
+        if (!std::filesystem::exists(m + f)) SKIP(f + " absent");
+    }
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("locus-ideogram46-dir-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    for (const auto& f : parts) {
+        std::filesystem::create_symlink(m + f, dir / f);
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    locus::server::OpenAiServer::Options o;
+    o.image_model_dir = dir.string();
+    TestServer ts(model, tok, o);
+    httplib::Client c("127.0.0.1", ts.port);
+    c.set_read_timeout(600, 0);
+    const auto models = c.Get("/v1/models");
+    REQUIRE_RES(models);
+    const auto kinds = json::parse(models->body)["locus_kinds"];
+    CHECK(std::find(kinds.begin(), kinds.end(), "image") != kinds.end());
+    auto post = [&](const json& j) {
+        return c.Post("/v1/images/generations", j.dump(),
+                      "application/json");
+    };
+    const std::string prompt = "A red fox in the snow";
+    for (const json& bad :
+         {json{{"prompt", ""}}, json{{"prompt", prompt}, {"n", 2}},
+          json{{"prompt", prompt}, {"size", "240x1024"}},
+          json{{"prompt", prompt}, {"size", "256x1792"}},
+          json{{"prompt", prompt}, {"steps", 0}},
+          json{{"prompt", prompt}, {"response_format", "url"}}}) {
+        INFO(bad.dump());
+        auto res = post(bad);
+        REQUIRE_RES(res);
+        REQUIRE(res->status == 400);
+    }
+    auto res = post({{"prompt", prompt}, {"size", "256x256"}, {"steps", 1}});
+    REQUIRE_RES(res);
+    INFO(res->body.substr(0, 300));
+    CHECK(res->status == 400);
+    CHECK(res->body.find("taps") != std::string::npos);
+    std::filesystem::remove_all(dir);
+}

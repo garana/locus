@@ -43,11 +43,11 @@ std::vector<tok::TokenId> prompt_ids(const tok::Tokenizer& tok,
  *
  * @param lm The "qwen3vl" text encoder (convert-ideogram46.py
  *     --text-out); CPU backends.
- * @param taps Increasing layer counts (kTaps for the model; fewer for a
- *     cut-down test model).
+ * @param taps Non-decreasing layer counts (kTaps for the model; for a
+ *     cut-down test model, repeats fill the 13 slots the DiT reads).
  * @returns ids.size() rows of taps.size() * n_embd floats.
- * @throws std::invalid_argument on no ids or no taps, or a tap past the
- *     model's layers.
+ * @throws std::invalid_argument on no ids or no taps, a decreasing tap,
+ *     or a tap past the model's layers.
  */
 std::vector<float> embed(const model::TransformerModel& lm,
                          std::span<const tok::TokenId> ids,

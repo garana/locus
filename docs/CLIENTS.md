@@ -30,7 +30,7 @@ images, video) says which model ran, in two headers. `X-Model` is
 one token: the GGUF's architecture for a single model (`llama`,
 `qwen2vl`, `bert`), or the pipeline (`janus-pro`, `pixart`, `flux`,
 `flux-kontext`, `flux2-klein`, `qwen-image`, `qwen-image-edit`, `hidream-o1`,
-`qwen-image-2.1`, `ltx-video`).
+`qwen-image-2.1`, `ideogram-4.6`, `ltx-video`).
 `X-Model-Files` lists each GGUF it uses (for a pipeline, the GGUFs it
 loaded from its folder, not others kept there), in the RFC 8941 style:
 the file name, then `name` (`general.name`), `version`
@@ -119,6 +119,7 @@ model the server loaded:
 | HiDream-O1   | `--model <hidream.gguf>`      | WxH (**)            | `steps` (50, up to 100), `guidance_scale` (5, up to 20; 1 or less: no CFG), `seed` (random)                               |
 | FLUX.2 klein | `--image-model <dir>`         | WxH (***)           | `steps` (4, up to 50), `seed` (random); the distilled model takes no guidance                                             |
 | Qwen-Img 2.1 | `--image-model <dir>`         | WxH (****)          | `steps` (40, 2 to 100), `seed` (random); no guidance, as the reference pipeline's default                                 |
+| Ideogram 4.6 | `--image-model <dir>`         | WxH (*****)         | `steps` (12, up to 100), `seed` (random); CFG-free, as the reference                                                      |
 
 (*) `size` is any "WxH" with both sides multiples of 16, up to 2048 a
 side and 1024 x 1024 pixels in all; the default is 1024x1024. On
@@ -165,6 +166,19 @@ A Qwen-Image-2.1-Turbo folder runs the schedule its checkpoint stores
 whose `model` starts with `qwen-image-2.1` goes to it, and so does every
 request unless both a Janus-Pro model and its `--image-decoder` are
 loaded.
+
+(*****) Ideogram 4.6 dev (`scripts/image/convert-ideogram46.py`: its
+qwen3vl text encoder, ideogram46 transformer and autoencoder_kl VAE
+GGUFs in one `--image-model` folder; Ideogram 4.6 Non-Commercial
+license, gated on Hugging Face) runs as the reference pipeline
+(ideogram-oss/ideogram4.6) without guidance: 13 of Qwen3-VL-8B's
+layers condition one packed sequence of text and image tokens, and its
+logit-normal schedule takes 12 steps. `size` is any "WxH" with both
+sides multiples of 16, each from 256 to 8192 with an aspect ratio up
+to 6, within the VAE's 1024 x 1024 pixels of area; the default is
+1024x1024. It runs on the CPU for now. A request whose `model` starts
+with `ideogram` goes to it, and so does every request unless both a
+Janus-Pro model and its `--image-decoder` are loaded.
 
 A request whose `model` starts with `pixart` (or `flux`) goes to the
 pipeline in `--image-model`, and so does every request unless both a
