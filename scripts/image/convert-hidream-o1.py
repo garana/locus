@@ -20,17 +20,25 @@ that locus loads as the `qwen3vl` arch (i#1481, part of i#1469):
 - the BPE tokenizer from tokenizer.json (tokenizer.ggml.model "gpt2",
   pre "qwen2").
 
-The vision tower (model.visual.*) is for edits and is not converted.
+- the Qwen3-VL vision tower, for edits (i#1511): model.visual.* as
+  v.* (the checkpoint's names after "model.visual."), its sizes as
+  qwen3vl.vision.* keys; the patch conv ([width][3][2][16][16]) as one
+  F32 width x 1536 matrix over [channel][frame][y][x], the learned
+  positions (pos_embed, 48 x 48) F32.
+
 Only one tensor is in memory at a time (the shards are memory-mapped and
 the GGUF is written tensor by tensor).
 
     run-offline.sh hidream scripts/image/convert-hidream-o1.py \
-        --model DIR --out FILE.gguf [--type bf16|q8_0] [--blocks N]
+        --model DIR --out FILE.gguf [--type bf16|q8_0] [--blocks N] \
+        [--vision-blocks N] [--vision-only]
 
 --type: the 2-D weights' type (default bf16). The checkpoint holds F32,
 so bf16 and q8_0 round the weights (f32 keeps them); norms and biases
-stay F32. --blocks N keeps the first N language-model layers (a small
-real-weight model for tests).
+stay F32. --blocks N keeps the first N language-model layers and
+--vision-blocks N the first N vision blocks (with the deepstack mergers
+of the kept blocks); --vision-only writes the vision tower alone (small
+real-weight models for tests).
 """
 
 import argparse
@@ -163,6 +171,72 @@ def add_tokenizer(w, mdir, n_vocab):
     w.add_add_bos_token(False)
 
 
+def add_vision(out, sd, cfg, big, n_blocks):
+    """The vision tower as v.* tensors and qwen3vl.vision.* keys.
+    n_blocks: the first blocks to keep (None: all)."""
+    v = cfg["vision_config"]
+    w = out.w
+    k = ARCH + ".vision."
+    depth = v["depth"] if n_blocks is None else n_blocks
+    if not 0 < depth <= v["depth"]:
+        sys.exit("--vision-blocks must be in 1 .. %d" % v["depth"])
+    if v["hidden_act"] != "gelu_pytorch_tanh":
+        sys.exit("expected the vision MLP's tanh GELU")
+    ds = [int(i) for i in v["deepstack_visual_indexes"]]
+    kept = [j for j, i in enumerate(ds) if i < depth]
+    w.add_uint32(k + "block_count", depth)
+    w.add_uint32(k + "embedding_length", v["hidden_size"])
+    w.add_uint32(k + "feed_forward_length", v["intermediate_size"])
+    w.add_uint32(k + "attention.head_count", v["num_heads"])
+    w.add_uint32(k + "patch_size", v["patch_size"])
+    w.add_uint32(k + "temporal_patch_size", v["temporal_patch_size"])
+    w.add_uint32(k + "spatial_merge_size", v["spatial_merge_size"])
+    w.add_uint32(k + "projection_dim", v["out_hidden_size"])
+    w.add_uint32(k + "position_count", v["num_position_embeddings"])
+    # The reference's LayerNorm eps (Qwen3VLVisionBlock and the mergers).
+    w.add_float32(k + "attention.layer_norm_epsilon", 1e-6)
+    w.add_array(k + "deepstack_layers", [ds[j] for j in kept])
+    # preprocessor_config.json's image_mean / image_std.
+    pre = json.loads((out.mdir / "preprocessor_config.json").read_text())
+    w.add_array(k + "image_mean", [float(x) for x in pre["image_mean"]])
+    w.add_array(k + "image_std", [float(x) for x in pre["image_std"]])
+
+    def need(name):
+        if name not in sd:
+            sys.exit("missing " + name)
+        return sd[name]
+
+    s = "model.visual."
+    pw = need(s + "patch_embed.proj.weight")
+    out.add("v.patch_embed.proj.weight", pw.reshape(pw.shape[0], -1), "f32")
+    out.add("v.patch_embed.proj.bias", need(s + "patch_embed.proj.bias"),
+            "f32")
+    out.add("v.pos_embed.weight", need(s + "pos_embed.weight"), "f32")
+
+    def linear(src, dst):
+        out.add(dst + ".weight", need(src + ".weight"), big)
+        out.add(dst + ".bias", need(src + ".bias"), "f32")
+
+    def norm(src, dst):
+        out.add(dst + ".weight", need(src + ".weight"), "f32")
+        out.add(dst + ".bias", need(src + ".bias"), "f32")
+
+    for i in range(depth):
+        p, b = "%sblocks.%d." % (s, i), "v.blocks.%d." % i
+        norm(p + "norm1", b + "norm1")
+        norm(p + "norm2", b + "norm2")
+        linear(p + "attn.qkv", b + "attn.qkv")
+        linear(p + "attn.proj", b + "attn.proj")
+        linear(p + "mlp.linear_fc1", b + "mlp.linear_fc1")
+        linear(p + "mlp.linear_fc2", b + "mlp.linear_fc2")
+    for src, dst in [(s + "merger", "v.merger")] + [
+            ("%sdeepstack_merger_list.%d" % (s, j),
+             "v.deepstack_merger_list.%d" % n) for n, j in enumerate(kept)]:
+        norm(src + ".norm", dst + ".norm")
+        linear(src + ".linear_fc1", dst + ".linear_fc1")
+        linear(src + ".linear_fc2", dst + ".linear_fc2")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True, help="the checkpoint dir")
@@ -171,6 +245,10 @@ def main():
                     default="bf16")
     ap.add_argument("--blocks", type=int,
                     help="keep only the first N layers (tests)")
+    ap.add_argument("--vision-blocks", type=int,
+                    help="keep only the first N vision blocks (tests)")
+    ap.add_argument("--vision-only", action="store_true",
+                    help="write the vision tower alone (tests)")
     a = ap.parse_args()
 
     mdir = pathlib.Path(a.model)
@@ -199,10 +277,16 @@ def main():
             sys.exit("missing " + name)
         return sd[name]
 
-    n_vocab = need(LM + "embed_tokens.weight").shape[0]
     out = Out(a.out)
+    out.mdir = mdir
     w = out.w
     w.add_name("HiDream-O1-Image")
+    if a.vision_only:
+        add_vision(out, sd, cfg, big, a.vision_blocks)
+        out.finish()
+        print("wrote", a.out)
+        return
+    n_vocab = need(LM + "embed_tokens.weight").shape[0]
     w.add_context_length(int(t.get("max_position_embeddings", 32768)))
     w.add_embedding_length(t["hidden_size"])
     w.add_block_count(n_layer)
@@ -254,6 +338,7 @@ def main():
         out.add(dst + ".weight", need(src + ".weight"), big)
         if src + ".bias" in sd:
             out.add(dst + ".bias", sd[src + ".bias"], "f32")
+    add_vision(out, sd, cfg, big, a.vision_blocks)
     out.finish()
     print("wrote", a.out)
 
