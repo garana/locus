@@ -54,6 +54,7 @@
 #include "locus/image/png.hpp"
 #include "locus/image/qwen_edit_pipeline.hpp"
 #include "locus/image/qwen_image_pipeline.hpp"
+#include "locus/image/snapback.hpp"
 #include "locus/image/vq16.hpp"
 #include "locus/model/codec.hpp"
 #include "locus/model/expert_metrics.hpp"
@@ -5438,8 +5439,9 @@ void OpenAiServer::install_routes() {
     // (or a data: URL), or an array of up to 10. Without size, the image
     // is made at the first reference's size snapped to the 32-pixel
     // reference grid, then resized (BICUBIC) to that reference's size,
-    // as the reference's __call__ does; its snapback post-process is not
-    // run (i#1552).
+    // as the reference's __call__ does. Then, unless snapback is false,
+    // an output of the first reference's size gets the reference's
+    // snapback post-process (image::diff_snapback, i#1552).
     auto handle_ideogram46_edit = [this](const http::Request& req,
                                          http::ServerResponse& res,
                                          const http::RequestContext& ctx) {
@@ -5488,6 +5490,13 @@ void OpenAiServer::install_routes() {
                 p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
             }
             p.seed = read_seed(body);
+            bool snapback = true;
+            if (body.contains("snapback")) {
+                if (!body["snapback"].is_boolean()) {
+                    throw std::invalid_argument("snapback must be a boolean");
+                }
+                snapback = body["snapback"].get<bool>();
+            }
             image::Ideogram46Pipeline::validate(p);
             const auto& op = *diffusion_engine().ops;
             image::Ideogram46Pipeline::Timing took;
@@ -5507,6 +5516,11 @@ void OpenAiServer::install_routes() {
                 rgb = image::resize_bicubic(made, out_w, out_h).rgb;
                 w = out_w;
                 h = out_h;
+            }
+            if (snapback && w == refs.front().w && h == refs.front().h) {
+                rgb = image::diff_snapback(image::Rgb8{w, h, std::move(rgb)},
+                                           refs.front())
+                          .rgb;
             }
             const auto png = image::encode_png(rgb, {.w = w, .h = h});
             res.set_header("X-Image-Seed", std::to_string(p.seed));

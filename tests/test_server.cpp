@@ -4402,7 +4402,8 @@ TEST_CASE("images endpoint routes to ideogram 4.6",
 
 // i#1547: the same folder serves /v1/images/edits and lists
 // "image-edit": bad requests are 400s (no image, 11 images, a reference
-// whose snapped size is under 256 a side, a bad size, 0 steps), and a
+// whose snapped size is under 256 a side, a bad size, 0 steps, a
+// snapback that is not a boolean), and a
 // valid one with two references reaches the pipeline (the 4-layer test
 // text encoder's taps 400, as above; edits are checked end to end in
 // test_ideogram46_pipeline.cpp).
@@ -4453,7 +4454,8 @@ TEST_CASE("images edits endpoint routes to ideogram 4.6",
           json{{"prompt", prompt}, {"image", eleven}},
           json{{"prompt", prompt}, {"image", tiny}},
           json{{"prompt", prompt}, {"image", img}, {"size", "100x64"}},
-          json{{"prompt", prompt}, {"image", img}, {"steps", 0}}}) {
+          json{{"prompt", prompt}, {"image", img}, {"steps", 0}},
+          json{{"prompt", prompt}, {"image", img}, {"snapback", "no"}}}) {
         INFO(bad.dump().substr(0, 120));
         auto res = post(bad);
         REQUIRE_RES(res);
@@ -4462,7 +4464,8 @@ TEST_CASE("images edits endpoint routes to ideogram 4.6",
     auto res = post({{"prompt", prompt},
                      {"image", json::array({img, img})},
                      {"size", "256x256"},
-                     {"steps", 1}});
+                     {"steps", 1},
+                     {"snapback", false}});
     REQUIRE_RES(res);
     INFO(res->body.substr(0, 300));
     CHECK(res->status == 400);

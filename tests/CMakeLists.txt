@@ -113,6 +113,7 @@ add_executable(locus_tests
     test_flux_dit.cpp
     test_flux2_dit.cpp
     test_ideogram46_dit.cpp
+    test_ideogram46_snapback.cpp
     test_ideogram46_sampler.cpp
     test_ideogram46_text.cpp
     test_ideogram46_pipeline.cpp

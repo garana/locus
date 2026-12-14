@@ -18,6 +18,7 @@ checkout of the upstream repo (DESIGN.md section 6, i#1540).
 | sampler_configs.py      | src/ideogram4/sampler_configs.py        | e4ae4e9d934b45219088af5ef4421993f890cf5625fe96acdbef295c23b065a6 |
 | autoencoder.py          | src/ideogram4/autoencoder.py            | 1e8dd28d5d3a4b88dceccf417e334e69dab84a785de1997bdfeebaf1c427ff2b |
 | latent_norm.py          | src/ideogram4/latent_norm.py            | 10e87017aaf6638350db20022bbe78ebde44d51538278dd3b681d26a4d0869ed |
+| snapback.py             | src/ideogram4/snapback.py               | 271d2b5e0ff42d1755bdf55368a480434c40e812c597fc964708cdfe27c9b6da |
 | LICENSE.md              | LICENSE.md                              | 43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1 |
 
 To re-verify: `shasum -a 256` each file here and compare with the

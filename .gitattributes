@@ -5,3 +5,4 @@ tests/golden/**/*.rgb binary
 tests/golden/**/*.f32 binary
 tests/golden/**/*.png binary
 tests/golden/**/*.jpg binary
+tests/golden/**/*.bin binary
