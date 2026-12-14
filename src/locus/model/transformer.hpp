@@ -469,6 +469,13 @@ class TransformerModel {
          * in increasing order whose residual stream goes to tap_out. */
         std::span<const std::uint32_t> taps;
         std::span<float> tap_out;
+        /** forward_batch's deepstack (i#1512): empty, or the chunk rows
+         *  (increasing) that get deepstack_add's rows added to their
+         *  residual after the first layers. */
+        std::span<const std::uint32_t> deepstack_rows;
+        /** k blocks of deepstack_rows.size() * n_embd floats: block l is
+         *  added after layer l, for l < k. */
+        std::span<const float> deepstack_add;
     };
 
     /** @returns A workspace sized for this model. */
@@ -756,6 +763,13 @@ class TransformerModel {
      * tap are skipped: logits gets the normed residual at the last tap,
      * and the seq's cache rows of the skipped layers stay unwritten (an
      * encoder's use: do not decode on that seq after).
+     *
+     * With ws.deepstack_rows set (i#1512), after layer l (l < k, k
+     * blocks in ws.deepstack_add) each listed row's residual gets block
+     * l's matching row added: Qwen3-VL's deepstack, which feeds the
+     * vision tower's features into the first layers at the image
+     * tokens. The taps then see the sum. supports_bidirectional() must
+     * hold (the CPU layer loop).
      */
     void forward_batch(std::span<const tok::TokenId> tokens,
                        kv::PagedKvCache& cache,

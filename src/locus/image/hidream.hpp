@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "locus/backend/cpu_ops.hpp"
@@ -108,6 +109,77 @@ class HiDreamO1 {
     void timestep_embed(const backend::Ops& op, float t,
                         std::span<float> out) const;
 
+    /** A grid of rows x columns (merged vision tokens, or patches). */
+    struct Grid {
+        std::uint32_t h = 0, w = 0;
+    };
+
+    /** An edit prompt (i#1512): ids, 3-D positions and image rows. */
+    struct EditPrompt {
+        /** Ends with timestep_token(). */
+        std::vector<tok::TokenId> ids;
+        /** One (t, h, w) per id. */
+        std::vector<model::MropePos> pos;
+        /** The indices of the image pads, image by image, each
+         *  image's tokens row-major. */
+        std::vector<std::uint32_t> image_rows;
+    };
+
+    /**
+     * The prompt with condition images, as generate_image builds it for
+     * reference images: the chat template on one user message holding
+     * the images, then the text; each image as <|vision_start|>, one
+     * <|image_pad|> per merged vision token, <|vision_end|>; then
+     * <|boi_token|><|tms_token|>. Positions as get_rope_index_fix_point
+     * gives them: text counts up (t = h = w); image k's token (r, c) at
+     * (s, s + r, s + c), s the next free position; the text after it
+     * starts past s + max(h, w) - 1.
+     *
+     * @param cond Each condition image's merged grid (the vision
+     *     tower's output: patch rows and columns / 2).
+     * @throws std::runtime_error when the tokenizer lacks the tokens.
+     */
+    EditPrompt edit_prompt(const tok::Tokenizer& tok, std::string_view text,
+                           std::span<const Grid> cond) const;
+
+    /**
+     * prefill() for an edit prompt: the image pads take the vision
+     * tower's embeddings, and after layer l each pad's residual gets
+     * deepstack block l added (for l < min(k, layers)).
+     *
+     * @param embeds image_rows.size() rows of n_embd floats, in
+     *     image_rows' order.
+     * @param deepstack k blocks laid out as embeds (k may be 0).
+     * @throws std::invalid_argument on misuse.
+     */
+    void prefill_edit(const model::TransformerModel& m, const EditPrompt& p,
+                      std::span<const float> embeds,
+                      std::span<const float> deepstack,
+                      kv::PagedKvCache& cache, kv::PagedKvCache::Seq& seq,
+                      model::TransformerModel::Workspace& ws) const;
+
+    /**
+     * predict() for an edit: the target's patches, then each reference
+     * image's, all open to each other; x0 for the target only. The
+     * timestep token keeps its prompt position; the target sits at
+     * (4096, 4096 + r, 4096 + c) and each reference image starts past
+     * the previous image's largest position, as
+     * get_rope_index_fix_point's skipped vision starts give.
+     *
+     * @param refs Each reference image's patch grid.
+     * @param ref_patches The references' patches, image by image,
+     *     row-major, patch_dim() floats each.
+     * @throws std::invalid_argument on misuse.
+     */
+    void predict_edit(const model::TransformerModel& m,
+                      kv::PagedKvCache& cache, kv::PagedKvCache::Seq& seq,
+                      model::TransformerModel::Workspace& ws,
+                      const EditPrompt& p, std::uint32_t gh,
+                      std::uint32_t gw, std::span<const Grid> refs,
+                      std::span<const float> z,
+                      std::span<const float> ref_patches, float t,
+                      std::span<float> x0) const;
+
     /** Fixed position base of the image patches (4096). */
     static constexpr std::uint32_t kImageBase = 4096;
 
@@ -116,6 +188,16 @@ class HiDreamO1 {
         backend::Mat w;
         std::vector<float> b;  // empty: no bias
     };
+    /** predict and predict_edit: the timestep token at tms, the target
+     *  at kImageBase, then the references; x0 for the target. */
+    void denoise(const model::TransformerModel& m, kv::PagedKvCache& cache,
+                 kv::PagedKvCache::Seq& seq,
+                 model::TransformerModel::Workspace& ws,
+                 std::uint32_t prompt_len, model::MropePos tms,
+                 std::uint32_t gh, std::uint32_t gw,
+                 std::span<const Grid> refs, std::span<const float> z,
+                 std::span<const float> ref_patches, float t,
+                 std::span<float> x0) const;
     Linear x1_, x2_, t1_, t2_, final_;
     std::uint32_t patch_ = 0, channels_ = 0, freq_dim_ = 0, n_embd_ = 0;
     float t_scale_ = 0.0f;
