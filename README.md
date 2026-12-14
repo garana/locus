@@ -96,7 +96,8 @@ small, vendored dependency set.
   their patches join the target's), or Qwen-Image 2.1 on one to ten
   (its text encoder reads them; their latents join its prefix), or
   FLUX.2 klein on one to ten (their VAE latents join the image
-  tokens). On a Vulkan GPU with
+  tokens), or Ideogram 4.6 dev on one to ten (their VAE latents join
+  its sequence). On a Vulkan GPU with
   unified memory, whatever backend the language model uses, the
   PixArt and FLUX DiTs run each whole step on the GPU with their
   activations resident, and the VAE convolutions run on the GPU
@@ -147,7 +148,7 @@ small, vendored dependency set.
 | From \ To | Text                                         | Image                                                                                         | Video                                    |
 |-----------|----------------------------------------------|-----------------------------------------------------------------------------------------------|------------------------------------------|
 | Text      | completions, chat, messages, responses       | `/v1/images/generations`: Janus-Pro, PixArt, FLUX.1, FLUX.2, Qwen-Image, HiDream-O1, Ideogram | `/v1/videos`: LTX-Video                  |
-| Image     | chat with an image: Janus-Pro-1B, Qwen2.5-VL | `/v1/images/edits`: Qwen-Image-Edit, FLUX.1 Kontext, FLUX.2, HiDream-O1                       | `/v1/videos` with `input_reference`: LTX |
+| Image     | chat with an image: Janus-Pro-1B, Qwen2.5-VL | `/v1/images/edits`: Qwen-Image-Edit, FLUX.1 Kontext, FLUX.2, HiDream-O1, Ideogram             | `/v1/videos` with `input_reference`: LTX |
 | Video     | no                                           | no                                                                                            | no                                       |
 
 Speech (text to audio) is `/v1/audio/speech`. How these run together:

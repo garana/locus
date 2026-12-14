@@ -128,11 +128,40 @@ def write_vae(path, mdir):
     latent_norm.py LATENT_SHIFT / LATENT_SCALE (the same values, by
     token value index); Ideogram reads the 4 values of a 2 x 2 patch in
     another order than FLUX.2 (SdVaeDecoder::PatchOrder)."""
+    check_latent_norm(mdir)
     spec = importlib.util.spec_from_file_location(
         "convert_flux2", HERE / "convert-flux2.py")
     f2 = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(f2)
     f2.write_vae(pathlib.Path(path), mdir, f2.flux1())
+
+
+def check_latent_norm(mdir):
+    """Refuses a VAE whose batch-norm statistics are not the reference's
+    latent norm by index (ideogram46_ref/latent_norm.py LATENT_SHIFT =
+    running_mean, LATENT_SCALE = sqrt(running_var + eps), to 1e-6): the
+    pipeline denormalizes with the GGUF's statistics in Ideogram's patch
+    order (i#1547)."""
+    import numpy as np
+    from safetensors import safe_open
+    spec = importlib.util.spec_from_file_location(
+        "ideogram46_latent_norm", HERE / "ideogram46_ref" / "latent_norm.py")
+    ln = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ln)
+    vdir = mdir / "vae"
+    eps = json.loads((vdir / "config.json").read_text()).get(
+        "batch_norm_eps", 1e-4)
+    with safe_open(str(vdir / "diffusion_pytorch_model.safetensors"),
+                   "pt") as f:
+        mean = f.get_tensor("bn.running_mean").double().numpy()
+        var = f.get_tensor("bn.running_var").double().numpy()
+    shift = np.array(ln.LATENT_SHIFT, np.float64)
+    scale = np.array(ln.LATENT_SCALE, np.float64)
+    if shift.shape != mean.shape or \
+            np.abs(shift - mean).max() > 1e-6 or \
+            np.abs(scale - np.sqrt(var + eps)).max() > 1e-6:
+        sys.exit("the VAE's batch norm is not the reference's latent norm "
+                 "(latent_norm.py), index for index")
 
 
 def hidream():

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -130,10 +131,96 @@ void Ideogram46Pipeline::validate(const Request& req) {
     }
 }
 
+std::pair<std::uint32_t, std::uint32_t>
+Ideogram46Pipeline::snap_reference_size(std::uint32_t width,
+                                        std::uint32_t height) {
+    if (width == 0 || height == 0) {
+        throw std::invalid_argument("ideogram46: an empty reference image");
+    }
+    // In Python floats, as the reference.
+    const double scale = std::min(
+        1.0, std::sqrt(static_cast<double>(kMaxReferencePixels) /
+                       (static_cast<double>(width) * height)));
+    const auto snap = [&](std::uint32_t side) {
+        const auto s = static_cast<std::uint32_t>(side * scale);
+        return std::max(kRefPixels, s / kRefPixels * kRefPixels);
+    };
+    return {snap(width), snap(height)};
+}
+
+Ideogram46Pipeline::Reference Ideogram46Pipeline::encode_reference(
+    const Rgb8& image, const backend::Ops& op) const {
+    const auto [w, h] = snap_reference_size(image.w, image.h);
+    // _check_reference_sizes: the snapped size under the output's rules
+    // (a multiple of 32 already).
+    const std::uint32_t lo = std::min(w, h), hi = std::max(w, h);
+    if (lo < kMinSide || hi > kMaxSide ||
+        std::uint64_t{w} * h > std::uint64_t{4096} * 4096 ||
+        hi > kMaxAspect * lo || !SdVaeDecoder::latent_fits(h / 8, w / 8)) {
+        throw std::invalid_argument(
+            "ideogram46: a reference image's snapped size is outside the "
+            "sizes the model and the VAE support");
+    }
+    const Rgb8 snapped =
+        (w == image.w && h == image.h) ? image : resize_bicubic(image, w, h);
+    // x / 127.5 - 1 in float32, [3][h][w].
+    const std::size_t plane = std::size_t{w} * h;
+    std::vector<float> x(3 * plane);
+    for (std::size_t p = 0; p < plane; ++p) {
+        for (std::size_t c = 0; c < 3; ++c) {
+            x[c * plane + p] =
+                static_cast<float>(snapped.rgb[p * 3 + c]) / 127.5f - 1.0f;
+        }
+    }
+    const auto z = vae_->encode_normalized(
+        x, h, w, op, SdVaeDecoder::PatchOrder::kPatchMajor);
+    const std::uint32_t C = vae_->latent_channels(), lh = h / 8, lw = w / 8;
+    Reference r;
+    r.gh = lh / 4;
+    r.gw = lw / 4;
+    const std::uint32_t tw = 16 * C;  // a token: 4 x 4 x C
+    r.tokens.resize(std::size_t{r.gh} * r.gw * tw);
+    for (std::uint32_t gy = 0; gy < r.gh; ++gy) {
+        for (std::uint32_t gx = 0; gx < r.gw; ++gx) {
+            float* t = r.tokens.data() + (std::size_t{gy} * r.gw + gx) * tw;
+            for (std::uint32_t py = 0; py < 4; ++py) {
+                for (std::uint32_t px = 0; px < 4; ++px) {
+                    for (std::uint32_t c = 0; c < C; ++c) {
+                        t[(py * 4 + px) * C + c] =
+                            z[(std::size_t{c} * lh + gy * 4 + py) * lw +
+                              gx * 4 + px];
+                    }
+                }
+            }
+        }
+    }
+    return r;
+}
+
 std::vector<float> Ideogram46Pipeline::generate_from(
     std::span<const float> noise, const Request& req, const backend::Ops& op,
     const std::function<bool()>& alive, Timing* timing) const {
+    return edit_from(noise, req, {}, op, alive, timing);
+}
+
+std::vector<float> Ideogram46Pipeline::edit_from(
+    std::span<const float> noise, const Request& req,
+    std::span<const Reference> refs, const backend::Ops& op,
+    const std::function<bool()>& alive, Timing* timing) const {
     validate(req);
+    std::uint32_t n_ref = 0;
+    for (const auto& r : refs) {
+        if (r.gh == 0 || r.gw == 0 ||
+            r.tokens.size() !=
+                std::size_t{r.gh} * r.gw * dit_->ref_channels()) {
+            throw std::invalid_argument("ideogram46: reference size");
+        }
+        n_ref += r.gh * r.gw;
+    }
+    if (n_ref > kMaxReferenceTokens) {
+        throw std::invalid_argument(
+            "ideogram46: the reference images need more than 20480 tokens");
+    }
     const std::uint32_t gh = req.height / 16, gw = req.width / 16;
     const std::uint32_t n_img = gh * gw, ch = channels();
     if (noise.size() != std::size_t{n_img} * ch) {
@@ -147,20 +234,39 @@ std::vector<float> Ideogram46Pipeline::generate_from(
     }
 
     auto t0 = std::chrono::steady_clock::now();
-    // No reference image: the chat turn ends with the assistant's turn.
-    const auto ids = ideogram46_text::prompt_ids(*tok_, req.prompt, true);
+    // Without a reference image the chat turn ends with the assistant's.
+    const auto ids =
+        ideogram46_text::prompt_ids(*tok_, req.prompt, refs.empty());
     if (ids.size() > kMaxTextTokens) {
         throw std::invalid_argument("ideogram46: the prompt is over 2048 "
                                     "tokens");
     }
     const auto n_txt = static_cast<std::uint32_t>(ids.size());
     const auto text = ideogram46_text::embed(*lm_, ids, req.text_taps);
-    // _build_inputs: text (l, l, l), then the image grid (0, h, w),
+    // _build_inputs: text (l, l, l); the references
+    // (_reference_position_ids: grid k's (0, h, w) + offset_k, offset_0 =
+    // 1, offset_k+1 = offset_k + max(gh, gw) + 1, all shifted by n_txt -
+    // 1 so the first lands on n_txt); then the image grid (0, h, w),
     // every axis offset by IMAGE_POSITION_OFFSET.
     std::vector<std::int32_t> pos;
-    pos.reserve(std::size_t{n_txt + n_img} * 3);
+    pos.reserve(std::size_t{n_txt + n_ref + n_img} * 3);
     for (std::int32_t l = 0; l < static_cast<std::int32_t>(n_txt); ++l) {
         pos.insert(pos.end(), {l, l, l});
+    }
+    std::vector<float> ref_tokens;
+    ref_tokens.reserve(std::size_t{n_ref} * dit_->ref_channels());
+    std::int32_t next = 0;
+    const auto shift = static_cast<std::int32_t>(n_txt) - 1;
+    for (const auto& r : refs) {
+        const std::int32_t off = next + 1 + shift;
+        for (std::int32_t y = 0; y < static_cast<std::int32_t>(r.gh); ++y) {
+            for (std::int32_t x = 0; x < static_cast<std::int32_t>(r.gw);
+                 ++x) {
+                pos.insert(pos.end(), {off, off + y, off + x});
+            }
+        }
+        next = next + 1 + static_cast<std::int32_t>(std::max(r.gh, r.gw));
+        ref_tokens.insert(ref_tokens.end(), r.tokens.begin(), r.tokens.end());
     }
     for (std::int32_t r = 0; r < static_cast<std::int32_t>(gh); ++r) {
         for (std::int32_t c = 0; c < static_cast<std::int32_t>(gw); ++c) {
@@ -176,7 +282,8 @@ std::vector<float> Ideogram46Pipeline::generate_from(
     const bool done = Ideogram46Sampler::run(
         z, times, [&](const std::vector<float>& zz, float t) {
             if (alive && !alive()) return std::vector<float>{};
-            return dit_->forward(text, n_txt, {}, 0, zz, n_img, pos, t, op);
+            return dit_->forward(text, n_txt, ref_tokens, n_ref, zz, n_img,
+                                 pos, t, op);
         });
     if (!done) return {};
     if (timing != nullptr) timing->denoise = ms_since(t0);
@@ -188,16 +295,43 @@ std::vector<float> Ideogram46Pipeline::generate_from(
     return img;
 }
 
-std::vector<std::uint8_t> Ideogram46Pipeline::generate(
-    const Request& req, const backend::Ops& op,
-    const std::function<bool()>& alive, Timing* timing) const {
+std::vector<float> Ideogram46Pipeline::seeded_noise(const Request& req) const {
     validate(req);
     const std::uint32_t n_img = (req.height / 16) * (req.width / 16);
     // torch.randn(B, n_img, latent_dim): token-major already.
-    const auto noise = PixArtPipeline::normal_latent(
-        req.seed, std::size_t{n_img} * channels());
-    const auto img = generate_from(noise, req, op, alive, timing);
+    return PixArtPipeline::normal_latent(req.seed,
+                                         std::size_t{n_img} * channels());
+}
+
+std::vector<std::uint8_t> Ideogram46Pipeline::generate(
+    const Request& req, const backend::Ops& op,
+    const std::function<bool()>& alive, Timing* timing) const {
+    const auto img = generate_from(seeded_noise(req), req, op, alive, timing);
     if (img.empty()) return {};
+    return SdVaeDecoder::to_rgb8(img, req.height, req.width);
+}
+
+std::vector<std::uint8_t> Ideogram46Pipeline::edit(
+    const Request& req, std::span<const Rgb8> refs, const backend::Ops& op,
+    const std::function<bool()>& alive, Timing* timing) const {
+    if (refs.empty()) return generate(req, op, alive, timing);
+    if (!may_edit()) {
+        throw std::invalid_argument(
+            "ideogram46: edits need the VAE's encoder (convert-ideogram46.py "
+            "--vae-out writes it)");
+    }
+    const auto noise = seeded_noise(req);
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<Reference> enc;
+    enc.reserve(refs.size());
+    for (const auto& r : refs) {
+        if (alive && !alive()) return {};
+        enc.push_back(encode_reference(r, op));
+    }
+    const double encode_ms = ms_since(t0);
+    const auto img = edit_from(noise, req, enc, op, alive, timing);
+    if (img.empty()) return {};
+    if (timing != nullptr) timing->encode += encode_ms;
     return SdVaeDecoder::to_rgb8(img, req.height, req.width);
 }
 

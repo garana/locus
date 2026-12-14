@@ -116,3 +116,105 @@ TEST_CASE("ideogram46 pipeline validates sizes", "[ideogram46][image]") {
     r.steps = 101;
     CHECK_THROWS_AS(Ideogram46Pipeline::validate(r), std::invalid_argument);
 }
+
+namespace {
+
+/** make-ideogram46-pipeline-golden.py's pattern(): byte (x, y, c) is
+ *  (7 x + 13 y + 50 c + (x y) % 31) % 256. */
+locus::image::Rgb8 pattern(std::uint32_t w, std::uint32_t h) {
+    locus::image::Rgb8 img;
+    img.w = w;
+    img.h = h;
+    img.rgb.resize(std::size_t{w} * h * 3);
+    for (std::uint32_t y = 0; y < h; ++y) {
+        for (std::uint32_t x = 0; x < w; ++x) {
+            for (std::uint32_t c = 0; c < 3; ++c) {
+                img.rgb[(std::size_t{y} * w + x) * 3 + c] =
+                    static_cast<std::uint8_t>(
+                        (7 * x + 13 * y + 50 * c + (x * y) % 31) % 256);
+            }
+        }
+    }
+    return img;
+}
+
+}  // namespace
+
+// i#1547: edits on the small real parts against the reference pipeline's
+// __call__ with reference images and snapback off
+// (make-ideogram46-pipeline-golden.py --edit; keep REF_SIZES in sync):
+// one, then two, pattern() references (256 x 288 and 256 x 256, on the
+// reference grid already, so the golden does not depend on Pillow's
+// BICUBIC version), the output at 256 x 256.
+TEST_CASE("ideogram46 edits match the reference on small real parts",
+          "[ideogram46][image][e2e]") {
+    const std::string text_p = kDir + "models/ideogram46-text-4l-bf16.gguf";
+    const std::string dit_p = kDir + "models/ideogram46-2b-bf16.gguf";
+    const std::string vae_p = kDir + "models/ideogram46-vae.gguf";
+    for (const auto* p : {&text_p, &dit_p, &vae_p}) {
+        if (!std::filesystem::exists(*p)) {
+            SKIP(*p + " absent; see scripts/image/convert-ideogram46.py");
+        }
+    }
+    const auto tg = locus::gguf::GgufFile::open(text_p);
+    const auto dg = locus::gguf::GgufFile::open(dit_p);
+    const auto vg = locus::gguf::GgufFile::open(vae_p);
+    const auto p = Ideogram46Pipeline::from_parts(tg, dg, vg);
+    REQUIRE(p->may_edit());
+    const auto& op = locus::backend::best_backend().ops;
+
+    Ideogram46Pipeline::Request req;
+    req.prompt = "A red fox reading a map, poster with the word ATLAS";
+    req.width = 256;
+    req.height = 256;
+    req.steps = 2;
+    req.text_taps = {1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4};
+    const auto ref = read_f32(kDir + "golden/ideogram46_edit.f32");
+    const std::size_t plane = std::size_t{256} * 256;
+    REQUIRE(ref.size() == 2 + 2 * 3 * plane);
+
+    const std::uint32_t n_img = (256 / 16) * (256 / 16);
+    std::vector<float> noise(std::size_t{n_img} * p->channels());
+    std::uint32_t s = 4646;
+    for (float& x : noise) {
+        s = s * 1664525u + 1013904223u;
+        x = (static_cast<float>(s >> 8) / 16777216.0f - 0.5f) * 0.5f * 4.0f;
+    }
+    const std::vector<Ideogram46Pipeline::Reference> refs = {
+        p->encode_reference(pattern(256, 288), op),
+        p->encode_reference(pattern(256, 256), op)};
+    CHECK(refs[0].gh == 9);  // 288 / 32
+    CHECK(refs[0].gw == 8);  // 256 / 32
+    for (std::size_t n = 1; n <= 2; ++n) {
+        const auto img =
+            p->edit_from(noise, req, std::span(refs.data(), n), op, {});
+        REQUIRE(img.size() == 3 * plane);
+        double err = 0.0, norm = 0.0;
+        const float* want = ref.data() + 2 + (n - 1) * 3 * plane;
+        for (std::size_t i = 0; i < img.size(); ++i) {
+            const double got = std::clamp(img[i], -1.0f, 1.0f);
+            err += (got - want[i]) * (got - want[i]);
+            norm += double{want[i]} * want[i];
+        }
+        const double rel = std::sqrt(err / norm);
+        WARN(n << " reference(s): error " << rel << " relative rms");
+        CHECK(rel <= 1e-4);
+    }
+}
+
+// _snap_reference_size: floors to multiples of 32, at least 32 a side,
+// and scales an image over 4096^2 pixels down first.
+TEST_CASE("ideogram46 reference sizes snap as the reference",
+          "[ideogram46][image]") {
+    using P = Ideogram46Pipeline;
+    CHECK(P::snap_reference_size(260, 300) ==
+          std::pair<std::uint32_t, std::uint32_t>{256, 288});
+    CHECK(P::snap_reference_size(256, 256) ==
+          std::pair<std::uint32_t, std::uint32_t>{256, 256});
+    CHECK(P::snap_reference_size(20, 1000) ==
+          std::pair<std::uint32_t, std::uint32_t>{32, 992});
+    // 8192 x 4096: scale sqrt(1 / 2), int(5792.6) = 5792, int(2896.3).
+    CHECK(P::snap_reference_size(8192, 4096) ==
+          std::pair<std::uint32_t, std::uint32_t>{5792, 2880});
+    CHECK_THROWS_AS(P::snap_reference_size(0, 10), std::invalid_argument);
+}

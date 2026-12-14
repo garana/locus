@@ -120,6 +120,23 @@ class SdVaeDecoder {
                                      const backend::Ops& op) const;
 
     /**
+     * Ideogram 4.6's reference encode (i#1547): encode()'s mode, each
+     * value (c, y, x) normalized by the batch-norm statistics of its
+     * 2 x 2 patch slot (y % 2, x % 2) as `order` indexes them:
+     * (z - mean) / sqrt(var + eps). The caller packs the grid.
+     *
+     * @param image [in_channels][h][w] in [-1, 1]; h and w multiples of
+     *     2 upscale().
+     * @returns [latent_channels][h / upscale()][w / upscale()].
+     * @throws std::invalid_argument without the statistics or an
+     *     encoder, or on a bad size.
+     */
+    std::vector<float> encode_normalized(std::span<const float> image,
+                                         std::uint32_t h, std::uint32_t w,
+                                         const backend::Ops& op,
+                                         PatchOrder order) const;
+
+    /**
      * The encoder half (diffusers' Encoder): conv_in, down blocks of
      * layers_per_block resnets, each but the last followed by a 3x3
      * stride-2 conv after one zero row and column at the bottom and
