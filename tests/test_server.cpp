@@ -3309,6 +3309,62 @@ TEST_CASE("images endpoint serves hidream-o1",
     CHECK(got.h == 64);
 }
 
+// i#1506: an --image-model folder with a flux2 GGUF serves FLUX.2 klein:
+// the three parts (links to the small test GGUFs) load, bad requests are
+// 400s, and a valid one reaches the pipeline (whose 10-layer test text
+// encoder cannot give the 27-layer tap, so it is refused there with a
+// 400 naming the taps; the pipeline itself is checked end to end in
+// test_flux2_pipeline.cpp).
+TEST_CASE("images endpoint routes to flux2 klein", "[server][image][flux2]") {
+    const std::string m = std::string(LOCUS_SOURCE_DIR) + "/tests/models/";
+    const std::vector<std::string> parts = {"flux2-klein-text-10l-bf16.gguf",
+                                            "flux2-klein-1x1-bf16.gguf",
+                                            "flux2-klein-vae.gguf"};
+    for (const auto& f : parts) {
+        if (!std::filesystem::exists(m + f)) SKIP(f + " absent");
+    }
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("locus-flux2-dir-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    for (const auto& f : parts) {
+        std::filesystem::create_symlink(m + f, dir / f);
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    locus::server::OpenAiServer::Options o;
+    o.image_model_dir = dir.string();
+    TestServer ts(model, tok, o);
+    httplib::Client c("127.0.0.1", ts.port);
+    c.set_read_timeout(600, 0);
+    auto post = [&](const json& j) {
+        return c.Post("/v1/images/generations", j.dump(),
+                      "application/json");
+    };
+    const std::string prompt = "A red fox in the snow";
+    for (const json& bad :
+         {json{{"prompt", ""}}, json{{"prompt", prompt}, {"n", 2}},
+          json{{"prompt", prompt}, {"size", "100x64"}},
+          json{{"prompt", prompt}, {"size", "4096x64"}},
+          json{{"prompt", prompt}, {"steps", 0}},
+          json{{"prompt", prompt}, {"response_format", "url"}}}) {
+        INFO(bad.dump());
+        auto res = post(bad);
+        REQUIRE_RES(res);
+        REQUIRE(res->status == 400);
+    }
+    auto res = post({{"prompt", prompt}, {"size", "64x64"}, {"steps", 1}});
+    REQUIRE_RES(res);
+    INFO(res->body.substr(0, 300));
+    CHECK(res->status == 400);
+    CHECK(res->body.find("taps") != std::string::npos);
+    std::filesystem::remove_all(dir);
+}
+
 namespace {
 
 /** The vision test image (tests/golden/janus_apple.png) as base64. */

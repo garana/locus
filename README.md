@@ -77,6 +77,8 @@ OpenAI and Anthropic HTTP APIs, with a small, vendored dependency set.
   text encoder, the 20B MMDiT with true CFG, the Qwen-Image VAE; up to
   2048 a side), or with HiDream-O1-Image (an 8B Qwen3-VL that denoises
   pixel patches itself, UniPC with CFG; CPU backends, up to 2048 a
+  side), or with FLUX.2 klein 4B (Qwen3-4B text encoder, the 4B DiT,
+  4 distilled steps, the FLUX.2 VAE; CPU DiT for now, up to 2048 a
   side).
   `/v1/images/edits` runs Qwen-Image-Edit, 2509 or 2511
   (instruction-based edits with true CFG) or FLUX.1 Kontext dev on a
@@ -129,11 +131,11 @@ OpenAI and Anthropic HTTP APIs, with a small, vendored dependency set.
 
 ### Media: from what to what
 
-| From \ To | Text                                         | Image                                                                       | Video                                    |
-|-----------|----------------------------------------------|-----------------------------------------------------------------------------|------------------------------------------|
-| Text      | completions, chat, messages, responses       | `/v1/images/generations`: Janus-Pro, PixArt, FLUX.1, Qwen-Image, HiDream-O1 | `/v1/videos`: LTX-Video                  |
-| Image     | chat with an image: Janus-Pro-1B, Qwen2.5-VL | `/v1/images/edits`: Qwen-Image-Edit, FLUX.1 Kontext                         | `/v1/videos` with `input_reference`: LTX |
-| Video     | no                                           | no                                                                          | no                                       |
+| From \ To | Text                                         | Image                                                                               | Video                                    |
+|-----------|----------------------------------------------|-------------------------------------------------------------------------------------|------------------------------------------|
+| Text      | completions, chat, messages, responses       | `/v1/images/generations`: Janus-Pro, PixArt, FLUX.1, FLUX.2, Qwen-Image, HiDream-O1 | `/v1/videos`: LTX-Video                  |
+| Image     | chat with an image: Janus-Pro-1B, Qwen2.5-VL | `/v1/images/edits`: Qwen-Image-Edit, FLUX.1 Kontext                                 | `/v1/videos` with `input_reference`: LTX |
+| Video     | no                                           | no                                                                                  | no                                       |
 
 Speech (text to audio) is `/v1/audio/speech`. How these run together:
 

@@ -32,8 +32,9 @@ std::vector<float> embed(const model::TransformerModel& lm,
         throw std::invalid_argument(
             "flux2 text: 2 to max_length ids and at least one tap");
     }
-    auto cache = lm.make_cache(
-        (max_length + 15) / 16 + 1);  // 16-token blocks, one spare
+    // Blocks for max_length positions, at the cache's block size.
+    const std::uint32_t bt = lm.make_cache(1).geometry().block_tokens;
+    auto cache = lm.make_cache((max_length + bt - 1) / bt);
     auto ws = lm.make_workspace();
     kv::PagedKvCache::Seq seq;
     if (!cache.ensure_capacity(seq, max_length)) {

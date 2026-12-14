@@ -46,6 +46,7 @@ std::vector<float> FluxSampler::sigmas(std::uint32_t steps,
     const double m = (max_shift_ - base_shift_) / seq_span;
     const double b = base_shift_ - m * base_seq_;
     const double mu = image_tokens * m + b;
+    if (dynamic_) return dynamic_sigmas(steps, mu);
     std::vector<float> out;
     out.reserve(steps + 1);
     // np.linspace(1.0, 1 / steps, steps): i * step + start, the last one
@@ -54,16 +55,40 @@ std::vector<float> FluxSampler::sigmas(std::uint32_t steps,
     const double dstep = steps > 1 ? (lo - 1.0) / (steps - 1.0) : 0.0;
     for (std::uint32_t i = 0; i < steps; ++i) {
         const double s = i + 1 == steps && steps > 1 ? lo : i * dstep + 1.0;
-        double t;
-        if (dynamic_) {
-            t = std::exp(mu) / (std::exp(mu) + (1.0 / s - 1.0));
-        } else {
-            t = shift_ * s / (1.0 + (shift_ - 1.0) * s);
-        }
-        out.push_back(static_cast<float>(t));
+        out.push_back(
+            static_cast<float>(shift_ * s / (1.0 + (shift_ - 1.0) * s)));
     }
     out.push_back(0.0f);
     return out;
+}
+
+std::vector<float> FluxSampler::dynamic_sigmas(std::uint32_t steps,
+                                               double mu) {
+    if (steps == 0) throw std::invalid_argument("flux: need 1 or more steps");
+    std::vector<float> out;
+    out.reserve(steps + 1);
+    const double lo = 1.0 / steps;
+    const double dstep = steps > 1 ? (lo - 1.0) / (steps - 1.0) : 0.0;
+    for (std::uint32_t i = 0; i < steps; ++i) {
+        const double s = i + 1 == steps && steps > 1 ? lo : i * dstep + 1.0;
+        out.push_back(static_cast<float>(
+            std::exp(mu) / (std::exp(mu) + (1.0 / s - 1.0))));
+    }
+    out.push_back(0.0f);
+    return out;
+}
+
+double FluxSampler::empirical_mu(std::uint32_t image_seq_len,
+                                 std::uint32_t steps) {
+    constexpr double a1 = 8.73809524e-05, b1 = 1.89833333;
+    constexpr double a2 = 0.00016927, b2 = 0.45666666;
+    const double n = image_seq_len;
+    if (image_seq_len > 4300) return a2 * n + b2;
+    const double m_200 = a2 * n + b2;
+    const double m_10 = a1 * n + b1;
+    const double a = (m_200 - m_10) / 190.0;
+    const double b = m_200 - 200.0 * a;
+    return a * steps + b;
 }
 
 float FluxSampler::model_sigma(float sigma) {
