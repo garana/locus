@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "locus/image/dense.hpp"
@@ -194,7 +195,8 @@ void QwenImage21Dit::block(const Block& b, std::span<float> x, std::uint32_t n,
                            std::span<const float> s,
                            std::span<const float> kv_k,
                            std::span<const float> kv_v, std::uint32_t kv_n,
-                           bool causal, const backend::Ops& op,
+                           std::span<const std::uint32_t> horizon,
+                           const backend::Ops& op,
                            std::vector<float>* k_out,
                            std::vector<float>* v_out) const {
     const std::uint32_t w = width_, hd = head_dim_, pairs = hd / 2;
@@ -230,7 +232,7 @@ void QwenImage21Dit::block(const Block& b, std::span<float> x, std::uint32_t n,
 
     std::vector<float> att(nw);
     const std::uint32_t nk = kv_n + n;
-    if (!causal) {
+    if (horizon.empty()) {
         // The target: full attention over the prefix and itself.
         std::vector<float> kk(std::size_t{nk} * w), vv(kk.size());
         std::copy(kv_k.begin(), kv_k.end(), kk.begin());
@@ -241,12 +243,14 @@ void QwenImage21Dit::block(const Block& b, std::span<float> x, std::uint32_t n,
                   vv.begin() + static_cast<std::ptrdiff_t>(kv_v.size()));
         dense::attention(op, q, n, kk, vv, nk, heads_, hd, att);
     } else {
-        // The text prefix: token i sees the extra rows and tokens 0..i.
+        // The prefix, block-causal: token i sees the extra rows and
+        // tokens 0 .. horizon[i] - 1 (i + 1 for text, its block's end
+        // for an image token).
         const float sc = 1.0f / std::sqrt(static_cast<float>(hd));
         dense::parallel(std::size_t{n} * heads_, [&](std::size_t item) {
             const std::size_t t = item / heads_, hh = item % heads_;
             const float* qi = &q[t * w + hh * hd];
-            const std::size_t m = kv_n + t + 1;
+            const std::size_t m = kv_n + horizon[t];
             std::vector<float> p(m);
             float mx = -INFINITY;
             for (std::size_t j = 0; j < m; ++j) {
@@ -304,25 +308,117 @@ QwenImage21Dit::Prefix QwenImage21Dit::prefill(std::span<const float> text,
     dense::gelu_tanh(h);
     dense::linear(op, txt_out_.w, {}, h, n_text, x);
 
-    std::vector<float> mod, out_scale;
-    modulation(0.0f, op, mod, out_scale);
     std::vector<std::int32_t> pos(std::size_t{n_text} * 3);
+    std::vector<std::uint32_t> horizon(n_text);
     for (std::uint32_t i = 0; i < n_text; ++i) {
         pos[i * 3] = pos[i * 3 + 1] = pos[i * 3 + 2] =
             static_cast<std::int32_t>(i);
+        horizon[i] = i + 1;
     }
+    return run_prefix(std::move(x), n_text, pos, horizon, n_text, op);
+}
+
+QwenImage21Dit::Prefix QwenImage21Dit::run_prefix(
+    std::vector<float> x, std::uint32_t n, std::span<const std::int32_t> pos,
+    std::span<const std::uint32_t> horizon, std::uint32_t next,
+    const backend::Ops& op) const {
+    std::vector<float> mod, out_scale;
+    modulation(0.0f, op, mod, out_scale);  // causal_condition: t = 0
     std::vector<float> c, s;
-    rope(pos, n_text, c, s);
+    rope(pos, n, c, s);
     Prefix p;
-    p.n = n_text;
-    p.next = n_text;
+    p.n = n;
+    p.next = next;
     p.k.resize(blocks_.size());
     p.v.resize(blocks_.size());
     for (std::size_t l = 0; l < blocks_.size(); ++l) {
-        block(blocks_[l], x, n_text, mod, c, s, {}, {}, 0, true, op, &p.k[l],
+        block(blocks_[l], x, n, mod, c, s, {}, {}, 0, horizon, op, &p.k[l],
               &p.v[l]);
     }
     return p;
+}
+
+QwenImage21Dit::Prefix QwenImage21Dit::prefill_edit(
+    std::span<const float> text, std::uint32_t n_text,
+    std::span<const std::uint32_t> pad_rows, std::span<const float> latents,
+    std::span<const Grid> grids, const backend::Ops& op) const {
+    std::size_t n_lat = 0, n_pads = 0;
+    for (const Grid& g : grids) {
+        if (g.h == 0 || g.w == 0 || g.h % 2 != 0 || g.w % 2 != 0) {
+            throw std::invalid_argument(
+                "qwen image 21: an image's latent grid needs even sides");
+        }
+        n_lat += std::size_t{g.h} * g.w;
+        n_pads += std::size_t{g.h} * g.w / 4;
+    }
+    if (n_text == 0 || text.size() != std::size_t{n_text} * ctx_ ||
+        pad_rows.size() != n_pads ||
+        latents.size() != n_lat * in_ch_ ||
+        !std::is_sorted(pad_rows.begin(), pad_rows.end()) ||
+        (!pad_rows.empty() && pad_rows.back() >= n_text)) {
+        throw std::invalid_argument(
+            "qwen image 21: prefill_edit needs the text rows, w h / 4 pad "
+            "rows per image and the images' latent tokens");
+    }
+    // txt_in on every text row (the pads' are dropped below), img_in on
+    // the latents.
+    std::vector<float> tn(text.begin(), text.end());
+    rms_rows(tn.data(), n_text, ctx_, txt_norm_, eps_, 1.0f);
+    std::vector<float> th(std::size_t{n_text} * width_), tx(th.size());
+    dense::linear(op, txt_in_.w, {}, tn, n_text, th);
+    dense::gelu_tanh(th);
+    dense::linear(op, txt_out_.w, {}, th, n_text, tx);
+    std::vector<float> lx(n_lat * width_);
+    if (n_lat != 0) {
+        dense::linear(op, img_in_.w, {}, latents,
+                      static_cast<std::uint32_t>(n_lat), lx);
+    }
+
+    // The joint sequence: text rows, each image's run of pads replaced by
+    // its block; positions and horizons as QwenImage21Rope and the
+    // block-causal mask give them.
+    const std::size_t n = n_text - n_pads + n_lat;
+    std::vector<float> x(n * width_);
+    std::vector<std::int32_t> pos(n * 3);
+    std::vector<std::uint32_t> horizon(n);
+    std::size_t at = 0, pad_at = 0, lat_at = 0, img = 0;
+    std::int32_t position = 0;
+    for (std::uint32_t r = 0; r < n_text;) {
+        if (pad_at < pad_rows.size() && pad_rows[pad_at] == r) {
+            const Grid g = grids[img++];
+            const std::size_t m = std::size_t{g.h} * g.w;
+            for (std::size_t i = 0; i < m / 4; ++i) {
+                if (pad_rows[pad_at + i] != r + i) {
+                    throw std::invalid_argument(
+                        "qwen image 21: an image's pad rows are split");
+                }
+            }
+            pad_at += m / 4;
+            r += static_cast<std::uint32_t>(m / 4);
+            const auto h0 = static_cast<std::int32_t>(g.h - g.h / 2);
+            const auto w0 = static_cast<std::int32_t>(g.w - g.w / 2);
+            for (std::uint32_t y = 0; y < g.h; ++y) {
+                for (std::uint32_t xx = 0; xx < g.w; ++xx, ++at, ++lat_at) {
+                    std::copy_n(&lx[lat_at * width_], width_,
+                                &x[at * width_]);
+                    pos[at * 3] = position;
+                    pos[at * 3 + 1] = static_cast<std::int32_t>(y) - h0;
+                    pos[at * 3 + 2] = static_cast<std::int32_t>(xx) - w0;
+                    horizon[at] = static_cast<std::uint32_t>(
+                        at - (std::size_t{y} * g.w + xx) + m);
+                }
+            }
+            position += static_cast<std::int32_t>(std::max(g.h, g.w));
+            continue;
+        }
+        std::copy_n(&tx[std::size_t{r} * width_], width_, &x[at * width_]);
+        pos[at * 3] = pos[at * 3 + 1] = pos[at * 3 + 2] = position++;
+        horizon[at] = static_cast<std::uint32_t>(at + 1);
+        ++at;
+        ++r;
+    }
+    return run_prefix(std::move(x), static_cast<std::uint32_t>(n), pos,
+                      horizon, static_cast<std::uint32_t>(position), op);
 }
 
 void QwenImage21Dit::step(const Prefix& p, std::span<const float> latents,
@@ -355,7 +451,7 @@ void QwenImage21Dit::step(const Prefix& p, std::span<const float> latents,
     std::vector<float> c, s;
     rope(pos, n, c, s);
     for (std::size_t l = 0; l < blocks_.size(); ++l) {
-        block(blocks_[l], x, n, mod, c, s, p.k[l], p.v[l], p.n, false, op,
+        block(blocks_[l], x, n, mod, c, s, p.k[l], p.v[l], p.n, {}, op,
               nullptr, nullptr);
     }
     // norm_out: LayerNorm scaled by (1 + scale), then proj_out.

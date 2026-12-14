@@ -87,7 +87,9 @@ OpenAI and Anthropic HTTP APIs, with a small, vendored dependency set.
   reference image (its VAE-encoded tokens join the image tokens), for
   the same character or scene in a new picture, or HiDream-O1-Image on
   one to eight reference images (its Qwen3-VL vision tower reads them;
-  their patches join the target's). On a Vulkan GPU with
+  their patches join the target's), or Qwen-Image 2.1 on one to ten
+  (its text encoder reads them; their latents join its prefix). On a
+  Vulkan GPU with
   unified memory, whatever backend the language model uses, the
   PixArt and FLUX DiTs run each whole step on the GPU with their
   activations resident, and the VAE convolutions run on the GPU

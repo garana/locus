@@ -51,4 +51,44 @@ Prompt prompt_ids(const tok::Tokenizer& tok, std::string_view text);
  */
 std::vector<float> embed(const model::TransformerModel& lm, const Prompt& p);
 
+/** A merged vision grid: rows x columns of image pads. */
+struct Grid {
+    std::uint32_t h = 0, w = 0;
+};
+
+/** An image-conditioned prompt (i#1528). */
+struct EditPrompt : Prompt {
+    /** One (t, h, w) position per id. */
+    std::vector<model::MropePos> pos;
+    /** The image pads' indices in ids, image by image, row-major. */
+    std::vector<std::uint32_t> image_rows;
+};
+
+/**
+ * The pipeline's ti2i template: as prompt_ids, with "<imageK>"
+ * "<|vision_start|>", one <|image_pad|> per merged vision token and
+ * "<|vision_end|>" for each image before the text (images after the
+ * first preceded by a space). Positions as Qwen3-VL's rope index: text
+ * counts up; image K's pad (r, c) at (s, s + r, s + c), s the next free
+ * position; the text after it starts at s + max(h, w).
+ *
+ * @throws std::invalid_argument on an empty grid.
+ */
+EditPrompt prompt_ids_edit(const tok::Tokenizer& tok, std::string_view text,
+                           std::span<const Grid> grids);
+
+/**
+ * embed for an image-conditioned prompt: the pads take the vision
+ * tower's tokens (embeds, image_rows' order) and, after layer l, the
+ * deepstack block l (as many blocks as the model has layers).
+ *
+ * @param deepstack k blocks laid out as embeds (k may be 0).
+ * @returns (ids - drop) rows of n_embd floats.
+ * @throws std::invalid_argument on mismatched sizes.
+ */
+std::vector<float> embed_edit(const model::TransformerModel& lm,
+                              const EditPrompt& p,
+                              std::span<const float> embeds,
+                              std::span<const float> deepstack);
+
 }  // namespace locus::image::qwen_image_21_text

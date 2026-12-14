@@ -89,6 +89,135 @@ TEST_CASE("qwen image 21 transformer matches diffusers on 2 blocks",
     REQUIRE_THROWS_AS(dit.prefill(text, kText + 1, op), std::invalid_argument);
 }
 
+// i#1528: the transformer with a condition image (a 4 x 4 latent block in
+// place of its 4 pads, text rows 3 .. 6) against the reference's forward
+// without a cache (scripts/image/make-qwen-image-21-dit-edit-golden.py;
+// keep the sizes, the seeds and t in sync): the block-causal prefix and
+// the image block's RoPE, the target's output rows.
+TEST_CASE("qwen image 21 transformer with a condition image matches "
+          "diffusers",
+          "[qwen-image-21][image][e2e]") {
+    const std::string path = kDir + "models/qwen-image-21-2b-bf16.gguf";
+    if (!std::filesystem::exists(path)) {
+        SKIP("qwen-image-21-2b-bf16.gguf absent");
+    }
+    constexpr std::uint32_t kText = 10, kPad0 = 3, kCh = 4, kCw = 4,
+                            kGh = 2, kGw = 4;
+    constexpr float kT = 0.37f;
+    const auto g = locus::gguf::GgufFile::open(path);
+    const auto dit = QwenImage21Dit::load(g);
+    const std::uint32_t ctx = dit.context_dim();
+    const std::size_t n_cond = std::size_t{kCh} * kCw,
+                      n_img = std::size_t{kGh} * kGw;
+    std::uint32_t s1 = 5, s2 = 7, s3 = 6;
+    auto text = qwen_tiny::lcg(s1, std::size_t{kText} * ctx);
+    for (float& v : text) v *= 8.0f;
+    auto cond = qwen_tiny::lcg(s2, n_cond * 64);
+    for (float& v : cond) v *= 4.0f;
+    auto lat = qwen_tiny::lcg(s3, n_img * 64);
+    for (float& v : lat) v *= 4.0f;
+    const auto ref = read_f32(kDir + "golden/qwen_image_21_dit_edit_2b.f32");
+    REQUIRE(ref.size() == n_img * 64);
+
+    std::vector<std::uint32_t> pads;
+    for (std::uint32_t i = 0; i < n_cond / 4; ++i) pads.push_back(kPad0 + i);
+    const QwenImage21Dit::Grid grid{kCh, kCw};
+    const auto& op = locus::backend::best_backend().ops;
+    const auto p = dit.prefill_edit(text, kText, pads, cond,
+                                    std::span(&grid, 1), op);
+    REQUIRE(p.n == kText - n_cond / 4 + n_cond);
+    std::vector<float> out(n_img * 64);
+    dit.step(p, lat, kGh, kGw, kT, op, out);
+    double err = 0.0, norm = 0.0;
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        const double d = double{out[i]} - ref[i];
+        err += d * d;
+        norm += double{ref[i]} * ref[i];
+    }
+    const double rel = std::sqrt(err / norm);
+    WARN("output error " << rel << " relative rms");
+    CHECK(rel <= 1e-4);
+    // A split run of pads is refused.
+    pads[1] = kPad0 + 5;
+    REQUIRE_THROWS_AS(dit.prefill_edit(text, kText, pads, cond,
+                                       std::span(&grid, 1), op),
+                      std::invalid_argument);
+}
+
+// i#1528: an edit end to end, one reference then two, against
+// QwenImage21Pipeline.__call__ with `image`
+// (scripts/image/make-qwen-image-21-edit-golden.py; keep the prompt,
+// the sizes, the references, the seed and the resolution in sync) on
+// the small parts (the text encoder with its 9-block vision tower, the
+// 2-block transformer, the whole VAE).
+TEST_CASE("qwen image 21 edit matches diffusers on small parts",
+          "[qwen-image-21][image][e2e]") {
+    const std::string text_p = kDir + "models/qwen-image-21-text-2l-bf16.gguf";
+    const std::string dit_p = kDir + "models/qwen-image-21-2b-bf16.gguf";
+    const std::string vae_p = kDir + "models/qwen-image-21-vae.gguf";
+    for (const auto* p : {&text_p, &dit_p, &vae_p}) {
+        if (!std::filesystem::exists(*p)) SKIP(*p + " absent");
+    }
+    const auto tg = locus::gguf::GgufFile::open(text_p);
+    const auto dg = locus::gguf::GgufFile::open(dit_p);
+    const auto vg = locus::gguf::GgufFile::open(vae_p);
+    const auto p = locus::image::QwenImage21Pipeline::from_parts(tg, dg, vg);
+    if (!p->may_edit()) SKIP("the text GGUF has no vision tower");
+    constexpr std::uint32_t kH = 64, kW = 96, kRes = 256;
+    locus::image::QwenImage21Pipeline::Request r;
+    r.prompt = "Make the sky purple";
+    r.width = kW;
+    r.height = kH;
+    r.steps = 2;
+    const auto reference = [](std::uint32_t k, std::uint32_t side) {
+        locus::image::Rgb8 im{side, side, {}};
+        im.rgb.resize(std::size_t{side} * side * 3);
+        for (std::uint32_t y = 0; y < side; ++y) {
+            for (std::uint32_t x = 0; x < side; ++x) {
+                for (std::uint32_t c = 0; c < 3; ++c) {
+                    im.rgb[(std::size_t{y} * side + x) * 3 + c] =
+                        static_cast<std::uint8_t>(
+                            (y * 7 + x * 13 + c * 61 + k * 37) % 256);
+                }
+            }
+        }
+        return im;
+    };
+    const std::vector<locus::image::Rgb8> refs = {reference(1, 300),
+                                                  reference(2, 270)};
+    const std::size_t n = (kH / 16) * (kW / 16);
+    std::uint32_t s = 31;
+    auto noise = qwen_tiny::lcg(s, n * 64);
+    for (float& v : noise) v *= 4.0f;
+    const auto& op = locus::backend::best_backend().ops;
+    for (std::size_t count = 1; count <= 2; ++count) {
+        INFO(count << " references");
+        const auto ref = read_f32(kDir + "golden/qwen_image_21_edit_" +
+                                  std::to_string(count) + ".f32");
+        REQUIRE(ref.size() == 2 + std::size_t{kH} * kW * 4);
+        const auto img = p->edit_from(
+            noise, r, std::span(refs).first(count), kRes, op, {});
+        REQUIRE(img.size() == std::size_t{4} * kH * kW);
+        const std::size_t plane = std::size_t{kH} * kW;
+        double err = 0.0, norm = 0.0;
+        for (std::size_t px = 0; px < plane; ++px) {
+            for (std::size_t c = 0; c < 4; ++c) {
+                const double got = std::clamp(
+                    img[c * plane + px] / 2.0f + 0.5f, 0.0f, 1.0f);
+                const double want = ref[2 + px * 4 + c];
+                err += (got - want) * (got - want);
+                norm += want * want;
+            }
+        }
+        const double rel = std::sqrt(err / norm);
+        WARN(count << " references: image error " << rel
+                   << " relative rms");
+        CHECK(rel <= 1e-4);
+    }
+    REQUIRE_THROWS_AS(p->edit_from(noise, r, {}, kRes, op, {}),
+                      std::invalid_argument);
+}
+
 // i#1526: diffusers 0.43.0's QwenImage21Pipeline.__call__ end to end
 // (scripts/image/make-qwen-image-21-pipeline-golden.py; keep the prompt,
 // the size, the steps, the seed and the scale in sync) on small

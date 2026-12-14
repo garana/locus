@@ -2495,7 +2495,8 @@ void OpenAiServer::install_routes() {
                 hidream_) {
                 kinds.push_back("image");
             }
-            if ((flux_ && flux_->may_edit()) || qwen_edit_) {
+            if ((flux_ && flux_->may_edit()) || qwen_edit_ ||
+                hidream_vision_ || (qwen21_ && qwen21_->may_edit())) {
                 kinds.push_back("image-edit");
             }
             if (ltxv_) kinds.push_back("video");
@@ -5162,11 +5163,127 @@ void OpenAiServer::install_routes() {
     // image, as b64_json. A JSON body with the image as base64 or a
     // data: URL (OpenAI's multipart form is not parsed). 503 unless
     // --image-model loaded one of the two.
+    // Qwen-Image 2.1 edits (i#1528): image is one base64 PNG or JPEG (or
+    // a data: URL), or an array of up to 10, each resized to about
+    // resolution x resolution pixels (the pipeline's output_resolution,
+    // 1024 by default). Without size, the output takes the last image's
+    // aspect at that area.
+    auto handle_qwen21_edit = [this](const http::Request& req,
+                                     http::ServerResponse& res,
+                                     const http::RequestContext& ctx) {
+        try {
+            const json body = http::parse_json(req.body);
+            image::QwenImage21Pipeline::Request p;
+            p.prompt = require_prompt(body);
+            require_one_image(body);
+            require_b64_json(body);
+            if (!body.contains("image") ||
+                !(body["image"].is_string() ||
+                  (body["image"].is_array() && !body["image"].empty() &&
+                   body["image"].size() <= 10))) {
+                throw std::invalid_argument(
+                    "image must be a base64 PNG or JPEG, a data: URL of one, "
+                    "or an array of 1 to 10 of them");
+            }
+            image::DecodeLimits lim;
+            lim.max_bytes = opt_.max_body_bytes;
+            std::vector<image::Rgb8> refs;
+            const json list = body["image"].is_array()
+                                  ? body["image"]
+                                  : json::array({body["image"]});
+            for (const auto& im : list) {
+                refs.push_back(image::decode_image(
+                    image_input_bytes(im, opt_.max_body_bytes), lim));
+            }
+            // The pipeline's output_resolution (1024 by default).
+            std::uint32_t resolution = 1024;
+            if (body.contains("resolution")) {
+                const auto& v = body["resolution"];
+                if (!v.is_number_integer() || v.get<std::int64_t>() < 256 ||
+                    v.get<std::int64_t>() > 2048) {
+                    throw std::invalid_argument(
+                        "resolution must be an integer from 256 to 2048");
+                }
+                resolution = static_cast<std::uint32_t>(v.get<std::int64_t>());
+            }
+            if (body.contains("size")) {
+                std::tie(p.width, p.height) =
+                    parse_size_wxh(body_string(body, "size"));
+            } else {
+                std::tie(p.width, p.height) =
+                    image::QwenImage21Pipeline::dimensions(
+                        static_cast<double>(resolution) * resolution,
+                        static_cast<double>(refs.back().w) /
+                            static_cast<double>(refs.back().h));
+            }
+            if (body.contains("steps")) {
+                const auto& v = body["steps"];
+                if (!v.is_number_integer() || v.get<std::int64_t>() < 2 ||
+                    v.get<std::int64_t>() > 100) {
+                    throw std::invalid_argument(
+                        "steps must be an integer from 2 to 100");
+                }
+                p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
+            }
+            p.seed = read_seed(body);
+            image::QwenImage21Pipeline::validate(p);
+            const auto& op = *diffusion_engine().ops;
+            using Clock = std::chrono::steady_clock;
+            std::vector<std::uint8_t> rgb;
+            Clock::time_point t0, t1;
+            {
+                const auto lk = try_image_lock(image_mu_, res, 60);
+                if (!lk.owns_lock()) return;
+                t0 = Clock::now();
+                rgb = qwen21_->edit(p, refs, resolution, op,
+                                    ctx.client_alive);
+                t1 = Clock::now();
+            }
+            if (rgb.empty()) {
+                res.status = 499;  // the client went away
+                return;
+            }
+            const auto png =
+                image::encode_png(rgb, {.w = p.width, .h = p.height});
+            res.set_header("X-Image-Seed", std::to_string(p.seed));
+            set_model_headers(res, image_headers_);
+            res.set_header(
+                "Server-Timing",
+                "total;dur=" +
+                    std::to_string(
+                        std::chrono::duration<double, std::milli>(t1 - t0)
+                            .count()));
+            set_png_reply(res, png);
+        } catch (const std::exception& e) {
+            set_error(res, e);
+        }
+    };
+
     auto handle_edits = [this, handle_flux, handle_qwen_edit,
-                         handle_hidream_edit](const http::Request& req,
-                                              http::ServerResponse& res,
-                                              const http::RequestContext& ctx) {
+                         handle_hidream_edit,
+                         handle_qwen21_edit](const http::Request& req,
+                                             http::ServerResponse& res,
+                                             const http::RequestContext& ctx) {
         auth_event("create", "images.edits", ctx.identity);
+        // Qwen-Image 2.1 (its text GGUF with the vision tower): a model
+        // that starts with "qwen-image-2.1", or every edit when
+        // HiDream-O1's tower is not loaded.
+        const bool qwen21_edits = qwen21_ && qwen21_->may_edit();
+        if (qwen21_edits) {
+            bool named = false;
+            try {
+                const json b = http::parse_json(req.body);
+                named = b.contains("model") && b["model"].is_string() &&
+                        b["model"].get<std::string>().rfind(
+                            "qwen-image-2.1", 0) == 0;
+            } catch (const std::exception&) {
+                // handle_qwen21_edit reports the parse error
+            }
+            if (named || !hidream_vision_) {
+                handle_qwen21_edit(req, res, ctx);
+                return;
+            }
+        }
         // HiDream-O1 (its GGUF with the vision tower): a model that
         // starts with "hidream", or every request when no other edit
         // model is loaded.
@@ -5180,7 +5297,8 @@ void OpenAiServer::install_routes() {
             } catch (const std::exception&) {
                 // handle_hidream_edit reports the parse error
             }
-            if (named || (!qwen_edit_ && !(flux_ && flux_->may_edit()))) {
+            if (named || (!qwen_edit_ && !(flux_ && flux_->may_edit()) &&
+                          !qwen21_edits)) {
                 handle_hidream_edit(req, res, ctx);
                 return;
             }
