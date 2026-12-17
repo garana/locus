@@ -347,7 +347,11 @@ of these hold:
   no network (macOS's sandbox-exec, or a Linux user and network
   namespace; it refuses a Linux host that forbids those, as Ubuntu
   24.04 does by default); the older ones record the
-  versions they were tested with (#1540 moves them over).
+  versions they were tested with (#1540 moves them over). A lock takes
+  only releases at least 14 days old with no known vulnerability
+  (PyPI's OSV data), unless an advisory is reviewed and accepted in
+  the lock; `check_locks.py` re-checks the locks for advisories found
+  later.
   Model weights are read from safetensors or GGUF files, except
   Janus's and SNAC's, published only as pickles, which load through
   torch's weights-only mode; Janus's scripts import its repo's code
