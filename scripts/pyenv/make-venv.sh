@@ -6,7 +6,9 @@
 # pip runs with --isolated (no pip config or env vars read),
 # --require-hashes (each wheel must match the lock's sha256) and
 # --only-binary=:all: (wheels only, so no setup.py runs). The locks
-# hold macOS arm64 wheels (pin_by_date.py).
+# hold macOS arm64 wheels, and the torch-free ones (snapback, piper,
+# antigravity) also manylinux x86_64 and aarch64 wheels
+# (pin_by_date.py --linux); torch goldens are made on macOS.
 #
 # Usage: make-venv.sh <name>  (vl, lora, antigravity, piper, hidream,
 #   qwen2511, qwen21, snapback, janus, snac)

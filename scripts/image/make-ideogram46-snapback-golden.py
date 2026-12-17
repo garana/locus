@@ -15,7 +15,7 @@ color match moved.
     run-offline.sh snapback scripts/image/make-ideogram46-snapback-golden.py
 
 Tested with the snapback lock (OpenCV 4.13.0.92, numpy 2.4.2, Pillow
-12.1.1); the sha256 is printed.
+13.0.0; Pillow 12.1.1 gave the same file); the sha256 is printed.
 """
 
 import hashlib
