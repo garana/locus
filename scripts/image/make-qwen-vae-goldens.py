@@ -15,15 +15,16 @@ LCG in SORTED name order. Writes:
                        latent), then the decoder's output for a
                        [4][8][8] LCG latent ([3][32][32]).
 
-    run-offline.sh scripts/image/make-qwen-vae-goldens.py
+    run-offline.sh vl scripts/image/make-qwen-vae-goldens.py
 
-Tested with Python 3.12, torch 2.5.1, diffusers 0.35.1, gguf 0.17.1 and
-numpy 2.1.3. With those, the outputs' sha256 (on an M2 Pro, CPU):
+Tested with the vl lock (Python 3.12, torch 2.14.1, diffusers 0.35.1,
+gguf 0.17.1 and numpy 2.1.3). With those, the outputs' sha256 (on an M4
+Max, CPU):
 
   qwen_vae_synth.gguf
     d2afdb51abbdcb64a9374aa3ee94d71ffc7312999cb6c5966e34b8d15a44d48d
   qwen_vae_synth.f32
-    4a5e5fd07c01db74285ab7bb8b7db15ce6c37fb8d632a573becad9834c60b4e9
+    0d565180b711726f20009c76b05b1406c5aaccf1d1d2c0f478202c71bc4db425
 """
 import pathlib
 

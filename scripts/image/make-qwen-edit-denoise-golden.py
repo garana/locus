@@ -19,15 +19,15 @@ returns the reference image's own size (the real one sizes it to about
                          latents (output_type "latent"), then the
                          decoded image (output_type "np", [h][w][3]).
 
-    run-offline.sh scripts/image/make-qwen-edit-denoise-golden.py
+    run-offline.sh vl scripts/image/make-qwen-edit-denoise-golden.py
 
-Tested with Python 3.12, torch 2.5.1, diffusers 0.35.1, numpy 2.1.3.
-With those, the outputs' sha256 (on an M2 Pro, CPU):
+Tested with the vl lock (Python 3.12, torch 2.14.1, diffusers 0.35.1,
+numpy 2.1.3). With those, the outputs' sha256 (on an M4 Max, CPU):
 
   qwen_edit_sigmas.f32
     a6fabf6887707025d3b5349986d06d394dfeb4c18fd13d63276e699b5575a3fe
   qwen_edit_denoise.f32
-    15acdd07269a5179016560a2ccbc61b561b179423a76b0d075def5dc99e977ae
+    8013e4731210fa259dc6266f424e14eea76855b1fbd50d1b112ef04d314d90ab
 """
 import importlib.util
 import pathlib

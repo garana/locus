@@ -12,11 +12,11 @@ latents are given. A WIDTH x HEIGHT image of PROMPT against NEGATIVE,
 2 steps of true CFG (scale 4). Writes the decoded image (output_type
 "np"), [h][w][3] float32, with h and w first as two float32 values.
 
-    run-offline.sh scripts/image/make-qwen-image-pipeline-golden.py \\
+    run-offline.sh vl scripts/image/make-qwen-image-pipeline-golden.py \\
         --tokenizer DIR
 
-Tested with Python 3.12, torch 2.5.1, transformers 4.56.1, diffusers
-0.35.1 and numpy 2.1.3.
+Tested with the vl lock (Python 3.12, torch 2.14.1, transformers
+4.56.1, diffusers 0.35.1 and numpy 2.1.3).
 """
 import argparse
 import importlib.util

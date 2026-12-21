@@ -14,9 +14,10 @@ the token order (rows, then columns) shows.
 Writes, little-endian float32: the packed tokens, (8 / 2) * (6 / 2) = 12
 tokens of 4 * 4 = 16 values.
 
-    run-offline.sh scripts/image/make-qwen-edit-latents-golden.py
+    run-offline.sh vl scripts/image/make-qwen-edit-latents-golden.py
 
-Tested with Python 3.12, torch 2.5.1, diffusers 0.35.1 and numpy 2.1.3.
+Tested with the vl lock (Python 3.12, torch 2.14.1, diffusers 0.35.1
+and numpy 2.1.3).
 """
 import importlib.util
 import pathlib

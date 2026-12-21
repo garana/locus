@@ -16,11 +16,13 @@ size, as the slow Qwen2-VL processor does, rows 0, h / 2 and h - 1 of
 each channel (as float32 bytes). It also prints how far the pipeline's
 fast processor (torchvision) is from that.
 
-    run-offline.sh scripts/image/make-qwen-edit-image-golden.py [--processor D]
+    run-offline.sh vl scripts/image/make-qwen-edit-image-golden.py \\
+        [--processor D]
 
 D is Qwen/Qwen-Image-Edit's processor/ folder (at ac7f931), only for
-the printed comparison. Tested with Python 3.12, transformers 4.56.1,
-diffusers 0.35.1, numpy 2.1.3 and pillow 11.3.0.
+the printed comparison. Tested with the vl lock (Python 3.12,
+transformers 4.56.1, diffusers 0.35.1, numpy 2.1.3 and pillow 13.0.0;
+pillow 11.3.0 gave the same file).
 """
 import argparse
 import pathlib

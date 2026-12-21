@@ -13,11 +13,11 @@ the language model and lm_head give every position's logits.
 Writes, little-endian: the positions (3 x n int32, the t row, then h,
 then w), then n x 64 float32 logits.
 
-    run-offline.sh scripts/image/make-qwen-mrope-golden.py
+    run-offline.sh vl scripts/image/make-qwen-mrope-golden.py
 
-Tested with Python 3.12, torch 2.5.1, transformers 4.56.1 and numpy
-2.1.3. With those, on an M2 Pro (CPU), its sha256 is
-7535415883a11651d0cc649423b6f38e9614cee7b4238f91943fdb98642dfb79.
+Tested with the vl lock (Python 3.12, torch 2.14.1, transformers 4.56.1
+and numpy 2.1.3). With those, on an M4 Max (CPU), its sha256 is
+afbaa83936121c6078797ada6ae5a7ed04102f8b8246a801d6a1c66a171664e2.
 """
 import pathlib
 
