@@ -23,6 +23,10 @@ protectai/deberta-v3-base-prompt-injection-v2 at commit 90c9989
         --hf SNAPSHOT_DIR \\
         --gguf tests/models/deberta-v3-base-injection-q8_0.gguf \\
         --out tests/golden/deberta_injection_q8ref.json
+
+The committed goldens were made under torch 2.5.1; the vl lock's torch
+2.14.1 moves the --hf numbers by at most 1.9e-6 and the --gguf
+reference by 5.3e-15 (float64 rounding; M4 Max).
 """
 import argparse
 import json
