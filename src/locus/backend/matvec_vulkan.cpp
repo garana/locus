@@ -145,6 +145,7 @@ Kernel batched_kernel(const Mat& w) {
         case gguf::TensorType::kQ4_K: return Kernel::kMatvecQ4_KB;
         case gguf::TensorType::kQ6_K: return Kernel::kMatvecQ6_KB;
         case gguf::TensorType::kQ5_0: return Kernel::kMatvecQ5_0B;
+        case gguf::TensorType::kQ4_0: return Kernel::kMatvecQ4_0B;
         case gguf::TensorType::kQ3_K: return Kernel::kMatvecQ3_KB;
         case gguf::TensorType::kIQ2_S: return Kernel::kMatvecIQ2_SB;
         case gguf::TensorType::kIQ2_XXS: return Kernel::kMatvecIQ2_XXSB;
@@ -1200,6 +1201,7 @@ Kernel matmul_kernel(const Mat& w) {
         case gguf::TensorType::kQ4_K: return Kernel::kMatmulQ4_K;
         case gguf::TensorType::kQ6_K: return Kernel::kMatmulQ6_K;
         case gguf::TensorType::kQ5_0: return Kernel::kMatmulQ5_0;
+        case gguf::TensorType::kQ4_0: return Kernel::kMatmulQ4_0;
         case gguf::TensorType::kQ3_K: return Kernel::kMatmulQ3_K;
         case gguf::TensorType::kQ5_K: return Kernel::kMatmulQ5_K;
         case gguf::TensorType::kIQ2_S: return Kernel::kMatmulIQ2_S;

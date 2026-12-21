@@ -13,8 +13,20 @@
 // (bytes), x_off + y * x_stride and writes out_offset + y *
 // out_stride, id = route[y] under mode bit 1; mode bit 2 sums all
 // slots weighted by route[n_slots + k] into one output row.
+//
+// With -DTYPE_Q4_0 (matvec_q4_0_b) it reads Q4_0 instead: 18-byte
+// blocks (f16 scale + 16 nibble bytes), no 5th bit, offset by -8.
 
 #define LANES 32u
+#ifdef TYPE_Q4_0
+#define BLOCK 18u
+#define QS 2u
+#define OFFSET 8.0
+#else
+#define BLOCK 22u
+#define QS 6u
+#define OFFSET 16.0
+#endif
 #define ROWS 4u
 
 layout(local_size_x = 128) in;
@@ -57,26 +69,30 @@ float row_part(uint wbase, uint xbase, uint r, uint lane) {
 #else
     uint rc = pc.cols;
 #endif
-    uint base = wbase + r * (rc / 32u) * 22u;
+    uint base = wbase + r * (rc / 32u) * BLOCK;
     float acc = 0.0;
     // Unit u: half h of block b.
     for (uint u = lane; u < (pc.cols / 32u) * 2u; u += LANES) {
         uint b = u >> 1;
         uint h = u & 1u;
-        uint at = base + b * 22u;
+        uint at = base + b * BLOCK;
         float d = unpackHalf2x16(byte_at(at) |
                                  (byte_at(at + 1u) << 8u)).x;
+#ifndef TYPE_Q4_0
         uint qh = (byte_at(at + 2u) | (byte_at(at + 3u) << 8u) |
                    (byte_at(at + 4u) << 16u) |
                    (byte_at(at + 5u) << 24u)) >>
                   (h * 16u);
+#endif
         uint sh = h * 4u;
         uint xb = xbase + b * 32u + h * 16u;
         float s = 0.0;
         for (uint i = 0u; i < 16u; ++i) {
-            uint q = ((byte_at(at + 6u + i) >> sh) & 0xfu) |
-                     (((qh >> i) & 1u) << 4u);
-            s += (float(q) - 16.0) * x[xb + i];
+            uint q = (byte_at(at + QS + i) >> sh) & 0xfu;
+#ifndef TYPE_Q4_0
+            q |= ((qh >> i) & 1u) << 4u;
+#endif
+            s += (float(q) - OFFSET) * x[xb + i];
         }
         acc += d * s;
     }

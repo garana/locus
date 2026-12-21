@@ -80,11 +80,12 @@ std::vector<std::byte> random_kq(locus::gguf::TensorType type,
                                  std::uint32_t rows, std::uint32_t cols,
                                  std::mt19937& rng) {
     // K / IQ super-blocks of 256 (Q6_K's d last, Q3_K's at 108), or
-    // Q5_0 blocks of 32 (d first); Q4_K and Q5_K's dmin after d.
+    // Q5_0 / Q4_0 blocks of 32 (d first); Q4_K and Q5_K's dmin after d.
     using T = locus::gguf::TensorType;
     const bool q4 = type == T::kQ4_K || type == T::kQ5_K;
-    const bool q5 = type == T::kQ5_0;
-    const std::size_t block = q5                  ? 22
+    const bool q5 = type == T::kQ5_0 || type == T::kQ4_0;
+    const std::size_t block = type == T::kQ5_0    ? 22
+                              : type == T::kQ4_0  ? 18
                               : type == T::kQ4_K  ? 144
                               : type == T::kQ5_K  ? 176
                               : type == T::kQ3_K  ? 110
@@ -249,6 +250,9 @@ TEST_CASE("vulkan matmul matches the CPU reference", "[vulkan]") {
         // 22-byte blocks: rows and halves start off word alignment.
         {"q5_0", locus::gguf::TensorType::kQ5_0, Kernel::kMatmulQ5_0, 96,
          1e-3f},
+        // 18-byte blocks: rows start off word alignment (i#1595).
+        {"q4_0", locus::gguf::TensorType::kQ4_0, Kernel::kMatmulQ4_0, 96,
+         1e-3f},
         // Odd cols: rows start on either half of a 32-bit word.
         {"f16", locus::gguf::TensorType::kF16, Kernel::kMatmulF16, 81,
          1e-4f},
@@ -382,6 +386,7 @@ TEST_CASE("vulkan matmul prefetch and plain staging give the same bits",
         {locus::gguf::TensorType::kQ4_K, Kernel::kMatmulQ4_K, 512},
         {locus::gguf::TensorType::kQ6_K, Kernel::kMatmulQ6_K, 512},
         {locus::gguf::TensorType::kQ5_0, Kernel::kMatmulQ5_0, 96},
+        {locus::gguf::TensorType::kQ4_0, Kernel::kMatmulQ4_0, 96},
     };
     // Ragged: rows and tokens are not tile multiples.
     const std::uint32_t rows = 100, n_tok = 70;

@@ -363,6 +363,8 @@ TEST_CASE("vulkan batched k-quant matvecs cover routed and summed "
          false, 256},
         {locus::gguf::TensorType::kQ5_0, Kernel::kMatvecQ5_0B, 22, 0,
          false, 32},
+        {locus::gguf::TensorType::kQ4_0, Kernel::kMatvecQ4_0B, 18, 0,
+         false, 32},
     };
     std::vector<float> x(cols * slots);
     for (auto& v : x) {

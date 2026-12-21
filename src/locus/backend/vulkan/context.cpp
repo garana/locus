@@ -122,6 +122,7 @@ std::uint32_t VulkanContext::matvec_groups(Kernel k,
         case Kernel::kMatvecBF16N2:
         case Kernel::kMatvecQ5_0:
         case Kernel::kMatvecQ5_0B:
+        case Kernel::kMatvecQ4_0B:
         case Kernel::kMatvecIQ2_S:
         case Kernel::kMatvecIQ2_SB:
         case Kernel::kMatvecIQ2_XXS:
@@ -366,6 +367,9 @@ static_assert(locus::backend::vk::kAttnGrpDvMax ==
 #include "matmul_q5_0_small_spv.h"
 #include "matmul_q5_0_id_small_spv.h"
 #include "matvec_q5_0_b_spv.h"
+#include "matmul_q4_0_spv.h"
+#include "matmul_q4_0_small_spv.h"
+#include "matvec_q4_0_b_spv.h"
 #include "matmul_f16_spv.h"
 #include "matmul_f16_small_spv.h"
 #include "matmul_bf16_spv.h"
@@ -741,6 +745,13 @@ constexpr KernelDesc kDescs[] = {
      matmul_shared_bytes(VulkanContext::kMatmulBKSmall)},
     {Kernel::kMatvecQ5_0B, "matvec_q5_0_b", locus_matvec_q5_0_b_spv,
      sizeof(locus_matvec_q5_0_b_spv), 4, 52},
+    {Kernel::kMatmulQ4_0, "matmul_q4_0", locus_matmul_q4_0_spv,
+     sizeof(locus_matmul_q4_0_spv), 3, 96, locus_matmul_q4_0_small_spv,
+     sizeof(locus_matmul_q4_0_small_spv),
+     matmul_shared_bytes(VulkanContext::kMatmulBK),
+     matmul_shared_bytes(VulkanContext::kMatmulBKSmall)},
+    {Kernel::kMatvecQ4_0B, "matvec_q4_0_b", locus_matvec_q4_0_b_spv,
+     sizeof(locus_matvec_q4_0_b_spv), 4, 52},
     {Kernel::kMatmulF16, "matmul_f16", locus_matmul_f16_spv,
      sizeof(locus_matmul_f16_spv), 3, 96, locus_matmul_f16_small_spv,
      sizeof(locus_matmul_f16_small_spv),

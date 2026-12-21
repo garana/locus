@@ -137,6 +137,10 @@ enum class Kernel {
     kMatmulQ5_0Id,
     /** Batched (MoE slot) matvec over Q5_0 weights. */
     kMatvecQ5_0B,
+    /** Prefill matmul and batched matvec over Q4_0 weights (matmul.comp
+     *  TYPE_Q4_0, matvec_q5_0.comp TYPE_Q4_0; i#1595). */
+    kMatmulQ4_0,
+    kMatvecQ4_0B,
     /** Prefill matmuls over F16 / BF16 weights (matmul.comp TYPE_F16,
      *  TYPE_BF16). */
     kMatmulF16,
