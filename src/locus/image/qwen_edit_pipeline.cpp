@@ -163,10 +163,12 @@ std::vector<float> QwenEditPipeline::edit_from(
     if (plus_ && req.vision_area == 0) {
         throw std::invalid_argument("qwen edit: vision_area must be over 0");
     }
+    // The Plus pipelines' reference (Qwen-Image-Edit-2509 / 2511) runs in
+    // the qwen2511 lock, which pins Pillow 13 (i#1540, i#1553).
     const auto r = qwen_edit_reference(
         req.reference,
         req.auto_resize ? req.area : std::min(req.area, std::uint64_t{w} * h),
-        plus_ ? req.vision_area : 0);
+        plus_ ? req.vision_area : 0, plus_ ? Pillow::v13 : Pillow::v12);
     const std::uint32_t ps = vision_->patch_size();
     const std::uint32_t th = r.text_image.h, tw = r.text_image.w;
     const auto patches = vision_->patches(r.text_image.rgb, th, tw);

@@ -50,7 +50,8 @@ numpy 2.1.3. With those, the outputs' sha256 (on an M4 Max, CPU):
   qwen_image_2512_dit_real.f32 (--model, Qwen-Image-2512)
     94318dd52bb409ef644c1ebf2731060e86b0208cbe3368de8336990e36819a40
   qwen_image_edit_2511_dit_real.f32 (--model, Qwen-Image-Edit-2511;
-  the qwen2511 venv: torch 2.10.0, diffusers 0.37.0)
+  made in the qwen2511 venv at torch 2.10.0, diffusers 0.37.0; its
+  torch 2.14.1 gives the same file)
     5196ca1902f897c03fe8591a05854e46eadd59a5b2a0acdbb52542dc9e9d16d1
 """
 import hashlib
