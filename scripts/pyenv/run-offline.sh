@@ -2,7 +2,9 @@
 # Runs one script in the venv <name> (make-venv.sh), offline:
 # - the network is cut: on macOS sandbox-exec denies it (offline.sb); on
 #   Linux the script runs in a new user and network namespace
-#   (unshare -rn), which has no interface but a down loopback;
+#   (unshare -rn, or $LOCUS_UNSHARE when set: a private copy that
+#   ops/apparmor/locus-unshare.sh installs), which has no interface
+#   but a down loopback;
 # - the Hugging Face libraries are told not to try (HF_HUB_OFFLINE...);
 # - env -i starts from an empty environment;
 # - python -I ignores PYTHON* variables, the user site and the script's
@@ -24,17 +26,18 @@ case $(uname -s) in
     exec /usr/bin/env -i $envs \
       /usr/bin/sandbox-exec -f $D/offline.sb $py -I "$@" ;;
   Linux)
+    u=${LOCUS_UNSHARE:-unshare}
     # Check that the namespace can be made before trusting it.
-    if ! unshare -rn true 2>/dev/null; then
+    if ! $u -rn true 2>/dev/null; then
       print -u2 "run-offline.sh: this host does not allow unprivileged user"
-      print -u2 "namespaces (unshare -rn fails), so the script would run"
-      print -u2 "with the network on; refusing. On Ubuntu 24.04 the cause is"
-      print -u2 "kernel.apparmor_restrict_unprivileged_userns = 1: allow it"
-      print -u2 "with an AppArmor profile for unshare that grants userns, or"
-      print -u2 "set that sysctl to 0 (both need root, the owner's call)."
+      print -u2 "namespaces ($u -rn fails), so the script would run with"
+      print -u2 "the network on; refusing. On Ubuntu 24.04 the cause is"
+      print -u2 "kernel.apparmor_restrict_unprivileged_userns = 1: run"
+      print -u2 "ops/apparmor/locus-unshare.sh (a private unshare for your"
+      print -u2 "group, needs root) and set LOCUS_UNSHARE as it prints."
       exit 1
     fi
-    exec /usr/bin/env -i $envs unshare -rn $py -I "$@" ;;
+    exec /usr/bin/env -i $envs $u -rn $py -I "$@" ;;
   *)
     print -u2 "run-offline.sh: no network sandbox for $(uname -s)"
     exit 1 ;;

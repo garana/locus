@@ -346,7 +346,8 @@ of these hold:
   environments (`scripts/pyenv`), and `run-offline.sh` runs them with
   no network (macOS's sandbox-exec, or a Linux user and network
   namespace; it refuses a Linux host that forbids those, as Ubuntu
-  24.04 does by default); the older ones record the
+  24.04 does by default, unless `ops/apparmor/locus-unshare.sh`
+  installs a private `unshare` for one group); the older ones record the
   versions they were tested with (#1540 moves them over). A lock takes
   only releases at least 14 days old with no known vulnerability
   (PyPI's OSV data), unless an advisory is reviewed and accepted in
