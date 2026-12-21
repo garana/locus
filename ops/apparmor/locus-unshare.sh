@@ -12,6 +12,9 @@
 #
 #   ops/apparmor/locus-unshare.sh [group]     # default: your primary group
 #
+# Every member of that group can run the copy. If your primary group is
+# shared (e.g. "users"), pass a group that has only you in it.
+#
 # Then point the sandbox runners at the copy, e.g. in your shell profile:
 #
 #   export LOCUS_UNSHARE=/usr/local/lib/locus/unshare
