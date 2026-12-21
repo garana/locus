@@ -32,8 +32,9 @@ GH * GW predicted patches).
     run-offline.sh hidream scripts/image/make-hidream-edit-golden.py \
         --model DIR --ref HIDREAM_SRC/models
 
-Tested with the hidream lock (torch 2.10.0, transformers 4.57.1) on
-HiDream-ai/HiDream-O1-Image at 0b0901d9; the sha256s are printed.
+Made with the hidream lock at torch 2.10.0 and transformers 4.57.1, on
+HiDream-ai/HiDream-O1-Image at 0b0901d9; the sha256s are printed. Its
+torch 2.14.1 gives the same files, byte for byte (M4 Max).
 """
 
 import argparse

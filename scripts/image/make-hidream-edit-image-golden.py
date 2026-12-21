@@ -17,7 +17,9 @@ byte-exact test).
     run-offline.sh hidream scripts/image/make-hidream-edit-image-golden.py \
         --ref HIDREAM_SRC/models
 
-Tested with the hidream lock (Pillow 12.1.1); the sha256 is printed.
+Made with the hidream lock's Pillow 13.0.0, whose resize order locus
+follows for HiDream (Pillow::v13, i#1553); the sha256 is printed.
+Pillow 12.1.1 gave different bytes (7498 of them).
 """
 
 import argparse
