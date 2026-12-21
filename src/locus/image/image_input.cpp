@@ -248,7 +248,8 @@ Rgb8 fit_square(const Rgb8& in, std::uint32_t side, std::uint32_t min_size,
         return std::max(static_cast<std::uint32_t>(s / max_side * side),
                         min_size);
     };
-    const Rgb8 r = resize_bicubic(in, fit(in.w), fit(in.h));
+    // The Janus reference runs in the janus lock, which pins Pillow 13.
+    const Rgb8 r = resize_bicubic(in, fit(in.w), fit(in.h), Pillow::v13);
     if (r.w == r.h) return r;
     // expand2square: a max(w, h) square of background, the image pasted
     // at ((S - w) / 2, (S - h) / 2).

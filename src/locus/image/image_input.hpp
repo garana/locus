@@ -42,9 +42,10 @@ Rgb8 decode_image(std::span<const std::byte> data,
  * many pixels as the width. Each pass rounds to bytes, so the order
  * changes the result. A model takes the Pillow of its reference's lock
  * (scripts/pyenv): v13 for the qwen21 lock (Qwen-Image 2.1, Ideogram
- * 4.6), the hidream lock (HiDream-O1) and the qwen2511 lock
- * (Qwen-Image-Edit-2509 / 2511 and FLUX.2); v12 for the others
- * (Qwen-Image-Edit, whose goldens predate the locks, among them).
+ * 4.6), the hidream lock (HiDream-O1), the qwen2511 lock
+ * (Qwen-Image-Edit-2509 / 2511 and FLUX.2) and the janus lock
+ * (Janus-Pro's fit_square); v12 for the others (Qwen-Image-Edit, whose
+ * goldens predate the locks, among them).
  */
 enum class Pillow { v12, v13 };
 

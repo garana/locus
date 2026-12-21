@@ -17,9 +17,10 @@ locus's decoder and resize are compared against (i#241).
 
     run-offline.sh janus scripts/image/make-image-goldens.py
 
-The janus lock (scripts/pyenv/janus.lock: Pillow 12.3.0, numpy 2.2.6,
+The janus lock (scripts/pyenv/janus.lock: Pillow 13.0.0, numpy 2.2.6,
 torchvision 0.29.1) and the Janus package vendored in janus_ref
-(commit 1daa72f) reproduce every committed file byte for byte.
+(commit 1daa72f) reproduce every committed file byte for byte, as
+Pillow 12.3.0 did: these sizes take the pass order both share.
 """
 import argparse
 import pathlib
