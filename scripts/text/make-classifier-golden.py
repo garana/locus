@@ -12,6 +12,9 @@ sha256 2c272885...4f6ad09; multi_label_classification):
 
     scripts/pyenv/run-offline.sh vl make-classifier-golden.py \\
         --hf SNAPSHOT_DIR --out toxic_bert_hf.json
+
+The committed golden was made under torch 2.5.1; the vl lock's torch
+2.14.1 moves its numbers by at most 9.5e-7 (M4 Max).
 """
 import argparse
 import json
