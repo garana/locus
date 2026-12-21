@@ -4,7 +4,8 @@
 # else; env -i and python -I as in run-offline.sh.
 # - macOS: sandbox-exec (loopback.sb) allows the host's 127.0.0.1 only,
 #   so a server already running on the host is reachable.
-# - Linux: a new user and network namespace (unshare -rn) whose own
+# - Linux: a new user and network namespace (unshare -rn, or
+#   $LOCUS_UNSHARE when set, as in run-offline.sh) whose own
 #   loopback is brought up inside it; nothing else is reachable, not
 #   even the host's 127.0.0.1, so the server must start inside it (as
 #   the script's child, as make-rerank-golden.py starts llama-server).
@@ -23,15 +24,15 @@ case $(uname -s) in
     exec /usr/bin/env -i $envs \
       /usr/bin/sandbox-exec -f $D/loopback.sb $py -I "$@" ;;
   Linux)
+    u=${LOCUS_UNSHARE:-unshare}
     # Check that the namespace can be made before trusting it.
-    if ! unshare -rn true 2>/dev/null; then
+    if ! $u -rn true 2>/dev/null; then
       print -u2 "run-loopback.sh: this host does not allow unprivileged"
-      print -u2 "user namespaces (unshare -rn fails), so the script would"
-      print -u2 "run with the network on; refusing. On Ubuntu 24.04 the"
-      print -u2 "cause is kernel.apparmor_restrict_unprivileged_userns = 1:"
-      print -u2 "allow it with an AppArmor profile for unshare that grants"
-      print -u2 "userns, or set that sysctl to 0 (both need root, the"
-      print -u2 "owner's call)."
+      print -u2 "user namespaces ($u -rn fails), so the script would run"
+      print -u2 "with the network on; refusing. On Ubuntu 24.04 the cause"
+      print -u2 "is kernel.apparmor_restrict_unprivileged_userns = 1: run"
+      print -u2 "ops/apparmor/locus-unshare.sh (a private unshare for your"
+      print -u2 "group, needs root) and set LOCUS_UNSHARE as it prints."
       exit 1
     fi
     # ip by absolute path: /usr/sbin is outside env -i's PATH.
@@ -40,7 +41,7 @@ case $(uname -s) in
       print -u2 "up the namespace's loopback"
       exit 1
     }
-    exec /usr/bin/env -i $envs unshare -rn /bin/sh -c \
+    exec /usr/bin/env -i $envs $u -rn /bin/sh -c \
       '/usr/sbin/ip link set lo up && exec "$0" -I "$@"' $py "$@" ;;
   *)
     print -u2 "run-loopback.sh: no network sandbox for $(uname -s)"
