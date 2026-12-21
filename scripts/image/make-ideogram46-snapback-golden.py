@@ -15,7 +15,10 @@ color match moved.
     run-offline.sh snapback scripts/image/make-ideogram46-snapback-golden.py
 
 Tested with the snapback lock (OpenCV 4.13.0.92, numpy 2.4.2, Pillow
-13.0.0; Pillow 12.1.1 gave the same file); the sha256 is printed.
+13.0.0; Pillow 12.1.1 gave the same file) on macOS arm64; the sha256
+is printed. On x86 Linux (the same lock's Linux wheels) 167 of the
+92160 result bytes are off by 1 and the blend weights move by up to
+3.9e-6.
 """
 
 import hashlib
