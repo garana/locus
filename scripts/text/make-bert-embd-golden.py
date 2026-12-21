@@ -22,7 +22,10 @@ tests/test_bert.cpp (i#502), from one of:
   sha256 3c9f3166...e21ad; CLS pooling) and intfloat/e5-small-v2 at
   commit ffb93f3 (sha256 45bfa600...c1c5116c1; mean pooling). bge-m3
   has no safetensors weights on its main branch, so it has no such
-  reference. The lora lock pins those versions:
+  reference. Run it in the lora lock (transformers 4.46.3); its torch
+  2.14.1 moves bge-small by 7.6e-7 and e5 by 1.3e-6 relative RMS
+  against the committed files made under torch 2.5.1 (M2 Pro); the
+  [bert] tests pass:
 
     run-offline.sh lora scripts/text/make-bert-embd-golden.py \\
         --hf DIR [--pooling mean] --out tests/golden/bge_small_embd_hf.json

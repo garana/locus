@@ -36,12 +36,13 @@ Writes, into --out (tests/golden/lora):
 - NAME_delta.f32: those layers' weight changes (out x in, row-major),
   concatenated.
 
-    python3 -I scripts/image/make-lora-goldens.py \\
+    run-offline.sh lora scripts/image/make-lora-goldens.py \\
         --converter scripts/image/convert-lora.py \\
         --dit tests/golden/flux_synth.gguf --out tests/golden/lora
 
-Tested with Python 3.12, torch 2.5.1 (CPU), diffusers 0.31.0, peft
-0.13.2, safetensors 0.4.5, gguf 0.19.0, numpy 2.1.3.
+Made with torch 2.5.1 (CPU), diffusers 0.31.0, peft 0.13.2, safetensors
+0.4.5, gguf 0.19.0, numpy 2.1.3. The lora lock's torch 2.14.1 writes
+the same files, byte for byte, on an M4 Max.
 """
 import argparse
 import json

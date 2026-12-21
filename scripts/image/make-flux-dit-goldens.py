@@ -29,14 +29,16 @@ real T5 states), at sigma 0.9, guidance 2.5. Writes, into --out
   after double block 0, then the joined rows [96, 3072] after single
   block 0.
 
-    python3 -I scripts/image/make-flux-dit-goldens.py synth \\
+    run-offline.sh lora scripts/image/make-flux-dit-goldens.py synth \\
         --converter scripts/image/convert-flux.py --out tests/golden
-    python3 -I scripts/image/make-flux-dit-goldens.py real \\
+    run-offline.sh lora scripts/image/make-flux-dit-goldens.py real \\
         --model DIR/transformer --out tests/golden/flux
 
-Tested with Python 3.12, torch 2.5.1 (CPU), diffusers 0.31.0,
-safetensors, gguf 0.19.0, on black-forest-labs/FLUX.1-Kontext-dev at
-24e9ded.
+Made with torch 2.5.1 (CPU), diffusers 0.31.0, safetensors, gguf
+0.19.0, on black-forest-labs/FLUX.1-Kontext-dev at 24e9ded. The lora
+lock's torch 2.14.1 (M2 Pro) moves synth's output by 3.6e-6 relative
+RMS and real's by 2.1e-5 (trace 2.3e-6); the [flux] tests pass on
+them. A regenerated flux_synth.gguf also gains flux.kontext (i#648).
 """
 import argparse
 import json

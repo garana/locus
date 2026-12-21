@@ -22,6 +22,9 @@ about 15 GB of RAM. On a 4-core x86 box the T5 pass takes about 15
 minutes and the 8 steps about 7.
 
     python -I scripts/image/make-pixart-goldens.py MODEL_DIR OUT_DIR [STEPS]
+
+Not in a lock yet: the lora lock has no beautifulsoup4, and this script
+was not rerun under its torch 2.14.1.
 """
 
 import json

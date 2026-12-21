@@ -11,7 +11,8 @@ the pipeline does). Writes, into --out:
 - vae_synth_in.f32: the latent [4, 8, 8], before the division;
 - vae_synth_out.f32: the decoder output [3, 16, 16], before clamping.
 
-    python3 -I scripts/image/make-pixart-vae-goldens.py synth --out tests/golden
+    run-offline.sh lora scripts/image/make-pixart-vae-goldens.py synth \\
+        --out tests/golden
 
 real: from the pipeline goldens of scripts/image/make-pixart-goldens.py
 (--goldens DIR), the reference image [512, 512, 3] (0..255 floats,
@@ -19,11 +20,12 @@ clamped) sampled at every 4th row and column, into
 --out/vae_image_s4.f32 ([128, 128, 3]). The test decodes the golden
 latent_final and compares those pixels.
 
-    python3 -I scripts/image/make-pixart-vae-goldens.py real \\
+    run-offline.sh lora scripts/image/make-pixart-vae-goldens.py real \\
         --goldens DIR/goldens --out tests/golden/pixart
 
-Tested with Python 3.12, torch 2.5.1 (CPU), diffusers 0.31.0, gguf
-0.19.0.
+Made with torch 2.5.1 (CPU), diffusers 0.31.0, gguf 0.19.0. The lora
+lock's torch 2.14.1 (M2 Pro) gives real byte for byte and moves synth
+by 1.8e-7 relative RMS; the [pixart] tests pass.
 """
 import argparse
 import json

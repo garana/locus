@@ -27,13 +27,14 @@ tokens on every step, the prediction cut to the image tokens; 2 steps
 at guidance 2.5. Writes kontext.json, kontext_ref.rgb (the reference,
 HWC bytes), kontext_in.f32 and kontext_out.f32.
 
-    python3 -I scripts/image/make-flux-pipeline-goldens.py \\
+    run-offline.sh lora scripts/image/make-flux-pipeline-goldens.py \\
         --model DIR/FLUX.1-Kontext-dev --out tests/golden/flux
-    python3 -I scripts/image/make-flux-pipeline-goldens.py --kontext \\
-        --model DIR/FLUX.1-Kontext-dev --out tests/golden/flux
+    run-offline.sh lora scripts/image/make-flux-pipeline-goldens.py \\
+        --kontext --model DIR/FLUX.1-Kontext-dev --out tests/golden/flux
 
-Tested with Python 3.12, torch 2.5.1 (CPU), diffusers 0.31.0,
-transformers 4.46.3, on black-forest-labs/FLUX.1-Kontext-dev at 24e9ded.
+Made with torch 2.5.1 (CPU), diffusers 0.31.0, transformers 4.46.3, on
+black-forest-labs/FLUX.1-Kontext-dev at 24e9ded; not rerun under the
+lora lock's torch 2.14.1.
 """
 import argparse
 import gc

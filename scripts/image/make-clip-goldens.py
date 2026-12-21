@@ -6,7 +6,7 @@ tok: CLIPTokenizer (with ftfy, as FluxPipeline loads it) on the
 prompts below, padded to 77 with truncation. Writes
 tests/golden/clip_tokenizer.jsonl, one {"text", "ids"} per line.
 
-    python3 -I scripts/image/make-clip-goldens.py tok \\
+    run-offline.sh lora scripts/image/make-clip-goldens.py tok \\
         --tokenizer DIR/tokenizer --out tests/golden
 
 synth: a tiny CLIPTextModel (vocab 40, width 16, 4 heads of 4, FFN 24,
@@ -15,24 +15,23 @@ the LCG the test uses, in the test's tensor order, run on 10 fixed ids.
 Writes tests/golden/clip_synth.f32: the last hidden state (10 x 16),
 then the pooled output (16). Needs no download.
 
-    python3 -I scripts/image/make-clip-goldens.py synth --out tests/golden
+    run-offline.sh lora scripts/image/make-clip-goldens.py synth \\
+        --out tests/golden
 
 real: FLUX.1's CLIP-L (text_encoder, BF16 upcast to F32) on the
 tokenizer's first four prompts. Writes, into --out (tests/golden/flux):
 clip_pooled.f32 (4 x 768) and clip_pooled.json (the ids).
 
-    python3 -I scripts/image/make-clip-goldens.py real \\
+    run-offline.sh lora scripts/image/make-clip-goldens.py real \\
         --model DIR/text_encoder \\
         --tokenizer DIR/tokenizer --out tests/golden/flux
 
-Tested with Python 3.12, torch 2.5.1 (CPU), transformers 4.46.3,
-ftfy 6.3.1, on black-forest-labs/FLUX.1-Kontext-dev at 24e9ded. The
-lora lock pins those versions; run each stage there, offline, as
-`run-offline.sh lora scripts/image/make-clip-goldens.py <stage> ...`.
-On an M4 Max, tok gives the committed file byte for byte (with
-FLUX.1-schnell's tokenizer folder, the same CLIP tokenizer) and synth
-gives it within float rounding (7.9e-8 relative RMS); real was not
-rerun there (no CLIP-L weights on that host).
+Made with torch 2.5.1 (CPU), transformers 4.46.3, ftfy 6.3.1, on
+black-forest-labs/FLUX.1-Kontext-dev at 24e9ded. Run each stage in the
+lora lock (torch 2.14.1, transformers 4.46.3, ftfy 6.3.1), offline. Under
+it, tok gives the committed file byte for byte (Kontext's tokenizer, and
+FLUX.1-schnell's, the same one), synth moves by 8.5e-8 and real's
+clip_pooled by 1.9e-6 relative RMS; the [clip] tests pass.
 """
 import argparse
 import json

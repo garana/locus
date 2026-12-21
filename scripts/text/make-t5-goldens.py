@@ -8,7 +8,8 @@ come from the LCG the test uses, in the test's tensor order, run on 20
 fixed ids. Writes tests/golden/t5_synth.f32 (20 x 16 floats). Needs no
 download.
 
-    python3 -I scripts/text/make-t5-goldens.py synth --out tests/golden
+    run-offline.sh lora scripts/text/make-t5-goldens.py synth \\
+        --out tests/golden
 
 real: PixArt-alpha/PixArt-XL-2-512x512's encoder (fp16 weights upcast
 to F32, about 20 GB of RAM) on three inputs:
@@ -25,11 +26,12 @@ case in order, the output rows listed in t5_encoder.json ("rows"),
 4096 floats each: every row for "prompt" and "empty", every 8th row
 for "long".
 
-    python3 -I scripts/text/make-t5-goldens.py real --model DIR/text_encoder \\
-        --tokenizer DIR/tokenizer --out tests/golden
+    run-offline.sh lora scripts/text/make-t5-goldens.py real \\
+        --model DIR/text_encoder --tokenizer DIR/tokenizer --out tests/golden
 
-Tested with Python 3.12, torch 2.5.1 (CPU), transformers 4.46.3,
-revision 50f7021.
+Made with torch 2.5.1 (CPU), transformers 4.46.3, revision 50f7021.
+The lora lock's torch 2.14.1 (M2 Pro) moves synth by 6.0e-8 and real's
+t5_encoder.f32 by 3.7e-6 relative RMS; the [t5] tests pass.
 """
 import argparse
 import json
