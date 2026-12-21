@@ -154,6 +154,7 @@ TEST_CASE("flux2 dit runs Q5_0 and Q4_0 weights", "[flux2][image][e2e]") {
     };
     // Measured on an M4 Max, the same on the CPU, Vulkan and Metal:
     // 3.7% (Q5_0) and 7.5% (Q4_0) relative RMS.
+    int ran = 0;
     for (const Q q : {Q{"flux2-klein-1x1-q5_0.gguf", 0.05},
                       Q{"flux2-klein-1x1-q4_0.gguf", 0.10}}) {
         const std::string path = kDir + "models/" + q.file;
@@ -189,5 +190,12 @@ TEST_CASE("flux2 dit runs Q5_0 and Q4_0 weights", "[flux2][image][e2e]") {
                                      0.5f, 0.0f, *leg.op);
             check_close("velocity", v, r.subspan(ni + nt + nj), q.bound);
         }
+        ++ran;
+    }
+    // With neither file the case covered nothing: say so, as the other
+    // klein cases do, rather than pass with no assertion.
+    if (ran == 0) {
+        SKIP("no flux2-klein-1x1-q5_0 / q4_0 GGUF; see "
+             "scripts/image/convert-flux2.py --dit-type --blocks 1,1");
     }
 }
