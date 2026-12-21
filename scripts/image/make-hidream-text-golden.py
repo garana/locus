@@ -14,9 +14,9 @@ the whole vocabulary as one float.
     run-offline.sh hidream scripts/image/make-hidream-text-golden.py \
         --model DIR
 
-Tested with the hidream lock (torch 2.10.0, transformers 4.57.1) on
-HiDream-ai/HiDream-O1-Image at 0b0901d9. The output's sha256 on an M4
-Max (CPU):
+Made with the hidream lock at torch 2.10.0 and transformers 4.57.1, on
+HiDream-ai/HiDream-O1-Image at 0b0901d9; its torch 2.14.1 gives the
+same file. The output's sha256 on an M4 Max (CPU):
 
   hidream_o1_text_2block.f32
     f0f9de28fba35230a75107c7e1d24be1999857c46974cb9ed63a4e7337a03cee

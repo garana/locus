@@ -20,8 +20,9 @@ and the deepstack feature (rows of 4096).
     run-offline.sh hidream scripts/image/make-hidream-vision-golden.py \
         --model DIR
 
-Tested with the hidream lock (torch 2.10.0, transformers 4.57.1) on
-HiDream-ai/HiDream-O1-Image at 0b0901d9; the sha256 is printed.
+Made with the hidream lock at torch 2.10.0 and transformers 4.57.1, on
+HiDream-ai/HiDream-O1-Image at 0b0901d9; the sha256 is printed. Its
+torch 2.14.1 gives the same file, byte for byte (M4 Max).
 """
 
 import argparse

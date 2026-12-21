@@ -350,9 +350,11 @@ Rgb8 hidream_resize_ref(const Rgb8& in, std::uint32_t side,
     if (in.w == 0 || in.h == 0 || side == 0 || patch == 0) {
         throw std::invalid_argument("hidream: empty reference image");
     }
+    // The reference runs under Pillow 13 (the hidream lock, i#1540), so
+    // every resize here takes Pillow 13's pass order (i#1553).
     Rgb8 img = in;
     while (std::min(img.w, img.h) >= 2 * side) {
-        img = resize_box(img, img.w / 2, img.h / 2);
+        img = resize_box(img, img.w / 2, img.h / 2, Pillow::v13);
     }
     const double w = img.w, h = img.h;
     const std::int64_t s_max = std::int64_t{side} * side, m = patch;
@@ -390,13 +392,13 @@ Rgb8 hidream_resize_ref(const Rgb8& in, std::uint32_t side,
     out.rgb.resize(static_cast<std::size_t>(nw) * nh * 3);
     if (s1 < s2) {
         const auto th = static_cast<std::uint32_t>(py_round(h / s1));
-        const Rgb8 r = resize_bicubic(img, out.w, th);
+        const Rgb8 r = resize_bicubic(img, out.w, th, Pillow::v13);
         const std::uint32_t top = (th - out.h) / 2;
         std::copy_n(r.rgb.begin() + std::size_t{top} * r.w * 3,
                     out.rgb.size(), out.rgb.begin());
     } else {
         const auto tw = static_cast<std::uint32_t>(py_round(w / s2));
-        const Rgb8 r = resize_bicubic(img, tw, out.h);
+        const Rgb8 r = resize_bicubic(img, tw, out.h, Pillow::v13);
         const std::uint32_t left = (tw - out.w) / 2;
         for (std::uint32_t y = 0; y < out.h; ++y) {
             std::copy_n(r.rgb.begin() + (std::size_t{y} * r.w + left) * 3,
@@ -485,7 +487,7 @@ std::vector<std::uint8_t> hidream_edit(
             throw std::invalid_argument(
                 "hidream: a reference image's aspect is too extreme");
         }
-        const Rgb8 c = resize_lanczos(r, cw, ch);
+        const Rgb8 c = resize_lanczos(r, cw, ch, Pillow::v13);
         const std::uint32_t unit = vision.patch_size();
         enc.push_back(vision.encode(vision.patches(c.rgb, ch, cw), ch / unit,
                                     cw / unit, op));
