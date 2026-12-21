@@ -145,8 +145,10 @@ TEST_CASE("qwen edit plus condition image matches the pipeline's",
         std::memcpy(&crop.rgb[std::size_t{y} * kCropW * 3],
                     &png.rgb[std::size_t{y} * png.w * 3], kCropW * 3);
     }
-    const auto r =
-        locus::image::qwen_edit_reference(crop, 1024 * 1024, 384 * 384);
+    // The Plus pipeline's Pillow (its qwen2511 lock pins Pillow 13); these
+    // sizes take the horizontal-first pass, which Pillow 12 shares.
+    const auto r = locus::image::qwen_edit_reference(
+        crop, 1024 * 1024, 384 * 384, locus::image::Pillow::v13);
     REQUIRE(r.vae_image.w == 1184);
     REQUIRE(r.vae_image.h == 896);
     REQUIRE(r.text_image.w == 448);

@@ -118,10 +118,12 @@ Flux2Pipeline::Reference Flux2Pipeline::prepare_reference(const Rgb8& img) {
     constexpr double kArea = 1024.0 * 1024.0;
     const double area = static_cast<double>(img.w) * img.h;
     if (area > kArea) {
-        // _resize_to_target_area: int() truncates, as in Python.
+        // _resize_to_target_area: int() truncates, as in Python. The
+        // reference runs in the qwen2511 lock, which pins Pillow 13.
         const double s = std::sqrt(kArea / area);
         src = resize_lanczos(img, static_cast<std::uint32_t>(img.w * s),
-                             static_cast<std::uint32_t>(img.h * s));
+                             static_cast<std::uint32_t>(img.h * s),
+                             Pillow::v13);
     }
     Reference r;
     r.w = src.w / 16 * 16;

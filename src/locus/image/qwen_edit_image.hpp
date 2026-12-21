@@ -63,11 +63,15 @@ struct EditReference {
  *     (QwenImageEditPipeline). Otherwise (QwenImageEditPlusPipeline's
  *     CONDITION_IMAGE_SIZE, 384 x 384; i#1496) from the original image
  *     LANCZOS-resized to qwen_edit_dimensions at that area.
+ * @param pillow The resizes' pass order: the Pillow of the pipeline's
+ *     reference lock (v12 for Qwen-Image-Edit, v13 for the Plus
+ *     pipelines, whose qwen2511 lock pins Pillow 13; i#1553).
  * @throws std::invalid_argument on an empty image.
  */
 EditReference qwen_edit_reference(const Rgb8& img,
                                   std::uint64_t area = 1024 * 1024,
-                                  std::uint64_t vision_area = 0);
+                                  std::uint64_t vision_area = 0,
+                                  Pillow pillow = Pillow::v12);
 
 /** The reference image as the MMDiT's second segment (i#614). */
 struct EditLatents {
