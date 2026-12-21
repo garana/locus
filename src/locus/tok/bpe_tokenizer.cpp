@@ -50,15 +50,15 @@ bool is_ws(std::uint32_t cp) {
            cp == 0x3000;
 }
 
-bool is_digit(std::uint32_t cp) {
+bool is_digit_ascii(std::uint32_t cp) {
     return cp >= '0' && cp <= '9';
 }
 
 /**
- * Letter test: exact for ASCII; non-ASCII defaults to "letter"
- * unless it is a known space (see header caveat).
+ * Loose letter test (gpt-4o only): exact for ASCII; non-ASCII is a
+ * "letter" unless it is a known space.
  */
-bool is_letter(std::uint32_t cp) {
+bool is_letter_loose(std::uint32_t cp) {
     if (cp < 0x80) {
         return (cp >= 'a' && cp <= 'z') ||
                (cp >= 'A' && cp <= 'Z');
@@ -234,6 +234,14 @@ std::vector<Chunk> pretokenize(std::string_view text,
                         pre == "deepseek-v3" || pre == "joyai-llm" ||
                         pre == "deepseek-r1-qwen" || qwen2 || gpt4o;
     const std::size_t digit_cap = qwen2 ? 1 : 3;
+    // \p{L} and \p{N} as Unicode defines them (i#1581: "a ²" splits
+    // as "a", " ", "²"); gpt-4o keeps the loose ASCII-exact test.
+    const auto is_letter = [gpt4o](std::uint32_t c) {
+        return gpt4o ? is_letter_loose(c) : is_alpha(c);
+    };
+    const auto is_digit = [gpt4o](std::uint32_t c) {
+        return gpt4o ? is_digit_ascii(c) : is_numeric(c);
+    };
     auto is_upper = [&](std::size_t k) {
         return is_letter(cps[k]) && !(cps[k] >= 'a' && cps[k] <= 'z');
     };
