@@ -15,7 +15,7 @@ vae_enc_out.f32 (the latent [16, 16, 16]).
 Made with torch 2.5.1 (CPU), diffusers 0.31.0, on
 black-forest-labs/FLUX.1-Kontext-dev at 24e9ded. The lora lock's torch
 2.14.1 (M2 Pro) moves the output by 6.8e-5 relative RMS (max abs
-2.6e-3); the [flux] tests pass.
+2.6e-3); the [flux] tests that read it pass.
 """
 import argparse
 import os
