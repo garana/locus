@@ -240,7 +240,8 @@ std::vector<float> FluxPipeline::generate_from(
         if (!vae_->has_encoder()) {
             throw std::invalid_argument("flux: the VAE GGUF has no encoder");
         }
-        const Rgb8 r = resize_lanczos(src, rw, rh);
+        // The reference runs in the lora lock, which pins Pillow 13.
+        const Rgb8 r = resize_lanczos(src, rw, rh, Pillow::v13);
         // VaeImageProcessor: bytes / 255, then 2 x - 1, channel-major.
         const std::size_t plane = std::size_t{rw} * rh;
         std::vector<float> img(plane * 3);

@@ -149,7 +149,8 @@ std::vector<float> LtxvPipeline::condition_image(const Rgb8& image,
         std::copy_n(&image.rgb[(std::size_t{y0 + y} * image.w + x0) * 3],
                     std::size_t{cw} * 3, &crop.rgb[std::size_t{y} * cw * 3]);
     }
-    const Rgb8 r = resize_bicubic(crop, width, height);
+    // The reference runs in the lora lock, which pins Pillow 13.
+    const Rgb8 r = resize_bicubic(crop, width, height, Pillow::v13);
 
     // torchvision's gaussian_blur: the normalized 1D kernel
     // exp(-x^2 / 2) at x = -1, 0, 1, its outer product, reflect padding.
