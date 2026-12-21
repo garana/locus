@@ -12,8 +12,11 @@
 #
 #   ops/apparmor/locus-unshare.sh [group]     # default: your primary group
 #
-# Every member of that group can run the copy. If your primary group is
-# shared (e.g. "users"), pass a group that has only you in it.
+# Every member of that group can run the copy, and any program they run
+# can use it to make user namespaces, not only the sandboxes. If your
+# primary group is shared (e.g. "users"), pass a group that has only you
+# in it. The profile needs AppArmor 4 (Ubuntu 24.04 has it); hosts with
+# an older AppArmor do not block user namespaces and need no profile.
 #
 # Then point the sandbox runners at the copy, e.g. in your shell profile:
 #
