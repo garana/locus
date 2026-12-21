@@ -1,35 +1,64 @@
-# Pinned by scripts' pin_by_date.py, cutoff 2024-12-01; install with --require-hashes --only-binary=:all:.
+# Pinned by scripts' pin_by_date.py, cutoff 2026-12-06, macOS arm64; install with --require-hashes --only-binary=:all:.
+# accept: GHSA-29pf-2h5f-8g72 transformers: needs a URL, a Hub download or a save the offline scripts never make
+# accept: GHSA-37mw-44qp-f5jm transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-4j2p-28q2-5m79 accelerate: path traversal in a malicious checkpoint; loads only the official checkpoints the goldens name, offline in run-offline.sh
+# accept: GHSA-4w7r-h757-3r74 transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-59p9-h35m-wg4g transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-69w3-r845-3855 transformers: Trainer is not used
+# accept: GHSA-6rvg-6v2m-4j46 transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-7wx4-6vff-v64p diffusers: remote code from a malicious repo; loads only the official checkpoints the goldens name, offline in run-offline.sh
+# accept: GHSA-9356-575x-2w9m transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-98h9-4798-4q5v diffusers: remote code from a malicious repo; loads only the official checkpoints the goldens name, offline in run-offline.sh
+# accept: GHSA-fpwr-67px-3qhx transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-jjph-296x-mrcr transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-phhr-52qp-3mj4 transformers: needs a URL, a Hub download or a save the offline scripts never make
+# accept: GHSA-q2wp-rjmx-x6x9 transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-qq3j-4f4f-9583 transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-rcv9-qm8p-9p6j transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-xrqw-3rrv-vx5w transformers: needs a URL, a Hub download or a save the offline scripts never make
+# accept: PYSEC-2024-227 transformers: malicious checkpoint of a model not a model or code path the lora-lock scripts use
+# accept: PYSEC-2024-228 transformers: malicious checkpoint of a model not a model or code path the lora-lock scripts use
+# accept: PYSEC-2024-229 transformers: malicious checkpoint of a model not a model or code path the lora-lock scripts use
+# accept: PYSEC-2025-211 transformers: malicious checkpoint of a model not a model or code path the lora-lock scripts use
+# accept: PYSEC-2025-212 transformers: malicious checkpoint of a model not a model or code path the lora-lock scripts use
+# accept: PYSEC-2025-213 transformers: malicious checkpoint of a model not a model or code path the lora-lock scripts use
+# accept: PYSEC-2025-214 transformers: malicious checkpoint of a model not a model or code path the lora-lock scripts use
+# accept: PYSEC-2025-215 transformers: malicious checkpoint of a model not a model or code path the lora-lock scripts use
+# accept: PYSEC-2025-216 transformers: malicious checkpoint of a model not a model or code path the lora-lock scripts use
+# accept: PYSEC-2025-217 transformers: malicious checkpoint of a model not a model or code path the lora-lock scripts use
+# accept: PYSEC-2025-218 transformers: malicious checkpoint of a model not a model or code path the lora-lock scripts use
+# accept: PYSEC-2026-2290 transformers: malicious checkpoint of a model not a model or code path the lora-lock scripts use
+# accept: PYSEC-2026-41 diffusers: remote code from a malicious repo; loads only the official checkpoints the goldens name, offline in run-offline.sh
 accelerate==1.1.1 \
     --hash=sha256:61edd81762131b8d4bede008643fa1e1f3bf59bec710ebda9771443e24feae02
-certifi==2024.8.30 \
-    --hash=sha256:922820b53db7a7257ffbda3f597266d435245903d80737e34f8a45ff3e3230d8
-charset-normalizer==3.4.0 \
-    --hash=sha256:0713f3adb9d03d49d365b70b84775d0a0d18e4ab08d12bc46baa6132ba78aaf6 \
-    --hash=sha256:4a51b48f42d9358460b78725283f04bddaf44a9358197b889657deba38f329db \
-    --hash=sha256:fe9f97feb71aa9896b81973a7bbada8c49501dc73e58a10fcef6663af95e5079
+certifi==2026.11.20 \
+    --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f
+charset-normalizer==3.5.3 \
+    --hash=sha256:92bf85ecec3ad6374ae50d870bd1deb34de12bc1158b5fd09036d4c435c6f58c \
+    --hash=sha256:84356c7b7ddf090e3e4692cb99fc820e6189b5f6662ca7e8589f41095cc8efca \
+    --hash=sha256:96e268b0cbda016ac519513294fcd17032264085b600abaac58b93049477e132
 diffusers==0.31.0 \
     --hash=sha256:cbc498ae63f4abfc7c3a07649cdcbee229ef2f9a9a1f0d19c9bbaf22f8d30c1f
 einops==0.8.0 \
     --hash=sha256:9572fb63046264a862693b0a87088af3bdc8c068fde03de63453cbbde245465f
-filelock==3.16.1 \
-    --hash=sha256:2082e5703d51fbf98ea75855d9d5527e33d8ff23099bec374a134febee6946b0
-fsspec==2024.10.0 \
-    --hash=sha256:03b9a6785766a4de40368b88906366755e2819e758b83705c88cd7cb5fe81871
+filelock==4.3.3 \
+    --hash=sha256:a03c1dac54ffe24bd0e8478b37aa19d8f89186a9ccc90e2acac88ad809deb3b3
+fsspec==2026.9.0 \
+    --hash=sha256:8dd6e646e99ea382bd85f97a45e6b526a442d79423a7dc673f1e2756d05fcb5f
 ftfy==6.3.1 \
     --hash=sha256:7c70eb532015cd2f9adb53f101fb6c7945988d023a085d127d1573dc49dd0083
 gguf==0.19.0 \
     --hash=sha256:70bcd10edfe697fb2dad6e40af2234b9d8ece9a41a99761405121ebda1c3c1cd
 huggingface-hub==0.26.3 \
     --hash=sha256:e66aa99e569c2d5419240a9e553ad07245a5b1300350bfbc5a4945cf7432991b
-idna==3.10 \
-    --hash=sha256:946d195a0d259cbba61165e88e65941f16e9b36ea6ddb97f00452bae8b1287d3
+idna==3.21 \
+    --hash=sha256:387ab0bbea1ee7a196ea5b24eb007bad0242cc3127fe96713939942bc9e720d7
 importlib-metadata==8.5.0 \
     --hash=sha256:45e54197d28b7a7f1559e60b95e7c567032b602131fbd588f1497f47880aa68b
-jinja2==3.1.4 \
-    --hash=sha256:bc5dd2abb727a5319567b7a813e6a2e7318c39f4f487cfe6c89c6f9c7d25197d
-markupsafe==3.0.2 \
-    --hash=sha256:9778bd8ab0a994ebf6f84c2b949e65736d5575320a17ae8984a77fab08db94cf \
-    --hash=sha256:846ade7b71e3536c4e56b386c2a47adf5741d2d8b94ec9dc3e92e5e1ee1e2225
+jinja2==3.1.6 \
+    --hash=sha256:85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67
+markupsafe==3.0.4 \
+    --hash=sha256:0930db9bdc62d22944e10b066448bb65dc9abe9112880c7cab8da54db4284d5f
 mpmath==1.3.0 \
     --hash=sha256:a0b2b9fe80bbcd81a6647ff13108738cfb482d481d826cc0e02f5b35e5c88d2c
 networkx==3.4.2 \
@@ -41,8 +70,8 @@ packaging==24.2 \
     --hash=sha256:09abb1bccd265c01f4a3aa3f7a7db064b36514d2cba19a2f694fe6150451a759
 peft==0.13.2 \
     --hash=sha256:d4e0951ec78eac11c45a051801c569913436888c578d48e5ce86996b715bc6ef
-pillow==11.0.0 \
-    --hash=sha256:084a07ef0821cfe4858fe86652fffac8e187b6ae677e9906e192aafcc1b69903
+pillow==13.0.0 \
+    --hash=sha256:fc481f742ccda20e9ed760b8f978dff50f2a4e9bc253ac167fb0a05b0783ef52
 psutil==6.1.0 \
     --hash=sha256:0895b8414afafc526712c498bd9de2b063deaac4021a3b3c34566283464aff8e
 pyyaml==6.0.2 \
@@ -50,29 +79,29 @@ pyyaml==6.0.2 \
 regex==2024.11.6 \
     --hash=sha256:52fb28f528778f184f870b7cf8f225f5eef0a8f6e3778529bdd40c7b3920796a \
     --hash=sha256:805e6b60c54bf766b251e94526ebad60b7de0c70f70a4e6210ee2891acb70bf2
-requests==2.32.3 \
-    --hash=sha256:70761cfe03c773ceb22aa2f671b4757976145175cdfca038c02654d061d6dcc6
+requests==2.34.2 \
+    --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0
 safetensors==0.4.5 \
     --hash=sha256:801183a0f76dc647f51a2d9141ad341f9665602a7899a693207a82fb102cc53e
-sentencepiece==0.2.0 \
-    --hash=sha256:ea5f536e32ea8ec96086ee00d7a4a131ce583a1b18d130711707c10e69601cb2 \
-    --hash=sha256:3212121805afc58d8b00ab4e7dd1f8f76c203ddb9dc94aa4079618a31cf5da0f
-setuptools==75.6.0 \
-    --hash=sha256:ce74b49e8f7110f9bf04883b730f4765b774ef3ef28f722cce7c273d253aaf7d
-sympy==1.13.1 \
-    --hash=sha256:db36cdc64bf61b9b24578b6f7bab1ecdd2452cf008f34faa33776680c26d66f8
+sentencepiece==0.2.1 \
+    --hash=sha256:57cae326c8727de58c85977b175af132a7138d84c764635d7e71bbee7e774133 \
+    --hash=sha256:d9381351182ff9888cc80e41c632e7e274b106f450de33d67a9e8f6043da6f76
+setuptools==84.2.1 \
+    --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
+sympy==1.14.0 \
+    --hash=sha256:e091cc3e99d2141a0ba2847328f5479b05d94a6635cb96148ccb3f34671bd8f5
 tokenizers==0.20.3 \
     --hash=sha256:282848cacfb9c06d5e51489f38ec5aa0b3cd1e247a023061945f71f41d949d73
-torch==2.5.1 \
-    --hash=sha256:8c712df61101964eb11910a846514011f0b6f5920c55dbf567bff8a34163d5b1
+torch==2.14.1 \
+    --hash=sha256:420dbf314c180ee4b86e9bc00aee5746a7d6e5bacdd7df925af671ed393f0b2e
 tqdm==4.67.1 \
     --hash=sha256:26445eca388f82e72884e0d580d5464cd801a3ea01e63e5601bdff9ba6a48de2
 transformers==4.46.3 \
     --hash=sha256:a12ef6f52841fd190a3e5602145b542d03507222f2c64ebb7ee92e8788093aef
 typing-extensions==4.12.2 \
     --hash=sha256:04e5ca0351e0f3f85c6853954072df659d0d13fac324d0072316b67d7794700d
-urllib3==2.2.3 \
-    --hash=sha256:ca899ca043dcb1bafa3e262d73aa25c465bfb49e0bd9dd5d59f1d0acba2f8fac
+urllib3==2.8.0 \
+    --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3
 wcwidth==0.2.13 \
     --hash=sha256:3da69048e4540d84af32131829ff948f1e022c1c6bdb8d6102117aac784f6859
 zipp==3.21.0 \
