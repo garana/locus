@@ -2,9 +2,9 @@
 // R8-GPU pager): each weight is uploaded once, keyed by host pointer,
 // and reused across tokens under a byte budget with LRU eviction;
 // weights too big for the budget fall back to an uncached per-call
-// upload. Kernels dequantize F32/Q8_0/Q2_K/Q4_K/Q5_K/Q6_K and the
-// IQ1_S/IQ2_XXS/IQ3_XXS/IQ4_XS families on-device (the pool stores the
-// source quantized bytes); other types delegate to scalar.
+// upload. Kernels dequantize F32/Q8_0/Q5_0/Q4_0/Q2_K/Q4_K/Q5_K/Q6_K
+// and the IQ1_S/IQ2_XXS/IQ3_XXS/IQ4_XS families on-device (the pool
+// stores the source quantized bytes); other types delegate to scalar.
 
 #include "locus/backend/cuda/cuda_common.cuh"
 #include "locus/backend/cuda/cuda_profile.cuh"
@@ -2895,6 +2895,85 @@ __global__ void matvec_batch_q5_k_kernel(const std::uint8_t* w,
     }
 }
 
+/**
+ * The 32 values of a Q4_0 (kQ5 false; 9 16-bit words: d, qs[16]) or a
+ * Q5_0 block (kQ5 true; 11 words: d, qh as two words, qs[16]), as the
+ * CPU's dot_q4_0 and dequant_block_q5_0 read them: vlo[i] is element i
+ * (the low nibble of qs[i]), vhi[i] element 16 + i (the high nibble);
+ * Q5_0 adds bit i (bit 16 + i) of qh as the fifth bit. Q4_0 subtracts
+ * 8, Q5_0 16.
+ */
+template <bool kQ5>
+__device__ inline void q4_5_0_block_values(const std::uint16_t* blk16,
+                                           float vlo[16], float vhi[16]) {
+    const std::uint32_t qh =
+        kQ5 ? (static_cast<std::uint32_t>(blk16[1]) |
+               (static_cast<std::uint32_t>(blk16[2]) << 16))
+            : 0u;
+    const std::uint16_t* qs = blk16 + (kQ5 ? 3 : 1);
+    const int bias = kQ5 ? 16 : 8;
+    for (int i = 0; i < 16; ++i) {
+        const std::uint32_t q = (qs[i / 2] >> (8 * (i % 2))) & 0xff;
+        const std::uint32_t h0 = ((qh >> i) & 1u) << 4;
+        const std::uint32_t h1 = ((qh >> (i + 16)) & 1u) << 4;
+        vlo[i] = static_cast<float>(
+            static_cast<int>((q & 0x0f) | h0) - bias);
+        vhi[i] = static_cast<float>(static_cast<int>((q >> 4) | h1) - bias);
+    }
+}
+
+/**
+ * Q4_0 (18-byte blocks, kQ5 false) or Q5_0 (22-byte blocks, kQ5 true),
+ * 32 weights a block, staged as matvec_iq4_nl_warp_kernel stages
+ * IQ4_NL: one warp per row, lane L takes blocks L, L + 32, ...; each
+ * pass the warp copies its row's 32 consecutive blocks into shared
+ * memory as 16-bit words (blocks are only 2-byte aligned), consecutive
+ * lanes reading consecutive words. Each lane sums its block (d times
+ * the sum of the values times x), and the warp sums the lanes, so the
+ * result matches the CPU only to rounding. Launch with 32 * kWarpRows
+ * threads per block.
+ */
+template <bool kQ5>
+__global__ void matvec_q4_5_0_warp_kernel(const std::uint8_t* w,
+                                          const float* x, float* out,
+                                          std::uint32_t rows,
+                                          std::uint32_t cols) {
+    constexpr std::uint32_t kWords = kQ5 ? 11 : 9;
+    __shared__ std::uint16_t sw[kWarpRows][32 * kWords];
+    const std::uint32_t lane = threadIdx.x % 32;
+    const std::uint32_t r = blockIdx.x * kWarpRows + threadIdx.x / 32;
+    if (r >= rows) {
+        return;  // a whole warp leaves together: no partial shuffles
+    }
+    std::uint16_t* mine = sw[threadIdx.x / 32];
+    const std::uint32_t nblk = cols / 32;
+    const auto* row16 = reinterpret_cast<const std::uint16_t*>(
+        w + static_cast<std::size_t>(r) * nblk * kWords * 2);
+    float acc = 0.0f;
+    for (std::uint32_t b0 = 0; b0 < nblk; b0 += 32) {
+        const std::uint32_t nb = min(32u, nblk - b0);
+        for (std::uint32_t i = lane; i < nb * kWords; i += 32) {
+            mine[i] =
+                __ldg(row16 + static_cast<std::size_t>(b0) * kWords + i);
+        }
+        __syncwarp();
+        if (lane < nb) {
+            const std::uint32_t b = b0 + lane;
+            const std::uint16_t* blk16 = mine + lane * kWords;
+            const float d = __half2float(__ushort_as_half(blk16[0]));
+            float vlo[16], vhi[16];
+            q4_5_0_block_values<kQ5>(blk16, vlo, vhi);
+            acc += iq4_nl_block_dot(d, vlo, vhi,
+                                    x + static_cast<std::size_t>(b) * 32);
+        }
+        __syncwarp();  // the next pass overwrites this warp's slice
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        out[r] = acc;
+    }
+}
+
 /** Batched matvec_iq4_nl_warp_kernel: the same shared-memory staging of
  *  32 blocks per pass, read once for all n tokens; each lane looks its
  *  block's 32 codebook values up once, then per token sums them in the
@@ -2935,6 +3014,62 @@ __global__ void matvec_batch_iq4_nl_kernel(const std::uint8_t* w,
             const float d = __half2float(__ushort_as_half(blk16[0]));
             float vlo[16], vhi[16];
             iq4_nl_block_values(blk16, skv, vlo, vhi);
+            for (std::uint32_t t = 0; t < n; ++t) {
+                acc[t] += iq4_nl_block_dot(
+                    d, vlo, vhi,
+                    x + static_cast<std::size_t>(t) * cols +
+                        static_cast<std::size_t>(b) * 32);
+            }
+        }
+        __syncwarp();  // the next pass overwrites this warp's slice
+    }
+    for (std::uint32_t t = 0; t < n; ++t) {
+        const float s = warp_sum(acc[t]);
+        if (lane == 0) {
+            out[static_cast<std::size_t>(r) * n + t] = s;
+        }
+    }
+}
+
+/** Batched matvec_q4_5_0_warp_kernel: the same shared-memory staging of
+ *  32 blocks per pass, read once for all n tokens; each lane decodes
+ *  its block once, then per token sums it in the per-token kernel's
+ *  order, with the same warp sum, so the result is byte-identical to n
+ *  per-token calls. Launch with 32 * kWarpRows threads per block. */
+template <bool kQ5>
+__global__ void matvec_batch_q4_5_0_kernel(const std::uint8_t* w,
+                                           const float* x, float* out,
+                                           std::uint32_t rows,
+                                           std::uint32_t cols,
+                                           std::uint32_t n) {
+    constexpr std::uint32_t kWords = kQ5 ? 11 : 9;
+    __shared__ std::uint16_t sw[kWarpRows][32 * kWords];
+    const std::uint32_t lane = threadIdx.x % 32;
+    const std::uint32_t r = blockIdx.x * kWarpRows + threadIdx.x / 32;
+    if (r >= rows) {
+        return;  // a whole warp leaves together: no partial shuffles
+    }
+    std::uint16_t* mine = sw[threadIdx.x / 32];
+    const std::uint32_t nblk = cols / 32;
+    const auto* row16 = reinterpret_cast<const std::uint16_t*>(
+        w + static_cast<std::size_t>(r) * nblk * kWords * 2);
+    float acc[kMaxBatch];
+    for (std::uint32_t t = 0; t < n; ++t) {
+        acc[t] = 0.0f;
+    }
+    for (std::uint32_t b0 = 0; b0 < nblk; b0 += 32) {
+        const std::uint32_t nb = min(32u, nblk - b0);
+        for (std::uint32_t i = lane; i < nb * kWords; i += 32) {
+            mine[i] =
+                __ldg(row16 + static_cast<std::size_t>(b0) * kWords + i);
+        }
+        __syncwarp();
+        if (lane < nb) {
+            const std::uint32_t b = b0 + lane;
+            const std::uint16_t* blk16 = mine + lane * kWords;
+            const float d = __half2float(__ushort_as_half(blk16[0]));
+            float vlo[16], vhi[16];
+            q4_5_0_block_values<kQ5>(blk16, vlo, vhi);
             for (std::uint32_t t = 0; t < n; ++t) {
                 acc[t] += iq4_nl_block_dot(
                     d, vlo, vhi,
@@ -3889,7 +4024,9 @@ enum class Kind {
     kIQ4_NL,
     kIQ1_M,
     kTQ1_0,
-    kTQ2_0
+    kTQ2_0,
+    kQ4_0,
+    kQ5_0
 };
 
 /** Device lookup tables threaded to the grid/codebook kernels; unused
@@ -4034,6 +4171,16 @@ void launch_kernel(Kind kind, const void* dw,
             matvec_tq2_0_kernel<<<blocks, threads>>>(
                 dwb, dxf, doutf, rows, cols);
             break;
+        case Kind::kQ4_0:
+            matvec_q4_5_0_warp_kernel<false><<<
+                (rows + kWarpRows - 1) / kWarpRows, 32 * kWarpRows>>>(
+                dwb, dxf, doutf, rows, cols);
+            break;
+        case Kind::kQ5_0:
+            matvec_q4_5_0_warp_kernel<true><<<
+                (rows + kWarpRows - 1) / kWarpRows, 32 * kWarpRows>>>(
+                dwb, dxf, doutf, rows, cols);
+            break;
     }
 }
 
@@ -4156,6 +4303,12 @@ std::size_t device_weight_bytes(const Mat& w) {
         case gguf::TensorType::kTQ2_0:
             return static_cast<std::size_t>(w.rows) *
                    (w.cols / 256ull) * 66ull;
+        case gguf::TensorType::kQ4_0:
+            return static_cast<std::size_t>(w.rows) *
+                   (w.cols / 32ull) * 18ull;
+        case gguf::TensorType::kQ5_0:
+            return static_cast<std::size_t>(w.rows) *
+                   (w.cols / 32ull) * 22ull;
         default:
             return 0;
     }
@@ -4195,6 +4348,10 @@ Kind kind_for(gguf::TensorType t) {
             return Kind::kTQ1_0;
         case gguf::TensorType::kTQ2_0:
             return Kind::kTQ2_0;
+        case gguf::TensorType::kQ4_0:
+            return Kind::kQ4_0;
+        case gguf::TensorType::kQ5_0:
+            return Kind::kQ5_0;
         default:
             return Kind::kF32;
     }
@@ -4210,6 +4367,8 @@ bool has_batch_kernel(gguf::TensorType type) {
         case gguf::TensorType::kQ8_0:
         case gguf::TensorType::kIQ4_NL:
         case gguf::TensorType::kIQ4_XS:
+        case gguf::TensorType::kQ4_0:
+        case gguf::TensorType::kQ5_0:
             return true;
         default:
             return false;
@@ -4240,6 +4399,14 @@ bool launch_batch(gguf::TensorType type, const std::uint8_t* w,
         case gguf::TensorType::kIQ4_XS:
             matvec_batch_iq4_xs_kernel<<<blocks, 32 * kWarpRows>>>(
                 w, kvalues, x, out, rows, cols, n);
+            return true;
+        case gguf::TensorType::kQ4_0:
+            matvec_batch_q4_5_0_kernel<false><<<blocks, 32 * kWarpRows>>>(
+                w, x, out, rows, cols, n);
+            return true;
+        case gguf::TensorType::kQ5_0:
+            matvec_batch_q4_5_0_kernel<true><<<blocks, 32 * kWarpRows>>>(
+                w, x, out, rows, cols, n);
             return true;
         default:
             return false;  // has_batch_kernel and this switch disagree
@@ -4927,7 +5094,7 @@ bool tables_for(gguf::TensorType type, CudaTables& t) {
             t.kvalues = device_kvalues_iq4nl();
             return t.kvalues != nullptr;
         default:
-            return true;  // F32/Q8_0/Q2_K/Q4_K/Q5_K/Q6_K need none
+            return true;  // F32/Q8_0/Q5_0/Q4_0/Q2_K/K-quants need none
     }
 }
 
@@ -5026,8 +5193,8 @@ void matvec_batch_cuda(const Mat& w, std::span<const float> x_batch,
                        std::span<float> out_batch, std::uint32_t n) {
     ensure_device();
     // Q4_K/Q6_K/Q8_0 get the prefill tile, one launch for all n tokens;
-    // Q5_K/IQ4_NL/IQ4_XS the register-blocked kernel, one launch per
-    // kMaxBatch tokens; other types (incl F32)
+    // Q5_K/IQ4_NL/IQ4_XS/Q4_0/Q5_0 the register-blocked kernel, one
+    // launch per kMaxBatch tokens; other types (incl F32)
     // fall back to n matvec_cuda() calls scattered to row-major: the
     // same-backend fallback rule, so batched stays byte-identical to
     // per-token.
