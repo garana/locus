@@ -64,8 +64,10 @@ std::pair<std::uint32_t, std::uint32_t> qwen_vl_size(
 QwenVlImage qwen_vl_image(const QwenVision& v, const Rgb8& img,
                           std::uint64_t max_pixels) {
     const auto [h, w] = qwen_vl_size(v, img, max_pixels);
-    const Rgb8 sized =
-        (w == img.w && h == img.h) ? img : resize_bicubic(img, w, h);
+    // The reference runs in the vl lock, which pins Pillow 13 (i#1553).
+    const Rgb8 sized = (w == img.w && h == img.h)
+                           ? img
+                           : resize_bicubic(img, w, h, Pillow::v13);
     QwenVlImage out;
     out.patches = v.patches(sized.rgb, h, w);
     out.gh = h / v.patch_size();
