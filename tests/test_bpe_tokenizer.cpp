@@ -275,6 +275,22 @@ TEST_CASE("is_alpha is Unicode's letter category", "[tok]") {
     }
 }
 
+// The binary search of is_numeric: ASCII digits, the first and last
+// non-ASCII ranges' ends, and their neighbours.
+TEST_CASE("is_numeric is Unicode's number category", "[tok]") {
+    using locus::tok::is_numeric;
+    for (std::uint32_t c : {0x30u, 0x39u, 0xB2u, 0xB3u, 0x663u, 0x1FBF0u,
+                            0x1FBF9u}) {
+        INFO("cp " << c);
+        REQUIRE(is_numeric(c));
+    }
+    for (std::uint32_t c : {0x2Fu, 0x3Au, 0x61u, 0xB1u, 0xB4u, 0x1FBEFu,
+                            0x1FBFAu, 0x10FFFFu}) {
+        INFO("cp " << c);
+        REQUIRE_FALSE(is_numeric(c));
+    }
+}
+
 // i#1581: FLUX.2 dev's Mistral tokenizer (tekken) is Llama 3's split
 // (pre llama-bpe) over a 131072-token BPE, token-exact against the HF
 // tokenizer; the ids come from scripts/image/make-flux2-dev-tok-golden.py.
