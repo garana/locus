@@ -18,9 +18,10 @@ pairs, from one of:
 
 - transformers' XLMRobertaForSequenceClassification (4.46.3, torch
   2.5.1, float32) on the original weights, BAAI/bge-reranker-v2-m3 at
-  commit 953dc6f (model.safetensors sha256 d9e3e081...edb5286); the
-  lora lock pins those versions and gives the committed file byte for
-  byte:
+  commit 953dc6f (model.safetensors sha256 d9e3e081...edb5286). The
+  committed file was made under torch 2.5.1, and reproduced byte for
+  byte under it; the lora lock's torch 2.14.1 moves it by 3.3e-7
+  relative RMS (M2 Pro); the [rerank] tests pass:
 
     run-offline.sh lora scripts/text/make-rerank-golden.py --hf DIR \\
         --out tests/golden/bge_rerank_hf.json

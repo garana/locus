@@ -17,11 +17,12 @@ Writes, into --out (tests/golden/lora):
 - dit_CASE.f32: the output, n_img x 16, for each case below;
 - dit_cases.json: each case's LoRAs, as [[NAME, strength], ...].
 
-    python3 -I scripts/image/make-lora-dit-goldens.py \\
+    run-offline.sh lora scripts/image/make-lora-dit-goldens.py \\
         --golden tests/golden --out tests/golden/lora
 
-Tested with Python 3.12, torch 2.5.1 (CPU), diffusers 0.31.0, gguf
-0.19.0, numpy 2.1.3.
+Made with torch 2.5.1 (CPU), diffusers 0.31.0, gguf 0.19.0, numpy
+2.1.3. The lora lock's torch 2.14.1 moves the three outputs by at most
+1.8e-7 relative RMS on an M4 Max (test_flux_lora.cpp allows 1e-4).
 """
 import argparse
 import json

@@ -29,7 +29,7 @@ into --out (tests/golden/ltxv):
 - pipeline_frames.u8: frames 0, 8 and 16 of the decoded stochastic
   clip, each 160 x 256 x 3 row-major RGB bytes.
 
-    python3 -I scripts/video/make-ltxv-pipeline-goldens.py \\
+    run-offline.sh lora scripts/video/make-ltxv-pipeline-goldens.py \\
         --ltx-src LTX-Video --ckpt ltxv-2b-0.9.8-distilled.safetensors \\
         --t5-dir pixart --out tests/golden/ltxv
 
@@ -49,8 +49,9 @@ reference samples it; i2v.json records the distribution's std). Writes:
 - i2v_cond_noise.f32: the 8 steps' frame-0 noise, [8, 128, 5, 8];
 - i2v_latent.f32: the latent after the 8 steps, [128, 3, 5, 8].
 
-Tested with Python 3.12, torch 2.5.1 (CPU), diffusers 0.31.0,
-transformers 4.46.3, einops, on Lightricks/LTX-Video at 4b2d053.
+Made with torch 2.5.1 (CPU), diffusers 0.31.0, transformers 4.46.3,
+einops, on Lightricks/LTX-Video at 4b2d053; not rerun under the lora
+lock's torch 2.14.1.
 """
 import argparse
 import gc

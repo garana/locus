@@ -10,8 +10,8 @@ tests/test_t5_tokenizer.cpp can check locus's tokenizer id for id
 Needs the tokenizer directory of PixArt-alpha/PixArt-XL-2-512x512
 (spiece.model, added_tokens.json, special_tokens_map.json,
 tokenizer_config.json), revision 50f7021; the lora lock (transformers
-4.46.3, sentencepiece 0.2.0) reproduces the committed file byte for
-byte:
+4.46.3, sentencepiece 0.2.1, torch 2.14.1) reproduces the committed
+file byte for byte (M2 Pro):
 
     run-offline.sh lora scripts/text/make-t5-tok-golden.py \\
         --tokenizer DIR/tokenizer --out tests/golden/t5_tokenizer.jsonl

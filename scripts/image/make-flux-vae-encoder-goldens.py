@@ -9,11 +9,13 @@ of sines, so the encoder sees structure rather than noise). Writes, into
 --out (tests/golden/flux): vae_enc_in.f32 (the image) and
 vae_enc_out.f32 (the latent [16, 16, 16]).
 
-    python3 -I scripts/image/make-flux-vae-encoder-goldens.py \\
+    run-offline.sh lora scripts/image/make-flux-vae-encoder-goldens.py \\
         --vae DIR/FLUX.1-Kontext-dev/vae --out tests/golden/flux
 
-Tested with Python 3.12, torch 2.5.1 (CPU), diffusers 0.31.0, on
-black-forest-labs/FLUX.1-Kontext-dev at 24e9ded.
+Made with torch 2.5.1 (CPU), diffusers 0.31.0, on
+black-forest-labs/FLUX.1-Kontext-dev at 24e9ded. The lora lock's torch
+2.14.1 (M2 Pro) moves the output by 6.8e-5 relative RMS (max abs
+2.6e-3); the [flux] tests that read it pass.
 """
 import argparse
 import os

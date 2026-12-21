@@ -13,13 +13,15 @@ then AutoencoderKL.decode in F32) of a seeded [16, 16, 16] latent.
 Writes vae_in.f32 (the latent, before the scale and shift) and
 vae_out.f32 (the image [3, 128, 128]).
 
-    python3 -I scripts/image/make-flux-sampler-goldens.py \\
+    run-offline.sh lora scripts/image/make-flux-sampler-goldens.py \\
         --model DIR/FLUX.1-Kontext-dev --schnell DIR/FLUX.1-schnell \\
         --out tests/golden/flux
 
-Tested with Python 3.12, torch 2.5.1 (CPU), diffusers 0.31.0, on
+Made with torch 2.5.1 (CPU), diffusers 0.31.0, on
 black-forest-labs/FLUX.1-Kontext-dev at 24e9ded and FLUX.1-schnell at
-741f7c3.
+741f7c3. The lora lock's torch 2.14.1 (M2 Pro) moves sampler.json by
+1.9e-11 and vae_out by 9.1e-7 relative RMS; the [flux] tests that read
+them pass.
 """
 import argparse
 import json

@@ -4,9 +4,10 @@ then the greedy continuation of N tokens. The reference of
 tests/test_model_e2e.cpp's qwen2 golden (i#535): exact arithmetic on the
 same quantized weights, with no rounding of the activations.
 
-Needs gguf 0.19.0 and torch 2.5.1 (the lora venv, scripts/pyenv):
+Needs gguf 0.19.0 and torch, in the lora lock (scripts/pyenv), offline;
+its torch 2.14.1 prints the same output as torch 2.5.1 did:
 
-    python3 -I scripts/text/make-qwen2-q8-ref.py \\
+    run-offline.sh lora scripts/text/make-qwen2-q8-ref.py \\
         tests/models/qwen2.5-0.5b-instruct-q8_0.gguf 12522,5193,264,882 32
 """
 import sys

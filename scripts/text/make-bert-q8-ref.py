@@ -14,10 +14,12 @@ For a reranker (pooling_type 4, i#503) --texts is a rerank golden
 (scripts/text/make-rerank-golden.py) and the output holds its queries with
 the float64 scores.
 
-Needs gguf 0.19.0 and torch 2.5.1 (the lora venv, scripts/pyenv) and llama.cpp's
-llama-tokenize (build 12110, commit cd959bae9):
+Needs gguf 0.19.0 and torch, in the lora lock (scripts/pyenv), and
+llama.cpp's llama-tokenize (build 12110, commit cd959bae9). The lock's
+torch 2.14.1 gives the bge-m3, bge-small, e5 and reranker references
+within 1e-15 of torch 2.5.1's (float64 rounding; M2 Pro):
 
-    python3 -I scripts/text/make-bert-q8-ref.py \\
+    run-offline.sh lora scripts/text/make-bert-q8-ref.py \\
         --model tests/models/bge-m3-q8_0.gguf \\
         --llama-tokenize /opt/homebrew/bin/llama-tokenize \\
         --texts tests/golden/bge_m3_embd.json \\

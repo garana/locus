@@ -12,7 +12,8 @@ with different timesteps and caption masks. Writes, into --out:
   states [2, 6, 32];
 - pixart_synth_out.f32: the output [2, 8, 8, 8].
 
-    python3 -I scripts/image/make-pixart-dit-goldens.py synth --out tests/golden
+    run-offline.sh lora scripts/image/make-pixart-dit-goldens.py synth \\
+        --out tests/golden
 
 real: trims the pipeline goldens of scripts/image/make-pixart-goldens.py
 (--goldens DIR, holding index.json) to what the DiT test reads, into
@@ -25,11 +26,12 @@ real: trims the pipeline goldens of scripts/image/make-pixart-goldens.py
   same latent);
 - dit_out.f32: the DiT output [2, 8, 64, 64].
 
-    python3 -I scripts/image/make-pixart-dit-goldens.py real \\
+    run-offline.sh lora scripts/image/make-pixart-dit-goldens.py real \\
         --goldens DIR/goldens --out tests/golden/pixart
 
-Tested with Python 3.12, torch 2.5.1 (CPU), diffusers 0.31.0, gguf
-0.19.0.
+Made with torch 2.5.1 (CPU), diffusers 0.31.0, gguf 0.19.0. The lora
+lock's torch 2.14.1 (M2 Pro) gives real byte for byte and moves synth
+by 2.2e-6 relative RMS; the [pixart] tests pass.
 """
 import argparse
 import json

@@ -28,14 +28,16 @@ real T5 states; no T5 needed). Writes, into --out (tests/golden/ltxv):
 The reference is the official package at a pinned commit, given as a
 source checkout (--ltx-src, the directory holding ltx_video/):
 
-    python3 -I scripts/video/make-ltxv-dit-goldens.py synth \\
+    run-offline.sh lora scripts/video/make-ltxv-dit-goldens.py synth \\
         --ltx-src LTX-Video --out tests/golden
-    python3 -I scripts/video/make-ltxv-dit-goldens.py real \\
+    run-offline.sh lora scripts/video/make-ltxv-dit-goldens.py real \\
         --ltx-src LTX-Video --ckpt ltxv-2b-0.9.8-distilled.safetensors \\
         --out tests/golden/ltxv
 
-Tested with Python 3.12, torch 2.5.1 (CPU), diffusers 0.31.0, einops,
-gguf 0.19.0, on Lightricks/LTX-Video at 4b2d053.
+Made with torch 2.5.1 (CPU), diffusers 0.31.0, einops, gguf 0.19.0, on
+Lightricks/LTX-Video at 4b2d053. The lora lock's torch 2.14.1 (M2 Pro)
+moves synth by 2.8e-6 and real by 4.1e-6 relative RMS; the [ltxv]
+tests pass.
 """
 import argparse
 import json

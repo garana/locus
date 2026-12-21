@@ -10,9 +10,12 @@ holds, as [1, 4, 16, 16] float32 arrays in order: the start latent,
 then for each of the 8 steps the noise prediction fed in and the
 latent that step() returned.
 
-    python3 -I scripts/image/make-pixart-sampler-goldens.py --out tests/golden
+    run-offline.sh lora scripts/image/make-pixart-sampler-goldens.py \\
+        --out tests/golden
 
-Tested with Python 3.12, torch 2.5.1 (CPU), diffusers 0.31.0.
+Made with torch 2.5.1 (CPU), diffusers 0.31.0. The lora lock's torch
+2.14.1 (M2 Pro) moves the .f32 by 2.3e-7 relative RMS and the .json by
+4.4e-9; the [pixart] tests pass.
 """
 import argparse
 import json
