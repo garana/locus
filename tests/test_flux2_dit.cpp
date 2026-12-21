@@ -142,3 +142,52 @@ TEST_CASE("flux2 dit matches diffusers on a real double and single block",
                                 locus::backend::best_backend().ops),
                       std::invalid_argument);
 }
+
+// i#1584: the same block pair with its weights as Q5_0 and Q4_0
+// (convert-flux2.py --dit-type q5_0 / q4_0 --blocks 1,1), which FLUX.2
+// dev's 32B DiT needs on a 36 GB host, against the same float32
+// reference: the velocity within a bound per type, on each leg.
+TEST_CASE("flux2 dit runs Q5_0 and Q4_0 weights", "[flux2][image][e2e]") {
+    struct Q {
+        const char* file;
+        double bound;
+    };
+    // Measured on an M4 Max, the same on the CPU, Vulkan and Metal:
+    // 3.7% (Q5_0) and 7.5% (Q4_0) relative RMS.
+    for (const Q q : {Q{"flux2-klein-1x1-q5_0.gguf", 0.05},
+                      Q{"flux2-klein-1x1-q4_0.gguf", 0.10}}) {
+        const std::string path = kDir + "models/" + q.file;
+        if (!std::filesystem::exists(path)) {
+            WARN(q.file << " absent; see scripts/image/convert-flux2.py "
+                           "--dit-type --blocks 1,1");
+            continue;
+        }
+        constexpr std::uint32_t kGh = 4, kGw = 6, kTxt = 5;
+        constexpr std::uint32_t n_img = kGh * kGw;
+        const auto g = locus::gguf::GgufFile::open(path);
+        const auto d = Flux2Dit::load(g);
+        const auto x = lcg(777, std::size_t{n_img} * d.channels(), 4.0f);
+        const auto text =
+            lcg(999, std::size_t{kTxt} * d.text_width(), 4.0f);
+        std::vector<float> img_ids, txt_ids;
+        for (std::uint32_t r = 0; r < kGh; ++r) {
+            for (std::uint32_t c = 0; c < kGw; ++c) {
+                img_ids.insert(img_ids.end(),
+                               {0.0f, float(r), float(c), 0.0f});
+            }
+        }
+        for (std::uint32_t l = 0; l < kTxt; ++l) {
+            txt_ids.insert(txt_ids.end(), {0.0f, 0.0f, 0.0f, float(l)});
+        }
+        const std::size_t w = d.width();
+        const std::size_t ni = n_img * w, nt = kTxt * w, nj = ni + nt;
+        const auto ref = read_f32(kDir + "golden/flux2_klein_dit_1x1.f32");
+        const std::span<const float> r(ref);
+        for (const Leg& leg : legs()) {
+            INFO(q.file << " on " << leg.name);
+            const auto v = d.forward(x, img_ids, n_img, text, txt_ids, kTxt,
+                                     0.5f, 0.0f, *leg.op);
+            check_close("velocity", v, r.subspan(ni + nt + nj), q.bound);
+        }
+    }
+}

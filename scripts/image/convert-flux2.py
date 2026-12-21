@@ -13,7 +13,7 @@ to GGUFs locus reads. So far (i#1499):
   decoder's x / scaling + shift then changes nothing).
 - --dit-out (i#1501): the transformer (Flux2Transformer2DModel) as a
   "flux2" GGUF, image::Flux2Dit's layout: diffusers' tensor names, the
-  2-D weights BF16 (or Q8_0 with --dit-type q8_0), the norms F32; the
+  2-D weights BF16 (or Q8_0, Q5_0, Q4_0 with --dit-type), the norms F32; the
   sizes as flux2.* keys. --blocks D,S keeps the first D double and S
   single blocks (a small real-weight model for tests).
 - --text-out (i#1503): the text encoder (Qwen3ForCausalLM, Qwen3-4B
@@ -124,10 +124,10 @@ def write_vae(path, mdir, f1):
     f1.finish(w)
 
 
-def write_dit(path, mdir, f1, q8, blocks):
+def write_dit(path, mdir, f1, qtype, blocks):
     """The transformer as a "flux2" GGUF: diffusers' tensor names, 2-D
-    weights BF16 (or Q8_0), vectors F32. blocks: (doubles, singles) to
-    keep, or None for all."""
+    weights BF16 (or qtype: "q8_0", "q5_0" or "q4_0"), vectors F32.
+    blocks: (doubles, singles) to keep, or None for all."""
     from gguf import GGMLQuantizationType, quants
     t = f1.config(mdir / "transformer")
     if t.get("_class_name") != "Flux2Transformer2DModel":
@@ -172,14 +172,15 @@ def write_dit(path, mdir, f1, q8, blocks):
                 return int(name[len(pre):].split(".")[0]) < n
         return True
 
+    q = {"q8_0": GGMLQuantizationType.Q8_0,
+         "q5_0": GGMLQuantizationType.Q5_0,
+         "q4_0": GGMLQuantizationType.Q4_0}.get(qtype)
     n = 0
     for name, a in float_tensors(mdir / "transformer", f1):
         if not kept(name):
             continue
-        if a.ndim == 2 and q8:
-            w.add_tensor(name, quants.quantize(f1.to_f32(a),
-                                               GGMLQuantizationType.Q8_0),
-                         raw_dtype=GGMLQuantizationType.Q8_0)
+        if a.ndim == 2 and q is not None:
+            w.add_tensor(name, quants.quantize(f1.to_f32(a), q), raw_dtype=q)
         elif a.ndim == 2 and a.dtype == np.uint16:
             w.add_tensor(name, a, raw_dtype=GGMLQuantizationType.BF16)
         elif a.ndim == 2:
@@ -306,7 +307,8 @@ def main():
                     help="the diffusers pipeline directory")
     ap.add_argument("--vae-out", help="the VAE GGUF")
     ap.add_argument("--dit-out", help="the transformer GGUF")
-    ap.add_argument("--dit-type", choices=("bf16", "q8_0"), default="bf16",
+    ap.add_argument("--dit-type", choices=("bf16", "q8_0", "q5_0", "q4_0"),
+                    default="bf16",
                     help="the transformer's 2-D weight type (default bf16)")
     ap.add_argument("--blocks", metavar="D,S",
                     help="keep the first D double and S single blocks "
@@ -331,7 +333,7 @@ def main():
             blocks = tuple(int(x) for x in a.blocks.split(","))
             if len(blocks) != 2:
                 sys.exit("--blocks takes D,S")
-        write_dit(pathlib.Path(a.dit_out), mdir, f1, a.dit_type == "q8_0",
+        write_dit(pathlib.Path(a.dit_out), mdir, f1, a.dit_type,
                   blocks)
         print("wrote", a.dit_out)
     if a.text_out:
