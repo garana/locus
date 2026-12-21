@@ -1,16 +1,42 @@
-# Pinned by scripts' pin_by_date.py, cutoff 2026-10-15; install with --require-hashes --only-binary=:all:.
+# Pinned by scripts' pin_by_date.py, cutoff 2026-12-06, macOS arm64; install with --require-hashes --only-binary=:all:.
+# accept: GHSA-29pf-2h5f-8g72 transformers: needs a URL, a Hub download or a tokenizer save, which the offline scripts never make
+# accept: GHSA-37mw-44qp-f5jm transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-4w7r-h757-3r74 transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-59p9-h35m-wg4g transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-69w3-r845-3855 transformers: Trainer is not used
+# accept: GHSA-6rvg-6v2m-4j46 transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-9356-575x-2w9m transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-fpwr-67px-3qhx transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-jjph-296x-mrcr transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-phhr-52qp-3mj4 transformers: needs a URL, a Hub download or a tokenizer save, which the offline scripts never make
+# accept: GHSA-q2wp-rjmx-x6x9 transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-qq3j-4f4f-9583 transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-rcv9-qm8p-9p6j transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-xrqw-3rrv-vx5w transformers: needs a URL, a Hub download or a tokenizer save, which the offline scripts never make
+# accept: PYSEC-2024-227 transformers: malicious checkpoint of a model these scripts do not use
+# accept: PYSEC-2024-228 transformers: malicious checkpoint of a model these scripts do not use
+# accept: PYSEC-2024-229 transformers: malicious checkpoint of a model these scripts do not use
+# accept: PYSEC-2025-211 transformers: malicious checkpoint of a model these scripts do not use
+# accept: PYSEC-2025-212 transformers: malicious checkpoint of a model these scripts do not use
+# accept: PYSEC-2025-213 transformers: malicious checkpoint of a model these scripts do not use
+# accept: PYSEC-2025-214 transformers: malicious checkpoint of a model these scripts do not use
+# accept: PYSEC-2025-215 transformers: malicious checkpoint of a model these scripts do not use
+# accept: PYSEC-2025-216 transformers: malicious checkpoint of a model these scripts do not use
+# accept: PYSEC-2025-217 transformers: malicious checkpoint of a model these scripts do not use
+# accept: PYSEC-2025-218 transformers: malicious checkpoint of a model these scripts do not use
+# accept: PYSEC-2026-2290 transformers: malicious checkpoint of a model these scripts do not use
 attrdict==2.0.1 \
     --hash=sha256:9432e3498c74ff7e1b20b3d93b45d766b71cbffa90923496f82c4ae38b92be34
-certifi==2026.7.22 \
-    --hash=sha256:62f22742b58a1a33014a2b6b706588a8d7e2a88ae7bd1a6ebe8c992928483775
+certifi==2026.11.20 \
+    --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f
 charset-normalizer==3.5.2 \
     --hash=sha256:ed2a239c0ea213acc1908150a3037257083c7c083128f1a4cec2ec4b97dca491 \
     --hash=sha256:4275811936e2f06feff5e598fb42a1b7ae852da8e39605211892b56b81a34efd \
     --hash=sha256:b6b751274acb69d77b3323d6b7dbaa3c7fdfc1eb829b7eb61d262f32e1af9685
 einops==0.8.2 \
     --hash=sha256:54058201ac7087911181bfec4af6091bb59380360f069276601256a76af08193
-filelock==4.2.0 \
-    --hash=sha256:2ff5690882e8cdb00ef31fb3d01a3094c29f30985426c59495afb1733f3b7238
+filelock==4.3.3 \
+    --hash=sha256:a03c1dac54ffe24bd0e8478b37aa19d8f89186a9ccc90e2acac88ad809deb3b3
 fsspec==2026.9.0 \
     --hash=sha256:8dd6e646e99ea382bd85f97a45e6b526a442d79423a7dc673f1e2756d05fcb5f
 gguf==0.19.0 \
@@ -34,8 +60,8 @@ numpy==2.2.6 \
     --hash=sha256:894b3a42502226a1cac872f840030665f33326fc3dac8e57c607905773cdcde3
 packaging==26.3 \
     --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
-pillow==12.3.0 \
-    --hash=sha256:ffd0c5368496f41b0944be820fcb7a838aa6e623d250b01acf2643939c3f99d7
+pillow==13.0.0 \
+    --hash=sha256:fc481f742ccda20e9ed760b8f978dff50f2a4e9bc253ac167fb0a05b0783ef52
 pyyaml==6.0.3 \
     --hash=sha256:fc09d0aa354569bc501d4e787133afc08552722d3ab34836a80547331bb5d4a0
 regex==2026.9.29 \
@@ -45,8 +71,8 @@ requests==2.34.2 \
     --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0
 safetensors==0.8.0 \
     --hash=sha256:c80201d22cbf405b80647a60ada77bba06c8fba2da2743ba1e89cdcc39a81f25
-setuptools==84.0.0 \
-    --hash=sha256:51a52592b3b99e102b609654876bd65f19f999935166d1352678931132b0c670
+setuptools==84.2.1 \
+    --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
 six==1.17.0 \
     --hash=sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274
 sympy==1.14.0 \
