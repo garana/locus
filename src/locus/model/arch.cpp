@@ -94,13 +94,26 @@ void attend_quantized(const kv::PagedKvCache& cache,
 // llama (dense or Mixtral-style MoE, GQA attention)
 // ----------------------------------------------------------------
 
-void llama_hparams(const gguf::GgufFile&, const std::string&,
+void llama_hparams(const gguf::GgufFile& g, const std::string& p,
                    Hparams& hp) {
     hp.arch = Arch::kLlama;
-    if (hp.n_heads == 0 || hp.n_embd % hp.n_heads != 0) {
+    if (hp.n_heads == 0) {
         throw gguf::Error("invalid head configuration");
     }
-    hp.head_dim = hp.n_embd / hp.n_heads;
+    // attention.key_length, when given, sets the head size (Mistral
+    // Small 3.1: 128, not 5120 / 32), so q is n_heads * head_dim wide.
+    const auto klen = g.get_uint(p + "attention.key_length");
+    const auto vlen = g.get_uint(p + "attention.value_length");
+    if (klen) {
+        hp.head_dim = static_cast<std::uint32_t>(*klen);
+    } else if (hp.n_embd % hp.n_heads == 0) {
+        hp.head_dim = hp.n_embd / hp.n_heads;
+    } else {
+        throw gguf::Error("invalid head configuration");
+    }
+    if (hp.head_dim == 0 || (vlen && *vlen != hp.head_dim)) {
+        throw gguf::Error("llama: unsupported key/value lengths");
+    }
     if (hp.n_kv_heads == 0 || hp.n_heads % hp.n_kv_heads != 0) {
         throw gguf::Error("invalid kv head configuration");
     }
@@ -115,12 +128,11 @@ void llama_attention_tensors(const gguf::GgufFile& g,
                              const Hparams& hp,
                              TransformerModel::Layer& lay) {
     const std::uint32_t kv_dim = hp.n_kv_heads * hp.head_dim;
-    lay.wq = need_mat(g, bp + "attn_q.weight", hp.n_embd,
-                      hp.n_embd);
+    const std::uint32_t q_dim = hp.n_heads * hp.head_dim;
+    lay.wq = need_mat(g, bp + "attn_q.weight", hp.n_embd, q_dim);
     lay.wk = need_mat(g, bp + "attn_k.weight", hp.n_embd, kv_dim);
     lay.wv = need_mat(g, bp + "attn_v.weight", hp.n_embd, kv_dim);
-    lay.wo = need_mat(g, bp + "attn_output.weight", hp.n_embd,
-                      hp.n_embd);
+    lay.wo = need_mat(g, bp + "attn_output.weight", q_dim, hp.n_embd);
 }
 
 void llama_attention(const TransformerModel& m,
@@ -136,17 +148,20 @@ void llama_attention(const TransformerModel& m,
     const std::size_t kv_dim =
         static_cast<std::size_t>(hp.n_kv_heads) * hd;
     const std::uint32_t group = hp.n_heads / hp.n_kv_heads;
+    // n_heads * head_dim, which ws.q (max of it and n_embd) can exceed.
+    const std::size_t q_dim = static_cast<std::size_t>(hp.n_heads) * hd;
+    const std::span<float> q(ws.q.data(), q_dim);
 
     // Quantized KV (DESIGN.md R14): compute this position's K/V into
     // scratch, store it quantized, and attend over the stored rows
     // (attend_quantized), with the F32 zero-copy path's arithmetic.
     if (cache.quantized()) {
         std::vector<float> kbuf(kv_dim), vbuf(kv_dim);
-        const MatvecJob qkv[] = {{lay.wq, ws.xb, ws.q},
+        const MatvecJob qkv[] = {{lay.wq, ws.xb, q},
                                  {lay.wk, ws.xb, kbuf},
                                  {lay.wv, ws.xb, vbuf}};
         matvec_mt_group(op, qkv);
-        rope_norm(ws.q, hp.n_heads, hd, pos, hp.rope_freq_base,
+        rope_norm(q, hp.n_heads, hd, pos, hp.rope_freq_base,
                   m.rope_factors());
         rope_norm(kbuf, hp.n_kv_heads, hd, pos, hp.rope_freq_base,
                   m.rope_factors());
@@ -155,8 +170,8 @@ void llama_attention(const TransformerModel& m,
         // An F16 cache's device mirror (CUDA, i#1420) holds the same
         // halves, so the GPU attends over the stored values.
         cache.sync_rows(seq, l, pos, 1);
-        if (device_gqa_attend(op, cache, seq, l, hp, pos, 1, ws.q.data(),
-                              ws.out.data(), ws.q.size())) {
+        if (device_gqa_attend(op, cache, seq, l, hp, pos, 1, q.data(),
+                              ws.out.data(), q_dim)) {
             return;
         }
         attend_quantized(cache, seq, l, 0, pos, ws.q.data(), ws.out.data(),
@@ -165,19 +180,19 @@ void llama_attention(const TransformerModel& m,
     }
     float* krow = cache.k(seq, l, pos);
     float* vrow = cache.v(seq, l, pos);
-    const MatvecJob qkv[] = {{lay.wq, ws.xb, ws.q},
+    const MatvecJob qkv[] = {{lay.wq, ws.xb, q},
                              {lay.wk, ws.xb, {krow, kv_dim}},
                              {lay.wv, ws.xb, {vrow, kv_dim}}};
     matvec_mt_group(op, qkv);
-    rope_norm(ws.q, hp.n_heads, hd, pos, hp.rope_freq_base,
+    rope_norm(q, hp.n_heads, hd, pos, hp.rope_freq_base,
               m.rope_factors());
     rope_norm({krow, kv_dim}, hp.n_kv_heads, hd, pos, hp.rope_freq_base,
               m.rope_factors());
     // With a device KV mirror (CUDA, i#466) the attention runs on the
     // GPU over it; the host pool stays the source of truth.
     cache.sync_rows(seq, l, pos, 1);
-    if (device_gqa_attend(op, cache, seq, l, hp, pos, 1, ws.q.data(),
-                          ws.out.data(), ws.q.size())) {
+    if (device_gqa_attend(op, cache, seq, l, hp, pos, 1, q.data(),
+                          ws.out.data(), q_dim)) {
         return;
     }
     auto krow_at = [&](std::uint32_t t) -> const float* {
@@ -187,7 +202,7 @@ void llama_attention(const TransformerModel& m,
         return cache.v(seq, l, t);
     };
 
-    gqa_attend(ws.q.data(), ws.out.data(), hp.n_heads, hd, group, pos,
+    gqa_attend(q.data(), ws.out.data(), hp.n_heads, hd, group, pos,
                hp.kq_scale, krow_at, vrow_at, kAttendMinWork,
                attend_isa(op));
 }
