@@ -166,6 +166,13 @@ cost above.
   against 80.7 s. PixArt the same way: a served 512 x 512, 20-step
   image, warm, denoise 7.7 s against 11.3 s, whole image 9.4 s against
   12.8 s.
+- FLUX.2 dev (#1595, #1601), 512 x 512, 20 steps, guidance 4, the
+  miner stopped: the DiT on Vulkan (MoltenVK), the Q8_0 text encoder
+  (18 GB) on the CPU, its pages dropped while the DiT runs. A Q5_0 DiT
+  (22.2 GB) denoises in 401 s, 20 s a step, with 24.4 GB wired at
+  most; Q4_0 (18.1 GB) in 420 s, 21 s a step, with 20.5 GB, and a
+  similar image by eye on one prompt (its DiT error is twice Q5_0's,
+  #1588). Its 20.5 GB peak should fit a 32 GB Mac (not run on one).
 
 Against llama.cpp (Homebrew, ggml 1.1.1). The Metal columns are main
 1f99a6ec (2026-12-04; prefill 2048 is 2117 tokens, Qwen 2148). The CPU
