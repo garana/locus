@@ -1227,6 +1227,24 @@ std::uint64_t read_seed(const json& body) {
 }
 
 /**
+ * The guidance_scale of a generation body, when it sets one.
+ *
+ * @param out Takes the scale; left alone when the body sets none.
+ * @throws std::invalid_argument unless it is a number from 0 to 100.
+ */
+void read_guidance(const json& body, float& out) {
+    if (!body.contains("guidance_scale")) return;
+    if (!body["guidance_scale"].is_number()) {
+        throw std::invalid_argument("guidance_scale must be a number");
+    }
+    const double g = body["guidance_scale"].get<double>();
+    if (!std::isfinite(g) || g < 0.0 || g > 100.0) {
+        throw std::invalid_argument("guidance_scale must be from 0 to 100");
+    }
+    out = static_cast<float>(g);
+}
+
+/**
  * The logprobs request of a completions or chat body, within OpenAI's
  * limits: /v1/completions takes an integer `logprobs` from 0 to 5,
  * /v1/chat/completions a bool `logprobs` and an integer `top_logprobs`
@@ -1549,8 +1567,8 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
             if (arch == "clip") clip = true;
         }
         if (flux2) {
-            // FLUX.2 klein: a flux2, a qwen3 and an autoencoder_kl GGUF
-            // (convert-flux2.py).
+            // FLUX.2 klein or dev: a flux2, a qwen3 (klein) or llama (dev)
+            // and an autoencoder_kl GGUF (convert-flux2.py).
             flux2_ = image::Flux2Pipeline::load_dir(opt_.image_model_dir);
         } else if (ideogram46) {
             // Ideogram 4.6 dev: an ideogram46, a qwen3vl and an
@@ -1732,7 +1750,9 @@ void OpenAiServer::build_model_headers() {
             model_headers(flux_->may_edit() ? "flux-kontext" : "flux",
                           flux_->file_paths());
     } else if (flux2_) {
-        image_headers_ = model_headers("flux2-klein", flux2_->file_paths());
+        image_headers_ =
+            model_headers(flux2_->is_dev() ? "flux2-dev" : "flux2-klein",
+                          flux2_->file_paths());
     } else if (ideogram46_) {
         image_headers_ =
             model_headers("ideogram-4.6", ideogram46_->file_paths());
@@ -4601,6 +4621,7 @@ void OpenAiServer::install_routes() {
         try {
             const json body = http::parse_json(req.body);
             image::Flux2Pipeline::Request p;
+            p.steps = flux2_->default_steps();
             p.prompt = require_prompt(body);
             require_one_image(body);
             require_b64_json(body);
@@ -4625,6 +4646,7 @@ void OpenAiServer::install_routes() {
                 p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
             }
             p.seed = read_seed(body);
+            read_guidance(body, p.guidance);  // dev's; klein ignores it
             // The DiT and the VAE run on the diffusion engine's ops (the
             // DiT a whole step on the GPU there, i#1517); the text
             // encoder on the CPU. M4 Max, BF16, 1024 x 1024, 4 steps:
@@ -5360,6 +5382,7 @@ void OpenAiServer::install_routes() {
         try {
             const json body = http::parse_json(req.body);
             image::Flux2Pipeline::Request p;
+            p.steps = flux2_->default_steps();
             p.prompt = require_prompt(body);
             require_one_image(body);
             require_b64_json(body);
@@ -5408,6 +5431,7 @@ void OpenAiServer::install_routes() {
                 p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
             }
             p.seed = read_seed(body);
+            read_guidance(body, p.guidance);  // dev's; klein ignores it
             const auto& op = *diffusion_engine().ops;
             image::Flux2Pipeline::Timing took;
             std::vector<std::uint8_t> rgb;

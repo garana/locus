@@ -27,6 +27,11 @@ namespace locus::image {
  * a step (no CFG: the distilled model ignores the guidance scale), then
  * the VAE's decode_packed.
  *
+ * FLUX.2 dev (i#1472), as Flux2Pipeline runs it, differs in the text
+ * path only (Mistral Small 3.1's language model, dev_prompt_ids, taps
+ * 10, 20 and 30, padding on the left) and in its guidance embedding,
+ * which takes Request::guidance; the schedule is the same.
+ *
  * By design the start noise comes from locus's seeded normal sampler
  * (PixArtPipeline::normal_latent), not torch's: a seed gives a
  * repeatable image, not the reference's.
@@ -37,15 +42,19 @@ class Flux2Pipeline {
     struct Request {
         std::string prompt;
         std::uint32_t width = 1024, height = 1024;  ///< multiples of 16
-        std::uint32_t steps = 4;  ///< klein's distilled default
+        /** klein's distilled default; default_steps() gives the
+         *  model's. */
+        std::uint32_t steps = 4;
         std::uint64_t seed = 0;
+        /** dev's guidance scale (the pipeline's default, 4); klein has
+         *  no guidance embedding and ignores it. */
+        float guidance = 4.0f;
         /** The prompt's padded length (the pipeline's 512; smaller in
          *  tests). */
         std::uint32_t max_sequence_length = flux2_text::kMaxLength;
-        /** The text encoder's taps (the pipeline's 9, 18, 27; fewer
-         *  layers in tests). */
-        std::vector<std::uint32_t> text_taps{std::begin(flux2_text::kTaps),
-                                             std::end(flux2_text::kTaps)};
+        /** The text encoder's taps; empty: the model's (klein's 9, 18,
+         *  27, dev's 10, 20, 30). Fewer layers in tests. */
+        std::vector<std::uint32_t> text_taps;
     };
 
     /** Where the time went, in milliseconds. */
@@ -55,8 +64,9 @@ class Flux2Pipeline {
 
     /**
      * Loads every *.gguf in dir and picks each part by its
-     * general.architecture: "qwen3" (the text encoder and its
-     * tokenizer), "flux2" (the DiT) and "autoencoder_kl" with the latent
+     * general.architecture: "qwen3" (klein's text encoder and its
+     * tokenizer) or "llama" (dev's), "flux2" (the DiT) and
+     * "autoencoder_kl" with the latent
      * batch-norm statistics (the VAE), as convert-flux2.py writes them.
      *
      * @throws gguf::Error when a part is missing, twice, or the parts
@@ -151,6 +161,11 @@ class Flux2Pipeline {
 
     /** @returns The packed latent channels per token (128). */
     std::uint32_t channels() const { return dit_->channels(); }
+    /** @returns Whether this is FLUX.2 dev (a llama text encoder). */
+    bool is_dev() const { return dev_; }
+    /** @returns The pipeline's default step count: dev's 50, klein's
+     *  4. */
+    std::uint32_t default_steps() const { return dev_ ? 50 : 4; }
     /** @returns The GGUFs load_dir used, by name. */
     const std::vector<std::string>& file_paths() const { return paths_; }
 
@@ -167,6 +182,7 @@ class Flux2Pipeline {
     std::unique_ptr<Flux2Dit> dit_;
     std::unique_ptr<SdVaeDecoder> vae_;
     tok::TokenId pad_ = 0;
+    bool dev_ = false;
 };
 
 }  // namespace locus::image

@@ -118,6 +118,7 @@ model the server loaded:
 | FLUX.1       | `--image-model <dir>`         | WxH (*)             | `steps` (28, 4 for schnell; up to 100), `guidance_scale` (3.5), `max_sequence_length` (512), `seed`, `lora`, `lora_scale` |
 | HiDream-O1   | `--model <hidream.gguf>`      | WxH (**)            | `steps` (50, up to 100), `guidance_scale` (5, up to 20; 1 or less: no CFG), `seed` (random)                               |
 | FLUX.2 klein | `--image-model <dir>`         | WxH (***)           | `steps` (4, up to 50), `seed` (random); the distilled model takes no guidance                                             |
+| FLUX.2 dev   | `--image-model <dir>`         | WxH (***)           | `steps` (50, up to 50), `guidance_scale` (4, embedded: no CFG), `seed` (random)                                           |
 | Qwen-Img 2.1 | `--image-model <dir>`         | WxH (****)          | `steps` (40, 2 to 100), `seed` (random); no guidance, as the reference pipeline's default                                 |
 | Ideogram 4.6 | `--image-model <dir>`         | WxH (*****)         | `steps` (12, up to 100), `seed` (random); CFG-free, as the reference                                                      |
 
@@ -152,7 +153,12 @@ on the GPU where the Vulkan device shares host memory (Apple, other
 unified-memory GPUs; `LOCUS_FLUX_GPU=0` keeps it on the CPU), else on
 the CPU, where large images are slow. A request whose `model` starts with
 `flux2` goes to it, and so does every request unless both a Janus-Pro
-model and its `--image-decoder` are loaded.
+model and its `--image-decoder` are loaded. FLUX.2 dev (FLUX
+Non-Commercial License) runs the same way as diffusers' Flux2Pipeline,
+with its llama text encoder (Mistral Small 3.1's first 30 layers,
+`convert-flux2.py --text-type q8_0`, 18 GB) and its 32B DiT; on a 36 GB
+host the DiT takes Q5_0 (`--dit-type q5_0`, 22 GB) or Q4_0 (18 GB). M4
+Max, Vulkan, 512x512: about 20 s a step (Q5_0) or 21 s (Q4_0).
 
 (****) Qwen-Image 2.1 (`scripts/image/convert-qwen-image-21.py`: its
 qwen3vl text encoder, qwen_image_21 transformer and qwen_image_vae

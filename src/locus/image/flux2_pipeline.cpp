@@ -40,6 +40,14 @@ std::unique_ptr<Flux2Pipeline> Flux2Pipeline::from_parts(
         throw gguf::Error("flux2: the text encoder GGUF has no pad token");
     }
     p->pad_ = static_cast<tok::TokenId>(*pad);
+    // dev's text encoder is Mistral's language model (llama), klein's
+    // Qwen3.
+    p->dev_ = text.get_string("general.architecture") == "llama";
+    if (p->dev_ != p->dit_->guidance_embeds()) {
+        throw gguf::Error(
+            "flux2: dev's text encoder (llama) goes with dev's DiT (a "
+            "guidance embedding), klein's (qwen3) with klein's");
+    }
     if (p->dit_->text_width() !=
         std::size(flux2_text::kTaps) * p->lm_->hparams().n_embd) {
         throw gguf::Error(
@@ -77,7 +85,7 @@ std::unique_ptr<Flux2Pipeline> Flux2Pipeline::load_dir(
             gguf::GgufFile::open(path.string()));
         const auto arch = g->get_string("general.architecture");
         const gguf::GgufFile** slot = nullptr;
-        if (arch == "qwen3") {
+        if (arch == "qwen3" || arch == "llama") {
             slot = &text;
         } else if (arch == "flux2") {
             slot = &dit;
@@ -97,7 +105,7 @@ std::unique_ptr<Flux2Pipeline> Flux2Pipeline::load_dir(
     if (text == nullptr || dit == nullptr || vae == nullptr) {
         throw gguf::Error(
             "flux2: " + dir +
-            " needs a qwen3, a flux2 and an autoencoder_kl GGUF "
+            " needs a qwen3 or llama, a flux2 and an autoencoder_kl GGUF "
             "(scripts/image/convert-flux2.py)");
     }
     auto p = from_parts(*text, *dit, *vae);
@@ -177,9 +185,12 @@ std::vector<float> Flux2Pipeline::edit_from(
     if (noise.size() != std::size_t{n_img} * ch) {
         throw std::invalid_argument("flux2: noise size");
     }
-    if (req.text_taps.empty() ||
-        req.text_taps.size() * lm_->hparams().n_embd !=
-            dit_->text_width() ||
+    const std::span<const std::uint32_t> taps =
+        !req.text_taps.empty()
+            ? std::span<const std::uint32_t>(req.text_taps)
+            : (dev_ ? std::span<const std::uint32_t>(flux2_text::kDevTaps)
+                    : std::span<const std::uint32_t>(flux2_text::kTaps));
+    if (taps.size() * lm_->hparams().n_embd != dit_->text_width() ||
         req.max_sequence_length < 2) {
         throw std::invalid_argument(
             "flux2: the text taps must give the DiT's text width, and "
@@ -187,9 +198,12 @@ std::vector<float> Flux2Pipeline::edit_from(
     }
     auto t0 = std::chrono::steady_clock::now();
     const std::uint32_t n_txt = req.max_sequence_length;
-    const auto ids = flux2_text::prompt_ids(*tok_, req.prompt, n_txt);
-    const auto text =
-        flux2_text::embed(*lm_, ids, pad_, n_txt, req.text_taps);
+    const auto ids =
+        dev_ ? flux2_text::dev_prompt_ids(*tok_, req.prompt, n_txt)
+             : flux2_text::prompt_ids(*tok_, req.prompt, n_txt);
+    const auto text = flux2_text::embed(
+        *lm_, ids, pad_, n_txt, taps,
+        dev_ ? flux2_text::Padding::kLeft : flux2_text::Padding::kRight);
     std::vector<float> txt_ids(std::size_t{n_txt} * 4, 0.0f);
     for (std::uint32_t l = 0; l < n_txt; ++l) {
         txt_ids[std::size_t{l} * 4 + 3] = static_cast<float>(l);
@@ -228,7 +242,8 @@ std::vector<float> Flux2Pipeline::edit_from(
     for (std::uint32_t i = 0; i < req.steps; ++i) {
         if (alive && !alive()) return {};
         auto v = dit_->forward(x, img_ids, n_all, text, txt_ids, n_txt,
-                               FluxSampler::model_sigma(sig[i]), 0.0f, op);
+                               FluxSampler::model_sigma(sig[i]),
+                               req.guidance, op);
         v.resize(std::size_t{n_img} * ch);
         FluxSampler::step(lat, v, sig[i], sig[i + 1]);
     }
