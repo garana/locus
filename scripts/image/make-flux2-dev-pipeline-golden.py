@@ -19,12 +19,17 @@ the pipeline's [1][128][H / 16][W / 16] latents. STEPS steps. The file
 holds H and W (float32), then the output image (output_type "np":
 [H][W][3] in [0, 1]).
 
+With --edit (i#1585) it writes flux2_dev_edit.f32 instead: the same
+call with `image` set to one, then two, synthetic references (pattern()
+at 100 x 70 and 72 x 136, as make-flux2-pipeline-golden.py --edit), as
+H, W, then both images.
+
 The matching GGUFs (Q8_0 parts, as the dev text and DiT tests use):
 convert-flux2.py --text-out --text-layers 3 --text-type q8_0, --dit-out
 --blocks 1,1 --dit-type q8_0, --vae-out.
 
     run-offline.sh qwen2511 scripts/image/make-flux2-dev-pipeline-golden.py \\
-        --model DIR
+        --model DIR [--edit]
 
 Tested with the qwen2511 lock (torch 2.14.1, diffusers 0.37.0,
 transformers 4.57.1). The sha256 is printed.
@@ -35,6 +40,7 @@ import json
 import pathlib
 
 import numpy as np
+import PIL.Image
 import torch
 from diffusers import (AutoencoderKLFlux2, FlowMatchEulerDiscreteScheduler,
                        Flux2Pipeline, Flux2Transformer2DModel)
@@ -56,6 +62,15 @@ def lcg(state, n):
         out[i] = np.float32((state >> 8) / 16777216.0 - 0.5) * \
             np.float32(0.5)
     return out, state
+
+
+def pattern(w, h):
+    """A synthetic RGB image the C++ test rebuilds: byte (x, y, c) is
+    (7 x + 13 y + 50 c + (x y) % 31) % 256."""
+    y, x = np.mgrid[0:h, 0:w]
+    img = np.stack([(7 * x + 13 * y + 50 * c + (x * y) % 31) % 256
+                    for c in range(3)], axis=-1).astype(np.uint8)
+    return PIL.Image.fromarray(img, "RGB")
 
 
 def load_dit(tdir):
@@ -83,6 +98,7 @@ def load_dit(tdir):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
+    ap.add_argument("--edit", action="store_true")
     a = ap.parse_args()
     mdir = pathlib.Path(a.model)
 
@@ -105,6 +121,25 @@ def main():
     x, _ = lcg(SEED, hp * wp * 128)
     tokens = torch.from_numpy(x * np.float32(4.0)).view(hp * wp, 128)
     latents = tokens.T.reshape(1, 128, hp, wp).contiguous()
+    if a.edit:
+        refs = [pattern(100, 70), pattern(72, 136)]
+        imgs = []
+        for n in (1, 2):
+            with torch.no_grad():
+                img = pipe(prompt=PROMPT, image=refs[:n], height=H, width=W,
+                           num_inference_steps=STEPS,
+                           guidance_scale=GUIDANCE, latents=latents.clone(),
+                           max_sequence_length=MAX_LEN,
+                           text_encoder_out_layers=TAPS,
+                           output_type="np").images
+            assert img.shape == (1, H, W, 3), img.shape
+            imgs.append(np.asarray(img, np.float32).ravel())
+        blob = np.concatenate([np.array([H, W], np.float32)] + imgs)
+        data = blob.astype("<f4").tobytes()
+        out = GOLDEN / "flux2_dev_edit.f32"
+        out.write_bytes(data)
+        print(out.name, hashlib.sha256(data).hexdigest())
+        return
     with torch.no_grad():
         img = pipe(prompt=PROMPT, height=H, width=W,
                    num_inference_steps=STEPS, guidance_scale=GUIDANCE,

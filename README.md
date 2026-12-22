@@ -97,7 +97,7 @@ small, vendored dependency set.
   one to eight reference images (its Qwen3-VL vision tower reads them;
   their patches join the target's), or Qwen-Image 2.1 on one to ten
   (its text encoder reads them; their latents join its prefix), or
-  FLUX.2 klein on one to ten (their VAE latents join the image
+  FLUX.2 klein or dev on one to ten (their VAE latents join the image
   tokens), or Ideogram 4.6 dev on one to ten (their VAE latents join
   its sequence; snapback then restores the pixels the edit did not
   change). On a Vulkan GPU with

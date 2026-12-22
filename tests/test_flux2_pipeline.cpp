@@ -370,3 +370,70 @@ TEST_CASE("flux2 edits match diffusers on small real parts",
                                         {});
     CHECK(rel_rms(plain, ref.data() + 2, plane) > 1e-2);
 }
+
+// i#1585: dev edits on its small real parts against Flux2Pipeline
+// .__call__ with `image` set to one, then two, of the references above
+// (make-flux2-dev-pipeline-golden.py --edit), with the request and the
+// start noise of the dev text to image test. Q8_0 parts against float32
+// weights, so the bound is the dev pipeline test's. On an M4 Max: 0.64%
+// of the reference's RMS with one or two references; without them the
+// image is 2.5% from the one-reference golden.
+TEST_CASE("flux2 dev edits match diffusers on small real parts",
+          "[flux2][image][e2e]") {
+    const std::string text_p = kDir + "models/flux2-dev-text-3l-q8_0.gguf";
+    const std::string dit_p = kDir + "models/flux2-dev-1x1-q8_0.gguf";
+    const std::string vae_p = kDir + "models/flux2-dev-vae.gguf";
+    for (const auto* p : {&text_p, &dit_p, &vae_p}) {
+        if (!std::filesystem::exists(*p)) {
+            SKIP(*p + " absent; see scripts/image/convert-flux2.py");
+        }
+    }
+    const auto tg = locus::gguf::GgufFile::open(text_p);
+    const auto dg = locus::gguf::GgufFile::open(dit_p);
+    const auto vg = locus::gguf::GgufFile::open(vae_p);
+    const auto p = Flux2Pipeline::from_parts(tg, dg, vg);
+    REQUIRE(p->is_dev());
+    REQUIRE(p->may_edit());
+    constexpr double kDevEditBound = 0.02;
+
+    Flux2Pipeline::Request req;
+    req.prompt = "A red fox sitting in fresh snow, morning light";
+    req.width = 96;
+    req.height = 64;
+    req.steps = 2;
+    req.guidance = 4.0f;
+    req.max_sequence_length = 64;
+    req.text_taps = {1, 2, 2};
+    const std::size_t plane = std::size_t{64} * 96;
+    const auto ref = read_f32(kDir + "golden/flux2_dev_edit.f32");
+    REQUIRE(ref.size() == 2 + 2 * plane * 3);
+    REQUIRE(ref[0] == 64.0f);
+    REQUIRE(ref[1] == 96.0f);
+
+    const std::uint32_t n_img = (64 / 16) * (96 / 16);
+    std::vector<float> noise(std::size_t{n_img} * p->channels());
+    std::uint32_t s = 4242;
+    for (float& x : noise) {
+        s = s * 1664525u + 1013904223u;
+        x = (static_cast<float>(s >> 8) / 16777216.0f - 0.5f) * 0.5f * 4.0f;
+    }
+    const std::vector<Flux2Pipeline::Reference> refs = {
+        Flux2Pipeline::prepare_reference(pattern(100, 70)),
+        Flux2Pipeline::prepare_reference(pattern(72, 136))};
+    const auto& ops = locus::backend::best_backend().ops;
+    for (std::size_t n = 1; n <= 2; ++n) {
+        const auto img =
+            p->edit_from(noise, req, std::span(refs.data(), n), ops, {});
+        REQUIRE(img.size() == 3 * plane);
+        const double rel = rel_rms(img, ref.data() + 2 + (n - 1) * plane * 3,
+                                   plane);
+        WARN(n << " reference(s): error " << rel << " relative rms");
+        CHECK(rel <= kDevEditBound);
+    }
+    // The references change the image: without them the result is far
+    // from the one-reference golden.
+    const auto plain = p->generate_from(noise, req, ops, {});
+    const double off = rel_rms(plain, ref.data() + 2, plane);
+    WARN("no reference against one: " << off << " relative rms");
+    CHECK(off > 1e-2);
+}
