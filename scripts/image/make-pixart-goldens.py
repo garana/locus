@@ -23,6 +23,16 @@ pass takes about 15 minutes and the 8 steps about 7.
 
     run-offline.sh lora scripts/image/make-pixart-goldens.py \\
         MODEL_DIR OUT_DIR [STEPS]
+
+Its output does not reproduce across machines or torch versions: T5
+runs in bfloat16 (about 3 significant digits), so another matmul order
+moves its output by a few percent, and the 8 steps carry that on. Rerun
+in the lora lock (torch 2.14.1) on an M2 Pro, against the committed run
+(torch 2.5.1, x86), in relative RMS: t5_out 4.2e-2, dit_out 5.1e-4,
+latent_final 9.8e-2, image.f32 5.1e-2; the ids, mask and timestep the
+same bytes. The goldens in git come from the committed run, so keep its
+outputs (make-pixart-dit-goldens.py and make-pixart-vae-goldens.py real
+read them) rather than remake them from a rerun.
 """
 
 import json
