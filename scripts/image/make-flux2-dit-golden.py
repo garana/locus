@@ -17,6 +17,15 @@ The matching GGUF: convert-flux2.py --dit-out --blocks 1,1 (BF16).
     run-offline.sh qwen2511 scripts/image/make-flux2-dit-golden.py \\
         --model DIR
 
+For FLUX.2 dev (black-forest-labs/FLUX.2-dev at e8af80c9; its
+transformer is sharded, and it has a guidance embedding; i#1584):
+
+    run-offline.sh qwen2511 scripts/image/make-flux2-dit-golden.py \\
+        --model DIR --guidance 4 --out flux2_dev_dit_1x1.f32
+
+with 15360-value text rows (dev's joint_attention_dim) and the
+pipeline's default guidance scale, 4.
+
 The sha256 is printed.
 """
 import argparse
@@ -47,6 +56,11 @@ def lcg(state, n):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
+    ap.add_argument("--guidance", type=float,
+                    help="the guidance scale (dev; klein has no guidance "
+                         "embedding)")
+    ap.add_argument("--out", default="flux2_klein_dit_1x1.f32",
+                    help="the fixture's name under tests/golden")
     a = ap.parse_args()
     tdir = pathlib.Path(a.model) / "transformer"
     cfg = json.loads((tdir / "config.json").read_text())
@@ -55,10 +69,16 @@ def main():
     cfg["num_single_layers"] = 1
     m = Flux2Transformer2DModel(**cfg).float().eval()
     sd = m.state_dict()
-    with safe_open(str(tdir / "diffusion_pytorch_model.safetensors"),
-                   "pt") as f:
-        for name in sorted(sd):
-            sd[name].copy_(f.get_tensor(name).float())
+    # One file (klein) or shards with an index (dev).
+    index = tdir / "diffusion_pytorch_model.safetensors.index.json"
+    if index.exists():
+        where = json.loads(index.read_text())["weight_map"]
+    else:
+        where = {n: "diffusion_pytorch_model.safetensors" for n in sd}
+    for shard in sorted({where[n] for n in sd}):
+        with safe_open(str(tdir / shard), "pt") as f:
+            for name in sorted(n for n in sd if where[n] == shard):
+                sd[name].copy_(f.get_tensor(name).float())
 
     n_img = GH * GW
     x, _ = lcg(X_SEED, n_img * cfg["in_channels"])
@@ -82,13 +102,16 @@ def main():
     with torch.no_grad():
         v = m(hidden_states=x, encoder_hidden_states=t,
               timestep=torch.tensor([SIGMA]), img_ids=img_ids[None],
-              txt_ids=txt_ids[None], guidance=None, return_dict=False)[0]
+              txt_ids=txt_ids[None],
+              guidance=None if a.guidance is None
+              else torch.tensor([a.guidance]),
+              return_dict=False)[0]
     txt0, img0 = trace["double"]
     single0 = trace["single"]
     blob = np.concatenate([img0.numpy().ravel(), txt0.numpy().ravel(),
                            single0.numpy().ravel(), v.numpy().ravel()])
     data = blob.astype("<f4").tobytes()
-    out = GOLDEN / "flux2_klein_dit_1x1.f32"
+    out = GOLDEN / a.out
     out.write_bytes(data)
     rms = lambda z: float(z.pow(2).mean().sqrt())  # noqa: E731
     print(out.name, hashlib.sha256(data).hexdigest(),

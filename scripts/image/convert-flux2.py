@@ -166,7 +166,8 @@ def write_dit(path, mdir, f1, qtype, blocks):
     w.add_float32(k + "norm_epsilon", float(t["eps"]))
     w.add_float32(k + "rope.theta", float(t["rope_theta"]))
     w.add_array(k + "rope.axes", axes)
-    w.add_bool(k + "guidance_embeds", bool(t["guidance_embeds"]))
+    # dev's config leaves it out: diffusers' default, True.
+    w.add_bool(k + "guidance_embeds", bool(t.get("guidance_embeds", True)))
 
     def kept(name):
         for pre, n in (("transformer_blocks.", n_double),
