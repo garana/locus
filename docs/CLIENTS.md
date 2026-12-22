@@ -29,8 +29,9 @@ Every reply from a model (text, embeddings, rerank, classify, speech,
 images, video) says which model ran, in two headers. `X-Model` is
 one token: the GGUF's architecture for a single model (`llama`,
 `qwen2vl`, `bert`), or the pipeline (`janus-pro`, `pixart`, `flux`,
-`flux-kontext`, `flux2-klein`, `qwen-image`, `qwen-image-edit`, `hidream-o1`,
-`qwen-image-2.1`, `ideogram-4.6`, `ltx-video`).
+`flux-kontext`, `flux2-klein`, `flux2-dev`, `qwen-image`,
+`qwen-image-edit`, `hidream-o1`, `qwen-image-2.1`, `ideogram-4.6`,
+`ltx-video`).
 `X-Model-Files` lists each GGUF it uses (for a pipeline, the GGUFs it
 loaded from its folder, not others kept there), in the RFC 8941 style:
 the file name, then `name` (`general.name`), `version`
@@ -274,19 +275,19 @@ takes the last image's aspect at that area. A request goes to it when
 its `model` starts with `qwen-image-2.1`, or always unless HiDream-O1's
 edits are loaded.
 
-A FLUX.2 klein folder (its VAE GGUF holds the encoder, as
+A FLUX.2 klein or dev folder (its VAE GGUF holds the encoder, as
 `convert-flux2.py --vae-out` writes it) makes `/v1/images/edits` run
-its edits, as Flux2KleinPipeline does with `image`: `image` is one
-base64 PNG or JPEG (or `data:` URL) or an array of up to 10, each 64
-pixels a side or more with an aspect ratio up to 8. Each is resized
-down to about 1024 x 1024 pixels when larger, cropped to multiples of
-16, and its VAE latents join the image tokens in every DiT call.
-`prompt`, `steps` and `seed` are as for its generations; without
-`size` the output takes the first image's prepared size, as the
-reference does, so a wide image can give a side past the 2048 cap of
-`size` (up to 2896 x 352) at about the same pixel count. A request goes
-to it when its `model` starts with `flux2`, or always unless
-HiDream-O1's edits are loaded.
+its edits, as Flux2KleinPipeline or Flux2Pipeline does with `image`:
+`image` is one base64 PNG or JPEG (or `data:` URL) or an array of up
+to 10, each 64 pixels a side or more with an aspect ratio up to 8.
+Each is resized down to about 1024 x 1024 pixels when larger, cropped
+to multiples of 16, and its VAE latents join the image tokens in every
+DiT call. `prompt`, `steps`, `seed` and dev's `guidance_scale` are as
+for its generations; without `size` the output takes the first image's
+prepared size, as the reference does, so a wide image can give a side
+past the 2048 cap of `size` (up to 2896 x 352) at about the same pixel
+count. A request goes to it when its `model` starts with `flux2`, or
+always unless HiDream-O1's edits are loaded.
 
 An Ideogram 4.6 dev folder (its VAE GGUF holds the encoder, as
 `convert-ideogram46.py --vae-out` writes it; Ideogram 4.6
