@@ -128,12 +128,15 @@ Flux2Dit Flux2Dit::load(const gguf::GgufFile& g) {
     }
 
     const std::uint32_t w = d.width_, ff = d.ffn_, hd = d.head_dim_;
-    // A Linear without bias [rows, cols]: BF16, Q8_0 or F32.
+    // A Linear without bias [rows, cols]: BF16, Q8_0, Q5_0, Q4_0 or F32
+    // (FLUX.2 dev's 32B DiT needs 4 or 5 bits on a 36 GB host).
     const auto lin = [&](const std::string& name, std::uint32_t rows,
                          std::uint32_t cols) {
         const gguf::TensorInfo* ti = require_tensor(g, kName, name);
         if ((ti->type != gguf::TensorType::kBF16 &&
              ti->type != gguf::TensorType::kQ8_0 &&
+             ti->type != gguf::TensorType::kQ5_0 &&
+             ti->type != gguf::TensorType::kQ4_0 &&
              ti->type != gguf::TensorType::kF32) ||
             ti->n_dims != 2 || ti->ne[0] != cols || ti->ne[1] != rows) {
             throw gguf::Error("flux2: " + name + " is not " +
