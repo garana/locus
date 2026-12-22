@@ -105,15 +105,20 @@ TEST_CASE("flux2 dit matches diffusers on a real double and single block",
     REQUIRE_FALSE(d.guidance_embeds());
     const auto x = lcg(777, std::size_t{n_img} * d.channels(), 4.0f);
     const auto text = lcg(999, std::size_t{kTxt} * d.text_width(), 4.0f);
+    // push_back, not insert of an initializer list: GCC 13 warns
+    // (-Wstringop-overflow, a false positive) on the latter.
     std::vector<float> img_ids, txt_ids;
     for (std::uint32_t r = 0; r < kGh; ++r) {
         for (std::uint32_t c = 0; c < kGw; ++c) {
-            img_ids.insert(img_ids.end(),
-                           {0.0f, float(r), float(c), 0.0f});
+            for (const float v : {0.0f, float(r), float(c), 0.0f}) {
+                img_ids.push_back(v);
+            }
         }
     }
     for (std::uint32_t l = 0; l < kTxt; ++l) {
-        txt_ids.insert(txt_ids.end(), {0.0f, 0.0f, 0.0f, float(l)});
+        for (const float v : {0.0f, 0.0f, 0.0f, float(l)}) {
+            txt_ids.push_back(v);
+        }
     }
     const std::uint32_t w = d.width();
     const std::size_t ni = std::size_t{n_img} * w, nt = std::size_t{kTxt} * w;
@@ -231,15 +236,20 @@ TEST_CASE("flux2 dit matches diffusers on dev's first blocks",
     REQUIRE(d.guidance_embeds());
     const auto x = lcg(777, std::size_t{n_img} * d.channels(), 4.0f);
     const auto text = lcg(999, std::size_t{kTxt} * d.text_width(), 4.0f);
+    // push_back, not insert of an initializer list: GCC 13 warns
+    // (-Wstringop-overflow, a false positive) on the latter.
     std::vector<float> img_ids, txt_ids;
     for (std::uint32_t r = 0; r < kGh; ++r) {
         for (std::uint32_t c = 0; c < kGw; ++c) {
-            img_ids.insert(img_ids.end(),
-                           {0.0f, float(r), float(c), 0.0f});
+            for (const float v : {0.0f, float(r), float(c), 0.0f}) {
+                img_ids.push_back(v);
+            }
         }
     }
     for (std::uint32_t l = 0; l < kTxt; ++l) {
-        txt_ids.insert(txt_ids.end(), {0.0f, 0.0f, 0.0f, float(l)});
+        for (const float v : {0.0f, 0.0f, 0.0f, float(l)}) {
+            txt_ids.push_back(v);
+        }
     }
     const std::uint32_t w = d.width();
     const std::size_t ni = std::size_t{n_img} * w, nt = std::size_t{kTxt} * w;
