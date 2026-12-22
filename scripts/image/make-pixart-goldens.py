@@ -16,15 +16,13 @@ prompt, seed and step count it saves, as raw little-endian float32
   latent_final           the latent after the last step [1, 4, 64, 64]
   image.png, image.f32   the VAE decode of it, [512, 512, 3] in 0..255
 
-Needs torch 2.5.1 (CPU), diffusers 0.31.0, transformers 4.46.3,
-sentencepiece, ftfy and beautifulsoup4 (the prompt cleaning), and
-about 15 GB of RAM. On a 4-core x86 box the T5 pass takes about 15
-minutes and the 8 steps about 7.
+Runs in the lora lock (diffusers 0.31.0, transformers 4.46.3,
+sentencepiece, ftfy, and beautifulsoup4 for the prompt cleaning), with
+about 15 GB of RAM. Made with torch 2.5.1; on a 4-core x86 box the T5
+pass takes about 15 minutes and the 8 steps about 7.
 
-    python -I scripts/image/make-pixart-goldens.py MODEL_DIR OUT_DIR [STEPS]
-
-Not in a lock yet: the lora lock has no beautifulsoup4, and this script
-was not rerun under its torch 2.14.1.
+    run-offline.sh lora scripts/image/make-pixart-goldens.py \\
+        MODEL_DIR OUT_DIR [STEPS]
 """
 
 import json
