@@ -499,6 +499,7 @@ if(Vulkan_FOUND)
             matvec_q4_k_b=matvec_q4_k:BATCHED
             matvec_q6_k_b=matvec_q6_k:BATCHED
             matvec_q5_0_b=matvec_q5_0:BATCHED
+            matvec_q4_0_b=matvec_q5_0:BATCHED,TYPE_Q4_0
             matvec_q3_k=matvec_q4_k:TYPE_Q3K
             matvec_q3_k_b=matvec_q4_k:TYPE_Q3K,BATCHED
             matvec_q3_k_glu=matvec_q4_k:TYPE_Q3K,SWIGLU
@@ -523,6 +524,8 @@ if(Vulkan_FOUND)
             matmul_q5_0_id=matmul:TYPE_Q5_0,MOE_ID
             matmul_q5_0_small=matmul:TYPE_Q5_0,BK16
             matmul_q5_0_id_small=matmul:TYPE_Q5_0,MOE_ID,BK16
+            matmul_q4_0=matmul:TYPE_Q4_0
+            matmul_q4_0_small=matmul:TYPE_Q4_0,BK16
             matmul_q3_k=matmul:TYPE_Q3K
             matmul_q3_k_id=matmul:TYPE_Q3K,MOE_ID
             matmul_q3_k_small=matmul:TYPE_Q3K,BK16
