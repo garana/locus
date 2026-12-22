@@ -263,6 +263,19 @@ constexpr std::array<CpRange, 682> kAlpha = {{
     {0x2F800, 0x2FA1D}, {0x30000, 0x3134A}, {0x31350, 0x33479},
 }};
 
+/** @returns Whether the ranges are ordered and disjoint (lo <= hi <
+ *  the next lo), as the binary searches need. */
+template <std::size_t N>
+constexpr bool sorted_disjoint(const std::array<CpRange, N>& t) {
+    for (std::size_t i = 0; i < N; ++i) {
+        if (t[i].lo > t[i].hi || (i + 1 < N && t[i].hi >= t[i + 1].lo)) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(sorted_disjoint(kNumeric) && sorted_disjoint(kAlpha));
+
 }  // namespace
 
 std::uint32_t next_cp(std::string_view s, std::size_t& i) {
@@ -319,10 +332,15 @@ bool is_white(std::uint32_t cp) {
 }
 
 bool is_numeric(std::uint32_t cp) {
-    for (const auto& r : kNumeric) {
-        if (cp >= r.lo && cp <= r.hi) return true;
+    if (cp < 0x80) {
+        return cp >= '0' && cp <= '9';
     }
-    return false;
+    // The BPE split asks this of every codepoint: a binary search over
+    // the sorted ranges, as is_alpha does.
+    const auto it = std::lower_bound(
+        kNumeric.begin(), kNumeric.end(), cp,
+        [](const CpRange& r, std::uint32_t c) { return r.hi < c; });
+    return it != kNumeric.end() && cp >= it->lo;
 }
 
 bool is_alpha(std::uint32_t cp) {
