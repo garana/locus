@@ -172,7 +172,7 @@ cost above.
   (22.2 GB) denoises in 401 s, 20 s a step, with 24.4 GB wired at
   most; Q4_0 (18.1 GB) in 420 s, 21 s a step, with 20.5 GB, and a
   similar image by eye on one prompt (its DiT error is twice Q5_0's,
-  #1588). Q4_0 suits a 32 GB Mac.
+  #1588). Its 20.5 GB peak should fit a 32 GB Mac (not run on one).
 
 Against llama.cpp (Homebrew, ggml 1.1.1). The Metal columns are main
 1f99a6ec (2026-12-04; prefill 2048 is 2117 tokens, Qwen 2148). The CPU
