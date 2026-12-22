@@ -3363,6 +3363,18 @@ TEST_CASE("images endpoint routes to flux2 klein", "[server][image][flux2]") {
         REQUIRE_RES(res);
         REQUIRE(res->status == 400);
     }
+    // A bad guidance_scale (dev's; klein ignores a valid one) is refused
+    // before the pipeline runs: the error names it, not the taps.
+    for (const json& g : {json("4"), json(-1), json(101)}) {
+        INFO(g.dump());
+        auto res = post({{"prompt", prompt},
+                         {"size", "64x64"},
+                         {"steps", 1},
+                         {"guidance_scale", g}});
+        REQUIRE_RES(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("guidance_scale") != std::string::npos);
+    }
     auto res = post({{"prompt", prompt}, {"size", "64x64"}, {"steps", 1}});
     REQUIRE_RES(res);
     INFO(res->body.substr(0, 300));

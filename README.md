@@ -81,10 +81,12 @@ small, vendored dependency set.
   side), or with FLUX.2 klein 4B (Qwen3-4B text encoder, the 4B DiT,
   4 distilled steps, the FLUX.2 VAE; the DiT a whole step on a
   unified-memory Vulkan GPU, else on the CPU; up to 2048 a
-  side), or with Qwen-Image 2.1 (Qwen3-VL-8B text encoder, the 7B
-  single-stream DiT with a once-filled text prefix, the RGBA VAE; CPU
-  for now, up to 2048 a side; Qwen Research License, non-commercial),
-  or its Turbo checkpoint (its stored 8-step schedule), or with
+  side), or FLUX.2 dev (30 layers of Mistral Small 3.1 in Q8_0, the
+  32B DiT with its embedded guidance in Q5_0 or Q4_0, 50 steps; FLUX
+  Non-Commercial License), or with Qwen-Image 2.1 (Qwen3-VL-8B text
+  encoder, the 7B single-stream DiT with a once-filled text prefix, the
+  RGBA VAE; CPU for now, up to 2048 a side; Qwen Research License,
+  non-commercial), or its Turbo checkpoint (its stored 8-step schedule), or with
   Ideogram 4.6 dev (13 Qwen3-VL-8B layers, the 9.3B single-stream DiT,
   12 CFG-free steps, the FLUX.2 VAE; each DiT step on the GPU as
   FLUX's; Ideogram 4.6 Non-Commercial license).

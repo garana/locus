@@ -167,6 +167,95 @@ TEST_CASE("flux2 pipeline matches diffusers on small real parts",
         std::invalid_argument);
 }
 
+// i#1583: diffusers 0.37.0's Flux2Pipeline.__call__ (FLUX.2 dev) end to
+// end (scripts/image/make-flux2-dev-pipeline-golden.py; keep the prompt,
+// size, steps, length, taps, guidance and seed in sync) on small
+// real-weight Q8_0 parts: the text encoder cut to 3 layers (taps 1, 2, 2:
+// the DiT reads three; the prompt padded on the left to 64), the DiT cut
+// to one double and one single block (guidance 4), dev's whole VAE. The
+// bound covers Q8_0's rounding of the text encoder and the DiT. The
+// GGUFs are cut from FLUX.2-dev (FLUX Non-Commercial License): they stay
+// on our test hosts, not in git.
+TEST_CASE("flux2 dev pipeline matches diffusers on small real parts",
+          "[flux2][image][e2e]") {
+    const std::string text_p = kDir + "models/flux2-dev-text-3l-q8_0.gguf";
+    const std::string dit_p = kDir + "models/flux2-dev-1x1-q8_0.gguf";
+    const std::string vae_p = kDir + "models/flux2-dev-vae.gguf";
+    for (const auto* p : {&text_p, &dit_p, &vae_p}) {
+        if (!std::filesystem::exists(*p)) {
+            SKIP(*p + " absent; see scripts/image/convert-flux2.py");
+        }
+    }
+    const auto tg = locus::gguf::GgufFile::open(text_p);
+    const auto dg = locus::gguf::GgufFile::open(dit_p);
+    const auto vg = locus::gguf::GgufFile::open(vae_p);
+    const auto p = Flux2Pipeline::from_parts(tg, dg, vg);
+    REQUIRE(p->is_dev());
+    CHECK(p->default_steps() == 50);
+    // Measured on an M4 Max: 0.64% of the reference's RMS.
+    constexpr double kDevPipelineBound = 0.02;
+
+    Flux2Pipeline::Request req;
+    req.prompt = "A red fox sitting in fresh snow, morning light";
+    req.width = 96;
+    req.height = 64;
+    req.steps = 2;
+    req.guidance = 4.0f;
+    req.max_sequence_length = 64;
+    req.text_taps = {1, 2, 2};
+    const auto ref = read_f32(kDir + "golden/flux2_dev_pipeline.f32");
+    REQUIRE(ref.size() == 2 + std::size_t{64} * 96 * 3);
+    REQUIRE(ref[0] == 64.0f);
+    REQUIRE(ref[1] == 96.0f);
+
+    const std::uint32_t n_img = (64 / 16) * (96 / 16);
+    std::vector<float> noise(std::size_t{n_img} * p->channels());
+    std::uint32_t s = 4242;
+    for (float& x : noise) {
+        s = s * 1664525u + 1013904223u;
+        x = (static_cast<float>(s >> 8) / 16777216.0f - 0.5f) * 0.5f * 4.0f;
+    }
+    // The pipeline's postprocess, clamp(y / 2 + 0.5, 0, 1), HWC.
+    const std::size_t plane = std::size_t{64} * 96;
+    const auto hwc = [&](const std::vector<float>& img) {
+        std::vector<double> out(plane * 3);
+        for (std::size_t px = 0; px < plane; ++px) {
+            for (std::size_t c = 0; c < 3; ++c) {
+                out[px * 3 + c] = std::clamp(
+                    img[c * plane + px] / 2.0f + 0.5f, 0.0f, 1.0f);
+            }
+        }
+        return out;
+    };
+    double norm = 0.0;
+    for (std::size_t i = 0; i < plane * 3; ++i) {
+        norm += double{ref[2 + i]} * ref[2 + i];
+    }
+    // The RMS of a - b over the reference's RMS.
+    const auto rel = [&](const std::vector<double>& a, auto b) {
+        double err = 0.0;
+        for (std::size_t i = 0; i < plane * 3; ++i) {
+            err += (a[i] - b(i)) * (a[i] - b(i));
+        }
+        return std::sqrt(err / norm);
+    };
+    const auto& ops = locus::backend::best_backend().ops;
+    const auto img = p->generate_from(noise, req, ops, {});
+    REQUIRE(img.size() == std::size_t{3} * 64 * 96);
+    const auto got = hwc(img);
+    const double err =
+        rel(got, [&](std::size_t i) { return double{ref[2 + i]}; });
+    WARN("error " << err << " of the reference rms");
+    CHECK(err <= kDevPipelineBound);
+    // The guidance scale reaches the image: at 1 instead of 4 it moves
+    // by 1.3% of the reference's RMS on an M4 Max.
+    req.guidance = 1.0f;
+    const auto got1 = hwc(p->generate_from(noise, req, ops, {}));
+    const double moved = rel(got1, [&](std::size_t i) { return got[i]; });
+    WARN("guidance 1 against 4: " << moved << " of the reference rms");
+    CHECK(moved > 0.005);
+}
+
 // i#1516: prepare_reference on a 1100 x 1000 pattern (over 1024 x 1024
 // pixels: the LANCZOS resize to the target area, then the crop to
 // multiples of 16) against Flux2KleinPipeline.__call__'s preprocessing
