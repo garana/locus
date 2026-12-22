@@ -59,9 +59,10 @@ std::vector<tok::TokenId> prompt_ids(const tok::Tokenizer& tok,
  * dev's prompt ids, as its processor's chat template gives them for a
  * system and a user message: "<s>[SYSTEM_PROMPT]" kDevSystemMessage
  * "[/SYSTEM_PROMPT][INST]" text "[/INST]", with "[IMG]" removed from
- * text first (format_input). The whole string is encoded as the
- * tokenizer call does, so a control token's text in the prompt becomes
- * that token; cut to max_length.
+ * text first (format_input). The user's text is encoded literally: a
+ * control token's text inside it ("[INST]", "</s>") stays text and
+ * cannot open a role (i#1128), where the HF tokenizer would read it as
+ * that token. Cut to max_length.
  */
 std::vector<tok::TokenId> dev_prompt_ids(
     const tok::Tokenizer& tok, std::string_view text,

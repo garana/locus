@@ -47,8 +47,11 @@ from diffusers.pipelines.flux2.system_messages import SYSTEM_MESSAGE
 from transformers import (AutoConfig, AutoProcessor,
                           Mistral3ForConditionalGeneration)
 
+# No control-token text in PROMPTS: locus encodes a user's "[INST]" as
+# text (i#1128), where this processor reads it as the control token; the
+# C++ test checks that case on its own.
 PROMPTS = ["A red fox sitting in fresh snow, morning light",
-           "  two cats, été ☃ [IMG]a[INST] #42 ½"]
+           "  two cats, été ☃ [IMG]a #42 ½"]
 # LAYERS is one more than the last tap: transformers' last hidden_states
 # entry has the final norm applied, so no tap may be it (in the pipeline
 # no tap is: 10, 20 and 30 of 40).

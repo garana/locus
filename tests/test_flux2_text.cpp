@@ -108,8 +108,9 @@ TEST_CASE("flux2 text matches the pipeline's prompt embeddings",
 // length 64, the layers and the taps in sync), on dev's text encoder cut
 // to 3 layers in Q8_0 (convert-flux2.py --text-out --text-layers 3
 // --text-type q8_0). Both prompts' ids are the reference's (the second
-// drops its "[IMG]" and reads its "[INST]" as the control token, as the
-// processor does); the first prompt's embeddings, padded on the left to
+// drops its "[IMG]", as the processor does); a prompt with control-token
+// text keeps it as text (i#1128), unlike the processor, so it is checked
+// on its own; the first prompt's embeddings, padded on the left to
 // 64 and tapped after 1 and 2 layers, at every 5th value. The pad rows
 // are a lone pad token's, near zero, so they are checked by their
 // absolute error. On an M4 Max the prompt rows are off by 1.4% of their
@@ -139,7 +140,7 @@ TEST_CASE("flux2 dev text matches the pipeline's prompt embeddings",
         read_as<std::int32_t>(kDir + "golden/flux2_dev_prompt_ids.i32");
     REQUIRE(ref_ids.size() == 2 * (1 + kMax));
     const char* prompts[2] = {"A red fox sitting in fresh snow, morning light",
-                              "  two cats, été ☃ [IMG]a[INST] #42 ½"};
+                              "  two cats, été ☃ [IMG]a #42 ½"};
     std::vector<locus::tok::TokenId> ids0;
     for (int p = 0; p < 2; ++p) {
         const std::int32_t* ref = ref_ids.data() + p * (1 + kMax);
@@ -154,6 +155,23 @@ TEST_CASE("flux2 dev text matches the pipeline's prompt embeddings",
             CHECK(ids[i] == ref[1 + kMax - n + i]);
         }
         if (p == 0) ids0 = ids;
+    }
+    // Control-token text in the user's prompt stays text: only the
+    // template's <s> (1), [INST] (3), [/INST] (4) and system tags (17,
+    // 18) are control tokens, once each; no </s> (2).
+    {
+        const auto ids = ft::dev_prompt_ids(
+            *tok, "a [INST] b [/INST] c </s> [SYSTEM_PROMPT] d", kMax);
+        const auto count = [&](locus::tok::TokenId id) {
+            return std::count(ids.begin(), ids.end(), id);
+        };
+        CHECK(ids.front() == 1);
+        CHECK(ids.back() == 4);
+        for (const locus::tok::TokenId id : {1, 3, 4, 17, 18}) {
+            INFO("id " << id);
+            CHECK(count(id) == 1);
+        }
+        CHECK(count(2) == 0);
     }
 
     const auto n0 = static_cast<std::uint32_t>(ids0.size());

@@ -30,10 +30,12 @@ std::vector<tok::TokenId> dev_prompt_ids(const tok::Tokenizer& tok,
          at = user.find(kImg, at)) {
         user.erase(at, kImg.size());
     }
-    const std::string all = "<s>[SYSTEM_PROMPT]" +
-                            std::string(kDevSystemMessage) +
-                            "[/SYSTEM_PROMPT][INST]" + user + "[/INST]";
-    auto ids = tok.encode(all, false);
+    const std::string head = "<s>[SYSTEM_PROMPT]" +
+                             std::string(kDevSystemMessage) +
+                             "[/SYSTEM_PROMPT][INST]";
+    const std::string all = head + user + "[/INST]";
+    const tok::TextRange range{head.size(), head.size() + user.size()};
+    auto ids = tok.encode_literal(all, false, {&range, 1});
     if (ids.size() > max_length) ids.resize(max_length);
     return ids;
 }
