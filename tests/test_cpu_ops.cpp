@@ -1494,7 +1494,7 @@ TEST_CASE("matvec_cuda matches the scalar reference for K-/IQ-quants",
 // matvec_cuda() calls (row-major out[r*n + t]), also past 32 tokens,
 // where it runs in 32-token slices. Not arch-guarded: gated at
 // runtime on a usable CUDA device.
-TEST_CASE("matvec_batch_cuda Q4_K/Q5_K/Q6_K/Q8_0/IQ4_NL/IQ4_XS "
+TEST_CASE("matvec_batch_cuda Q4_K/Q5_K/Q6_K/Q8_0/IQ4_NL/IQ4_XS/Q4_0/Q5_0 "
           "matches per-token matvec_cuda (R11; exact below the GEMM)",
           "[ops][batch][cuda]") {
     if (!cuda_backend_usable()) {
@@ -1503,8 +1503,8 @@ TEST_CASE("matvec_batch_cuda Q4_K/Q5_K/Q6_K/Q8_0/IQ4_NL/IQ4_XS "
     cuda_pool_reset();  // drop any stale pages from prior test cases
     // 9 rows: two full 4-row (one warp per row) blocks and a partial one;
     // for the Q4_K, Q6_K and Q8_0 tiles (16 rows a block), one partial.
-    // 1280 columns: the 40 blocks of Q8_0 and IQ4_NL are one full
-    // 32-block pass and a partial one.
+    // 1280 columns: the 40 blocks of Q8_0, IQ4_NL, Q4_0 and Q5_0 are one
+    // full 32-block pass and a partial one.
     constexpr std::uint32_t rows = 9, nblk = 5, cols = nblk * 256;
     // One token (the per-token kernel); one slice; one slice plus one
     // token; two full slices; and two full slices plus one token.
@@ -1517,23 +1517,27 @@ TEST_CASE("matvec_batch_cuda Q4_K/Q5_K/Q6_K/Q8_0/IQ4_NL/IQ4_XS "
         }
         for (TensorType t : {TensorType::kQ4_K, TensorType::kQ5_K,
                              TensorType::kQ6_K, TensorType::kQ8_0,
-                             TensorType::kIQ4_NL, TensorType::kIQ4_XS}) {
+                             TensorType::kIQ4_NL, TensorType::kIQ4_XS,
+                             TensorType::kQ4_0, TensorType::kQ5_0}) {
             std::vector<std::byte> w;
             std::uniform_int_distribution<int> qd(-127, 127);
             std::uniform_real_distribution<float> dd(0.01f, 0.2f);
             std::uniform_int_distribution<int> byte_d(0, 255);
             for (std::uint32_t r = 0; r < rows; ++r) {
-                if (t == TensorType::kIQ4_NL) {
-                    // 18-byte blocks: random nibbles, a sane f16 scale.
+                if (t == TensorType::kIQ4_NL || t == TensorType::kQ4_0 ||
+                    t == TensorType::kQ5_0) {
+                    // 18- or 22-byte blocks: random nibbles (and high
+                    // bits), a sane f16 scale.
+                    const std::size_t bytes = t == TensorType::kQ5_0 ? 22 : 18;
                     for (std::uint32_t b = 0; b < cols / 32; ++b) {
-                        std::byte blk[18];
-                        for (auto& v : blk) {
-                            v = static_cast<std::byte>(byte_d(rng));
+                        std::byte blk[22];
+                        for (std::size_t i = 0; i < bytes; ++i) {
+                            blk[i] = static_cast<std::byte>(byte_d(rng));
                         }
                         const std::uint16_t d =
                             locus::backend::f32_to_f16(dd(rng));
                         std::memcpy(blk, &d, 2);
-                        w.insert(w.end(), blk, blk + 18);
+                        w.insert(w.end(), blk, blk + bytes);
                     }
                     continue;
                 }
