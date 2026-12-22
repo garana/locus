@@ -19,6 +19,7 @@ add_executable(locus_tests
     test_engine_group.cpp
     test_engine_loop.cpp
     test_bpe_tokenizer.cpp
+    test_llama_head_dim.cpp
     test_chat_template.cpp
     test_cpu_ops.cpp
     test_deepseek.cpp

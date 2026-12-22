@@ -1178,7 +1178,9 @@ void TransformerModel::attend_one(const backend::Ops& op, const Layer& lay,
     apply_norm(x, lay.attn_norm, hp_.rms_eps, ws.xb);
     lap.lap(l, Stage::kNorm);
     spec_->attention(*this, lay, cache, seq, ws, l, pos);
-    matvec_mt(op, lay.wo, ws.out, ws.xb2);
+    // The attention output is wo.cols wide (n_heads * head_dim for GQA),
+    // which ws.out (max of it and n_embd) can exceed.
+    matvec_mt(op, lay.wo, {ws.out.data(), lay.wo.cols}, ws.xb2);
     for (std::uint32_t i = 0; i < hp_.n_embd; ++i) {
         x[i] += ws.xb2[i];
     }
@@ -1193,6 +1195,9 @@ void TransformerModel::attend_plain_batch(
     const std::uint32_t E = hp_.n_embd;
     const std::uint32_t hd = hp_.head_dim;
     const std::size_t kv_dim = std::size_t{hp_.n_kv_heads} * hd;
+    // q and the attention output: n_heads * head_dim per token (wq's
+    // rows, wo's cols), not always n_embd (Mistral Small 3.1: 4096).
+    const std::uint32_t qd = hp_.n_heads * hd;
     const std::uint32_t group = hp_.n_heads / hp_.n_kv_heads;
     for (std::uint32_t t = 0; t < n; ++t) {
         const std::size_t o = static_cast<std::size_t>(t) * E;
@@ -1210,7 +1215,7 @@ void TransformerModel::attend_plain_batch(
     const bool stored = cache.quantized();
     for (std::uint32_t t = 0; t < n; ++t) {
         const kv::PagedKvCache::Seq& s = *seqs[t];
-        const std::span<float> q(b.q.data() + std::size_t{t} * E, E);
+        const std::span<float> q(b.q.data() + std::size_t{t} * qd, qd);
         float* const kt = b.k.data() + std::size_t{t} * kv_dim;
         float* const vt = b.v.data() + std::size_t{t} * kv_dim;
         float* krow = kt;
@@ -1232,7 +1237,7 @@ void TransformerModel::attend_plain_batch(
     // On the GPU over the device mirror when there is one (an F32 or F16
     // cache's, holding the host's values), else on the host.
     if (device_gqa_attend_seqs(op, cache, seqs, l, hp_, pos, b.q.data(),
-                               b.xb2.data(), E)) {
+                               b.xb2.data(), qd)) {
         // done on the GPU
     } else if (stored) {
         // The rows as stored, by type, as the one-token path reads them
@@ -1240,8 +1245,8 @@ void TransformerModel::attend_plain_batch(
         for (std::uint32_t t = 0; t < n; ++t) {
             const kv::PagedKvCache::Seq& s = *seqs[t];
             const auto run = [&](const auto& krow, const auto& vrow) {
-                gqa_attend(b.q.data() + std::size_t{t} * E,
-                           b.xb2.data() + std::size_t{t} * E, hp_.n_heads,
+                gqa_attend(b.q.data() + std::size_t{t} * qd,
+                           b.xb2.data() + std::size_t{t} * qd, hp_.n_heads,
                            hd, group, pos[t], hp_.kq_scale, krow, vrow,
                            kAttendMinWork, attend_isa(op));
             };
@@ -1282,8 +1287,8 @@ void TransformerModel::attend_plain_batch(
         for (std::uint32_t t = 0; t < n; ++t) {
             const kv::PagedKvCache::Seq& s = *seqs[t];
             gqa_attend(
-                b.q.data() + std::size_t{t} * E,
-                b.xb2.data() + std::size_t{t} * E, hp_.n_heads, hd, group,
+                b.q.data() + std::size_t{t} * qd,
+                b.xb2.data() + std::size_t{t} * qd, hp_.n_heads, hd, group,
                 pos[t], hp_.kq_scale,
                 [&](std::uint32_t p) -> const float* {
                     return cache.k(s, l, p);
@@ -1294,7 +1299,10 @@ void TransformerModel::attend_plain_batch(
                 kAttendMinWork, attend_isa(op));
         }
     }
-    matvec_batch(op, lay.wo, b.xb2, b.q, n);
+    // wo reads the outputs at stride qd and writes at stride E, into q
+    // (sized for both).
+    matvec_batch(op, lay.wo, {b.xb2.data(), std::size_t{n} * qd},
+                 {b.q.data(), std::size_t{n} * E}, n);
     for (std::size_t i = 0; i < static_cast<std::size_t>(n) * E; ++i) {
         b.x[i] += b.q[i];
     }
@@ -1975,8 +1983,9 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
     // decodes them in registers (f16, i#1356; q8 / q4, i#1368); else
     // they are decoded into kmat / vmat a chunk.
     const bool stored_rows = quant && attend_f16_rows(attend_isa(op), hd);
-    // q is n_heads * head_dim wide: n_embd for llama and qwen2, wider
-    // for qwen3 (Qwen3-0.6B: 16 * 128 against 1024).
+    // q is n_heads * head_dim wide: often n_embd, wider for qwen3
+    // (Qwen3-0.6B: 16 * 128 against 1024), narrower for Mistral Small
+    // 3.1 (32 * 128 against 5120).
     const std::size_t q_dim = std::size_t{hp_.n_heads} * hd;
     const std::size_t kv_dim = std::size_t{hp_.n_kv_heads} * hd;
     const std::uint32_t group = hp_.n_heads / hp_.n_kv_heads;
@@ -2240,7 +2249,7 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                 ws.mrope_pos = mrope.empty() ? nullptr : mrope[t].data();
                 spec_->attention(*this, lay, cache, seq, ws, l, base + t);
                 ws.mrope_pos = nullptr;
-                matvec_mt(op, lay.wo, ws.out, ws.xb2);
+                matvec_mt(op, lay.wo, {ws.out.data(), lay.wo.cols}, ws.xb2);
                 for (std::uint32_t i = 0; i < E; ++i) {
                     x[o + i] += ws.xb2[i];
                 }
@@ -2463,7 +2472,12 @@ void TransformerModel::forward_batch_decode(
         (!cache.quantized() ||
          attend_f16_rows(attend_isa(op), hp_.head_dim));
     if (plain) {
-        b.q.resize(b.x.size());
+        // q holds n_heads * head_dim per token, then wo's n_embd; xb2
+        // the attention outputs (n_heads * head_dim) and the FFN's.
+        const std::size_t qd = std::size_t{hp_.n_heads} * hp_.head_dim;
+        const std::size_t w = std::size_t{n} * std::max<std::size_t>(qd, E);
+        b.q.resize(w);
+        if (b.xb2.size() < w) b.xb2.resize(w);
         b.k.resize(std::size_t{n} * hp_.n_kv_heads * hp_.head_dim);
         b.v.resize(b.k.size());
     }
