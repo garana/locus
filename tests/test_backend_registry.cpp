@@ -1185,7 +1185,7 @@ TEST_CASE("cuda q8_0 matvec matches scalar across row blocks",
 // partial and full row blocks, rows with fewer blocks than lanes, and
 // lanes wrapping. Random bytes are valid for every type: any grid
 // index, sign index, high bit and scale.
-TEST_CASE("cuda iq, q4_0 and q5_0 matvec matches scalar across row blocks",
+TEST_CASE("cuda iq / q4_0 / q5_0 matvec matches scalar across row blocks",
           "[backend]") {
     if (!cuda_backend_usable()) {
         SKIP("no CUDA device or non-CUDA build");
