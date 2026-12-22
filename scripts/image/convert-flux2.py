@@ -21,7 +21,11 @@ to GGUFs locus reads. So far (i#1499):
   BF16, norms F32, with the BPE tokenizer of tokenizer/ and its pad
   token (the pipeline pads every prompt with it). --text-layers N keeps
   the first N layers (the pipeline reads the residual after 9, 18 and
-  27 of 36; a small model for tests).
+  27 of 36; a small model for tests). For dev (i#1582): Mistral Small
+  3.1's language model as a "llama" GGUF (head_dim 128 as
+  attention.key_length, q and k permuted for llama's RoPE), its first
+  30 layers by default (the pipeline reads 10, 20 and 30), no head;
+  --text-type q8_0 for Q8_0 weights.
 - --vocab-out (i#1581): FLUX.2 dev only (Flux2Pipeline), its Mistral
   tokenizer as a vocab-only GGUF: Llama 3's split (pre llama-bpe),
   BOS prepended, the 1000 special tokens as control tokens.
@@ -41,6 +45,9 @@ import gguf
 import numpy as np
 
 HERE = pathlib.Path(__file__).resolve().parent
+# Flux2Pipeline reads the residual after 10, 20 and 30 of Mistral Small
+# 3.1's 40 layers; layers 31 to 40 never reach the image.
+DEV_TEXT_LAYERS = 30
 
 
 def flux1():
@@ -282,18 +289,29 @@ def write_vocab(path, mdir, f1):
     f1.finish(w)
 
 
-def write_text(path, mdir, f1, n_layers):
+def write_text(path, mdir, f1, n_layers, q8=False):
     """The text encoder (Qwen3ForCausalLM) as a "qwen3" GGUF under
     llama.cpp's names, 2-D weights BF16, norms F32, with the tokenizer;
-    n_layers: the first layers to keep (None: all)."""
+    or, for dev, Mistral3ForConditionalGeneration's language model
+    (Mistral Small 3.1) as a "llama" GGUF: q and k rows permuted for
+    llama's adjacent-pair RoPE (as llama.cpp's converter does), no head
+    (the taps never reach it), the first DEV_TEXT_LAYERS layers by
+    default. n_layers: the first layers to keep (None: that default);
+    q8: the 2-D weights as Q8_0."""
     from gguf import GGMLQuantizationType, quants
-    t = f1.config(mdir / "text_encoder")
-    if t.get("architectures") != ["Qwen3ForCausalLM"]:
-        sys.exit("expected a Qwen3ForCausalLM text encoder")
-    nl = t["num_hidden_layers"] if n_layers is None else n_layers
+    cfg = f1.config(mdir / "text_encoder")
+    mistral = cfg.get("architectures") == ["Mistral3ForConditionalGeneration"]
+    if mistral:
+        t, pre, arch = cfg["text_config"], "language_model.", "llama"
+        default_nl = DEV_TEXT_LAYERS
+    elif cfg.get("architectures") == ["Qwen3ForCausalLM"]:
+        t, pre, arch = cfg, "", "qwen3"
+        default_nl = t["num_hidden_layers"]
+    else:
+        sys.exit("expected a Qwen3ForCausalLM or Mistral3 text encoder")
+    nl = default_nl if n_layers is None else n_layers
     if not 0 < nl <= t["num_hidden_layers"]:
         sys.exit("--text-layers out of range")
-    arch = "qwen3"
     w = gguf.GGUFWriter(str(path), arch)
     w.add_name(f1.hf_source.model_name(mdir))
     f1.hf_source.add_source(w, mdir)
@@ -308,23 +326,25 @@ def write_text(path, mdir, f1, n_layers):
     w.add_value_length(hd)
     w.add_rope_freq_base(float(t["rope_theta"]))
     w.add_layer_norm_rms_eps(float(t["rms_norm_eps"]))
-    n_vocab = add_tokenizer(w, mdir)
+    n_vocab = add_tokenizer(w, mdir, mistral=mistral)
     w.add_vocab_size(n_vocab)
 
-    names = {"model.embed_tokens.weight": "token_embd.weight",
-             "model.norm.weight": "output_norm.weight",
-             "lm_head.weight": "output.weight"}
+    names = {pre + "model.embed_tokens.weight": "token_embd.weight",
+             pre + "model.norm.weight": "output_norm.weight"}
+    if not mistral:
+        names["lm_head.weight"] = "output.weight"
     per = {"input_layernorm": "attn_norm",
            "self_attn.q_proj": "attn_q", "self_attn.k_proj": "attn_k",
            "self_attn.v_proj": "attn_v", "self_attn.o_proj": "attn_output",
-           "self_attn.q_norm": "attn_q_norm",
-           "self_attn.k_norm": "attn_k_norm",
            "post_attention_layernorm": "ffn_norm",
            "mlp.gate_proj": "ffn_gate", "mlp.up_proj": "ffn_up",
            "mlp.down_proj": "ffn_down"}
+    if not mistral:
+        per["self_attn.q_norm"] = "attn_q_norm"
+        per["self_attn.k_norm"] = "attn_k_norm"
     for i in range(nl):
         for src, dst in per.items():
-            names["model.layers.%d.%s.weight" % (i, src)] = \
+            names[pre + "model.layers.%d.%s.weight" % (i, src)] = \
                 "blk.%d.%s.weight" % (i, dst)
     src = dict(f1.load_dir(mdir / "text_encoder", "model"))
     # Tied embeddings (Qwen3-4B): no lm_head; locus reads token_embd.
@@ -332,9 +352,18 @@ def write_text(path, mdir, f1, n_layers):
     missing = [k for k in want if k not in src]
     if missing:
         sys.exit("text encoder: missing " + ", ".join(missing[:3]))
+    heads = {"attn_q": t["num_attention_heads"],
+             "attn_k": t["num_key_value_heads"]}
     for name in sorted(want):
         a = src[name]
-        if a.ndim == 2 and a.dtype == np.uint16:
+        kind = names[name].split(".")[-2]
+        if mistral and kind in heads:
+            a = rope_permute(a, heads[kind])
+        if a.ndim == 2 and q8:
+            w.add_tensor(names[name], quants.quantize(
+                f1.to_f32(a), GGMLQuantizationType.Q8_0),
+                raw_dtype=GGMLQuantizationType.Q8_0)
+        elif a.ndim == 2 and a.dtype == np.uint16:
             w.add_tensor(names[name], a, raw_dtype=GGMLQuantizationType.BF16)
         elif a.ndim == 2:
             w.add_tensor(names[name], quants.quantize(
@@ -343,6 +372,13 @@ def write_text(path, mdir, f1, n_layers):
         else:
             w.add_tensor(names[name], f1.to_f32(a))
     f1.finish(w)
+
+
+def rope_permute(a, n_head):
+    """HF's q / k rows (RoPE on the two halves of each head) reordered
+    for llama's RoPE on adjacent pairs: llama.cpp's permute."""
+    return (a.reshape(n_head, 2, a.shape[0] // n_head // 2, *a.shape[1:])
+            .swapaxes(1, 2).reshape(a.shape))
 
 
 def main():
@@ -357,9 +393,13 @@ def main():
     ap.add_argument("--blocks", metavar="D,S",
                     help="keep the first D double and S single blocks "
                          "(tests)")
-    ap.add_argument("--text-out", help="the text encoder GGUF (qwen3)")
+    ap.add_argument("--text-out",
+                    help="the text encoder GGUF (klein: qwen3; dev: llama)")
     ap.add_argument("--text-layers", type=int,
-                    help="keep the text encoder's first N layers (tests)")
+                    help="keep the text encoder's first N layers (default: "
+                         "all for klein, %d for dev)" % DEV_TEXT_LAYERS)
+    ap.add_argument("--text-type", choices=("bf16", "q8_0"), default="bf16",
+                    help="the text encoder's 2-D weight type (default bf16)")
     ap.add_argument("--vocab-out",
                     help="dev only: its Mistral tokenizer, vocab-only GGUF")
     a = ap.parse_args()
@@ -389,7 +429,8 @@ def main():
                   blocks)
         print("wrote", a.dit_out)
     if a.text_out:
-        write_text(pathlib.Path(a.text_out), mdir, f1, a.text_layers)
+        write_text(pathlib.Path(a.text_out), mdir, f1, a.text_layers,
+                   a.text_type == "q8_0")
         print("wrote", a.text_out)
 
 
