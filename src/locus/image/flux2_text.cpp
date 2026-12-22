@@ -21,10 +21,32 @@ std::vector<tok::TokenId> prompt_ids(const tok::Tokenizer& tok,
     return ids;
 }
 
+std::vector<tok::TokenId> dev_prompt_ids(const tok::Tokenizer& tok,
+                                         std::string_view text,
+                                         std::uint32_t max_length) {
+    // One left-to-right pass, as format_input's str.replace: "[IM[IMG]G]"
+    // leaves "[IMG]" there too, and it is encoded as text below.
+    std::string user(text);
+    constexpr std::string_view kImg = "[IMG]";
+    for (auto at = user.find(kImg); at != std::string::npos;
+         at = user.find(kImg, at)) {
+        user.erase(at, kImg.size());
+    }
+    const std::string head = "<s>[SYSTEM_PROMPT]" +
+                             std::string(kDevSystemMessage) +
+                             "[/SYSTEM_PROMPT][INST]";
+    const std::string all = head + user + "[/INST]";
+    const tok::TextRange range{head.size(), head.size() + user.size()};
+    auto ids = tok.encode_literal(all, false, {&range, 1});
+    if (ids.size() > max_length) ids.resize(max_length);
+    return ids;
+}
+
 std::vector<float> embed(const model::TransformerModel& lm,
                          std::span<const tok::TokenId> ids, tok::TokenId pad,
                          std::uint32_t max_length,
-                         std::span<const std::uint32_t> taps) {
+                         std::span<const std::uint32_t> taps,
+                         Padding padding) {
     const auto n = static_cast<std::uint32_t>(ids.size());
     const std::uint32_t E = lm.hparams().n_embd;
     const auto nt = static_cast<std::uint32_t>(taps.size());
@@ -64,6 +86,26 @@ std::vector<float> embed(const model::TransformerModel& lm,
             }
         }
     };
+    if (padding == Padding::kLeft) {
+        const std::uint32_t n_pad = max_length - n;
+        run(ids, n_pad, model::ChunkAttend::kCausal);
+        if (n_pad > 0) {
+            // A pad row sees no key: its taps are a lone pad token's, on
+            // a fresh sequence, copied to every pad row.
+            cache.release(seq);
+            if (!cache.ensure_capacity(seq, 1)) {
+                throw std::runtime_error(
+                    "flux2 text: the KV cache is too small");
+            }
+            run({&pad, 1}, 0, model::ChunkAttend::kCausal);
+            const std::size_t row = std::size_t{nt} * E;
+            for (std::uint32_t r = 1; r < n_pad; ++r) {
+                std::copy_n(out.data(), row, out.data() + r * row);
+            }
+        }
+        cache.release(seq);
+        return out;
+    }
     run(ids, 0, model::ChunkAttend::kCausal);
     if (n < max_length) {
         // The padding: masked as keys, so each pad sees the prompt only.
