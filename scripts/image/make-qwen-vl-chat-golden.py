@@ -16,7 +16,7 @@ the prompt's last logits, and STEPS more after each greedy token.
 Writes float32: the prompt length, STEPS + 1, the STEPS + 1 greedy
 ids, then STEPS + 1 rows of logits (vocabulary-wide).
 
-    run-offline.sh scripts/image/make-qwen-vl-chat-golden.py \\
+    run-offline.sh vl scripts/image/make-qwen-vl-chat-golden.py \\
         --processor DIR [--image WxH] [--out NAME]
 
 --image sets the image's size (both sides multiples of 28; default
@@ -31,8 +31,8 @@ processor, which needs torchvision, and the pinned venv has none. The
 image path never uses the video processor, and at a multiple of 28 no
 resize runs, so the slow image processor gives the fast one's pixels.
 
-Tested with Python 3.12, torch 2.5.1, transformers 4.56.1, numpy 2.1.3
-and pillow 11.3.0.
+Tested with the vl lock (Python 3.12, torch 2.14.1, transformers 4.56.1,
+numpy 2.1.3 and pillow 13.0.0).
 """
 import argparse
 import importlib.util

@@ -20,15 +20,15 @@ and the negative prompt are PROMPT and NEGATIVE; 2 steps of true CFG
 (scale 4). Writes the decoded image (output_type "np"), [h][w][3]
 float32, with h and w first as two float32 values.
 
-    run-offline.sh scripts/image/make-qwen-edit-pipeline-golden.py \\
+    run-offline.sh vl scripts/image/make-qwen-edit-pipeline-golden.py \\
         --processor DIR
 
-Tested with Python 3.12, torch 2.5.1, transformers 4.56.1, diffusers
-0.35.1, numpy 2.1.3 and pillow 11.3.0. With those, the output's sha256
-(on an M2 Pro, CPU):
+Tested with the vl lock (Python 3.12, torch 2.14.1, transformers
+4.56.1, diffusers 0.35.1, numpy 2.1.3 and pillow 13.0.0). With those,
+the output's sha256 (on an M4 Max, CPU):
 
   qwen_edit_pipeline.f32
-    ecf5b0646cb28969cf16769c8ff10aabd036befcc7016527400b334deaa49eab
+    e5ff13525c3b8ee40b1ab6097a8d36bc383f3c46c5c915144badba03848f3bbd
 """
 import argparse
 import hashlib

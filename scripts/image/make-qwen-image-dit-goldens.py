@@ -16,7 +16,7 @@ order and saved in F32, then converted by scripts/image/convert-qwen-image.py
                              and text rows after block 0, then the
                              velocity of every image token.
 
-    run-offline.sh scripts/image/make-qwen-image-dit-goldens.py
+    run-offline.sh vl scripts/image/make-qwen-image-dit-goldens.py
 
 With --model (the pipeline directory, Qwen/Qwen-Image-Edit at ac7f931;
 only the transformer shards holding block 0 and the layers outside the
@@ -38,16 +38,18 @@ Qwen/Qwen-Image-Edit-2511 at 6f3ccc0b, shards 00001 and 00005, which
 needs diffusers 0.37.0 for zero_cond_t: run it in the qwen2511 venv,
 scripts/pyenv/qwen2511.lock).
 
-Tested with Python 3.12, torch 2.5.1, diffusers 0.35.1, gguf 0.17.1 and
-numpy 2.1.3. With those, the outputs' sha256 (on an M4 Max, CPU):
+Tested with the vl lock (Python 3.12, torch 2.14.1, diffusers 0.35.1,
+gguf 0.17.1 and numpy 2.1.3). With those, the outputs' sha256 (on an M4
+Max, CPU):
 
   qwen_image_dit_synth.gguf
-    22fc5ef8bb279786c6a760f00579ebd1bc50f1cd7c4df67a5ced8471738fafd4
+    5f11f1a70e2df258415d04cedaa096e283bfb51a8c184da6af309c0ada13e1e8
   qwen_image_dit_synth.f32
-    fb06bd7b33cd80f50c41b2f4c4d172ca0bf380b34b4a6bd519b269c2ebd7eb94
+    23b7dec8b7e5e59e2d474cc9180bfde8628ba2f57c6eee890f32d2b25368d35c
   qwen_image_dit_real.f32 (--model)
-    72704fe3783f77bb9bb0441fc8b7cff0c1cc1203f600dbf009e34f1c3661fe88
-  qwen_image_2512_dit_real.f32 (--model, Qwen-Image-2512)
+    d23f8b2695fcc5f3473d7e81a18e1b13e2c995b668584a55ae4ce45e27392026
+  qwen_image_2512_dit_real.f32 (--model, Qwen-Image-2512; made at
+  torch 2.5.1, not yet rerun in the vl lock)
     94318dd52bb409ef644c1ebf2731060e86b0208cbe3368de8336990e36819a40
   qwen_image_edit_2511_dit_real.f32 (--model, Qwen-Image-Edit-2511;
   made in the qwen2511 venv at torch 2.10.0, diffusers 0.37.0; its
@@ -169,7 +171,18 @@ def main():
                             "convert-qwen-image.py"),
                         "--model", str(d), "--dit-out", str(out)],
                        check=True)
-        shutil.copy(out, GOLDEN / "qwen_image_dit_synth.gguf")
+        # The edit and the text-to-image tests share this fixture, so it
+        # names no pipeline (the converter writes "edit" here); a fixed
+        # general.name (the converter's is the temp folder's) keeps the
+        # file's bytes the same from run to run.
+        neutral = d / "neutral.gguf"
+        subprocess.run([sys.executable, "-I", "-m",
+                        "gguf.scripts.gguf_new_metadata", "--force",
+                        "--remove-metadata", "qwen_image.pipeline",
+                        "--general-name", "qwen_image_dit_synth",
+                        str(out), str(neutral)],
+                       check=True)
+        shutil.copy(neutral, GOLDEN / "qwen_image_dit_synth.gguf")
 
     n_img = sum(f * h * w for f, h, w in SEGS)
     x, _ = lcg(777, n_img * CFG["in_channels"])

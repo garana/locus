@@ -12,14 +12,14 @@ diffusers' AutoencoderKLQwenImage, from the pipeline's vae/ directory
   [16][4][4] LCG latent ([3][32][32]). The LCG is the one in
   tests/test_qwen_vae.cpp, scaled by 4 as there.
 
-    run-offline.sh scripts/image/make-qwen-image-vae-golden.py \\
+    run-offline.sh vl scripts/image/make-qwen-image-vae-golden.py \\
         --vae Qwen-Image-Edit/vae
 
-Tested with Python 3.12, torch 2.5.1, diffusers 0.35.1 and numpy
-2.1.3. With those, the output's sha256 (on an M4 Max, CPU):
+Tested with the vl lock (Python 3.12, torch 2.14.1, diffusers 0.35.1
+and numpy 2.1.3). With those, the output's sha256 (on an M4 Max, CPU):
 
   qwen_image_vae.f32
-    17c24221c58339dd7ff9aa44339c89770137ab93066cb5e9df7f539f555167f4
+    9b4787cf8d02221b91e858e939a3e7920c05d582dabbbeee1915aa3a4862e981
 """
 import argparse
 import hashlib

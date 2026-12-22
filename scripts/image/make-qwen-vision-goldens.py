@@ -17,21 +17,22 @@ locus's image::QwenVision is compared against (i#530).
          two processor patches (PATCHES), then ROWS sampled rows of the
          output (63 x 3584), then the RMS of the whole output.
 
-    run-offline.sh scripts/image/make-qwen-vision-goldens.py synth
-    run-offline.sh scripts/image/make-qwen-vision-goldens.py real --mmproj F
+    run-offline.sh vl scripts/image/make-qwen-vision-goldens.py synth
+    run-offline.sh vl scripts/image/make-qwen-vision-goldens.py real \\
+        --mmproj F
 
 F is mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf (scripts/tests/fetch-test-model.sh
 qwen2.5-vl-mmproj). Its two tensors that llama.cpp's converter
 transforms match the BF16 originals in Qwen/Qwen2.5-VL-7B-Instruct
 (the Conv3d to 3e-8, the BF16 to F16 rounding; a qkv bias exactly).
-Tested with Python 3.12, torch 2.5.1, transformers 4.56.1, numpy 2.1.3,
-gguf 0.17.1 and pillow 11.3.0. With those, the outputs' sha256 (on an
-M2 Pro, CPU):
+Tested with the vl lock (Python 3.12, torch 2.14.1, transformers
+4.56.1, numpy 2.1.3, gguf 0.17.1 and pillow 13.0.0). With those, the
+outputs' sha256 (on an M4 Max, CPU):
 
   qwen_vision_synth.f32
-    1ac9b3ff2c255f08a40ec9f907f3468b79f25bec56d25febf912130bbe44835a
+    3c268804d1f98a6f217e4483c9d8d2715f4eb1511f8d185797a9b5534bb365c4
   qwen_vision.f32
-    f2d0256cb0350d7022bf3d6030689a528ea00b2adf514789cdfc055542e85ceb
+    401af3620f933b94e482ad58cfba529efb8412470f927ba7a89926bb6dce756f
 """
 import argparse
 import pathlib

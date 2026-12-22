@@ -22,11 +22,12 @@ INSTRUCTION and a 56 x 84 image (a 4 x 6 patch grid, 6 image tokens),
 from the processor/ folder of Qwen/Qwen-Image-Edit at ac7f931 (only
 its tokenizer and preprocessor files; no model code).
 
-    run-offline.sh scripts/image/make-qwen-edit-text-golden.py
-    run-offline.sh scripts/image/make-qwen-edit-text-golden.py ids --processor D
+    run-offline.sh vl scripts/image/make-qwen-edit-text-golden.py
+    run-offline.sh vl scripts/image/make-qwen-edit-text-golden.py ids \\
+        --processor D
 
-Tested with Python 3.12, torch 2.5.1, transformers 4.56.1, numpy 2.1.3,
-diffusers 0.35.1 and pillow 11.3.0.
+Tested with the vl lock (Python 3.12, torch 2.14.1, transformers
+4.56.1, numpy 2.1.3, diffusers 0.35.1 and pillow 13.0.0).
 """
 import argparse
 import importlib.util
