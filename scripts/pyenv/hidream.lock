@@ -3,6 +3,8 @@
 # accept: GHSA-69w3-r845-3855 transformers: Trainer is not used
 # accept: GHSA-7wx4-6vff-v64p diffusers: remote code from a malicious repo; loads only the official checkpoints the goldens name, offline in run-offline.sh
 # accept: GHSA-98h9-4798-4q5v diffusers: remote code from a malicious repo; loads only the official checkpoints the goldens name, offline in run-offline.sh
+# accept: GHSA-p9cj-vqc4-6qf6 transformers: in the `transformers serve` HTTP server, which no script runs
+# accept: GHSA-rr9w-vmjp-9cg9 pillow: ImageMath divide or modulo on a crafted TIFF; no script uses ImageMath or reads a TIFF
 # accept: GHSA-x9r9-c232-4q39 transformers: needs a Hub download, custom generate code or a tokenizer save, which the offline scripts never do
 # accept: GHSA-xrqw-3rrv-vx5w transformers: needs a Hub download, custom generate code or a tokenizer save, which the offline scripts never do
 # accept: PYSEC-2025-217 transformers: malicious checkpoint of a model these scripts do not use
