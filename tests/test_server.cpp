@@ -2834,6 +2834,7 @@ struct AudioServer {
     httplib::Result post(const json& req) {
         httplib::Client c("127.0.0.1", port);
         c.set_read_timeout(600, 0);
+        c.set_write_timeout(600, 0);
         return c.Post("/v1/audio/speech", req.dump(), "application/json");
     }
 
@@ -3185,6 +3186,7 @@ TEST_CASE("images endpoint returns the reference image end to end",
     } join{server, th};
     httplib::Client c("127.0.0.1", port);
     c.set_read_timeout(1800, 0);
+    c.set_write_timeout(1800, 0);
     auto post = [&](const json& j) {
         return c.Post("/v1/images/generations", j.dump(),
                       "application/json");
@@ -3276,6 +3278,7 @@ TEST_CASE("images endpoint serves hidream-o1",
     } join{server, th};
     httplib::Client c("127.0.0.1", port);
     c.set_read_timeout(600, 0);
+    c.set_write_timeout(600, 0);
     auto post = [&](const json& j) {
         return c.Post("/v1/images/generations", j.dump(),
                       "application/json");
@@ -3343,6 +3346,7 @@ TEST_CASE("images endpoint routes to flux2 klein", "[server][image][flux2]") {
     TestServer ts(model, tok, o);
     httplib::Client c("127.0.0.1", ts.port);
     c.set_read_timeout(600, 0);
+    c.set_write_timeout(600, 0);
     auto post = [&](const json& j) {
         return c.Post("/v1/images/generations", j.dump(),
                       "application/json");
@@ -3400,6 +3404,7 @@ TEST_CASE("images endpoint serves qwen image 2.1",
     TestServer ts(model, tok, o);
     httplib::Client c("127.0.0.1", ts.port);
     c.set_read_timeout(600, 0);
+    c.set_write_timeout(600, 0);
     auto post = [&](const json& j) {
         return c.Post("/v1/images/generations", j.dump(),
                       "application/json");
@@ -3553,6 +3558,7 @@ TEST_CASE("chat with an image answers like the reference",
     } join{server, th};
     httplib::Client c("127.0.0.1", port);
     c.set_read_timeout(1800, 0);
+    c.set_write_timeout(1800, 0);
     const std::string q = "What is on the table?";
     const std::string b64 = golden_png_b64();
     const std::string url = "data:image/png;base64," + b64;
@@ -3648,6 +3654,7 @@ TEST_CASE("chat with an image answers like the reference on vulkan",
     } join{server, th};
     httplib::Client c("127.0.0.1", port);
     c.set_read_timeout(1800, 0);
+    c.set_write_timeout(1800, 0);
     const std::string url = "data:image/png;base64," + golden_png_b64();
     auto r = c.Post("/v1/chat/completions",
                     openai_image_chat(url, "What is on the table?").dump(),
@@ -3752,13 +3759,24 @@ TEST_CASE("video jobs make an mp4", "[server][e2e]") {
     REQUIRE(r->get_header_value("X-Video-Seed") == "7");
     const std::string id = job["id"];
     json now;
-    // The job takes about 214 s alone on an i5-2400, and more on a busy
-    // host; the deadline is for a slow host, not a speed check (i#1051).
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::minutes(15);
-    while (std::chrono::steady_clock::now() < deadline) {
+    // The job takes about 214 s alone on an i5-2400, 513 s beside another
+    // build, and longer after a case that paged a 12B model in (i#1599);
+    // so the wait fails only when the progress stops moving for 15 minutes
+    // (or after 60 in all): a check that the job runs, not a speed check
+    // (i#1051).
+    const auto start = std::chrono::steady_clock::now();
+    auto moved = start;
+    int last = -1;
+    while (std::chrono::steady_clock::now() - moved <
+               std::chrono::minutes(15) &&
+           std::chrono::steady_clock::now() - start <
+               std::chrono::minutes(60)) {
         now = json::parse(c.Get("/v1/videos/" + id)->body);
         if (now["status"] == "completed" || now["status"] == "failed") break;
+        if (const int p = now["progress"].get<int>(); p != last) {
+            last = p;
+            moved = std::chrono::steady_clock::now();
+        }
         const auto early = c.Get("/v1/videos/" + id + "/content");
         CAPTURE(early->body);
         REQUIRE(early->status == 409);
@@ -4149,6 +4167,7 @@ TEST_CASE("images edits endpoint serves hidream-o1",
     } join{server, th};
     httplib::Client c("127.0.0.1", port);
     c.set_read_timeout(600, 0);
+    c.set_write_timeout(600, 0);
     auto post = [&](const json& j) {
         return c.Post("/v1/images/edits", j.dump(), "application/json");
     };
@@ -4227,6 +4246,7 @@ TEST_CASE("images edits endpoint serves qwen image 2.1",
     TestServer ts(model, tok, o);
     httplib::Client c("127.0.0.1", ts.port);
     c.set_read_timeout(600, 0);
+    c.set_write_timeout(600, 0);
     auto post = [&](const json& j) {
         return c.Post("/v1/images/edits", j.dump(), "application/json");
     };
@@ -4301,6 +4321,7 @@ TEST_CASE("images edits endpoint routes to flux2 klein",
     TestServer ts(model, tok, o);
     httplib::Client c("127.0.0.1", ts.port);
     c.set_read_timeout(600, 0);
+    c.set_write_timeout(600, 0);
     const auto models = c.Get("/v1/models");
     REQUIRE_RES(models);
     const auto kinds = json::parse(models->body)["locus_kinds"];
@@ -4372,6 +4393,7 @@ TEST_CASE("images endpoint routes to ideogram 4.6",
     TestServer ts(model, tok, o);
     httplib::Client c("127.0.0.1", ts.port);
     c.set_read_timeout(600, 0);
+    c.set_write_timeout(600, 0);
     const auto models = c.Get("/v1/models");
     REQUIRE_RES(models);
     const auto kinds = json::parse(models->body)["locus_kinds"];
@@ -4434,6 +4456,7 @@ TEST_CASE("images edits endpoint routes to ideogram 4.6",
     TestServer ts(model, tok, o);
     httplib::Client c("127.0.0.1", ts.port);
     c.set_read_timeout(600, 0);
+    c.set_write_timeout(600, 0);
     const auto models = c.Get("/v1/models");
     REQUIRE_RES(models);
     const auto kinds = json::parse(models->body)["locus_kinds"];
