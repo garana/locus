@@ -22,6 +22,9 @@ to GGUFs locus reads. So far (i#1499):
   token (the pipeline pads every prompt with it). --text-layers N keeps
   the first N layers (the pipeline reads the residual after 9, 18 and
   27 of 36; a small model for tests).
+- --vocab-out (i#1581): FLUX.2 dev only (Flux2Pipeline), its Mistral
+  tokenizer as a vocab-only GGUF: Llama 3's split (pre llama-bpe),
+  BOS prepended, the 1000 special tokens as control tokens.
 
 Run it only in a hash-locked venv (scripts/pyenv), offline:
 
@@ -194,13 +197,41 @@ def write_dit(path, mdir, f1, q8, blocks):
     f1.finish(w)
 
 
-def add_tokenizer(w, mdir):
-    """The Qwen BPE tokenizer of tokenizer/ (gpt2 model, qwen2 pre), its
-    pad token (the pipeline pads with it) and eos."""
+# Llama 3's split regex: FLUX.2 dev's Mistral tokenizer (tekken) uses it
+# as is, so locus reads that tokenizer as pre "llama-bpe" (i#1581).
+LLAMA3_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+"
+                r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+"
+                r"|\s+(?!\S)|\s+")
+
+
+def mistral_pre(tok):
+    """Checks that tok (tokenizer.json) is FLUX.2 dev's Mistral BPE:
+    Llama 3's split, then byte-level with no regex of its own."""
+    pre = tok.get("pre_tokenizer") or {}
+    seq = pre.get("pretokenizers") or []
+    ok = (pre.get("type") == "Sequence" and len(seq) == 2 and
+          seq[0].get("type") == "Split" and
+          seq[0].get("pattern", {}).get("Regex") == LLAMA3_SPLIT and
+          seq[0].get("behavior") == "Isolated" and
+          seq[1].get("type") == "ByteLevel" and
+          seq[1].get("use_regex") is False and
+          tok.get("normalizer") is None)
+    if not ok:
+        sys.exit("expected the Mistral tokenizer's Llama 3 split")
+
+
+def add_tokenizer(w, mdir, mistral=False):
+    """The BPE tokenizer of tokenizer/: klein's Qwen one (gpt2 model,
+    qwen2 pre, no BOS) or, with mistral, dev's Mistral one (gpt2 model,
+    llama-bpe pre, BOS prepended); its pad token (the pipeline pads with
+    it) and eos.
+    @returns the vocabulary size"""
     from gguf import TokenType
     tok = json.loads((mdir / "tokenizer" / "tokenizer.json").read_text())
     if tok["model"]["type"] != "BPE":
         sys.exit("expected a BPE tokenizer")
+    if mistral:
+        mistral_pre(tok)
     added = {a["content"]: a for a in tok["added_tokens"]}
     n_vocab = max([*tok["model"]["vocab"].values(),
                    *(a["id"] for a in tok["added_tokens"])]) + 1
@@ -222,19 +253,32 @@ def add_tokenizer(w, mdir):
     cfg = json.loads((mdir / "tokenizer" /
                       "tokenizer_config.json").read_text())
     w.add_tokenizer_model("gpt2")
-    w.add_tokenizer_pre("qwen2")
+    w.add_tokenizer_pre("llama-bpe" if mistral else "qwen2")
     w.add_token_list(tokens)
     w.add_token_types(types)
     w.add_token_merges(merges)
-    for key, add in (("pad_token", w.add_pad_token_id),
-                     ("eos_token", w.add_eos_token_id)):
+    keys = [("pad_token", w.add_pad_token_id),
+            ("eos_token", w.add_eos_token_id)]
+    if mistral:
+        keys.append(("bos_token", w.add_bos_token_id))
+    for key, add in keys:
         name = cfg.get(key)
         name = name.get("content") if isinstance(name, dict) else name
         if name not in added:
             sys.exit("tokenizer_config's %s is not an added token" % key)
         add(added[name]["id"])
-    w.add_add_bos_token(False)
+    w.add_add_bos_token(bool(mistral and cfg.get("add_bos_token")))
     return n_vocab
+
+
+def write_vocab(path, mdir, f1):
+    """Only dev's Mistral tokenizer, as a vocab-only "llama" GGUF: what
+    the tokenizer test reads (i#1581) without the 48 GB encoder."""
+    w = gguf.GGUFWriter(str(path), "llama")
+    w.add_name(f1.hf_source.model_name(mdir))
+    f1.hf_source.add_source(w, mdir)
+    w.add_vocab_size(add_tokenizer(w, mdir, mistral=True))
+    f1.finish(w)
 
 
 def write_text(path, mdir, f1, n_layers):
@@ -314,14 +358,22 @@ def main():
     ap.add_argument("--text-out", help="the text encoder GGUF (qwen3)")
     ap.add_argument("--text-layers", type=int,
                     help="keep the text encoder's first N layers (tests)")
+    ap.add_argument("--vocab-out",
+                    help="dev only: its Mistral tokenizer, vocab-only GGUF")
     a = ap.parse_args()
-    if not (a.vae_out or a.dit_out or a.text_out):
-        sys.exit("give one or more of --vae-out, --dit-out, --text-out")
+    if not (a.vae_out or a.dit_out or a.text_out or a.vocab_out):
+        sys.exit("give one or more of --vae-out, --dit-out, --text-out, "
+                 "--vocab-out")
     mdir = pathlib.Path(a.model)
     idx = json.loads((mdir / "model_index.json").read_text())
     if idx.get("_class_name") not in ("Flux2KleinPipeline", "Flux2Pipeline"):
         sys.exit("expected a Flux2KleinPipeline or Flux2Pipeline")
     f1 = flux1()
+    if a.vocab_out:
+        if idx["_class_name"] != "Flux2Pipeline":
+            sys.exit("--vocab-out reads FLUX.2 dev (Flux2Pipeline)")
+        write_vocab(pathlib.Path(a.vocab_out), mdir, f1)
+        print("wrote", a.vocab_out)
     if a.vae_out:
         write_vae(pathlib.Path(a.vae_out), mdir, f1)
         print("wrote", a.vae_out)

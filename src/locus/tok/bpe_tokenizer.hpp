@@ -21,10 +21,10 @@ namespace locus::tok {
  * byte-to-unicode mapping -> lowest-rank-first pair merging over
  * `tokenizer.ggml.merges` -> vocab lookup.
  *
- * Unicode caveat: ASCII classification is exact; non-ASCII
- * codepoints outside the common space/punctuation ranges are
- * treated as letters. Exactness is golden-tested against
- * llama.cpp for ASCII-dominant text (see tests).
+ * Letters and numbers are Unicode's \p{L} and \p{N} (Unicode 17.0),
+ * except for gpt-4o, where every non-ASCII codepoint but a space is
+ * a letter and numbers are ASCII digits. Golden-tested against the HF
+ * tokenizer and llama.cpp (see tests).
  */
 class BpeTokenizer final : public Tokenizer {
   public:

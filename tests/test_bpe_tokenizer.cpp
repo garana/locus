@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -9,6 +10,7 @@
 #include "locus/gguf/gguf.hpp"
 #include "locus/tok/bpe_tokenizer.hpp"
 #include "locus/tok/tokenizer.hpp"
+#include "locus/tok/unicode.hpp"
 
 using locus::tok::BpeTokenizer;
 using locus::tok::TokenId;
@@ -254,4 +256,50 @@ TEST_CASE("deepseek-llm pre-tokenizer matches the HF tokenizer",
     REQUIRE(cases >= 20);
     // add_bos_token is written explicitly by the converter.
     REQUIRE(tok->encode("hi", true).front() == 100000);
+}
+
+// i#1581: the split's \p{L} is Unicode's L*, not "any non-ASCII".
+TEST_CASE("is_alpha is Unicode's letter category", "[tok]") {
+    using locus::tok::is_alpha;
+    for (std::uint32_t c : {0x61u, 0x5Au, 0xE9u, 0x4E2Du, 0xAC00u,
+                            0x3042u, 0x5D0u, 0x33479u}) {
+        INFO("cp " << c);
+        REQUIRE(is_alpha(c));
+    }
+    // Digits, superscript two, em dash, combining acute, emoji, space,
+    // ideographic full stop, and one past the table's last letter.
+    for (std::uint32_t c : {0x31u, 0xB2u, 0x2014u, 0x301u, 0x1F600u,
+                            0x20u, 0x3002u, 0x3347Au}) {
+        INFO("cp " << c);
+        REQUIRE_FALSE(is_alpha(c));
+    }
+}
+
+// i#1581: FLUX.2 dev's Mistral tokenizer (tekken) is Llama 3's split
+// (pre llama-bpe) over a 131072-token BPE, token-exact against the HF
+// tokenizer; the ids come from scripts/image/make-flux2-dev-tok-golden.py.
+TEST_CASE("FLUX.2 dev's Mistral tokenizer matches the HF tokenizer",
+          "[tok][e2e]") {
+    const std::string model = std::string(LOCUS_SOURCE_DIR) +
+                              "/tests/models/flux2-dev-vocab.gguf";
+    if (!std::filesystem::exists(model)) {
+        SKIP("flux2-dev-vocab.gguf absent; see "
+             "scripts/image/convert-flux2.py --vocab-out");
+    }
+    auto g = locus::gguf::GgufFile::open(model);
+    const auto tok = locus::tok::tokenizer_from_gguf(g);
+    std::ifstream f(std::string(LOCUS_SOURCE_DIR) +
+                    "/tests/golden/flux2_dev_tokenizer.jsonl");
+    REQUIRE(f.good());
+    int cases = 0;
+    for (std::string line; std::getline(f, line);) {
+        const auto j = nlohmann::json::parse(line);
+        const auto text = j["text"].get<std::string>();
+        const auto want = j["ids"].get<std::vector<TokenId>>();
+        INFO("text " << j["text"].dump());
+        REQUIRE(tok->encode(text, false) == want);
+        ++cases;
+    }
+    REQUIRE(cases >= 25);
+    REQUIRE(tok->encode("hi", true).front() == 1);  // <s>
 }

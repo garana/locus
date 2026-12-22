@@ -25,4 +25,10 @@ bool is_white(std::uint32_t cp);
  */
 bool is_numeric(std::uint32_t cp);
 
+/**
+ * @returns Whether cp is in the Unicode general category L* (Lu, Ll,
+ *     Lt, Lm, Lo; the regex class \p{L}), Unicode 17.0.
+ */
+bool is_alpha(std::uint32_t cp);
+
 }  // namespace locus::tok
