@@ -1,4 +1,5 @@
 # Pinned by scripts' pin_by_date.py, cutoff 2026-12-02, macOS arm64, manylinux x86_64 and aarch64; install with --require-hashes --only-binary=:all:.
+# accept: GHSA-rr9w-vmjp-9cg9 pillow: ImageMath divide or modulo on a crafted TIFF; no script uses ImageMath or reads a TIFF
 numpy==2.4.2 \
     --hash=sha256:40397bda92382fcec844066efb11f13e1c9a3e2a8e8f318fb72ed8b6db9f60f1 \
     --hash=sha256:b3a24467af63c67829bfaa61eecf18d5432d4f11992688537be59ecd6ad32f5e \

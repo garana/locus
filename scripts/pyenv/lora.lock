@@ -11,10 +11,12 @@
 # accept: GHSA-98h9-4798-4q5v diffusers: remote code from a malicious repo; loads only the official checkpoints the goldens name, offline in run-offline.sh
 # accept: GHSA-fpwr-67px-3qhx transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
 # accept: GHSA-jjph-296x-mrcr transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-p9cj-vqc4-6qf6 transformers: in the `transformers serve` HTTP server, which no script runs
 # accept: GHSA-phhr-52qp-3mj4 transformers: needs a URL, a Hub download or a save the offline scripts never make
 # accept: GHSA-q2wp-rjmx-x6x9 transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
 # accept: GHSA-qq3j-4f4f-9583 transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
 # accept: GHSA-rcv9-qm8p-9p6j transformers: ReDoS on crafted input text; the scripts tokenize fixed prompts
+# accept: GHSA-rr9w-vmjp-9cg9 pillow: ImageMath divide or modulo on a crafted TIFF; no script uses ImageMath or reads a TIFF
 # accept: GHSA-xrqw-3rrv-vx5w transformers: needs a URL, a Hub download or a save the offline scripts never make
 # accept: PYSEC-2024-227 transformers: malicious checkpoint of a model not a model or code path the lora-lock scripts use
 # accept: PYSEC-2024-228 transformers: malicious checkpoint of a model not a model or code path the lora-lock scripts use

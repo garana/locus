@@ -1,4 +1,6 @@
 # Pinned by scripts' pin_by_date.py, cutoff 2026-11-29; install with --require-hashes --only-binary=:all:.
+# accept: GHSA-p9cj-vqc4-6qf6 transformers: in the `transformers serve` HTTP server, which no script runs
+# accept: GHSA-rr9w-vmjp-9cg9 pillow: ImageMath divide or modulo on a crafted TIFF; no script uses ImageMath or reads a TIFF
 annotated-doc==0.0.7 \
     --hash=sha256:6bc31bbbec6dfaaedc1676dbc11dbda96fe22a2b5c400e9ebad113fec44a9dc6
 anyio==4.16.0 \
