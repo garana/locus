@@ -24,6 +24,8 @@ std::vector<tok::TokenId> prompt_ids(const tok::Tokenizer& tok,
 std::vector<tok::TokenId> dev_prompt_ids(const tok::Tokenizer& tok,
                                          std::string_view text,
                                          std::uint32_t max_length) {
+    // One left-to-right pass, as format_input's str.replace: "[IM[IMG]G]"
+    // leaves "[IMG]" there too, and it is encoded as text below.
     std::string user(text);
     constexpr std::string_view kImg = "[IMG]";
     for (auto at = user.find(kImg); at != std::string::npos;
