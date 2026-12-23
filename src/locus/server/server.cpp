@@ -1548,11 +1548,13 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
     // flux or clip_text GGUF (parts only FLUX.1 has) makes it a FLUX.1
     // pipeline, so a FLUX set missing a part names the FLUX parts; a
     // qwen_image GGUF makes it Qwen-Image-Edit with the vision tower (a
-    // clip GGUF) and Qwen-Image text to image without it; else PixArt,
-    // whose error names both sets.
+    // clip GGUF) and Qwen-Image text to image without it (with
+    // --text-encoder, the transformer's checkpoint kind decides); else
+    // PixArt, whose error names both sets.
     if (opt_.image_model_dir.empty() && !opt_.text_encoder.empty()) {
         throw gguf::Error("--text-encoder needs --image-model with FLUX.2, "
-                          "FLUX.1, PixArt, Qwen-Image 2.1 or Ideogram 4.6");
+                          "FLUX.1, PixArt, Qwen-Image (or its Edit), "
+                          "Qwen-Image 2.1 or Ideogram 4.6");
     }
     // --text-encoder's address and key (i#1621, i#1626). The metadata
     // comes at connect, so a wrong encoder fails at startup. 10 minutes:
@@ -1577,7 +1579,7 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
     };
     if (!opt_.image_model_dir.empty()) {
         bool flux = false, flux2 = false, qwen21 = false, qwen = false,
-             clip = false, ideogram46 = false;
+             clip = false, ideogram46 = false, qwen_edit_dit = false;
         std::error_code ec;
         for (const auto& e : std::filesystem::directory_iterator(
                  opt_.image_model_dir, ec)) {
@@ -1591,7 +1593,13 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
             if (arch == "flux2") flux2 = true;
             if (arch == "ideogram46") ideogram46 = true;
             if (arch == "qwen_image_21") qwen21 = true;
-            if (arch == "qwen_image") qwen = true;
+            if (arch == "qwen_image") {
+                qwen = true;
+                // An edit checkpoint, for a remote text encoder (whose
+                // folder needs no clip GGUF).
+                const auto kind = g.get_string("qwen_image.pipeline");
+                qwen_edit_dit = kind == "edit" || kind == "edit-plus";
+            }
             if (arch == "clip") clip = true;
         }
         if (flux2) {
@@ -1604,10 +1612,6 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
             }
             flux2_ = image::Flux2Pipeline::load_dir(opt_.image_model_dir,
                                                     std::move(enc));
-        } else if (!opt_.text_encoder.empty() && qwen) {
-            throw gguf::Error("--text-encoder needs --image-model with "
-                              "FLUX.2, FLUX.1, PixArt, Qwen-Image 2.1 or "
-                              "Ideogram 4.6");
         } else if (ideogram46) {
             // Ideogram 4.6 dev: an ideogram46, a qwen3vl and an
             // autoencoder_kl GGUF (convert-ideogram46.py).
@@ -1630,6 +1634,19 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
             }
             qwen21_ = image::QwenImage21Pipeline::load_dir(
                 opt_.image_model_dir, std::move(enc));
+        } else if (qwen && !opt_.text_encoder.empty()) {
+            // Qwen-Image or Qwen-Image-Edit (by the transformer's
+            // checkpoint kind) with the Qwen2.5-VL elsewhere; an edit
+            // needs that encoder's vision tower.
+            auto enc = std::make_unique<pipeline::RemoteQwenImageEncoder>(
+                te_host, te_port, te_key, kTextEncoderTimeoutMs);
+            if (qwen_edit_dit) {
+                qwen_edit_ = image::QwenEditPipeline::load_dir(
+                    opt_.image_model_dir, std::move(enc));
+            } else {
+                qwen_image_ = image::QwenImagePipeline::load_dir(
+                    opt_.image_model_dir, std::move(enc));
+            }
         } else if (qwen && clip) {
             qwen_edit_ =
                 image::QwenEditPipeline::load_dir(opt_.image_model_dir);

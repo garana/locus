@@ -5,6 +5,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -29,12 +31,16 @@
 #include "locus/image/pixart_pipeline.hpp"
 #include "locus/image/qwen_image_21_pipeline.hpp"
 #include "locus/image/qwen_image_21_text_encoder.hpp"
+#include "locus/image/qwen_edit_pipeline.hpp"
+#include "locus/image/qwen_image_pipeline.hpp"
+#include "locus/image/qwen_image_text_encoder.hpp"
 #include "locus/image/t5_text_encoder.hpp"
 #include "locus/pipeline/handshake.hpp"
 #include "locus/pipeline/message.hpp"
 #include "locus/pipeline/net.hpp"
 #include "locus/pipeline/text_encoder_client.hpp"
 #include "locus/pipeline/text_encoder_server.hpp"
+#include "qwen_tiny.hpp"
 
 namespace {
 
@@ -189,7 +195,7 @@ TEST_CASE("text encoder messages round-trip", "[pipeline][text_encoder]") {
         m.ids[0] = lp::kTextInfoVersion + 1;
         CHECK_FALSE(lp::parse_text_info(m));
         m = lp::make_text_info(info);
-        m.ids[1] = 5;  // no such kind
+        m.ids[1] = 6;  // no such kind
         CHECK_FALSE(lp::parse_text_info(m));
         lp::TextRequest qq;
         qq.rule = lp::TextRule::kQwenImage21;
@@ -198,7 +204,7 @@ TEST_CASE("text encoder messages round-trip", "[pipeline][text_encoder]") {
         qq.taps = {1};  // Qwen-Image 2.1's rule with taps
         CHECK_FALSE(lp::parse_text_encode(lp::make_text_encode(qq)));
         // Ideogram's rules need taps; the edit rule rides only
-        // kTextEncodeEdit; rule 7 does not exist.
+        // kTextEncodeEdit; rule 9 does not exist.
         qq.rule = lp::TextRule::kIdeogram46Refs;
         const auto ideo = lp::parse_text_encode(lp::make_text_encode(qq));
         REQUIRE(ideo);
@@ -208,9 +214,76 @@ TEST_CASE("text encoder messages round-trip", "[pipeline][text_encoder]") {
         qq.rule = lp::TextRule::kQwenImage21Edit;
         CHECK_FALSE(lp::parse_text_encode(lp::make_text_encode(qq)));
         m = lp::make_text_encode(qq);
-        m.ids[0] = 7;
+        m.ids[0] = 9;  // no such rule
         CHECK_FALSE(lp::parse_text_encode(m));
         CHECK(lp::chunk_rows(13 * 4096) == 1260);
+        // Qwen-Image's rule: no taps; its edit rule only in an edit.
+        qq.rule = lp::TextRule::kQwenImage;
+        qq.taps.clear();
+        CHECK(lp::parse_text_encode(lp::make_text_encode(qq)));
+        qq.rule = lp::TextRule::kQwenEdit;
+        CHECK_FALSE(lp::parse_text_encode(lp::make_text_encode(qq)));
+    }
+
+    SECTION("a Qwen-Image-Edit request round-trips, and bad ones are "
+            "refused") {
+        lp::TextEditRequest e;
+        e.rule = lp::TextRule::kQwenEdit;
+        e.prompt = "Make the sky purple.";
+        e.negative = " ";
+        e.plus = true;
+        e.max_length = 3000;
+        locus::image::Rgb8 img{56, 84, {}};
+        img.rgb.resize(std::size_t{56} * 84 * 3);
+        for (std::size_t i = 0; i < img.rgb.size(); ++i) {
+            img.rgb[i] = static_cast<std::uint8_t>((i * 31 + 7) % 256);
+        }
+        e.images.push_back(img);
+        const auto m = lp::make_text_encode_edit(e);
+        CHECK(m.ids.size() == lp::text_encode_edit_ids(e));
+        const auto back = lp::parse_text_encode_edit(m);
+        REQUIRE(back);
+        CHECK(back->rule == lp::TextRule::kQwenEdit);
+        CHECK(back->prompt == e.prompt);
+        REQUIRE(back->negative);
+        CHECK(*back->negative == " ");
+        CHECK(back->plus);
+        CHECK(back->max_length == 3000);
+        REQUIRE(back->images.size() == 1);
+        CHECK(back->images[0].w == 56);
+        CHECK(back->images[0].h == 84);
+        CHECK(back->images[0].rgb == img.rgb);
+        // No negative prompt, the plain template.
+        e.negative.reset();
+        e.plus = false;
+        const auto plain = lp::parse_text_encode_edit(
+            lp::make_text_encode_edit(e));
+        REQUIRE(plain);
+        CHECK_FALSE(plain->negative);
+        CHECK_FALSE(plain->plus);
+        // The layout: rule, n, h, w, plus, has_negative, two lengths.
+        auto bad = lp::make_text_encode_edit(e);
+        bad.ids[4] = 2;  // plus is 0 or 1
+        CHECK_FALSE(lp::parse_text_encode_edit(bad));
+        bad = lp::make_text_encode_edit(e);
+        bad.ids[5] = 2;  // has_negative is 0 or 1
+        CHECK_FALSE(lp::parse_text_encode_edit(bad));
+        bad = lp::make_text_encode_edit(e);
+        bad.ids[7] = 4;  // negative bytes without a negative prompt
+        bad.ids.push_back(0);
+        CHECK_FALSE(lp::parse_text_encode_edit(bad));
+        bad = lp::make_text_encode_edit(e);
+        bad.ids[2] = 85;  // h not a multiple of 28
+        CHECK_FALSE(lp::parse_text_encode_edit(bad));
+        bad = lp::make_text_encode_edit(e);
+        bad.ids[2] = 28 * 4096;  // past 12845056 pixels
+        CHECK_FALSE(lp::parse_text_encode_edit(bad));
+        bad = lp::make_text_encode_edit(e);
+        bad.ids.pop_back();  // a word short
+        CHECK_FALSE(lp::parse_text_encode_edit(bad));
+        // One image only.
+        e.images.push_back(img);
+        CHECK_FALSE(lp::parse_text_encode_edit(lp::make_text_encode_edit(e)));
     }
 
     SECTION("an edit request round-trips, and bad ones are refused") {
@@ -1111,4 +1184,265 @@ TEST_CASE("an unchunked reply with rows to come is refused",
     }
     srv.join();
     ::close(lfd);
+}
+
+namespace {
+
+const std::string kQwenTok =
+    kDir + "models/qwen2.5-0.5b-instruct-q8_0.gguf";
+
+/** test_qwen_edit_pipeline.cpp's LCG reference image, 80 x 56. */
+locus::image::Rgb8 qwen_reference() {
+    std::uint32_t state = 777;
+    const auto v = qwen_tiny::lcg(state, std::size_t{80} * 56 * 3);
+    locus::image::Rgb8 img{80, 56, {}};
+    img.rgb.resize(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        const float x = std::clamp((v[i] + 0.25f) * 510.0f, 0.0f, 255.0f);
+        img.rgb[i] = static_cast<std::uint8_t>(x);
+    }
+    return img;
+}
+
+/**
+ * A fake Qwen-Image encoder with the vision tower (n_embd 8): it
+ * answers the probe, then each edit with a kTextRowsEdit of `rows` rows
+ * and the given ids. For the client's checks of the two counts.
+ */
+class FakeQwenEdit {
+  public:
+    FakeQwenEdit(std::uint32_t rows, std::vector<std::uint32_t> ids)
+        : rows_(rows), ids_(std::move(ids)) {
+        lfd_ = lp::listen_on("127.0.0.1", 0, &port_);
+        REQUIRE(lfd_ >= 0);
+        th_ = std::thread([this] { run(); });
+    }
+    ~FakeQwenEdit() {
+        stop_ = true;
+        th_.join();
+        ::close(lfd_);
+    }
+    int port() const { return port_; }
+
+  private:
+    void run() {
+        while (!stop_) {
+            const int fd = lp::accept_one(lfd_, nullptr, 50);
+            if (fd < 0) continue;
+            lp::set_recv_timeout(fd, 5000);
+            lp::Message in;
+            while (lp::read_message(fd, in, 1u << 22) ==
+                   lp::ReadResult::kOk) {
+                if (in.type == lp::MsgType::kTextInfo) {
+                    lp::write_message(
+                        fd, lp::make_text_info({lp::TextKind::kQwenImage, 8,
+                                                2, 0, true}));
+                    continue;
+                }
+                lp::Message out;
+                out.type = lp::MsgType::kTextRowsEdit;
+                out.position = rows_;
+                out.data.assign(std::size_t{rows_} * 8, 0.0f);
+                out.ids = ids_;
+                out.token = static_cast<locus::tok::TokenId>(ids_.size());
+                if (!lp::write_message(fd, out)) break;
+            }
+            ::close(fd);
+        }
+    }
+
+    std::uint32_t rows_;
+    std::vector<std::uint32_t> ids_;
+    int lfd_ = -1, port_ = 0;
+    std::atomic<bool> stop_{false};
+    std::thread th_;
+};
+
+}  // namespace
+
+// Qwen-Image and Qwen-Image-Edit (plain and Plus) with a remote text
+// encoder, on test_qwen_image_pipeline.cpp's and
+// test_qwen_edit_pipeline.cpp's tiny parts: the rows and the images are
+// the local ones, bit for bit.
+TEST_CASE("qwen image with a remote text encoder",
+          "[pipeline][text_encoder][qwen-image]") {
+    if (!std::filesystem::exists(kQwenTok)) {
+        SKIP("qwen2.5-0.5b-instruct-q8_0.gguf absent (its tokenizer)");
+    }
+    using locus::image::QwenEditPipeline;
+    using locus::image::QwenImagePipeline;
+    const auto tok_g = locus::gguf::GgufFile::open(kQwenTok);
+    const auto lm_img = qwen_tiny::lm("qwen2vl", 151936);
+    const auto lm_g = locus::gguf::GgufFile::parse(lm_img);
+    const auto v_img =
+        qwen_tiny::mmproj(qwen_tiny::kE, "qwen2.5vl_merger", true);
+    const auto v_g = locus::gguf::GgufFile::parse(v_img);
+    const auto dit_g =
+        locus::gguf::GgufFile::open(kDir + "golden/qwen_image_dit_synth.gguf");
+    const auto plus_g = locus::gguf::GgufFile::open(
+        kDir + "golden/qwen_image_dit_synth_plus.gguf");
+    const auto vae_g =
+        locus::gguf::GgufFile::open(kDir + "golden/qwen_vae_synth.gguf");
+    const auto& op = locus::backend::best_backend().ops;
+    const locus::image::LocalQwenImageEncoder enc(lm_g, &v_g, tok_g);
+    const EncoderHost host(lp::qwen_image_service(enc, op));
+    const auto remote = [&] {
+        return std::make_unique<lp::RemoteQwenImageEncoder>(
+            "127.0.0.1", host.port(), "", 60000);
+    };
+    const auto far = remote();
+    CHECK(far->n_embd() == enc.n_embd());
+    CHECK(far->has_vision());
+
+    SECTION("text to image") {
+        const std::string prompt = "A red fox in fresh snow.";
+        CHECK(far->encode(prompt, 1024) == enc.encode(prompt, 1024));
+        // Cut to max_sequence_length, as the pipeline cuts.
+        const auto cut = far->encode(prompt, 3);
+        CHECK(cut.size() == std::size_t{3} * enc.n_embd());
+        CHECK(cut == enc.encode(prompt, 3));
+        CHECK_THROWS_AS(far->encode(prompt, 1025), std::invalid_argument);
+        CHECK_THROWS_AS(far->encode(prompt, 0), std::invalid_argument);
+
+        const auto local =
+            QwenImagePipeline::from_parts(lm_g, dit_g, vae_g, tok_g);
+        const auto distant =
+            QwenImagePipeline::from_parts(remote(), dit_g, vae_g);
+        QwenImagePipeline::Request req;
+        req.prompt = prompt;
+        req.negative_prompt = " ";
+        req.width = 96;
+        req.height = 80;
+        req.steps = 2;
+        req.true_cfg_scale = 4.0f;
+        const std::uint32_t s = local->vae_scale();
+        std::uint32_t state = 31337;
+        auto noise = qwen_tiny::lcg(
+            state, std::size_t{80 / s / 2} * (96 / s / 2) * local->channels());
+        for (float& x : noise) x *= 4.0f;
+        const auto want = local->generate_from(noise, req, op, {});
+        REQUIRE_FALSE(want.empty());
+        CHECK(distant->generate_from(noise, req, op, {}) == want);
+    }
+
+    SECTION("edits, plain and Plus") {
+        QwenEditPipeline::Request req;
+        req.prompt = "Make the sky purple.";
+        req.negative_prompt = " ";
+        req.reference = qwen_reference();
+        req.steps = 2;
+        req.true_cfg_scale = 4.0f;
+        req.area = 96 * 96;
+        req.vision_area = 64 * 64;
+        for (const auto* d : {&dit_g, &plus_g}) {
+            const auto local =
+                QwenEditPipeline::from_parts(lm_g, v_g, *d, vae_g, tok_g);
+            const auto distant =
+                QwenEditPipeline::from_parts(remote(), *d, vae_g);
+            const auto [w, h] = local->output_size(req);
+            const std::uint32_t s = local->vae_scale();
+            std::uint32_t state = 31337;
+            auto noise = qwen_tiny::lcg(
+                state, std::size_t{h / s / 2} * (w / s / 2) *
+                           local->channels());
+            for (float& x : noise) x *= 4.0f;
+            const auto want = local->edit_from(noise, req, op, {});
+            REQUIRE_FALSE(want.empty());
+            CHECK(distant->edit_from(noise, req, op, {}) == want);
+            // Without true CFG, no negative prompt is encoded.
+            auto one = req;
+            one.true_cfg_scale = 1.0f;
+            CHECK(distant->edit_from(noise, one, op, {}) ==
+                  local->edit_from(noise, one, op, {}));
+        }
+    }
+
+    SECTION("a folder without the text encoder loads with it") {
+        namespace fs = std::filesystem;
+        const fs::path d = fs::temp_directory_path() / "locus_qwen_remote";
+        fs::remove_all(d);
+        fs::create_directories(d);
+        fs::create_symlink(kDir + "golden/qwen_image_dit_synth.gguf",
+                           d / "dit.gguf");
+        fs::create_symlink(kDir + "golden/qwen_vae_synth.gguf",
+                           d / "vae.gguf");
+        CHECK(QwenImagePipeline::load_dir(d.string(), remote())
+                  ->file_paths()
+                  .size() == 2);
+        CHECK(QwenEditPipeline::load_dir(d.string(), remote())
+                  ->file_paths()
+                  .size() == 2);
+        CHECK_THROWS_AS(QwenImagePipeline::load_dir(d.string()),
+                        locus::gguf::Error);
+        fs::remove_all(d);
+    }
+
+    SECTION("bad edits are refused") {
+        // Past the row limit: refused after tokenizing, before the tower.
+        locus::image::Rgb8 img{56, 56, {}};
+        img.rgb.assign(std::size_t{56} * 56 * 3, 128);
+        CHECK_THROWS_WITH(
+            enc.encode_edit("Make the sky purple.", std::nullopt, img, false,
+                            op, 3),
+            Catch::Matchers::ContainsSubstring("past the limit of 3"));
+        const int fd = lp::connect_to("127.0.0.1", host.port(), 2000);
+        REQUIRE(fd >= 0);
+        lp::set_recv_timeout(fd, 5000);
+        lp::TextEditRequest e;
+        e.rule = lp::TextRule::kQwenEdit;
+        e.prompt = "Make the sky purple.";
+        e.max_length = 3;
+        e.images.push_back(img);
+        REQUIRE(lp::write_message(fd, lp::make_text_encode_edit(e)));
+        lp::Message in;
+        CHECK(lp::read_message(fd, in) == lp::ReadResult::kEof);
+        ::close(fd);
+        // The next client is served; a side that is not a multiple of
+        // 28 is refused by the client.
+        CHECK(far->encode_edit("a", std::nullopt, img, false, op).n_pos > 0);
+        locus::image::Rgb8 odd{50, 56, {}};
+        odd.rgb.assign(std::size_t{50} * 56 * 3, 0);
+        CHECK_THROWS_AS(far->encode_edit("a", std::nullopt, odd, false, op),
+                        std::invalid_argument);
+        // An encoder without the tower serves text to image only.
+        const locus::image::LocalQwenImageEncoder text_only(lm_g, nullptr,
+                                                            tok_g);
+        const EncoderHost host2(lp::qwen_image_service(text_only, op));
+        auto bare = std::make_unique<lp::RemoteQwenImageEncoder>(
+            "127.0.0.1", host2.port(), "", 60000);
+        CHECK_FALSE(bare->has_vision());
+        CHECK_THROWS_AS(bare->encode_edit("a", std::nullopt, img, false, op),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(QwenEditPipeline::from_parts(std::move(bare), dit_g,
+                                                     vae_g),
+                        locus::gguf::Error);
+    }
+
+    SECTION("the client checks the two counts") {
+        locus::image::Rgb8 img{28, 28, {}};
+        img.rgb.assign(std::size_t{28} * 28 * 3, 9);
+        const auto try_reply = [&](std::uint32_t rows,
+                                   std::vector<std::uint32_t> ids,
+                                   bool negative) {
+            const FakeQwenEdit fake(rows, std::move(ids));
+            const lp::RemoteQwenImageEncoder r("127.0.0.1", fake.port(), "",
+                                               5000);
+            const std::optional<std::string> neg =
+                negative ? std::optional<std::string>(" ") : std::nullopt;
+            return r.encode_edit("x", neg, img, false, op);
+        };
+        const auto ok = try_reply(5, {3, 2}, true);
+        CHECK(ok.n_pos == 3);
+        CHECK(ok.n_neg == 2);
+        CHECK(ok.pos.size() == std::size_t{3} * 8);
+        CHECK(ok.neg.size() == std::size_t{2} * 8);
+        CHECK(try_reply(4, {4, 0}, false).n_neg == 0);
+        // Counts that do not add up, a missing or unasked negative block,
+        // an empty prompt block, one count only.
+        CHECK_THROWS_AS(try_reply(5, {3, 3}, true), std::runtime_error);
+        CHECK_THROWS_AS(try_reply(5, {5, 0}, true), std::runtime_error);
+        CHECK_THROWS_AS(try_reply(5, {3, 2}, false), std::runtime_error);
+        CHECK_THROWS_AS(try_reply(5, {0, 5}, true), std::runtime_error);
+        CHECK_THROWS_AS(try_reply(5, {5}, false), std::runtime_error);
+    }
 }

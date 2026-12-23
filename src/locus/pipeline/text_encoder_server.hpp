@@ -8,6 +8,7 @@
 #include "locus/image/flux2_text_encoder.hpp"
 #include "locus/image/ideogram46_text_encoder.hpp"
 #include "locus/image/qwen_image_21_text_encoder.hpp"
+#include "locus/image/qwen_image_text_encoder.hpp"
 #include "locus/image/t5_text_encoder.hpp"
 #include "locus/pipeline/text_encoder_client.hpp"
 
@@ -31,6 +32,11 @@ class TextEncodeService {
      *  std::invalid_argument. */
     virtual image::QwenImage21EditRows encode_edit(
         const TextEditRequest& r) const;
+    /** @returns A Qwen-Image-Edit request's rows (rule kQwenEdit, at
+     *  most r.max_length in all); called only when info().vision. The
+     *  default throws std::invalid_argument. */
+    virtual image::QwenEditRows encode_qwen_edit(
+        const TextEditRequest& r) const;
     /** @returns The most rows one kTextRows chunk carries for a
      *  chunked rule (pipeline::chunk_rows; tests may force fewer). */
     virtual std::uint32_t chunk_rows(std::uint64_t row_floats) const;
@@ -47,6 +53,11 @@ std::unique_ptr<TextEncodeService> t5_service(const image::LocalT5Encoder& enc,
  *  on the backend ops op). */
 std::unique_ptr<TextEncodeService> qwen_image_21_service(
     const image::LocalQwenImage21Encoder& enc, const backend::Ops& op);
+/** @returns A service over Qwen-Image's text encoder (outliving it),
+ *  for text to image and, with its vision tower, Qwen-Image-Edit (the
+ *  tower on the backend ops op). */
+std::unique_ptr<TextEncodeService> qwen_image_service(
+    const image::LocalQwenImageEncoder& enc, const backend::Ops& op);
 /** @returns A service over Ideogram 4.6's text encoder (outliving it);
  *  chunk > 0 caps its reply chunks at chunk rows (tests). */
 std::unique_ptr<TextEncodeService> ideogram46_service(

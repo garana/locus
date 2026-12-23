@@ -9,6 +9,7 @@
 #include <string>
 #include <utility>
 
+#include "locus/image/qwen_image_pipeline.hpp"
 #include "locus/pipeline/handshake.hpp"
 #include "locus/pipeline/net.hpp"
 
@@ -81,7 +82,7 @@ Message make_text_info(const TextInfo& info) {
 std::optional<TextInfo> parse_text_info(const Message& m) {
     if (m.type != MsgType::kTextInfo || !m.data.empty() ||
         m.ids.size() != 6 || m.ids[0] != kTextInfoVersion ||
-        m.ids[1] > static_cast<std::uint32_t>(TextKind::kIdeogram46) ||
+        m.ids[1] > static_cast<std::uint32_t>(TextKind::kQwenImage) ||
         m.ids[2] == 0 || m.ids[3] == 0 || m.ids[5] > 1) {
         return std::nullopt;
     }
@@ -107,6 +108,10 @@ std::uint32_t edit_rows_cap(std::uint32_t n_embd) {
 std::uint64_t text_encode_edit_ids(const TextEditRequest& r) {
     std::uint64_t n = 3 + 2 * std::uint64_t{r.images.size()} +
                       words_of(r.prompt.size());
+    if (r.rule == TextRule::kQwenEdit) {
+        // plus, has_negative, the negative's length and bytes.
+        n += 3 + (r.negative ? words_of(r.negative->size()) : 0);
+    }
     for (const image::Rgb8& img : r.images) {
         n += words_of(std::uint64_t{img.h} * img.w * 3);
     }
@@ -114,9 +119,11 @@ std::uint64_t text_encode_edit_ids(const TextEditRequest& r) {
 }
 
 Message make_text_encode_edit(const TextEditRequest& r) {
-    if (r.prompt.size() > kMaxPromptBytes) {
+    if (r.prompt.size() > kMaxPromptBytes ||
+        (r.negative && r.negative->size() > kMaxPromptBytes)) {
         throw std::invalid_argument("text encoder: a prompt over 1 MiB");
     }
+    const bool qe = r.rule == TextRule::kQwenEdit;
     const std::uint64_t n = text_encode_edit_ids(r);
     if (n * 4 + 64 > max_frame_bytes()) {
         throw std::invalid_argument(
@@ -140,10 +147,23 @@ Message make_text_encode_edit(const TextEditRequest& r) {
         m.ids.push_back(img.h);
         m.ids.push_back(img.w);
     }
+    if (qe) {
+        m.ids.push_back(r.plus ? 1u : 0u);
+        m.ids.push_back(r.negative ? 1u : 0u);
+    }
     m.ids.push_back(static_cast<std::uint32_t>(r.prompt.size()));
+    if (qe) {
+        m.ids.push_back(
+            static_cast<std::uint32_t>(r.negative ? r.negative->size() : 0));
+    }
     pack_bytes({reinterpret_cast<const std::uint8_t*>(r.prompt.data()),
                 r.prompt.size()},
                m.ids);
+    if (qe && r.negative) {
+        pack_bytes({reinterpret_cast<const std::uint8_t*>(r.negative->data()),
+                    r.negative->size()},
+                   m.ids);
+    }
     for (const image::Rgb8& img : r.images) pack_bytes(img.rgb, m.ids);
     m.token = static_cast<tok::TokenId>(m.ids.size());
     return m;
@@ -153,38 +173,68 @@ std::optional<TextEditRequest> parse_text_encode_edit(const Message& m) {
     if (m.type != MsgType::kTextEncodeEdit || !m.data.empty() ||
         m.ids.size() < 3 || m.position < 1 ||
         m.position > edit_rows_cap(1) ||
-        m.ids[0] != static_cast<std::uint32_t>(TextRule::kQwenImage21Edit)) {
+        (m.ids[0] != static_cast<std::uint32_t>(TextRule::kQwenImage21Edit) &&
+         m.ids[0] != static_cast<std::uint32_t>(TextRule::kQwenEdit))) {
         return std::nullopt;
     }
+    // Qwen-Image-Edit: one image (a later multi-reference rule gets its
+    // own number), and plus, has_negative and the negative's length.
+    const bool qe = m.ids[0] == static_cast<std::uint32_t>(TextRule::kQwenEdit);
     const std::uint32_t n = m.ids[1];
-    if (n == 0 || n > image::kQwenImage21MaxRefs ||
-        m.ids.size() < 3 + 2 * std::size_t{n}) {
+    const std::size_t head = 3 + 2 * std::size_t{n} + (qe ? 3 : 0);
+    if (n == 0 || (qe ? n != 1 : n > image::kQwenImage21MaxRefs) ||
+        m.ids.size() < head) {
         return std::nullopt;
     }
     TextEditRequest r;
+    r.rule = static_cast<TextRule>(m.ids[0]);
     r.max_length = m.position;
     r.images.resize(n);
-    std::uint64_t words = 3 + 2 * std::uint64_t{n};
+    std::uint64_t words = head;
     for (std::uint32_t i = 0; i < n; ++i) {
         r.images[i].h = m.ids[2 + 2 * i];
         r.images[i].w = m.ids[3 + 2 * i];
         try {
-            image::check_edit_image(r.images[i].h, r.images[i].w);
+            if (qe) {
+                image::check_qwen_edit_image(r.images[i].h, r.images[i].w);
+            } else {
+                image::check_edit_image(r.images[i].h, r.images[i].w);
+            }
         } catch (const std::invalid_argument&) {
             return std::nullopt;
         }
         // In u64: a huge side cannot wrap the product.
         words += words_of(std::uint64_t{r.images[i].h} * r.images[i].w * 3);
     }
-    const std::uint32_t nb = m.ids[2 + 2 * std::size_t{n}];
-    if (nb > kMaxPromptBytes) return std::nullopt;
-    words += words_of(nb);
+    std::size_t at = 2 + 2 * std::size_t{n};
+    std::uint32_t has_neg = 0, nb_neg = 0;
+    if (qe) {
+        if (m.ids[at] > 1 || m.ids[at + 1] > 1) return std::nullopt;
+        r.plus = m.ids[at] == 1;
+        has_neg = m.ids[at + 1];
+        at += 2;
+    }
+    const std::uint32_t nb = m.ids[at++];
+    if (qe) {
+        nb_neg = m.ids[at++];
+        if (has_neg == 0 && nb_neg != 0) return std::nullopt;
+    }
+    if (nb > kMaxPromptBytes || nb_neg > kMaxPromptBytes) {
+        return std::nullopt;
+    }
+    words += words_of(nb) + words_of(nb_neg);
     if (words != m.ids.size()) return std::nullopt;
-    std::size_t at = 3 + 2 * std::size_t{n};
     r.prompt.resize(nb);
     unpack_bytes(m.ids, at, reinterpret_cast<std::uint8_t*>(r.prompt.data()),
                  nb);
     at += static_cast<std::size_t>(words_of(nb));
+    if (has_neg == 1) {
+        r.negative.emplace(nb_neg, '\0');
+        unpack_bytes(m.ids, at,
+                     reinterpret_cast<std::uint8_t*>(r.negative->data()),
+                     nb_neg);
+        at += static_cast<std::size_t>(words_of(nb_neg));
+    }
     for (image::Rgb8& img : r.images) {
         const std::size_t bytes = std::size_t{img.h} * img.w * 3;
         img.rgb.resize(bytes);
@@ -234,9 +284,9 @@ std::optional<TextRequest> parse_text_encode(const Message& m) {
     if (m.type != MsgType::kTextEncode || !m.data.empty() ||
         m.ids.size() < 3 || m.position < 1 ||
         m.position > kMaxTextLength ||
-        m.ids[0] > static_cast<std::uint32_t>(TextRule::kIdeogram46Refs) ||
+        m.ids[0] > static_cast<std::uint32_t>(TextRule::kQwenImage) ||
         m.ids[0] == static_cast<std::uint32_t>(TextRule::kQwenImage21Edit)) {
-        return std::nullopt;  // the edit rule rides kTextEncodeEdit only
+        return std::nullopt;  // the edit rules ride kTextEncodeEdit only
     }
     const std::uint32_t k = m.ids[1];
     if (k > kMaxTextTaps || m.ids.size() < std::size_t{k} + 3) {
@@ -417,6 +467,93 @@ image::QwenImage21EditRows TextEncoderLink::request_edit(
     return {std::move(in.data), std::move(in.ids)};
 }
 
+image::QwenEditRows TextEncoderLink::request_qwen_edit(
+    TextEditRequest r) const {
+    const std::uint32_t n_embd = info_.n_embd;
+    r.rule = TextRule::kQwenEdit;
+    r.max_length = edit_rows_cap(n_embd);
+    const Message req = make_text_encode_edit(r);  // throws past a frame
+    const FdCloser c{dial()};
+    if (!write_message(c.fd, req)) {
+        throw std::runtime_error("text encoder at " + addr_ +
+                                 ": cannot send the edit");
+    }
+    // At most max_length rows and two counts; a longer frame is refused
+    // unread (i#850).
+    const std::uint64_t cap = std::uint64_t{r.max_length} * n_embd + 2;
+    Message in;
+    const auto res = read_message(c.fd, in, static_cast<std::uint32_t>(cap));
+    if (res != ReadResult::kOk) {
+        throw std::runtime_error("text encoder at " + addr_ + " " +
+                                 read_failure(res));
+    }
+    const bool ok =
+        in.type == MsgType::kTextRowsEdit && in.position >= 1 &&
+        in.position <= r.max_length &&
+        in.data.size() == std::uint64_t{in.position} * n_embd &&
+        in.ids.size() == 2 && in.ids[0] >= 1 &&
+        (r.negative ? in.ids[1] >= 1 : in.ids[1] == 0) &&
+        std::uint64_t{in.ids[0]} + in.ids[1] == in.position;
+    if (!ok) {
+        throw std::runtime_error("text encoder at " + addr_ +
+                                 ": an edit reply of the wrong kind or size");
+    }
+    image::QwenEditRows out;
+    out.n_pos = in.ids[0];
+    out.n_neg = in.ids[1];
+    const auto split = in.data.begin() +
+                       static_cast<std::ptrdiff_t>(std::size_t{out.n_pos} *
+                                                   n_embd);
+    out.neg.assign(split, in.data.end());
+    in.data.erase(split, in.data.end());
+    out.pos = std::move(in.data);
+    return out;
+}
+
+RemoteQwenImageEncoder::RemoteQwenImageEncoder(std::string host, int port,
+                                               std::string key,
+                                               int timeout_ms)
+    : link_(std::move(host), port, std::move(key), timeout_ms) {
+    if (link_.info().kind != TextKind::kQwenImage) {
+        throw std::runtime_error("text encoder at " + link_.address() +
+                                 " does not serve Qwen-Image's text "
+                                 "encoder");
+    }
+}
+
+std::vector<float> RemoteQwenImageEncoder::encode(
+    const std::string& prompt, std::uint32_t max_rows) const {
+    if (max_rows == 0 || max_rows > image::kImageTokenizerMax ||
+        prompt.size() > kMaxPromptBytes) {
+        throw std::invalid_argument(
+            "qwen image: max_sequence_length 1 to 1024 and a prompt up to "
+            "1 MiB");
+    }
+    TextRequest q;
+    q.rule = TextRule::kQwenImage;
+    q.prompt = prompt;
+    q.max_length = max_rows;
+    auto rows = link_.request({&q, 1}, n_embd());
+    return std::move(rows[0]);
+}
+
+image::QwenEditRows RemoteQwenImageEncoder::encode_edit(
+    const std::string& prompt, const std::optional<std::string>& negative,
+    const image::Rgb8& image, bool plus, const backend::Ops& /*op*/) const {
+    if (!has_vision()) {
+        throw std::invalid_argument(
+            "qwen edit: the text encoder at " + address() +
+            " has no vision tower, so it does not edit");
+    }
+    image::check_qwen_edit_image(image.h, image.w);
+    TextEditRequest r;
+    r.prompt = prompt;
+    r.negative = negative;
+    r.plus = plus;
+    r.images.push_back(image);
+    return link_.request_qwen_edit(std::move(r));
+}
+
 RemoteTextEncoder::RemoteTextEncoder(std::string host, int port,
                                      std::string key, int timeout_ms)
     : link_(std::move(host), port, std::move(key), timeout_ms) {
@@ -524,10 +661,10 @@ std::vector<float> RemoteIdeogram46Encoder::encode(
     const std::string& prompt, bool generation_prompt,
     std::span<const std::uint32_t> taps) const {
     // embed's checks, here, so a bad request fails with its reason.
-    if (taps.empty() || taps.size() > kMaxTextTaps ||
+    if (taps.empty() || taps.size() > kMaxTextTaps || taps.front() == 0 ||
         taps.back() > n_layers() || !std::is_sorted(taps.begin(), taps.end())) {
         throw std::invalid_argument(
-            "ideogram46 text: 1 to 16 non-decreasing taps within the "
+            "ideogram46 text: 1 to 16 non-decreasing taps from 1 to the "
             "model's layers");
     }
     if (prompt.empty()) {

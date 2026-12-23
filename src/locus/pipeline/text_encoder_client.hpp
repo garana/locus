@@ -10,6 +10,7 @@
 #include "locus/image/flux2_text_encoder.hpp"
 #include "locus/image/ideogram46_text_encoder.hpp"
 #include "locus/image/qwen_image_21_text_encoder.hpp"
+#include "locus/image/qwen_image_text_encoder.hpp"
 #include "locus/image/t5_text_encoder.hpp"
 #include "locus/pipeline/message.hpp"
 
@@ -26,6 +27,9 @@ enum class TextKind : std::uint32_t {
     /** Ideogram 4.6's Qwen3-VL language model (i#1626), by its GGUF's
      *  general.name (image::kIdeogram46TextName). */
     kIdeogram46 = 4,
+    /** Qwen-Image's Qwen2.5-VL (a qwen2vl GGUF), for text to image and,
+     *  with its clip vision tower, Qwen-Image-Edit (i#1626). */
+    kQwenImage = 5,
 };
 
 /** Which prompt rule a kTextEncode asks for. */
@@ -43,6 +47,12 @@ enum class TextRule : std::uint32_t {
     kIdeogram46 = 5,
     /** Ideogram 4.6 with reference images (no assistant turn). */
     kIdeogram46Refs = 6,
+    /** Qwen-Image's text to image: the rows after the system part, cut
+     *  to max_length (max_sequence_length), as the pipeline cuts them. */
+    kQwenImage = 7,
+    /** Qwen-Image-Edit's template (plain or Plus), in a kTextEncodeEdit
+     *  only: one image, the prompt and an optional negative prompt. */
+    kQwenEdit = 8,
 };
 
 /** @returns Whether a rule's requests carry taps (FLUX.2, Ideogram). */
@@ -132,6 +142,10 @@ struct TextEditRequest {
     std::string prompt;
     std::uint32_t max_length = 0;
     std::vector<image::Rgb8> images;
+    /** kQwenEdit only: the negative prompt (encoded with the same image
+     *  rows), and the Plus template. */
+    std::optional<std::string> negative;
+    bool plus = false;
 };
 
 /** @returns The most rows a kTextRowsEdit of n_embd-wide rows (and one
@@ -204,6 +218,19 @@ class TextEncoderLink {
      */
     image::QwenImage21EditRows request_edit(TextEditRequest r) const;
 
+    /**
+     * Sends one Qwen-Image-Edit request (rule kQwenEdit), max_length =
+     * edit_rows_cap(info().n_embd).
+     *
+     * @returns The prompt's rows and the negative prompt's, checked: two
+     *     counts in the reply's ids, the prompt's at least 1, the
+     *     negative's at least 1 when one was sent and 0 when not, their
+     *     sum the reply's rows.
+     * @throws std::invalid_argument when the request would not fit a
+     *     frame, std::runtime_error on a failed or wrong reply.
+     */
+    image::QwenEditRows request_qwen_edit(TextEditRequest r) const;
+
   private:
     /** @returns A connected socket past the handshake; throws
      *  std::runtime_error. */
@@ -260,6 +287,33 @@ class RemoteQwenImage21Encoder final : public image::QwenImage21TextEncoder {
     image::QwenImage21EditRows encode_edit(
         std::string_view prompt, std::span<const image::Rgb8> images,
         const backend::Ops& op) const override;
+
+  private:
+    TextEncoderLink link_;
+};
+
+/** Qwen-Image's text encoder on another host, for text to image and,
+ *  with its vision tower, Qwen-Image-Edit (i#1626). */
+class RemoteQwenImageEncoder final : public image::QwenImageTextEncoder {
+  public:
+    /** As TextEncoderLink's; also throws std::runtime_error when the
+     *  encoder is not Qwen-Image's. */
+    RemoteQwenImageEncoder(std::string host, int port, std::string key,
+                           int timeout_ms);
+
+    std::uint32_t n_embd() const override { return link_.info().n_embd; }
+    bool has_vision() const override { return link_.info().vision; }
+    const std::string& address() const { return link_.address(); }
+
+    /** max_rows: 1 to image::kImageTokenizerMax (1024). */
+    std::vector<float> encode(const std::string& prompt,
+                              std::uint32_t max_rows) const override;
+    /** The image goes as its RGB bytes; at most edit_rows_cap rows in
+     *  all. @throws std::invalid_argument without the encoder's tower. */
+    image::QwenEditRows encode_edit(
+        const std::string& prompt,
+        const std::optional<std::string>& negative, const image::Rgb8& image,
+        bool plus, const backend::Ops& op) const override;
 
   private:
     TextEncoderLink link_;

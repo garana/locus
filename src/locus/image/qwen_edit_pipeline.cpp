@@ -25,7 +25,7 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 }  // namespace
 
 std::unique_ptr<QwenEditPipeline> QwenEditPipeline::load_dir(
-    const std::string& dir) {
+    const std::string& dir, std::unique_ptr<QwenImageTextEncoder> encoder) {
     namespace fs = std::filesystem;
     std::vector<fs::path> paths;
     std::error_code ec;
@@ -48,16 +48,16 @@ std::unique_ptr<QwenEditPipeline> QwenEditPipeline::load_dir(
             gguf::GgufFile::open(path.string()));
         const auto arch = g->get_string("general.architecture");
         const gguf::GgufFile** slot = nullptr;
-        if (arch == "qwen2vl") {
+        if (arch == "qwen2vl" && !encoder) {
             slot = &lm;
-        } else if (arch == "clip") {
+        } else if (arch == "clip" && !encoder) {
             slot = &vision;
         } else if (arch == "qwen_image") {
             slot = &dit;
         } else if (arch == "qwen_image_vae") {
             slot = &vae;
         } else {
-            continue;  // not a part of the pipeline
+            continue;  // not a part (or the text encoder runs elsewhere)
         }
         if (*slot != nullptr) {
             throw gguf::Error("qwen edit: two " + std::string(*arch) +
@@ -67,13 +67,16 @@ std::unique_ptr<QwenEditPipeline> QwenEditPipeline::load_dir(
         files.push_back(std::move(g));
         used.push_back(path.string());
     }
-    if (lm == nullptr || vision == nullptr || dit == nullptr ||
-        vae == nullptr) {
-        throw gguf::Error("qwen edit: " + dir +
-                          " needs a qwen2vl, a clip (mmproj), a qwen_image "
-                          "and a qwen_image_vae GGUF");
+    if (((lm == nullptr || vision == nullptr) && !encoder) ||
+        dit == nullptr || vae == nullptr) {
+        throw gguf::Error(
+            "qwen edit: " + dir +
+            (encoder ? " needs a qwen_image and a qwen_image_vae GGUF"
+                     : " needs a qwen2vl, a clip (mmproj), a qwen_image "
+                       "and a qwen_image_vae GGUF"));
     }
-    auto p = from_parts(*lm, *vision, *dit, *vae, *lm);
+    auto p = encoder ? from_parts(std::move(encoder), *dit, *vae)
+                     : from_parts(*lm, *vision, *dit, *vae, *lm);
     p->files_ = std::move(files);
     p->paths_ = std::move(used);
     return p;
@@ -85,18 +88,25 @@ std::unique_ptr<QwenEditPipeline> QwenEditPipeline::from_parts(
     const gguf::GgufFile& tok) {
     // The checkpoint kind first (i#1099), before any part loads.
     qwen_image_check_pipeline(dit, "edit");
+    return from_parts(
+        std::make_unique<LocalQwenImageEncoder>(lm, &vision, tok), dit, vae);
+}
+
+std::unique_ptr<QwenEditPipeline> QwenEditPipeline::from_parts(
+    std::unique_ptr<QwenImageTextEncoder> encoder, const gguf::GgufFile& dit,
+    const gguf::GgufFile& vae) {
+    qwen_image_check_pipeline(dit, "edit");
+    if (!encoder->has_vision()) {
+        throw gguf::Error("qwen edit: the text encoder has no vision tower");
+    }
     auto p = std::unique_ptr<QwenEditPipeline>(new QwenEditPipeline());
     p->plus_ = dit.get_string("qwen_image.pipeline") == "edit-plus";
-    p->tok_ = tok::tokenizer_from_gguf(tok);
-    p->lm_ = std::make_unique<model::TransformerModel>(
-        model::TransformerModel::load(lm));
-    p->vision_ = std::make_unique<QwenVision>(QwenVision::load(vision));
+    p->enc_ = std::move(encoder);
     p->dit_ = std::make_unique<QwenImageDit>(QwenImageDit::load(dit));
     p->sampler_ =
         std::make_unique<QwenImageSampler>(QwenImageSampler::load(dit));
     p->vae_ = std::make_unique<QwenVae>(QwenVae::load(vae));
-    const std::uint32_t e = p->lm_->hparams().n_embd;
-    if (p->vision_->out_dim() != e || p->dit_->text_width() != e) {
+    if (p->dit_->text_width() != p->enc_->n_embd()) {
         throw gguf::Error(
             "qwen edit: the vision tower, the language model and the "
             "MMDiT's text width do not match");
@@ -125,18 +135,6 @@ std::pair<std::uint32_t, std::uint32_t> QwenEditPipeline::output_size(
         throw std::invalid_argument("qwen edit: the size is too small");
     }
     return {w, h};
-}
-
-std::vector<float> QwenEditPipeline::text_rows(
-    const std::string& prompt, std::span<const float> image_rows,
-    std::uint32_t grid_h, std::uint32_t grid_w, std::uint32_t& n) const {
-    const auto p = qwen_edit_prompt(*tok_, prompt, grid_h * grid_w, plus_);
-    if (p.ids.size() <= kEditDropTokens) {
-        throw std::invalid_argument("qwen edit: the prompt is too short");
-    }
-    n = static_cast<std::uint32_t>(p.ids.size() - kEditDropTokens);
-    return qwen_edit_text_embeds(*lm_, image_rows, p.ids, p.image_at, grid_h,
-                                 grid_w, kEditDropTokens);
 }
 
 std::vector<float> QwenEditPipeline::edit_from(
@@ -169,29 +167,21 @@ std::vector<float> QwenEditPipeline::edit_from(
         req.reference,
         req.auto_resize ? req.area : std::min(req.area, std::uint64_t{w} * h),
         plus_ ? req.vision_area : 0, Pillow::v13);
-    const std::uint32_t ps = vision_->patch_size();
-    const std::uint32_t th = r.text_image.h, tw = r.text_image.w;
-    const auto patches = vision_->patches(r.text_image.rgb, th, tw);
     // The vision tower once, for the prompt and the negative prompt
     // alike (i#671).
-    const auto ref =
-        qwen_edit_image_rows(*lm_, *vision_, patches, th / ps, tw / ps, op);
-    std::uint32_t n_pos = 0, n_neg = 0;
-    const auto pos =
-        text_rows(req.prompt, ref.rows, ref.grid_h, ref.grid_w, n_pos);
-    std::vector<float> neg;
-    if (req.negative_prompt && req.true_cfg_scale > 1.0f) {
-        neg = text_rows(*req.negative_prompt, ref.rows, ref.grid_h,
-                        ref.grid_w, n_neg);
-    }
+    const auto text = enc_->encode_edit(
+        req.prompt,
+        req.true_cfg_scale > 1.0f ? req.negative_prompt : std::nullopt,
+        r.text_image, plus_, op);
     const auto lat = qwen_edit_reference_latents(
         *vae_, r.vae_input, r.vae_image.h, r.vae_image.w, op);
     if (timing != nullptr) timing->encode = ms_since(t0);
     t0 = std::chrono::steady_clock::now();
     const auto out = qwen_edit_denoise(
         *dit_, *sampler_, noise, noise_seg, lat.tokens,
-        {1, lat.rows, lat.cols}, QwenEditText{pos, n_pos},
-        QwenEditText{neg, n_neg}, req.true_cfg_scale, req.steps, op, alive);
+        {1, lat.rows, lat.cols}, QwenEditText{text.pos, text.n_pos},
+        QwenEditText{text.neg, text.n_neg}, req.true_cfg_scale, req.steps,
+        op, alive);
     if (timing != nullptr) timing->denoise = ms_since(t0);
     if (out.empty()) return {};
     t0 = std::chrono::steady_clock::now();

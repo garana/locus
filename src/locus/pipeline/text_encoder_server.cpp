@@ -8,6 +8,7 @@
 #include <string>
 #include <utility>
 
+#include "locus/image/qwen_image_pipeline.hpp"
 #include "locus/pipeline/message.hpp"
 
 namespace locus::pipeline {
@@ -116,6 +117,38 @@ class QwenImage21Service final : public TextEncodeService {
     const backend::Ops& op_;
 };
 
+class QwenImageService final : public TextEncodeService {
+  public:
+    QwenImageService(const image::LocalQwenImageEncoder& enc,
+                     const backend::Ops& op)
+        : enc_(enc), op_(op) {}
+    TextInfo info() const override {
+        return {TextKind::kQwenImage, enc_.n_embd(), enc_.n_layers(), 0,
+                enc_.has_vision()};
+    }
+    std::uint64_t row_floats(const TextRequest& r) const override {
+        return r.rule == TextRule::kQwenImage &&
+                       r.max_length <= image::kImageTokenizerMax
+                   ? enc_.n_embd()
+                   : 0;
+    }
+    std::vector<float> encode(const TextRequest& r) const override {
+        // Cut to max_length, as the pipeline cuts; the tokenizer's cap
+        // (1024 + the system part) bounds the work.
+        return enc_.encode(r.prompt, r.max_length);
+    }
+    image::QwenEditRows encode_qwen_edit(
+        const TextEditRequest& r) const override {
+        // Refused after tokenizing, before the tower or the LM runs.
+        return enc_.encode_edit(r.prompt, r.negative, r.images[0], r.plus,
+                                op_, r.max_length);
+    }
+
+  private:
+    const image::LocalQwenImageEncoder& enc_;
+    const backend::Ops& op_;
+};
+
 /** Answers one kTextEncodeEdit. @returns false when the connection
  *  ends (the reason on stderr). */
 bool serve_edit(const TextEncodeService& svc, const TextInfo& info, int fd,
@@ -134,9 +167,26 @@ bool serve_edit(const TextEncodeService& svc, const TextInfo& info, int fd,
     out.type = MsgType::kTextRowsEdit;
     out.request_id = in.request_id;
     try {
-        auto rows = svc.encode_edit(*req);
-        out.data = std::move(rows.rows);
-        out.ids = std::move(rows.pads);
+        if (req->rule == TextRule::kQwenEdit) {
+            // The prompt's rows, then the negative prompt's; ids hold
+            // both counts.
+            auto rows = svc.encode_qwen_edit(*req);
+            if (rows.pos.size() !=
+                    std::uint64_t{rows.n_pos} * info.n_embd ||
+                rows.neg.size() !=
+                    std::uint64_t{rows.n_neg} * info.n_embd ||
+                rows.n_pos == 0 ||
+                (rows.n_neg > 0) != req->negative.has_value()) {
+                throw std::runtime_error("the edit gave rows of bad sizes");
+            }
+            out.data = std::move(rows.pos);
+            out.data.insert(out.data.end(), rows.neg.begin(), rows.neg.end());
+            out.ids = {rows.n_pos, rows.n_neg};
+        } else {
+            auto rows = svc.encode_edit(*req);
+            out.data = std::move(rows.rows);
+            out.ids = std::move(rows.pads);
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "serve_text_encode: %s: closing\n", e.what());
         return false;
@@ -187,6 +237,17 @@ std::uint32_t TextEncodeService::chunk_rows(std::uint64_t row_floats) const {
 image::QwenImage21EditRows TextEncodeService::encode_edit(
     const TextEditRequest& /*r*/) const {
     throw std::invalid_argument("this text encoder does not edit");
+}
+
+image::QwenEditRows TextEncodeService::encode_qwen_edit(
+    const TextEditRequest& /*r*/) const {
+    throw std::invalid_argument(
+        "this text encoder does not run Qwen-Image-Edit");
+}
+
+std::unique_ptr<TextEncodeService> qwen_image_service(
+    const image::LocalQwenImageEncoder& enc, const backend::Ops& op) {
+    return std::make_unique<QwenImageService>(enc, op);
 }
 
 std::unique_ptr<TextEncodeService> qwen_image_21_service(

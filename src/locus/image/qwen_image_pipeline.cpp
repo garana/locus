@@ -64,7 +64,7 @@ std::vector<float> qwen_image_text_embeds(const model::TransformerModel& lm,
 }
 
 std::unique_ptr<QwenImagePipeline> QwenImagePipeline::load_dir(
-    const std::string& dir) {
+    const std::string& dir, std::unique_ptr<QwenImageTextEncoder> encoder) {
     namespace fs = std::filesystem;
     std::vector<fs::path> paths;
     std::error_code ec;
@@ -86,14 +86,14 @@ std::unique_ptr<QwenImagePipeline> QwenImagePipeline::load_dir(
             gguf::GgufFile::open(path.string()));
         const auto arch = g->get_string("general.architecture");
         const gguf::GgufFile** slot = nullptr;
-        if (arch == "qwen2vl") {
+        if (arch == "qwen2vl" && !encoder) {
             slot = &lm;
         } else if (arch == "qwen_image") {
             slot = &dit;
         } else if (arch == "qwen_image_vae") {
             slot = &vae;
         } else {
-            continue;  // not a part of the pipeline
+            continue;  // not a part (or the text encoder runs elsewhere)
         }
         if (*slot != nullptr) {
             throw gguf::Error("qwen image: two " + std::string(*arch) +
@@ -103,12 +103,15 @@ std::unique_ptr<QwenImagePipeline> QwenImagePipeline::load_dir(
         files.push_back(std::move(g));
         used.push_back(path.string());
     }
-    if (lm == nullptr || dit == nullptr || vae == nullptr) {
-        throw gguf::Error("qwen image: " + dir +
-                          " needs a qwen2vl, a qwen_image and a "
-                          "qwen_image_vae GGUF");
+    if ((lm == nullptr && !encoder) || dit == nullptr || vae == nullptr) {
+        throw gguf::Error(
+            "qwen image: " + dir +
+            (encoder ? " needs a qwen_image and a qwen_image_vae GGUF"
+                     : " needs a qwen2vl, a qwen_image and a "
+                       "qwen_image_vae GGUF"));
     }
-    auto p = from_parts(*lm, *dit, *vae, *lm);
+    auto p = encoder ? from_parts(std::move(encoder), *dit, *vae)
+                     : from_parts(*lm, *dit, *vae, *lm);
     p->files_ = std::move(files);
     p->paths_ = std::move(used);
     return p;
@@ -119,15 +122,21 @@ std::unique_ptr<QwenImagePipeline> QwenImagePipeline::from_parts(
     const gguf::GgufFile& vae, const gguf::GgufFile& tok) {
     // The checkpoint kind first (i#1099), before any part loads.
     qwen_image_check_pipeline(dit, "text-to-image");
+    return from_parts(std::make_unique<LocalQwenImageEncoder>(lm, nullptr, tok),
+                      dit, vae);
+}
+
+std::unique_ptr<QwenImagePipeline> QwenImagePipeline::from_parts(
+    std::unique_ptr<QwenImageTextEncoder> encoder, const gguf::GgufFile& dit,
+    const gguf::GgufFile& vae) {
+    qwen_image_check_pipeline(dit, "text-to-image");
     auto p = std::unique_ptr<QwenImagePipeline>(new QwenImagePipeline());
-    p->tok_ = tok::tokenizer_from_gguf(tok);
-    p->lm_ = std::make_unique<model::TransformerModel>(
-        model::TransformerModel::load(lm));
+    p->enc_ = std::move(encoder);
     p->dit_ = std::make_unique<QwenImageDit>(QwenImageDit::load(dit));
     p->sampler_ =
         std::make_unique<QwenImageSampler>(QwenImageSampler::load(dit));
     p->vae_ = std::make_unique<QwenVae>(QwenVae::load(vae));
-    if (p->dit_->text_width() != p->lm_->hparams().n_embd) {
+    if (p->dit_->text_width() != p->enc_->n_embd()) {
         throw gguf::Error(
             "qwen image: the language model and the MMDiT's text width "
             "do not match");
@@ -153,10 +162,8 @@ std::pair<std::uint32_t, std::uint32_t> QwenImagePipeline::output_size(
 std::vector<float> QwenImagePipeline::text_rows(const std::string& prompt,
                                                 std::uint32_t max_rows,
                                                 std::uint32_t& n) const {
-    const auto ids = qwen_image_prompt(*tok_, prompt);
-    auto rows =
-        qwen_image_text_embeds(*lm_, ids, kImageDropTokens, max_rows);
-    n = static_cast<std::uint32_t>(rows.size() / lm_->hparams().n_embd);
+    auto rows = enc_->encode(prompt, max_rows);
+    n = static_cast<std::uint32_t>(rows.size() / enc_->n_embd());
     return rows;
 }
 

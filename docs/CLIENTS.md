@@ -266,6 +266,12 @@ denoises in 344 s instead of 1104 s (7.9 s per MMDiT pass instead of
 the MMDiT and the VAE run on the GPU where it maps host memory. The
 start noise is locus's seeded sampler, not torch's, so a seed gives
 a different (but repeatable) image than diffusers.
+`--text-encoder HOST:PORT` runs the language model and the vision
+tower on a `locus-text-encoder --model <qwen2vl.gguf> --vision
+<mmproj.gguf>` there, as for FLUX.2 below; the folder then needs only
+the transformer and the VAE. The server sends the vision tower's
+image (at most 384 x 384 pixels for the Plus models, about 1024 x
+1024 for the plain one: 3 MiB) with both prompts.
 
 A HiDream-O1-Image `--model` GGUF converted with its vision tower
 (`scripts/image/convert-hidream-o1.py`; older conversions lack it and
@@ -342,7 +348,10 @@ which checkpoint a transformer GGUF holds (`qwen_image.pipeline`,
 "edit" or "text-to-image"); the server refuses to start when it does
 not match the folder (an edit transformer without the mmproj, or a
 text-to-image one with it), and says how to fix the folder. A GGUF
-converted before this key loads as before.
+converted before this key loads as before. With `--text-encoder
+HOST:PORT` (a `locus-text-encoder --model <qwen2vl.gguf>` there), the
+key alone picks text to image or edits, and a prompt past
+`max_sequence_length` is cut, as locally.
 
 FLUX requests (generations and edits) can apply LoRAs from the
 server's `--lora-dir`, a directory of GGUFs from

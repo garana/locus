@@ -13,6 +13,7 @@
 #include "locus/image/image_input.hpp"
 #include "locus/image/qwen_image_dit.hpp"
 #include "locus/image/qwen_image_sampler.hpp"
+#include "locus/image/qwen_image_text_encoder.hpp"
 #include "locus/image/qwen_vae.hpp"
 #include "locus/image/qwen_vision.hpp"
 #include "locus/model/transformer.hpp"
@@ -76,10 +77,15 @@ class QwenEditPipeline {
      * tokenizer), "clip" (the Qwen2.5-VL vision tower, llama.cpp's
      * mmproj), "qwen_image" and "qwen_image_vae".
      *
+     * @param encoder The text encoder to use (a remote one with the
+     *     vision tower, i#1626); the directory's qwen2vl and clip GGUFs
+     *     are then skipped. nullptr: load them.
      * @throws gguf::Error when a part is missing, twice, or the parts
      *     do not fit together.
      */
-    static std::unique_ptr<QwenEditPipeline> load_dir(const std::string& dir);
+    static std::unique_ptr<QwenEditPipeline> load_dir(
+        const std::string& dir,
+        std::unique_ptr<QwenImageTextEncoder> encoder = nullptr);
 
     /**
      * Builds the pipeline from GGUFs the caller keeps alive (tests).
@@ -92,6 +98,12 @@ class QwenEditPipeline {
         const gguf::GgufFile& lm, const gguf::GgufFile& vision,
         const gguf::GgufFile& dit, const gguf::GgufFile& vae,
         const gguf::GgufFile& tok);
+    /** from_parts with a given text encoder (local or remote).
+     *  @throws gguf::Error when the parts do not fit together or the
+     *      encoder has no vision tower. */
+    static std::unique_ptr<QwenEditPipeline> from_parts(
+        std::unique_ptr<QwenImageTextEncoder> encoder,
+        const gguf::GgufFile& dit, const gguf::GgufFile& vae);
 
     /**
      * The edit, as RGB bytes.
@@ -143,19 +155,10 @@ class QwenEditPipeline {
   private:
     QwenEditPipeline() = default;
 
-    /** The prompt's conditioning rows with the reference's vision
-     *  tower rows (grid_h x grid_w merged tokens, encoded once for
-     *  every prompt of the edit). */
-    std::vector<float> text_rows(const std::string& prompt,
-                                 std::span<const float> image_rows,
-                                 std::uint32_t grid_h, std::uint32_t grid_w,
-                                 std::uint32_t& n) const;
-
     std::vector<std::unique_ptr<gguf::GgufFile>> files_;
     std::vector<std::string> paths_;
-    std::unique_ptr<tok::Tokenizer> tok_;
-    std::unique_ptr<model::TransformerModel> lm_;
-    std::unique_ptr<QwenVision> vision_;
+    /** The language model and the vision tower, local or remote. */
+    std::unique_ptr<QwenImageTextEncoder> enc_;
     std::unique_ptr<QwenImageDit> dit_;
     std::unique_ptr<QwenImageSampler> sampler_;
     std::unique_ptr<QwenVae> vae_;
