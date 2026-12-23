@@ -5784,6 +5784,8 @@ bool cuda_dev_matvec_batch(const Mat& w, const float* dx, float* dout,
 void cuda_linear_tokens(const Mat& w, std::span<const float> x,
                         std::uint32_t n, std::span<float> out) {
     ensure_device();
+    // The image models' Q8_0 runs on f32 activations (i#1608).
+    const CudaF32Activations f32_act;
     const std::size_t xn = std::size_t{n} * w.cols;
     const std::size_t on = std::size_t{n} * w.rows;
     if (n == 0) {
