@@ -201,7 +201,7 @@ TEST_CASE("text encoder messages round-trip", "[pipeline][text_encoder]") {
         lp::TextEditRequest e;
         e.prompt = "Make the sky purple";  // 19 bytes: a padded word
         e.max_length = 2000;
-        for (const auto [w, h] : {std::pair{256u, 288u}, {320u, 224u}}) {
+        for (const auto& [w, h] : {std::pair{256u, 288u}, {320u, 224u}}) {
             locus::image::Rgb8 img{w, h, {}};
             img.rgb.resize(std::size_t{w} * h * 3);
             for (std::size_t i = 0; i < img.rgb.size(); ++i) {
