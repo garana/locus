@@ -36,6 +36,8 @@ void cuda_set_gemm_tight(bool) {}
 std::uint64_t cuda_gemm_changes() { return 0; }
 bool cuda_prefill_gemm_on() { return false; }
 bool cuda_q8_int8_on() { return false; }
+CudaF32Activations::CudaF32Activations() : prev_(false) {}
+CudaF32Activations::~CudaF32Activations() = default;
 bool cuda_quantize_q8_0_act(std::span<const float>, float*, std::int8_t*) {
     return false;
 }

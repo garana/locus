@@ -336,6 +336,67 @@ TEST_CASE("CudaSeq ops match CPU references", "[cuda]") {
     }
 }
 
+// The image paths run Q8_0 on f32 activations (i#1608): the 8-bit
+// activation rule of the LLMs (i#1254) cost the FLUX.1 Kontext Q8_0 DiT
+// its golden (e0 0.136 against a 0.09 bound; 0.058 on the M4). Below the
+// GEMM size a CudaSeq Q8_0 linear matches the f32 CPU matvec as tightly
+// as the other types, and the scope puts the rule back when it ends.
+TEST_CASE("CudaSeq runs Q8_0 on f32 activations", "[cuda]") {
+    if (!CudaSeq::available()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    const bool before = locus::backend::cuda_q8_int8_on();
+    {
+        const locus::backend::CudaF32Activations scope;
+        CHECK_FALSE(locus::backend::cuda_q8_int8_on());
+        {
+            const locus::backend::CudaF32Activations inner;
+            CHECK_FALSE(locus::backend::cuda_q8_int8_on());
+        }
+        CHECK_FALSE(locus::backend::cuda_q8_int8_on());
+    }
+    CHECK(locus::backend::cuda_q8_int8_on() == before);
+
+    std::mt19937 rng(16081);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    // 5 rows: under the GEMM's 32, so the Q8_0 tile runs, which takes
+    // 8-bit activations outside a scope. One large outlier per row, as
+    // the DiTs' activations have.
+    const std::uint32_t n = 5, d = 256, rows = 96;
+    std::vector<float> x(std::size_t{n} * d);
+    for (auto& v : x) {
+        v = dist(rng);
+    }
+    for (std::uint32_t t = 0; t < n; ++t) {
+        x[std::size_t{t} * d + 7 * t] = 400.0f;
+    }
+    const auto wv = seq_weights(TensorType::kQ8_0, rows, d, 11);
+    const Mat w{TensorType::kQ8_0, wv.data(), rows, d};
+    locus::backend::cuda_pool_reset();
+    std::vector<float> got(std::size_t{n} * rows);
+    {
+        CudaSeq q;
+        q.reserve(0, x.size());
+        q.reserve(1, got.size());
+        q.write(0, 0, x);
+        q.linear(w, {}, CudaSeq::Rows{0, 0, d}, CudaSeq::Rows{1, 0, rows}, n);
+        q.read(1, 0, got);
+    }
+    std::vector<float> want(rows);
+    for (std::uint32_t t = 0; t < n; ++t) {
+        locus::backend::matvec(w, {x.data() + std::size_t{t} * d, d}, want);
+        double ss = 0.0;
+        for (const float v : want) {
+            ss += double(v) * v;
+        }
+        const double tol = 1e-4 * std::sqrt(ss / rows) + 1e-5;
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            REQUIRE(std::abs(double(got[std::size_t{t} * rows + r]) -
+                             want[r]) <= tol);
+        }
+    }
+}
+
 TEST_CASE("CudaSeq without CUDA throws on construction", "[cuda]") {
     if (CudaSeq::available()) {
         SKIP("CUDA is usable here");

@@ -221,6 +221,11 @@ struct DevFloats {
 }  // namespace
 
 struct CudaSeq::Impl {
+    /** Q8_0 on f32 activations for the Seq's life (the image models'
+     *  outliers; LOCUS_CUDA_Q8_INT8 is for the LLMs). The Seq runs on
+     *  one thread, the one that made it, so the thread-local scope holds
+     *  for every op. */
+    CudaF32Activations f32_act;
     DevFloats slots[kSlots];
     /** Packed x rows, a matmul's output before its strided store, and
      *  the batch kernel's scratch. */
