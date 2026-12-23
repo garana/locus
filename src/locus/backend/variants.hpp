@@ -740,7 +740,8 @@ class CudaF32Activations {
     CudaF32Activations& operator=(const CudaF32Activations&) = delete;
 
   private:
-    bool prev_;
+    // Unused by the non-CUDA stub (clang -Wunused-private-field).
+    [[maybe_unused]] bool prev_;
 };
 
 /**
