@@ -1,0 +1,338 @@
+// CudaSeq (i#1608): each op against a CPU reference, on rows with an
+// offset and a stride past their width, as the metal::Seq test does.
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <random>
+#include <stdexcept>
+#include <tuple>
+#include <vector>
+
+#include "catch_amalgamated.hpp"
+#include "locus/backend/cpu_ops.hpp"
+#include "locus/backend/cuda_seq.hpp"
+#include "locus/backend/variants.hpp"
+
+namespace {
+
+using locus::backend::CudaSeq;
+using locus::backend::Mat;
+using locus::gguf::TensorType;
+
+/** rows x cols weights of type t (F32, BF16, F16, Q8_0 or Q5_K): random
+ *  values, or random bytes with small block scales. */
+std::vector<std::byte> seq_weights(TensorType t, std::uint32_t rows,
+                                   std::uint32_t cols, std::uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+    const std::size_t count = std::size_t{rows} * cols;
+    if (t == TensorType::kF32) {
+        std::vector<std::byte> b(count * 4);
+        for (std::size_t i = 0; i < count; ++i) {
+            const float f = d(rng);
+            std::memcpy(b.data() + i * 4, &f, 4);
+        }
+        return b;
+    }
+    if (t == TensorType::kBF16 || t == TensorType::kF16) {
+        std::vector<std::byte> b(count * 2);
+        for (std::size_t i = 0; i < count; ++i) {
+            const float f = d(rng);
+            std::uint32_t u;
+            std::memcpy(&u, &f, 4);
+            const std::uint16_t h = t == TensorType::kBF16
+                                        ? static_cast<std::uint16_t>(u >> 16)
+                                        : locus::backend::f32_to_f16(f);
+            std::memcpy(b.data() + i * 2, &h, 2);
+        }
+        return b;
+    }
+    // Q8_0: 32 per 34-byte block, scale at 0; Q5_K: 256 per 176 bytes,
+    // d at 0 and dmin at 2.
+    const bool q8 = t == TensorType::kQ8_0;
+    const std::uint32_t elems = q8 ? 32 : 256, bytes = q8 ? 34 : 176;
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::vector<std::byte> w(std::size_t{rows} * (cols / elems) * bytes);
+    for (auto& b : w) {
+        b = static_cast<std::byte>(byte(rng));
+    }
+    const std::uint16_t dd = locus::backend::f32_to_f16(0.01f);
+    const std::uint16_t dmin = locus::backend::f32_to_f16(0.005f);
+    for (std::size_t at = 0; at < w.size(); at += bytes) {
+        std::memcpy(w.data() + at, &dd, 2);
+        if (!q8) {
+            std::memcpy(w.data() + at + 2, &dmin, 2);
+        }
+    }
+    return w;
+}
+
+}  // namespace
+
+TEST_CASE("CudaSeq ops match CPU references", "[cuda]") {
+    if (!CudaSeq::available()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    locus::backend::cuda_pool_reset();
+    std::mt19937 rng(1608);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const auto rnd = [&](std::size_t n) {
+        std::vector<float> v(n);
+        for (auto& x : v) {
+            x = dist(rng);
+        }
+        return v;
+    };
+    const auto near = [](float a, double b) {
+        return a == Catch::Approx(b).margin(1e-4).epsilon(1e-4);
+    };
+    // Rows with an offset and a stride past their width; 45 rows run
+    // the prefill GEMM where a type has one (32 or more).
+    const std::uint32_t n = 45, d = 256, off = 8, st = d + 12;
+    const std::size_t slot_n = off + std::size_t{n} * st;
+    const std::vector<float> x = rnd(slot_n), y = rnd(slot_n);
+    CudaSeq q;
+    for (CudaSeq::Slot s = 0; s < 6; ++s) {
+        q.reserve(s, slot_n);
+    }
+    const CudaSeq::Rows xr{0, off, st}, yr{1, off, st}, orr{2, off, st};
+    const auto at = [&](std::uint32_t t, std::uint32_t i) {
+        return off + std::size_t{t} * st + i;
+    };
+    std::vector<float> got(slot_n);
+
+    SECTION("linear with a bias, packed and strided outputs") {
+        // Q8_0 and Q5_K: the GEMM (its own sum order); BF16: the batch
+        // kernel; F32: the per-token kernel.
+        for (const TensorType ty : {TensorType::kQ8_0, TensorType::kQ5_K,
+                                    TensorType::kBF16, TensorType::kF32}) {
+            for (const std::uint32_t pad : {0u, 4u}) {
+                CAPTURE(static_cast<int>(ty), pad);
+                const std::uint32_t rows = 200;
+                const auto wv = seq_weights(ty, rows, d, 5);
+                const Mat w{ty, wv.data(), rows, d};
+                const auto b = rnd(rows);
+                q.write(0, 0, x);
+                q.linear(w, b, xr, CudaSeq::Rows{2, pad, rows + pad}, n);
+                q.read(2, 0, got);
+                std::vector<float> want(rows);
+                for (std::uint32_t t = 0; t < n; ++t) {
+                    locus::backend::matvec(w, {x.data() + at(t, 0), d}, want);
+                    double ss = 0.0;
+                    for (const float v : want) {
+                        ss += double(v) * v;
+                    }
+                    // Within 1e-4 of the token's output RMS: a sum order
+                    // moves a result by far less, a wrong row by about 1.
+                    const double tol = 1e-4 * std::sqrt(ss / rows) + 1e-5;
+                    for (std::uint32_t r = 0; r < rows; ++r) {
+                        const float g =
+                            got[pad + std::size_t{t} * (rows + pad) + r];
+                        REQUIRE(std::abs(double(g) - (want[r] + b[r])) <=
+                                tol);
+                    }
+                }
+            }
+        }
+    }
+    SECTION("linear_add scales onto the output") {
+        const std::uint32_t rows = 64;
+        const auto wv = seq_weights(TensorType::kBF16, rows, d, 6);
+        const Mat w{TensorType::kBF16, wv.data(), rows, d};
+        q.write(0, 0, x);
+        q.write(2, 0, y);
+        q.linear_add(w, xr, orr, n, 0.5f);
+        q.read(2, 0, got);
+        std::vector<float> want(rows);
+        for (std::uint32_t t = 0; t < n; ++t) {
+            locus::backend::matvec(w, {x.data() + at(t, 0), d}, want);
+            for (std::uint32_t r = 0; r < rows; ++r) {
+                REQUIRE(near(got[at(t, r)], y[at(t, r)] + 0.5 * want[r]));
+            }
+        }
+    }
+    SECTION("linear_add on a LoRA rank below 32") {
+        // B is (rows x rank), from packed rank-wide rows; an odd rank of
+        // a 16-bit type has no device kernel, so it takes the CPU path.
+        const std::uint32_t rows = 72;
+        for (const TensorType ty :
+             {TensorType::kF32, TensorType::kF16, TensorType::kBF16}) {
+            for (const std::uint32_t rank : {2u, 3u, 16u}) {
+                CAPTURE(static_cast<int>(ty), rank);
+                const auto wv = seq_weights(ty, rows, rank, rank + 7);
+                const Mat w{ty, wv.data(), rows, rank};
+                q.write(0, 0, x);
+                q.write(2, 0, y);
+                q.linear_add(w, {0, off, rank}, orr, n, 0.75f);
+                q.read(2, 0, got);
+                std::vector<float> want(rows);
+                for (std::uint32_t t = 0; t < n; ++t) {
+                    locus::backend::matvec(
+                        w, {x.data() + off + std::size_t{t} * rank, rank},
+                        want);
+                    for (std::uint32_t r = 0; r < rows; ++r) {
+                        REQUIRE(near(got[at(t, r)],
+                                     y[at(t, r)] + 0.75 * want[r]));
+                    }
+                }
+            }
+        }
+    }
+    SECTION("ln_mod and layer_norm and rms_norm") {
+        const auto mod = rnd(2 * d);
+        const auto w = rnd(d), b = rnd(d);
+        q.write(0, 0, x);
+        q.write(3, 0, mod);
+        for (const bool affine : {false, true}) {
+            CAPTURE(affine);
+            if (affine) {
+                q.layer_norm(xr, orr, n, d, w, b, 1e-6f);
+            } else {
+                q.ln_mod(xr, orr, n, d, 3, 0, d, 1e-6f);
+            }
+            q.read(2, 0, got);
+            for (std::uint32_t t = 0; t < n; ++t) {
+                double mean = 0, var = 0;
+                for (std::uint32_t i = 0; i < d; ++i) {
+                    mean += x[at(t, i)];
+                }
+                mean /= d;
+                for (std::uint32_t i = 0; i < d; ++i) {
+                    var += (x[at(t, i)] - mean) * (x[at(t, i)] - mean);
+                }
+                const double inv = 1.0 / std::sqrt(var / d + 1e-6);
+                for (std::uint32_t i = 0; i < d; ++i) {
+                    const double ln = (x[at(t, i)] - mean) * inv;
+                    const double want = affine ? ln * w[i] + b[i]
+                                               : ln * (1 + mod[d + i]) + mod[i];
+                    REQUIRE(near(got[at(t, i)], want));
+                }
+            }
+        }
+        q.rms_norm(xr, orr, n, d, 3, 0, d, 1e-6f);
+        q.read(2, 0, got);
+        for (std::uint32_t t = 0; t < n; ++t) {
+            double ss = 0;
+            for (std::uint32_t i = 0; i < d; ++i) {
+                ss += x[at(t, i)] * x[at(t, i)];
+            }
+            const double inv = 1.0 / std::sqrt(ss / d + 1e-6);
+            for (std::uint32_t i = 0; i < d; ++i) {
+                REQUIRE(near(got[at(t, i)],
+                             x[at(t, i)] * inv * mod[d + i] + mod[i]));
+            }
+        }
+        // In place (x == out), as the forwards call it.
+        q.write(0, 0, x);
+        q.rms_norm(xr, xr, n, d, 3, 0, d, 1e-6f);
+        q.read(0, 0, got);
+        for (std::uint32_t i = 0; i < d; ++i) {
+            double ss = 0;
+            for (std::uint32_t k = 0; k < d; ++k) {
+                ss += x[at(0, k)] * x[at(0, k)];
+            }
+            const double inv = 1.0 / std::sqrt(ss / d + 1e-6);
+            REQUIRE(near(got[at(0, i)],
+                         x[at(0, i)] * inv * mod[d + i] + mod[i]));
+        }
+    }
+    SECTION("head_norm_rope in both pairings") {
+        const std::uint32_t row0 = 3;
+        // Interleaved pairs on 4 heads of 64; rotate-half on 2 of 128.
+        for (const auto& [heads, hd, half] :
+             {std::tuple<std::uint32_t, std::uint32_t, bool>{4, 64, false},
+              {2, 128, true}}) {
+            CAPTURE(heads, hd, half);
+            const auto norm = rnd(hd);
+            const auto cs = rnd(std::size_t{row0 + n} * hd);
+            const auto sn = rnd(cs.size());
+            q.reserve(4, cs.size());
+            q.reserve(5, cs.size());
+            q.write(0, 0, x);
+            q.write(4, 0, cs);
+            q.write(5, 0, sn);
+            q.head_norm_rope(xr, n, heads, hd, norm, 4, 5, row0, 1e-6f, half);
+            q.read(0, 0, got);
+            for (std::uint32_t t = 0; t < n; ++t) {
+                for (std::uint32_t h = 0; h < heads; ++h) {
+                    const std::size_t a0 = at(t, h * hd);
+                    double ss = 0;
+                    for (std::uint32_t i = 0; i < hd; ++i) {
+                        ss += x[a0 + i] * x[a0 + i];
+                    }
+                    const double inv = 1.0 / std::sqrt(ss / hd + 1e-6);
+                    const std::size_t tab = std::size_t{row0 + t} * hd;
+                    for (std::uint32_t p = 0; p < hd / 2; ++p) {
+                        const std::uint32_t i0 = half ? p : 2 * p;
+                        const std::uint32_t i1 = half ? p + hd / 2 : 2 * p + 1;
+                        const double x0 = x[a0 + i0] * inv * norm[i0];
+                        const double x1 = x[a0 + i1] * inv * norm[i1];
+                        REQUIRE(near(got[a0 + i0],
+                                     x0 * cs[tab + i0] - x1 * sn[tab + i0]));
+                        REQUIRE(near(got[a0 + i1],
+                                     x1 * cs[tab + i1] + x0 * sn[tab + i1]));
+                    }
+                }
+            }
+        }
+    }
+    SECTION("gelu, add, gated_add and swiglu") {
+        const auto gate = rnd(d + 5);
+        q.reserve(3, gate.size());
+        q.write(3, 0, gate);
+        for (int op = 0; op < 5; ++op) {
+            CAPTURE(op);
+            q.write(0, 0, x);
+            q.write(1, 0, y);
+            if (op == 0) {
+                q.gelu_tanh(xr, n, d);
+            } else if (op == 1) {
+                q.gelu_erf(xr, n, d);
+            } else if (op == 2) {
+                q.add(xr, yr, n, d);
+            } else if (op == 3) {
+                q.gated_add(xr, yr, n, d, 3, 5);
+            } else {
+                q.swiglu(xr, yr, n, d);
+            }
+            q.read(0, 0, got);
+            for (std::uint32_t t = 0; t < n; ++t) {
+                for (std::uint32_t i = 0; i < d; ++i) {
+                    const double v = x[at(t, i)], w = y[at(t, i)];
+                    const double u = 0.7978845608028654 *
+                                     (v + 0.044715 * v * v * v);
+                    const double want =
+                        op == 0   ? 0.5 * v * (1 + std::tanh(u))
+                        : op == 1 ? 0.5 * v * (1 + std::erf(v / std::sqrt(2.0)))
+                        : op == 2 ? v + w
+                        : op == 3 ? v + gate[5 + i] * w
+                                  : v / (1 + std::exp(-v)) * w;
+                    REQUIRE(near(got[at(t, i)], want));
+                }
+            }
+            // The stride's padding is untouched.
+            REQUIRE(got[at(0, d)] == x[at(0, d)]);
+        }
+    }
+    SECTION("bad operands throw") {
+        CHECK_THROWS_AS(q.reserve(CudaSeq::kSlots, 4), std::invalid_argument);
+        CHECK_THROWS_AS(q.gelu_tanh(CudaSeq::Rows{7, 0, d}, 1, d),
+                        std::invalid_argument);  // slot 7 not reserved
+        CHECK_THROWS_AS(q.add(CudaSeq::Rows{0, off, st}, yr, n + 1, d),
+                        std::invalid_argument);  // past the slot
+        const auto wv = seq_weights(TensorType::kF32, 4, d, 9);
+        const Mat w{TensorType::kF32, wv.data(), 4, d};
+        const std::vector<float> bad_bias(3);
+        CHECK_THROWS_AS(q.linear(w, bad_bias, xr, orr, n),
+                        std::invalid_argument);
+    }
+}
+
+TEST_CASE("CudaSeq without CUDA throws on construction", "[cuda]") {
+    if (CudaSeq::available()) {
+        SKIP("CUDA is usable here");
+    }
+    CHECK_THROWS_AS(CudaSeq(), std::runtime_error);
+}
