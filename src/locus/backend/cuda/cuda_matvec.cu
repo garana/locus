@@ -4465,10 +4465,15 @@ Kind kind_for(gguf::TensorType t) {
     }
 }
 
-/** @returns Whether `type` has a batched kernel (launch_tile or
- *  launch_batch). */
-bool has_batch_kernel(gguf::TensorType type) {
-    switch (type) {
+/** @returns Whether w's type has a batched kernel (launch_tile or
+ *  launch_batch) and the device can hold w (device_weight_bytes is not
+ *  0: an odd-width BF16 / F16 row stays on the host, so its batch goes
+ *  per token, which refuses it). */
+bool has_batch_kernel(const Mat& w) {
+    if (device_weight_bytes(w) == 0) {
+        return false;
+    }
+    switch (w.type) {
         case gguf::TensorType::kQ4_K:
         case gguf::TensorType::kQ5_K:
         case gguf::TensorType::kQ6_K:
@@ -5316,7 +5321,7 @@ void matvec_batch_cuda(const Mat& w, std::span<const float> x_batch,
     // fall back to n matvec_cuda() calls scattered to row-major: the
     // same-backend fallback rule, so batched stays byte-identical to
     // per-token.
-    const bool batch_type = has_batch_kernel(w.type);
+    const bool batch_type = has_batch_kernel(w);
     if (n == 1) {
         // One token: the per-token kernel is the same result and has no
         // per-token accumulator array to keep in registers.
@@ -5680,7 +5685,7 @@ bool cuda_dev_matvec_batch(const Mat& w, const float* dx, float* dout,
     const ProfScope prof("matvec_batch", gguf::tensor_type_name(w.type));
     bool tables_ok = false;
     const std::int8_t* kv = batch_tables(w.type, tables_ok);
-    if (n == 1 || !has_batch_kernel(w.type) || !tables_ok) {
+    if (n == 1 || !has_batch_kernel(w) || !tables_ok) {
         // The per-token kernel, which the batch kernels equal bit for bit.
         for (std::uint32_t t = 0; t < n; ++t) {
             if (!cuda_dev_matvec(w, dx + std::size_t{t} * w.cols,

@@ -1306,6 +1306,62 @@ TEST_CASE("cuda bf16 / f16 matvec matches scalar across row blocks",
     }
 }
 
+// An odd-width BF16 / F16 weight stays on the host (the kernels read
+// whole 32-bit pairs): a batch of it falls back per token to the
+// scalar matvec, and the device forward's batch refuses it (returns
+// false) instead of running the batch kernel on no weight.
+TEST_CASE("cuda bf16 / f16 batches of an odd width stay on the host",
+          "[backend]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    using TT = locus::gguf::TensorType;
+    std::mt19937 rng(16191);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    constexpr std::uint32_t rows = 9, cols = 67, n = 5;
+    std::vector<float> x(std::size_t{n} * cols);
+    for (auto& v : x) {
+        v = dist(rng);
+    }
+    for (const TT type : {TT::kBF16, TT::kF16}) {
+        std::vector<std::uint16_t> w(std::size_t{rows} * cols);
+        for (auto& v : w) {
+            const float f = dist(rng);
+            std::uint32_t u;
+            std::memcpy(&u, &f, 4);
+            v = type == TT::kBF16 ? static_cast<std::uint16_t>(u >> 16)
+                                  : f32_to_f16(f);
+        }
+        const Mat m{type, reinterpret_cast<const std::byte*>(w.data()), rows,
+                    cols};
+        cuda_pool_reset();
+        std::vector<float> got(std::size_t{rows} * n);
+        matvec_batch_cuda(m, x, got, n);
+        std::vector<float> want(rows);
+        for (std::uint32_t t = 0; t < n; ++t) {
+            matvec(m, {x.data() + std::size_t{t} * cols, cols}, want);
+            for (std::uint32_t r = 0; r < rows; ++r) {
+                INFO("type " << static_cast<int>(type) << " tok " << t
+                             << " row " << r);
+                REQUIRE(got[std::size_t{r} * n + t] == want[r]);
+            }
+        }
+        float* dx = cuda_dev_alloc(x.size());
+        float* dout = cuda_dev_alloc(std::size_t{rows} * n);
+        float* scratch = cuda_dev_alloc(std::size_t{rows} * n);
+        REQUIRE(dx != nullptr);
+        REQUIRE(dout != nullptr);
+        REQUIRE(scratch != nullptr);
+        REQUIRE(cuda_dev_upload(dx, x.data(), x.size()));
+        CHECK_FALSE(cuda_dev_matvec_batch(m, dx, dout, n, scratch));
+        CHECK_FALSE(cuda_dev_matvec(m, dx, dout));
+        cuda_dev_finish();
+        cuda_dev_free(dx);
+        cuda_dev_free(dout);
+        cuda_dev_free(scratch);
+    }
+}
+
 // R16 ggml-parity: the CUDA Q8_K-activation dot must match the scalar
 // matvec_q8k bit-for-bit (same host quant, same accumulation order).
 TEST_CASE("cuda q8k matvec matches scalar q8k (all QK_K types)",
