@@ -11,6 +11,7 @@
 #include "locus/gguf/gguf.hpp"
 #include "locus/image/flux2_dit.hpp"
 #include "locus/image/flux2_text.hpp"
+#include "locus/image/flux2_text_encoder.hpp"
 #include "locus/image/image_input.hpp"
 #include "locus/image/sd_vae.hpp"
 #include "locus/model/transformer.hpp"
@@ -69,10 +70,17 @@ class Flux2Pipeline {
      * "autoencoder_kl" with the latent
      * batch-norm statistics (the VAE), as convert-flux2.py writes them.
      *
+     * @param encoder A text encoder to use instead of the folder's (a
+     *     pipeline::RemoteTextEncoder, i#1621), or null. With one, a
+     *     qwen3 or llama GGUF in dir is closed (unmapped) after its
+     *     header is read: its weights are never read, and it is not in
+     *     file_paths().
      * @throws gguf::Error when a part is missing, twice, or the parts
      *     do not fit together.
      */
-    static std::unique_ptr<Flux2Pipeline> load_dir(const std::string& dir);
+    static std::unique_ptr<Flux2Pipeline> load_dir(
+        const std::string& dir,
+        std::unique_ptr<Flux2TextEncoder> encoder = nullptr);
 
     /**
      * Builds the pipeline from GGUFs the caller keeps alive (tests).
@@ -82,6 +90,12 @@ class Flux2Pipeline {
     static std::unique_ptr<Flux2Pipeline> from_parts(
         const gguf::GgufFile& text, const gguf::GgufFile& dit,
         const gguf::GgufFile& vae);
+
+    /** As from_parts, with a given text encoder (a remote one, i#1621).
+     *  @throws gguf::Error when the parts do not fit together. */
+    static std::unique_ptr<Flux2Pipeline> from_parts(
+        std::unique_ptr<Flux2TextEncoder> encoder,
+        const gguf::GgufFile& dit, const gguf::GgufFile& vae);
 
     /**
      * The image, as RGB bytes.
@@ -177,11 +191,9 @@ class Flux2Pipeline {
 
     std::vector<std::unique_ptr<gguf::GgufFile>> files_;
     std::vector<std::string> paths_;
-    std::unique_ptr<tok::Tokenizer> tok_;
-    std::unique_ptr<model::TransformerModel> lm_;
+    std::unique_ptr<Flux2TextEncoder> enc_;
     std::unique_ptr<Flux2Dit> dit_;
     std::unique_ptr<SdVaeDecoder> vae_;
-    tok::TokenId pad_ = 0;
     bool dev_ = false;
 };
 

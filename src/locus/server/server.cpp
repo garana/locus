@@ -46,6 +46,9 @@
 #include "locus/image/qwen_vision.hpp"
 #include "locus/image/qwen_vl_chat.hpp"
 #include "locus/image/flux2_pipeline.hpp"
+#include "locus/pipeline/handshake.hpp"
+#include "locus/pipeline/net.hpp"
+#include "locus/pipeline/text_encoder_client.hpp"
 #include "locus/image/ideogram46_pipeline.hpp"
 #include "locus/image/qwen_image_21_pipeline.hpp"
 #include "locus/image/flux_pipeline.hpp"
@@ -1547,6 +1550,9 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
     // qwen_image GGUF makes it Qwen-Image-Edit with the vision tower (a
     // clip GGUF) and Qwen-Image text to image without it; else PixArt,
     // whose error names both sets.
+    if (opt_.image_model_dir.empty() && !opt_.text_encoder.empty()) {
+        throw gguf::Error("--text-encoder needs --image-model with FLUX.2");
+    }
     if (!opt_.image_model_dir.empty()) {
         bool flux = false, flux2 = false, qwen21 = false, qwen = false,
              clip = false, ideogram46 = false;
@@ -1569,7 +1575,32 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
         if (flux2) {
             // FLUX.2 klein or dev: a flux2, a qwen3 (klein) or llama (dev)
             // and an autoencoder_kl GGUF (convert-flux2.py).
-            flux2_ = image::Flux2Pipeline::load_dir(opt_.image_model_dir);
+            std::unique_ptr<image::Flux2TextEncoder> enc;
+            if (!opt_.text_encoder.empty()) {
+                // i#1621: the metadata comes at connect, so a wrong
+                // encoder fails here, at startup.
+                std::string host;
+                int port = 0;
+                if (!pipeline::parse_hostport(opt_.text_encoder, host,
+                                              port)) {
+                    throw gguf::Error("--text-encoder wants HOST:PORT, not " +
+                                      opt_.text_encoder);
+                }
+                const std::string key =
+                    opt_.text_encoder_key_file.empty()
+                        ? std::string()
+                        : pipeline::read_key_file(opt_.text_encoder_key_file);
+                // 10 minutes: a CPU encode of a long dev prompt takes
+                // tens of seconds, and one request may wait behind
+                // other image servers' prompts.
+                enc = std::make_unique<pipeline::RemoteTextEncoder>(
+                    host, port, key, 600000);
+            }
+            flux2_ = image::Flux2Pipeline::load_dir(opt_.image_model_dir,
+                                                    std::move(enc));
+        } else if (!opt_.text_encoder.empty()) {
+            throw gguf::Error("--text-encoder needs --image-model with "
+                              "FLUX.2");
         } else if (ideogram46) {
             // Ideogram 4.6 dev: an ideogram46, a qwen3vl and an
             // autoencoder_kl GGUF (convert-ideogram46.py).

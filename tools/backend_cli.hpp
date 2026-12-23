@@ -283,6 +283,11 @@ inline constexpr const char* kCommonHelp =
     "                   (flux, t5encoder, clip_text and autoencoder_kl\n"
     "                   GGUFs) or PixArt-alpha (pixart, t5encoder and\n"
     "                   autoencoder_kl)\n"
+    "  --text-encoder HOST:PORT locus-server: FLUX.2's text encoder\n"
+    "                   on a locus-text-encoder there, not from\n"
+    "                   --image-model's text GGUF (left unmapped)\n"
+    "  --text-encoder-key-file F locus-server: the key that\n"
+    "                   locus-text-encoder's --key-file holds\n"
     "  --lora-dir D     locus-server: FLUX.1 LoRAs (flux_lora GGUFs\n"
     "                   from scripts/image/convert-lora.py) for the image\n"
     "                   requests' lora field, each named by its file\n"
@@ -517,6 +522,10 @@ struct BackendArgs {
      * GGUFs, enabling locus-server's /v1/images/generations for it;
      * empty = off. */
     std::string image_model;
+    /** From --text-encoder HOST:PORT and --text-encoder-key-file F:
+     * FLUX.2's text encoder on a locus-text-encoder (i#1621); empty =
+     * the one in image_model. */
+    std::string text_encoder, text_encoder_key_file;
     /** From --lora-dir D: directory of FLUX.1 LoRA GGUFs for the image
      * requests' lora field; empty = no LoRAs. */
     std::string lora_dir;
@@ -839,6 +848,14 @@ inline BackendArgs parse_backend_args(int argc, char** argv) {
             out.image_model = argv[++i];
         } else if (a.rfind("--image-model=", 0) == 0) {
             out.image_model = std::string(a.substr(14));
+        } else if (a == "--text-encoder" && i + 1 < argc) {
+            out.text_encoder = argv[++i];
+        } else if (a.rfind("--text-encoder=", 0) == 0) {
+            out.text_encoder = std::string(a.substr(15));
+        } else if (a == "--text-encoder-key-file" && i + 1 < argc) {
+            out.text_encoder_key_file = argv[++i];
+        } else if (a.rfind("--text-encoder-key-file=", 0) == 0) {
+            out.text_encoder_key_file = std::string(a.substr(24));
         } else if (a == "--lora-dir" && i + 1 < argc) {
             out.lora_dir = argv[++i];
         } else if (a.rfind("--lora-dir=", 0) == 0) {

@@ -131,6 +131,7 @@ add_library(locus
     src/locus/image/ideogram46_text.cpp
     src/locus/image/ideogram46_pipeline.cpp
     src/locus/image/flux2_text.cpp
+    src/locus/image/flux2_text_encoder.cpp
     src/locus/image/flux2_pipeline.cpp
     src/locus/image/flux_dit_vulkan.cpp
     src/locus/image/flux_sampler.cpp
@@ -171,6 +172,8 @@ add_library(locus
     src/locus/pipeline/stage.cpp
     src/locus/pipeline/stage_executor.cpp
     src/locus/pipeline/stage_server.cpp
+    src/locus/pipeline/text_encoder_client.cpp
+    src/locus/pipeline/text_encoder_server.cpp
     src/locus/server/engine_group.cpp
     src/locus/server/engine_loop.cpp
     src/locus/server/errors.cpp
@@ -250,6 +253,9 @@ target_link_libraries(locus-driver PRIVATE locus)
 
 add_executable(locus-experts tools/experts_main.cpp)
 target_link_libraries(locus-experts PRIVATE locus)
+
+add_executable(locus-text-encoder tools/text_encoder_main.cpp)
+target_link_libraries(locus-text-encoder PRIVATE locus)
 
 add_executable(locus-router tools/router_main.cpp)
 target_link_libraries(locus-router PRIVATE locus)

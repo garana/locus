@@ -183,6 +183,11 @@ class OpenAiServer {
          * for requests whose model starts with "pixart" or "flux" (or
          * every request when no Janus model is loaded). Empty = off. */
         std::string image_model_dir;
+        /** FLUX.2's text encoder on a locus-text-encoder
+         * (--text-encoder HOST:PORT, i#1621), with the shared key in
+         * text_encoder_key_file (empty: no handshake). The text GGUF in
+         * image_model_dir is then left unmapped. Empty = local. */
+        std::string text_encoder, text_encoder_key_file;
         /** Directory of FLUX.1 LoRAs (--lora-dir): flux_lora GGUFs from
          * scripts/image/convert-lora.py, each named by its file name without
          * ".gguf", for the "lora" field of the FLUX image requests.

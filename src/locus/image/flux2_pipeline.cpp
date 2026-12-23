@@ -29,27 +29,29 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 std::unique_ptr<Flux2Pipeline> Flux2Pipeline::from_parts(
     const gguf::GgufFile& text, const gguf::GgufFile& dit,
     const gguf::GgufFile& vae) {
+    return from_parts(std::make_unique<LocalTextEncoder>(text), dit, vae);
+}
+
+std::unique_ptr<Flux2Pipeline> Flux2Pipeline::from_parts(
+    std::unique_ptr<Flux2TextEncoder> encoder, const gguf::GgufFile& dit,
+    const gguf::GgufFile& vae) {
+    if (!encoder) {
+        throw gguf::Error("flux2: no text encoder");
+    }
     auto p = std::unique_ptr<Flux2Pipeline>(new Flux2Pipeline());
-    p->tok_ = tok::tokenizer_from_gguf(text);
-    p->lm_ = std::make_unique<model::TransformerModel>(
-        model::TransformerModel::load(text));
+    p->enc_ = std::move(encoder);
     p->dit_ = std::make_unique<Flux2Dit>(Flux2Dit::load(dit));
     p->vae_ = std::make_unique<SdVaeDecoder>(SdVaeDecoder::load(vae));
-    const auto pad = text.get_uint("tokenizer.ggml.padding_token_id");
-    if (!pad) {
-        throw gguf::Error("flux2: the text encoder GGUF has no pad token");
-    }
-    p->pad_ = static_cast<tok::TokenId>(*pad);
-    // dev's text encoder is Mistral's language model (llama), klein's
-    // Qwen3.
-    p->dev_ = text.get_string("general.architecture") == "llama";
+    // The same checks for a local and a remote encoder (i#1621): a
+    // remote one's metadata came at connect.
+    p->dev_ = p->enc_->is_dev();
     if (p->dev_ != p->dit_->guidance_embeds()) {
         throw gguf::Error(
             "flux2: dev's text encoder (llama) goes with dev's DiT (a "
             "guidance embedding), klein's (qwen3) with klein's");
     }
     if (p->dit_->text_width() !=
-        std::size(flux2_text::kTaps) * p->lm_->hparams().n_embd) {
+        std::size(flux2_text::kTaps) * p->enc_->n_embd()) {
         throw gguf::Error(
             "flux2: the text encoder's width does not fit the DiT's text "
             "width (three taps of n_embd)");
@@ -64,7 +66,7 @@ std::unique_ptr<Flux2Pipeline> Flux2Pipeline::from_parts(
 }
 
 std::unique_ptr<Flux2Pipeline> Flux2Pipeline::load_dir(
-    const std::string& dir) {
+    const std::string& dir, std::unique_ptr<Flux2TextEncoder> encoder) {
     namespace fs = std::filesystem;
     std::vector<fs::path> paths;
     std::error_code ec;
@@ -86,6 +88,9 @@ std::unique_ptr<Flux2Pipeline> Flux2Pipeline::load_dir(
         const auto arch = g->get_string("general.architecture");
         const gguf::GgufFile** slot = nullptr;
         if (arch == "qwen3" || arch == "llama") {
+            if (encoder) {
+                continue;  // the remote encoder's; g closes here
+            }
             slot = &text;
         } else if (arch == "flux2") {
             slot = &dit;
@@ -102,13 +107,16 @@ std::unique_ptr<Flux2Pipeline> Flux2Pipeline::load_dir(
         files.push_back(std::move(g));
         used.push_back(path.string());
     }
-    if (text == nullptr || dit == nullptr || vae == nullptr) {
+    if ((text == nullptr && !encoder) || dit == nullptr || vae == nullptr) {
         throw gguf::Error(
             "flux2: " + dir +
-            " needs a qwen3 or llama, a flux2 and an autoencoder_kl GGUF "
-            "(scripts/image/convert-flux2.py)");
+            (encoder ? " needs a flux2 and an autoencoder_kl GGUF"
+                     : " needs a qwen3 or llama, a flux2 and an "
+                       "autoencoder_kl GGUF") +
+            " (scripts/image/convert-flux2.py)");
     }
-    auto p = from_parts(*text, *dit, *vae);
+    auto p = encoder ? from_parts(std::move(encoder), *dit, *vae)
+                     : from_parts(*text, *dit, *vae);
     p->files_ = std::move(files);
     p->paths_ = std::move(used);
     return p;
@@ -190,7 +198,7 @@ std::vector<float> Flux2Pipeline::edit_from(
             ? std::span<const std::uint32_t>(req.text_taps)
             : (dev_ ? std::span<const std::uint32_t>(flux2_text::kDevTaps)
                     : std::span<const std::uint32_t>(flux2_text::kTaps));
-    if (taps.size() * lm_->hparams().n_embd != dit_->text_width() ||
+    if (taps.size() * enc_->n_embd() != dit_->text_width() ||
         req.max_sequence_length < 2) {
         throw std::invalid_argument(
             "flux2: the text taps must give the DiT's text width, and "
@@ -198,12 +206,7 @@ std::vector<float> Flux2Pipeline::edit_from(
     }
     auto t0 = std::chrono::steady_clock::now();
     const std::uint32_t n_txt = req.max_sequence_length;
-    const auto ids =
-        dev_ ? flux2_text::dev_prompt_ids(*tok_, req.prompt, n_txt)
-             : flux2_text::prompt_ids(*tok_, req.prompt, n_txt);
-    const auto text = flux2_text::embed(
-        *lm_, ids, pad_, n_txt, taps,
-        dev_ ? flux2_text::Padding::kLeft : flux2_text::Padding::kRight);
+    const auto text = enc_->encode(req.prompt, n_txt, taps);
     std::vector<float> txt_ids(std::size_t{n_txt} * 4, 0.0f);
     for (std::uint32_t l = 0; l < n_txt; ++l) {
         txt_ids[std::size_t{l} * 4 + 3] = static_cast<float>(l);

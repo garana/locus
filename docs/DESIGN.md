@@ -1339,6 +1339,33 @@ refused with remote experts.
 `locus-experts` and installs the client. A host lost mid-run ends the
 run: the client's error reaches the caller and nothing retries.
 
+### Remote image text encoder
+
+FLUX.2's text encoder (dev's is 18 GB at Q8_0) can run on another
+host (#1621): `locus-text-encoder` loads the text GGUF, and
+`locus-server --text-encoder HOST:PORT` sends it the prompt text. The
+encoder tokenizes too, since the tokenizer and the pad id live in the
+text GGUF. Three message kinds ride the pipeline frames: kTextInfo (an
+empty probe; the reply holds a layout version, dev or klein, n_embd,
+n_layers and the pad id), kTextEncode (max_length in position; the
+taps and the UTF-8 prompt packed four bytes a u32 in the ids) and
+kTextRows (max_length rows of taps × n_embd floats). At startup the
+server probes the encoder and runs the checks it runs on a local text
+GGUF (dev's encoder with dev's DiT, the tap width against the DiT's),
+so a wrong encoder fails then; the text GGUF in `--image-model` is
+unmapped after its header is read, its weights never read. Each
+request then connects, runs the key handshake (`--key-file` on the
+encoder, `--text-encoder-key-file` on the server), sends one prompt,
+reads the rows with the reply's size as the frame cap, and closes.
+The encoder serves one connection at a time, so several image servers
+share it in arrival order: a queued client's handshake waits in the
+listen backlog, under the client's 10 minute encode deadline, not the
+5 s handshake one. A request past that deadline fails with a clear
+error, as does a lost or refused
+encoder, and nothing retries. The encoder closes the connection on a
+malformed request or one its model refuses. `--allow` defaults to
+loopback, and `--idle-timeout` (60 s) drops a silent peer.
+
 ### Stage serving
 
 `locus-stage` runs a layer range and `locus-driver` drives generation
