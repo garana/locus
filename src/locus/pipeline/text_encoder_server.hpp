@@ -13,7 +13,8 @@ namespace locus::pipeline {
  * enc.encode gives them. Requests are answered one at a time, in order.
  *
  * Anything else ends the connection: another message kind, a malformed
- * request, or one the encoder refuses (taps past its layers, say; the
+ * request, one whose rows would not fit a frame (text_rows_fit), or one
+ * the encoder refuses (taps past its layers, say; the
  * reason goes to stderr).
  *
  * @param fd A connected socket; the caller closes it.

@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -54,6 +55,9 @@ class EncoderHost {
     int port() const { return port_; }
     /** @returns The connections served so far. */
     int served() const { return served_; }
+    /** The next connection waits ms after its handshake, as a long
+     *  encode would, while later ones queue in the backlog. */
+    void busy_once(int ms) { busy_ms_ = ms; }
 
   private:
     void run() {
@@ -62,6 +66,10 @@ class EncoderHost {
             if (fd < 0) continue;
             if (key_.empty() ||
                 lp::handshake_accept(fd, key_, lp::kHandshakeTimeoutMs)) {
+                if (const int ms = busy_ms_.exchange(0); ms > 0) {
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(ms));
+                }
                 lp::serve_text_encode(enc_, fd);
                 ++served_;
             }
@@ -73,9 +81,24 @@ class EncoderHost {
     std::string key_;
     int lfd_ = -1, port_ = 0;
     std::atomic<bool> stop_{false};
-    std::atomic<int> served_{0};
+    std::atomic<int> served_{0}, busy_ms_{0};
     std::thread th_;
 };
+
+/** One encode in a thread; an exception lands in err, so a failure is a
+ *  failed check, not a terminate. */
+std::thread encode_async(const lp::RemoteTextEncoder& r, std::string prompt,
+                         std::vector<std::uint32_t> taps,
+                         std::vector<float>& out, std::string& err) {
+    return std::thread([&r, prompt = std::move(prompt),
+                        taps = std::move(taps), &out, &err] {
+        try {
+            out = r.encode(prompt, 32, taps);
+        } catch (const std::exception& e) {
+            err = e.what();
+        }
+    });
+}
 
 }  // namespace
 
@@ -164,12 +187,14 @@ TEST_CASE("remote text encoder equals the local one",
         }
         SECTION("two clients at once are served one after the other") {
             std::vector<float> a, b;
-            std::thread ta([&] { a = remote.encode(prompt, 32, taps); });
-            std::thread tb([&] {
-                b = remote.encode("a lighthouse at dusk", 32, taps);
-            });
+            std::string err_a, err_b;
+            auto ta = encode_async(remote, prompt, taps, a, err_a);
+            auto tb =
+                encode_async(remote, "a lighthouse at dusk", taps, b, err_b);
             ta.join();
             tb.join();
+            CHECK(err_a.empty());
+            CHECK(err_b.empty());
             CHECK(a == want);
             CHECK(b == local.encode("a lighthouse at dusk", 32, taps));
         }
@@ -208,6 +233,52 @@ TEST_CASE("remote text encoder failures are clear errors",
         host.reset();
         const std::uint32_t taps[2] = {1, 2};
         CHECK_THROWS_AS(remote.encode("a fox", 32, taps), std::runtime_error);
+    }
+    SECTION("a keyed request queued behind a long encode waits for it") {
+        // Past the 5 s handshake deadline (kHandshakeTimeoutMs): the
+        // queued client's handshake runs under its encode deadline.
+        const std::string key = "the encoder's key 0123456789abcdef";
+        EncoderHost host(local, key);
+        const lp::RemoteTextEncoder remote("127.0.0.1", host.port(), key,
+                                           30000);
+        const std::vector<std::uint32_t> taps = {1, 2};
+        const auto want = local.encode("a fox", 32, taps);
+        host.busy_once(lp::kHandshakeTimeoutMs + 1000);
+        std::vector<float> a, b;
+        std::string err_a, err_b;
+        auto ta = encode_async(remote, "a fox", taps, a, err_a);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        auto tb = encode_async(remote, "a fox", taps, b, err_b);
+        // An image server starting now: its metadata probe queues too.
+        std::string err_probe;
+        try {
+            const lp::RemoteTextEncoder late("127.0.0.1", host.port(), key,
+                                             30000);
+            CHECK(late.n_layers() == local.n_layers());
+        } catch (const std::exception& e) {
+            err_probe = e.what();
+        }
+        ta.join();
+        tb.join();
+        CHECK(err_a.empty());
+        CHECK(err_b.empty());
+        CHECK(err_probe.empty());
+        CHECK(a == want);
+        CHECK(b == want);
+    }
+    SECTION("rows past a frame are refused before the encode") {
+        CHECK_FALSE(lp::text_rows_fit(4096, 16, 5120));
+        CHECK(lp::text_rows_fit(512, 3, 5120));
+        const EncoderHost host(local);
+        const int fd = lp::connect_to("127.0.0.1", host.port(), 2000);
+        REQUIRE(fd >= 0);
+        lp::set_recv_timeout(fd, 5000);
+        const std::uint32_t taps[16] = {1, 1, 1, 1, 1, 1, 1, 1,
+                                        2, 2, 2, 2, 2, 2, 2, 2};
+        REQUIRE(lp::write_message(fd, lp::make_text_encode("a", 4096, taps)));
+        lp::Message in;
+        CHECK(lp::read_message(fd, in) == lp::ReadResult::kEof);
+        ::close(fd);
     }
     SECTION("a bad request ends the connection") {
         const EncoderHost host(local);

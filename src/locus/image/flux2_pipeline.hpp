@@ -72,8 +72,8 @@ class Flux2Pipeline {
      *
      * @param encoder A text encoder to use instead of the folder's (a
      *     pipeline::RemoteTextEncoder, i#1621), or null. With one, a
-     *     qwen3 or llama GGUF in dir is closed after its header is
-     *     read: its weights are never mapped, and it is not in
+     *     qwen3 or llama GGUF in dir is closed (unmapped) after its
+     *     header is read: its weights are never read, and it is not in
      *     file_paths().
      * @throws gguf::Error when a part is missing, twice, or the parts
      *     do not fit together.

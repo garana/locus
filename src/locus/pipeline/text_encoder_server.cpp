@@ -26,7 +26,12 @@ std::uint64_t serve_text_encode(const image::LocalTextEncoder& enc, int fd) {
             if (!write_message(fd, make_text_info(info))) return served;
             continue;
         }
-        const auto req = parse_text_encode(in);
+        auto req = parse_text_encode(in);
+        if (req && !text_rows_fit(req->max_length,
+                                  static_cast<std::uint32_t>(req->taps.size()),
+                                  info.n_embd)) {
+            req.reset();  // its reply would not fit a frame
+        }
         if (!req) {
             std::fprintf(stderr,
                          "serve_text_encode: bad request (type %u, %zu "

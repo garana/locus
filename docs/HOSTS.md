@@ -177,8 +177,8 @@ cost above.
   locus-text-encoder on the same host, over loopback, page cache
   warm, the miner stopped: a 9-word prompt encodes in 0.99 s, 71
   words in 1.85 s, 284 words in 5.40 s (512 rows, CPU); the first
-  after a cold start took 10.4 s. The image server then maps no text
-  GGUF.
+  after a cold start took 10.4 s. The image server then holds no text
+  GGUF open (lsof).
 
 Against llama.cpp (Homebrew, ggml 1.1.1). The Metal columns are main
 1f99a6ec (2026-12-04; prefill 2048 is 2117 tokens, Qwen 2148). The CPU

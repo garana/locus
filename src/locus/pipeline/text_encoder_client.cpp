@@ -54,6 +54,14 @@ std::optional<TextInfo> parse_text_info(const Message& m) {
     return TextInfo{m.ids[1] == 1, m.ids[2], m.ids[3], m.ids[4]};
 }
 
+bool text_rows_fit(std::uint32_t max_length, std::uint32_t n_taps,
+                   std::uint32_t n_embd) {
+    // 64 bytes cover the frame's header fields.
+    const std::uint64_t bytes =
+        std::uint64_t{max_length} * n_taps * n_embd * sizeof(float) + 64;
+    return bytes <= max_frame_bytes();
+}
+
 Message make_text_encode(std::string_view prompt, std::uint32_t max_length,
                          std::span<const std::uint32_t> taps) {
     Message m;
@@ -134,7 +142,10 @@ int RemoteTextEncoder::dial() const {
         throw std::runtime_error("text encoder at " + addr_ +
                                  ": cannot connect");
     }
-    if (!key_.empty() && !handshake_connect(fd, key_, kHandshakeTimeoutMs)) {
+    // The encode deadline, not kHandshakeTimeoutMs: while the encoder
+    // serves another image server, this connection waits in its listen
+    // backlog, and the encoder's hello comes only once it accepts.
+    if (!key_.empty() && !handshake_connect(fd, key_, timeout_ms_)) {
         ::close(fd);
         throw std::runtime_error("text encoder at " + addr_ +
                                  ": the key handshake failed");
@@ -159,6 +170,12 @@ std::vector<float> RemoteTextEncoder::encode(
                 "flux2 text: taps must be non-decreasing layer counts from 1 "
                 "to the encoder's layers");
         }
+    }
+    if (!text_rows_fit(max_length, static_cast<std::uint32_t>(taps.size()),
+                       info_.n_embd)) {
+        throw std::invalid_argument(
+            "flux2 text: max_length x taps x n_embd floats exceed a "
+            "pipeline frame");
     }
     const FdCloser c{dial()};
     if (!write_message(c.fd, make_text_encode(prompt, max_length, taps))) {

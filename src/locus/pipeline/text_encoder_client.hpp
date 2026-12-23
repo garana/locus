@@ -47,6 +47,11 @@ struct TextRequest {
     std::vector<std::uint32_t> taps;
 };
 
+/** @returns Whether a kTextRows of max_length x n_taps x n_embd floats
+ *  fits in one frame (max_frame_bytes); 4096 x 16 x 5120 does not. */
+bool text_rows_fit(std::uint32_t max_length, std::uint32_t n_taps,
+                   std::uint32_t n_embd);
+
 /** @returns A kTextEncode for one prompt. */
 Message make_text_encode(std::string_view prompt, std::uint32_t max_length,
                          std::span<const std::uint32_t> taps);
@@ -68,7 +73,8 @@ class RemoteTextEncoder final : public image::Flux2TextEncoder {
      *
      * @param key The shared key (read_key_file), or empty for none.
      * @param timeout_ms How long one encode may take before it fails
-     *     (the connect, then each read).
+     *     (the connect, the key handshake, which waits while the
+     *     encoder serves others, then each read).
      * @throws std::runtime_error when the encoder cannot be reached or
      *     answers with no valid metadata.
      */
