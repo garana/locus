@@ -17,6 +17,7 @@
 #include "locus/image/image_input.hpp"
 #include "locus/image/sd_vae.hpp"
 #include "locus/image/t5_encoder.hpp"
+#include "locus/image/t5_text_encoder.hpp"
 #include "locus/tok/clip_tokenizer.hpp"
 #include "locus/tok/ugm_tokenizer.hpp"
 
@@ -105,10 +106,16 @@ class FluxPipeline {
      * "clip_text" (with the CLIP tokenizer), "flux" and
      * "autoencoder_kl".
      *
+     * @param t5 A T5 to use instead of the folder's (a
+     *     pipeline::RemoteT5Encoder, i#1626), or null; CLIP stays
+     *     local. With one, a t5encoder GGUF in dir is unmapped after
+     *     its header is read: its weights are never read, and it is
+     *     not in file_paths().
      * @throws gguf::Error when a part is missing, twice, or the parts
      *     do not fit together (T5 and CLIP widths, latent channels).
      */
-    static std::unique_ptr<FluxPipeline> load_dir(const std::string& dir);
+    static std::unique_ptr<FluxPipeline> load_dir(
+        const std::string& dir, std::unique_ptr<T5TextEncoder> t5 = nullptr);
 
     /**
      * Checks a request's size and fields; generate runs it before it
@@ -169,6 +176,8 @@ class FluxPipeline {
      * The pipeline's T5 ids: the prompt with </s>, truncated to
      * max_length (the last kept id </s>) and padded with <pad> to
      * max_length, as T5TokenizerFast with padding="max_length" gives.
+     *
+     * @throws std::logic_error with a remote T5 (no tokenizer here).
      */
     std::vector<tok::TokenId> t5_ids(const std::string& prompt,
                                      std::uint32_t max_length) const;
@@ -182,9 +191,8 @@ class FluxPipeline {
     /** The tensor bytes of the T5 and DiT GGUFs, for
      *  backend::vulkan_release_weights. */
     std::span<const std::byte> t5_bytes_, dit_bytes_;
-    std::unique_ptr<tok::UgmTokenizer> t5_tok_;
     std::unique_ptr<tok::ClipTokenizer> clip_tok_;
-    std::unique_ptr<T5Encoder> t5_;
+    std::unique_ptr<T5TextEncoder> t5_;
     std::unique_ptr<ClipTextEncoder> clip_;
     std::unique_ptr<FluxDit> dit_;
     std::unique_ptr<FluxSampler> sampler_;

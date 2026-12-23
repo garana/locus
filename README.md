@@ -133,8 +133,9 @@ small, vendored dependency set.
   one host's share of an MoE model's experts, for expert parallelism,
   #781, a prefill's picks in one batched call per host and layer,
   #1186; `locus-run --remote-experts HOST:PORT=LO:HI` uses it);
-  `locus-text-encoder` (serves FLUX.2's text encoder to image servers
-  started with `--text-encoder HOST:PORT`, #1621);
+  `locus-text-encoder` (serves FLUX.2's text encoder, #1621, or
+  T5-XXL for PixArt and FLUX.1, #1626, to image servers started with
+  `--text-encoder HOST:PORT`);
   `locus-router` (or `locus-server
   --router`: one URL in front of several locus-server instances, given
   as host:port, found by DNS SRV, by mDNS / DNS-SD or by scanning an

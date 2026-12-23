@@ -1551,8 +1551,30 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
     // clip GGUF) and Qwen-Image text to image without it; else PixArt,
     // whose error names both sets.
     if (opt_.image_model_dir.empty() && !opt_.text_encoder.empty()) {
-        throw gguf::Error("--text-encoder needs --image-model with FLUX.2");
+        throw gguf::Error("--text-encoder needs --image-model with FLUX.2, "
+                          "FLUX.1 or PixArt");
     }
+    // --text-encoder's address and key (i#1621, i#1626). The metadata
+    // comes at connect, so a wrong encoder fails at startup. 10 minutes:
+    // a CPU encode of a long dev prompt takes tens of seconds, and one
+    // request may wait behind other image servers' prompts.
+    std::string te_host, te_key;
+    int te_port = 0;
+    constexpr int kTextEncoderTimeoutMs = 600000;
+    if (!opt_.text_encoder.empty()) {
+        if (!pipeline::parse_hostport(opt_.text_encoder, te_host, te_port)) {
+            throw gguf::Error("--text-encoder wants HOST:PORT, not " +
+                              opt_.text_encoder);
+        }
+        if (!opt_.text_encoder_key_file.empty()) {
+            te_key = pipeline::read_key_file(opt_.text_encoder_key_file);
+        }
+    }
+    const auto remote_t5 = [&]() -> std::unique_ptr<image::T5TextEncoder> {
+        if (opt_.text_encoder.empty()) return nullptr;
+        return std::make_unique<pipeline::RemoteT5Encoder>(
+            te_host, te_port, te_key, kTextEncoderTimeoutMs);
+    };
     if (!opt_.image_model_dir.empty()) {
         bool flux = false, flux2 = false, qwen21 = false, qwen = false,
              clip = false, ideogram46 = false;
@@ -1577,30 +1599,15 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
             // and an autoencoder_kl GGUF (convert-flux2.py).
             std::unique_ptr<image::Flux2TextEncoder> enc;
             if (!opt_.text_encoder.empty()) {
-                // i#1621: the metadata comes at connect, so a wrong
-                // encoder fails here, at startup.
-                std::string host;
-                int port = 0;
-                if (!pipeline::parse_hostport(opt_.text_encoder, host,
-                                              port)) {
-                    throw gguf::Error("--text-encoder wants HOST:PORT, not " +
-                                      opt_.text_encoder);
-                }
-                const std::string key =
-                    opt_.text_encoder_key_file.empty()
-                        ? std::string()
-                        : pipeline::read_key_file(opt_.text_encoder_key_file);
-                // 10 minutes: a CPU encode of a long dev prompt takes
-                // tens of seconds, and one request may wait behind
-                // other image servers' prompts.
                 enc = std::make_unique<pipeline::RemoteTextEncoder>(
-                    host, port, key, 600000);
+                    te_host, te_port, te_key, kTextEncoderTimeoutMs);
             }
             flux2_ = image::Flux2Pipeline::load_dir(opt_.image_model_dir,
                                                     std::move(enc));
-        } else if (!opt_.text_encoder.empty()) {
+        } else if (!opt_.text_encoder.empty() &&
+                   (ideogram46 || qwen21 || qwen)) {
             throw gguf::Error("--text-encoder needs --image-model with "
-                              "FLUX.2");
+                              "FLUX.2, FLUX.1 or PixArt");
         } else if (ideogram46) {
             // Ideogram 4.6 dev: an ideogram46, a qwen3vl and an
             // autoencoder_kl GGUF (convert-ideogram46.py).
@@ -1618,11 +1625,12 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
             qwen_image_ =
                 image::QwenImagePipeline::load_dir(opt_.image_model_dir);
         } else if (flux) {
-            flux_ = image::FluxPipeline::load_dir(opt_.image_model_dir);
+            flux_ = image::FluxPipeline::load_dir(opt_.image_model_dir,
+                                                  remote_t5());
         } else {
             try {
-                pixart_ =
-                    image::PixArtPipeline::load_dir(opt_.image_model_dir);
+                pixart_ = image::PixArtPipeline::load_dir(
+                    opt_.image_model_dir, remote_t5());
             } catch (const gguf::Error& e) {
                 throw gguf::Error(std::string(e.what()) +
                                   " (or, for FLUX.1, a flux, a clip_text, a "

@@ -8,7 +8,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -16,10 +18,14 @@
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "json.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/image/flux2_pipeline.hpp"
 #include "locus/image/flux2_text_encoder.hpp"
+#include "locus/image/flux_pipeline.hpp"
+#include "locus/image/pixart_pipeline.hpp"
+#include "locus/image/t5_text_encoder.hpp"
 #include "locus/pipeline/handshake.hpp"
 #include "locus/pipeline/message.hpp"
 #include "locus/pipeline/net.hpp"
@@ -34,6 +40,17 @@ using locus::image::LocalTextEncoder;
 
 const std::string kDir = std::string(LOCUS_SOURCE_DIR) + "/tests/";
 
+std::vector<float> read_floats(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    REQUIRE(f.good());
+    f.seekg(0, std::ios::end);
+    std::vector<float> v(static_cast<std::size_t>(f.tellg()) / sizeof(float));
+    f.seekg(0);
+    f.read(reinterpret_cast<char*>(v.data()),
+           static_cast<std::streamsize>(v.size() * sizeof(float)));
+    return v;
+}
+
 /**
  * A locus-text-encoder in a thread: it accepts on 127.0.0.1, runs the
  * key handshake when a key is set, and serves one connection at a time,
@@ -42,7 +59,10 @@ const std::string kDir = std::string(LOCUS_SOURCE_DIR) + "/tests/";
 class EncoderHost {
   public:
     EncoderHost(const LocalTextEncoder& enc, std::string key = {})
-        : enc_(enc), key_(std::move(key)) {
+        : EncoderHost(lp::flux2_service(enc), std::move(key)) {}
+    EncoderHost(std::unique_ptr<lp::TextEncodeService> svc,
+                std::string key = {})
+        : svc_(std::move(svc)), key_(std::move(key)) {
         lfd_ = lp::listen_on("127.0.0.1", 0, &port_);
         REQUIRE(lfd_ >= 0);
         th_ = std::thread([this] { run(); });
@@ -70,14 +90,14 @@ class EncoderHost {
                     std::this_thread::sleep_for(
                         std::chrono::milliseconds(ms));
                 }
-                lp::serve_text_encode(enc_, fd);
+                lp::serve_text_encode(*svc_, fd);
                 ++served_;
             }
             ::close(fd);
         }
     }
 
-    const LocalTextEncoder& enc_;
+    std::unique_ptr<lp::TextEncodeService> svc_;
     std::string key_;
     int lfd_ = -1, port_ = 0;
     std::atomic<bool> stop_{false};
@@ -123,13 +143,25 @@ TEST_CASE("text encoder messages round-trip", "[pipeline][text_encoder]") {
         ::close(fds[0]);
         ::close(fds[1]);
     }
-    const lp::TextInfo info{true, 5120, 40, 11};
+    const lp::TextInfo info{lp::TextKind::kFlux2Dev, 5120, 40, 11};
     const auto got = lp::parse_text_info(lp::make_text_info(info));
     REQUIRE(got);
-    CHECK(got->dev);
+    CHECK(got->kind == lp::TextKind::kFlux2Dev);
     CHECK(got->n_embd == 5120);
     CHECK(got->n_layers == 40);
     CHECK(got->pad == 11);
+
+    // A T5 request: its rule, no taps, max_length 1 allowed.
+    lp::TextRequest t5q;
+    t5q.rule = lp::TextRule::kPixArt;
+    t5q.prompt = "a fox";
+    t5q.max_length = 120;
+    const auto t5r = lp::parse_text_encode(lp::make_text_encode(t5q));
+    REQUIRE(t5r);
+    CHECK(t5r->rule == lp::TextRule::kPixArt);
+    CHECK(t5r->prompt == "a fox");
+    CHECK(t5r->max_length == 120);
+    CHECK(t5r->taps.empty());
 
     SECTION("malformed requests are refused") {
         auto m = lp::make_text_encode("hello", 32, taps);
@@ -137,13 +169,22 @@ TEST_CASE("text encoder messages round-trip", "[pipeline][text_encoder]") {
         CHECK_FALSE(lp::parse_text_encode(m));
         m = lp::make_text_encode("hello", 1, taps);  // max_length < 2
         CHECK_FALSE(lp::parse_text_encode(m));
-        m = lp::make_text_encode("hello", 32, {});  // no taps
+        m = lp::make_text_encode("hello", 32, {});  // FLUX.2 with no taps
         CHECK_FALSE(lp::parse_text_encode(m));
         m = lp::make_text_encode("hello", 32, taps);
-        m.ids[0] = 100;  // more taps than ids
+        m.ids[1] = 100;  // more taps than ids
         CHECK_FALSE(lp::parse_text_encode(m));
+        m = lp::make_text_encode("hello", 32, taps);
+        m.ids[0] = 7;  // no such rule
+        CHECK_FALSE(lp::parse_text_encode(m));
+        lp::TextRequest t5_taps = t5q;
+        t5_taps.taps = {1};  // a T5 rule with taps
+        CHECK_FALSE(lp::parse_text_encode(lp::make_text_encode(t5_taps)));
         m = lp::make_text_info(info);
         m.ids[0] = lp::kTextInfoVersion + 1;
+        CHECK_FALSE(lp::parse_text_info(m));
+        m = lp::make_text_info(info);
+        m.ids[1] = 3;  // no such kind
         CHECK_FALSE(lp::parse_text_info(m));
     }
 }
@@ -337,4 +378,167 @@ TEST_CASE("flux2 pipeline with a remote text encoder",
     const auto& ops = locus::backend::best_backend().ops;
     CHECK(lp_remote->generate_from(noise, req, ops, {}) ==
           lp_local->generate_from(noise, req, ops, {}));
+}
+
+// The remote T5 tests' deadline: one T5-XXL f16 encode takes about 85 s
+// warm (185 s cold) on a 4-core SSE4 host, so 10 minutes, as the
+// server's kTextEncoderTimeoutMs.
+constexpr int kT5DeadlineMs = 600000;
+
+// T5 for PixArt and FLUX.1 (i#1626): the remote rows are the local
+// ones, bit for bit, for both prompt rules; PixArt's pair goes on one
+// connection; a FLUX.2 encoder and a T5 one refuse each other's
+// clients.
+TEST_CASE("remote T5 equals the local one",
+          "[pipeline][text_encoder][pixart][flux][e2e]") {
+    const std::string t5_p = kDir + "models/t5-xxl-enc-f16.gguf";
+    const std::string dev_p = kDir + "models/flux2-dev-text-3l-q8_0.gguf";
+    if (!std::filesystem::exists(t5_p) || !std::filesystem::exists(dev_p)) {
+        SKIP("t5-xxl-enc-f16.gguf or flux2-dev-text-3l-q8_0.gguf absent");
+    }
+    const auto g = locus::gguf::GgufFile::open(t5_p);
+    const locus::image::LocalT5Encoder local(g);
+    const auto& ops = locus::backend::best_backend().ops;
+    const EncoderHost host(lp::t5_service(local, ops),
+                           "a shared test key 0123456789abcdef");
+    const lp::RemoteT5Encoder remote("127.0.0.1", host.port(),
+                                     "a shared test key 0123456789abcdef",
+                                     kT5DeadlineMs);
+    CHECK(remote.width() == local.width());
+    using locus::image::T5Prompt;
+
+    // PixArt: unpadded rows; the prompt and the (empty) negative one.
+    const std::string pair[2] = {"A Red Fox in fresh snow, morning light",
+                                 ""};
+    const auto want = local.encode(pair, T5Prompt::kPixArt, 120, ops);
+    const auto got = remote.encode(pair, T5Prompt::kPixArt, 120, ops);
+    REQUIRE(got.size() == 2);
+    CHECK(got[0] == want[0]);
+    CHECK(got[1] == want[1]);
+    // PixArt's ids, as the pipeline gives them.
+    CHECK(want[0].size() ==
+          locus::image::PixArtPipeline::prompt_ids(local.tokenizer(), pair[0])
+                  .size() *
+              local.width());
+
+    // FLUX.1: padded to max_length.
+    const std::string one[1] = {"A red fox sitting in fresh snow"};
+    const auto want1 = local.encode(one, T5Prompt::kFlux1, 24, ops);
+    const auto got1 = remote.encode(one, T5Prompt::kFlux1, 24, ops);
+    REQUIRE(got1.size() == 1);
+    CHECK(got1[0].size() == std::size_t{24} * local.width());
+    CHECK(got1[0] == want1[0]);
+
+    SECTION("encoders refuse the other kind's clients") {
+        CHECK_THROWS_AS(
+            lp::RemoteTextEncoder("127.0.0.1", host.port(),
+                                  "a shared test key 0123456789abcdef", 2000),
+            std::runtime_error);
+        const auto dg = locus::gguf::GgufFile::open(dev_p);
+        const LocalTextEncoder dev(dg);
+        const EncoderHost dev_host(dev);
+        CHECK_THROWS_AS(
+            lp::RemoteT5Encoder("127.0.0.1", dev_host.port(), "", 2000),
+            std::runtime_error);
+        // A T5 rule sent to the FLUX.2 encoder ends the connection.
+        const int fd = lp::connect_to("127.0.0.1", dev_host.port(), 2000);
+        REQUIRE(fd >= 0);
+        lp::set_recv_timeout(fd, 5000);
+        lp::TextRequest q;
+        q.rule = lp::TextRule::kFlux1;
+        q.prompt = "a fox";
+        q.max_length = 8;
+        REQUIRE(lp::write_message(fd, lp::make_text_encode(q)));
+        lp::Message in;
+        CHECK(lp::read_message(fd, in) == lp::ReadResult::kEof);
+        ::close(fd);
+    }
+}
+
+// PixArt's whole image with a remote T5 is the image with the local one,
+// and the folder's t5encoder GGUF is skipped. One 512 x 512 step.
+TEST_CASE("pixart pipeline with a remote T5",
+          "[pipeline][text_encoder][pixart][e2e]") {
+    namespace fs = std::filesystem;
+    const fs::path models = kDir + "models";
+    const char* parts[] = {"t5-xxl-enc-f16.gguf", "pixart-xl-2-512-f32.gguf",
+                           "sd-vae-f32.gguf"};
+    for (const char* p : parts) {
+        if (!fs::exists(models / p)) {
+            SKIP(std::string(p) + " absent");
+        }
+    }
+    if (std::getenv("LOCUS_HEAVY_TESTS") == nullptr) {
+        SKIP("two PixArt steps and VAE decodes at 512 x 512; set "
+             "LOCUS_HEAVY_TESTS=1");
+    }
+    const fs::path d = fs::temp_directory_path() / "locus_pixart_remote_t5";
+    fs::remove_all(d);
+    fs::create_directories(d);
+    for (const char* p : parts) {
+        fs::create_symlink(fs::absolute(models / p), d / p);
+    }
+    const auto g = locus::gguf::GgufFile::open((models / parts[0]).string());
+    const locus::image::LocalT5Encoder t5(g);
+    const auto& ops = locus::backend::best_backend().ops;
+    const EncoderHost host(lp::t5_service(t5, ops));
+    const auto local = locus::image::PixArtPipeline::load_dir(d.string());
+    const auto remote = locus::image::PixArtPipeline::load_dir(
+        d.string(), std::make_unique<lp::RemoteT5Encoder>(
+                        "127.0.0.1", host.port(), "", kT5DeadlineMs));
+    CHECK(local->file_paths().size() == 3);
+    CHECK(remote->file_paths().size() == 2);  // no t5encoder
+    locus::image::PixArtPipeline::Request req;
+    req.prompt = "A red fox sitting in fresh snow, morning light";
+    req.negative_prompt = "blurry";
+    req.steps = 1;
+    req.seed = 7;
+    CHECK(remote->generate(req, ops, {}) == local->generate(req, ops, {}));
+    fs::remove_all(d);
+}
+
+// FLUX.1's golden (test_flux_pipeline.cpp's "flux pipeline matches
+// diffusers") with a remote T5 is the local run's image, bit for bit;
+// CLIP stays local. The two pipelines run one after the other, so the
+// 12B DiT is loaded once at a time.
+TEST_CASE("flux pipeline with a remote T5",
+          "[pipeline][text_encoder][flux][e2e]") {
+    namespace fs = std::filesystem;
+    const fs::path models = kDir + "models/flux";
+    for (const char* p : {"t5-xxl-enc-bf16.gguf", "clip-l.gguf",
+                          "flux-kontext-dev-bf16.gguf", "flux-vae.gguf"}) {
+        if (!fs::exists(models / p)) {
+            SKIP(std::string(p) + " absent in " + models.string());
+        }
+    }
+    if (std::getenv("LOCUS_HEAVY_TESTS") == nullptr) {
+        SKIP("two FLUX.1 runs of the 12B DiT; set LOCUS_HEAVY_TESTS=1");
+    }
+    std::ifstream f(kDir + "golden/flux/pipeline.json");
+    REQUIRE(f.good());
+    const auto j = nlohmann::json::parse(f);
+    locus::image::FluxPipeline::Request req;
+    req.prompt = j["prompt"];
+    req.width = j["width"];
+    req.height = j["height"];
+    req.steps = j["steps"];
+    req.guidance = j["guidance"];
+    req.max_sequence_length = j["max_sequence_length"];
+    const auto latent = read_floats(kDir + "golden/flux/pipeline_in.f32");
+    const auto& ops = locus::backend::best_backend().ops;
+    std::vector<float> want;
+    {
+        const auto local = locus::image::FluxPipeline::load_dir(models);
+        want = local->generate_from(latent, req, ops, nullptr);
+    }
+    const auto g =
+        locus::gguf::GgufFile::open((models / "t5-xxl-enc-bf16.gguf").string());
+    const locus::image::LocalT5Encoder t5(g);
+    const EncoderHost host(lp::t5_service(t5, ops));
+    const auto remote = locus::image::FluxPipeline::load_dir(
+        models, std::make_unique<lp::RemoteT5Encoder>(
+                    "127.0.0.1", host.port(), "", kT5DeadlineMs));
+    CHECK(remote->file_paths().size() == 3);  // no t5encoder
+    CHECK_THROWS_AS(remote->t5_ids(req.prompt, 8), std::logic_error);
+    CHECK(remote->generate_from(latent, req, ops, nullptr) == want);
 }

@@ -52,12 +52,14 @@ enum class MsgType : std::uint16_t {
                        *   its metadata as token = n u32 ids (see
                        *   TextInfo in text_encoder_client.hpp). */
     kTextEncode = 10, /**< Encode one prompt: position = max_length,
-                       *   token = n u32 ids: the tap count k, the k
-                       *   taps, the prompt's byte length, then its
-                       *   UTF-8 bytes packed 4 a u32, little-endian. */
-    kTextRows = 11,   /**< The reply to a kTextEncode: position =
-                       *   max_length, data = max_length rows of
-                       *   k x n_embd floats, token-major. */
+                       *   token = n u32 ids: the prompt rule
+                       *   (TextRule), the tap count k, the k taps, the
+                       *   prompt's byte length, then its UTF-8 bytes
+                       *   packed 4 a u32, little-endian. */
+    kTextRows = 11,   /**< The reply to a kTextEncode: position = its
+                       *   row count (at most max_length), data = those
+                       *   rows (k x n_embd floats, or n_embd for T5),
+                       *   token-major. */
 };
 
 /** Most (expert, hidden state) pairs in one kExpertCallBatch: a larger

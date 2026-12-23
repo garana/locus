@@ -179,6 +179,12 @@ cost above.
   words in 1.85 s, 284 words in 5.40 s (512 rows, CPU); the first
   after a cold start took 10.4 s. The image server then holds no text
   GGUF open (lsof).
+- PixArt with `--text-encoder` (#1626): T5-XXL f16 in a
+  locus-text-encoder on the same host (the neon backend), over
+  loopback, the miner stopped. Each request encodes the prompt and the
+  empty negative prompt in one turn: 0.72 s for a 9-word prompt, 3.06
+  s for 48 words, page cache warm; the first after a cold start took
+  5.36 s. The image server then holds no t5encoder GGUF open (lsof).
 
 Against llama.cpp (Homebrew, ggml 1.1.1). The Metal columns are main
 1f99a6ec (2026-12-04; prefill 2048 is 2117 tokens, Qwen 2148). The CPU

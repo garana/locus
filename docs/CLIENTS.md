@@ -133,7 +133,9 @@ transformer block. On another Vulkan GPU with unified memory the DiT
 runs each step there, and text generation on the same GPU waits for
 the whole step. Elsewhere FLUX runs on the CPU, minutes
 per image even at 256 (the same 256x256 request takes about 490 s on
-an M2 Pro's CPU).
+an M2 Pro's CPU). For FLUX.1 and PixArt, `--text-encoder HOST:PORT`
+runs T5-XXL on a `locus-text-encoder --model <t5encoder.gguf>` there
+(CLIP-L stays local), as for FLUX.2 below.
 
 (**) HiDream-O1-Image (`scripts/image/convert-hidream-o1.py`) is
 loaded when the `--model` GGUF holds its `hidream.*` keys: the chat

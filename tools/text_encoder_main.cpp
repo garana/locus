@@ -9,12 +9,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "locus/backend/registry.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/image/flux2_text_encoder.hpp"
+#include "locus/image/t5_text_encoder.hpp"
 #include "locus/pipeline/handshake.hpp"
 #include "locus/pipeline/net.hpp"
 #include "locus/pipeline/text_encoder_server.hpp"
@@ -25,10 +28,12 @@ const char* kUsage = R"(usage: locus-text-encoder --model <text.gguf>
        --listen HOST:PORT [--allow CIDR]... [--key-file F]
        [--idle-timeout MS]
 
-Serves FLUX.2's text encoder (klein's Qwen3 or dev's Mistral GGUF, as
-convert-flux2.py --text-out writes it) for a locus-server started with
---text-encoder HOST:PORT: a peer sends a prompt, and gets the encoder's
-rows back. It tokenizes too, so the image server needs no text GGUF.
+Serves an image model's text encoder for a locus-server started with
+--text-encoder HOST:PORT: FLUX.2's (klein's Qwen3 or dev's Mistral
+GGUF, as convert-flux2.py --text-out writes it) or T5-XXL (a t5encoder
+GGUF, for PixArt and FLUX.1; it runs on the best backend here). A peer
+sends a prompt, and gets the encoder's rows back. It tokenizes too, so
+the image server needs no text GGUF.
 One connection is served at a time; the others wait in arrival order.
 
   --allow CIDR       peers allowed to connect (repeatable); without it
@@ -115,7 +120,26 @@ int main(int argc, char** argv) {
     }
     try {
         const auto g = locus::gguf::GgufFile::open(model_path);
-        const locus::image::LocalTextEncoder enc(g);
+        // FLUX.2's encoder (qwen3 or llama) or T5 (t5encoder, for PixArt
+        // and FLUX.1), by the GGUF's arch.
+        std::unique_ptr<locus::image::LocalTextEncoder> flux2;
+        std::unique_ptr<locus::image::LocalT5Encoder> t5;
+        std::unique_ptr<locus::pipeline::TextEncodeService> svc;
+        const char* what = "";
+        if (g.get_string("general.architecture") == "t5encoder") {
+            t5 = std::make_unique<locus::image::LocalT5Encoder>(g);
+            const auto& be = locus::backend::best_backend();
+            svc = locus::pipeline::t5_service(*t5, be.ops);
+            std::fprintf(stderr, "locus-text-encoder: T5 on the %.*s "
+                                 "backend\n",
+                         static_cast<int>(be.name.size()), be.name.data());
+            what = "T5 (PixArt, FLUX.1)";
+        } else {
+            flux2 = std::make_unique<locus::image::LocalTextEncoder>(g);
+            svc = locus::pipeline::flux2_service(*flux2);
+            what = flux2->is_dev() ? "FLUX.2 dev" : "FLUX.2 klein";
+        }
+        const auto info = svc->info();
         int bound = 0;
         const int lfd = locus::pipeline::listen_on(host, port, &bound);
         if (lfd < 0) {
@@ -129,8 +153,7 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr,
                      "locus-text-encoder: %s (%u layers, width %u) on :%d\n",
-                     enc.is_dev() ? "FLUX.2 dev" : "FLUX.2 klein",
-                     enc.n_layers(), enc.n_embd(), bound);
+                     what, info.n_layers, info.n_embd, bound);
         int failures = 0;
         for (;;) {
             std::string peer;
@@ -169,7 +192,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             const auto t0 = std::chrono::steady_clock::now();
-            const auto n = locus::pipeline::serve_text_encode(enc, fd);
+            const auto n = locus::pipeline::serve_text_encode(*svc, fd);
             const double s = std::chrono::duration<double>(
                                  std::chrono::steady_clock::now() - t0)
                                  .count();
