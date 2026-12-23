@@ -13,7 +13,9 @@
 namespace locus::backend::cuda_detail {
 
 /** @returns Whether a CUDA call succeeded; callers fall back to the CPU
- *  path when it did not. */
+ *  path when it did not. On a failure it also clears the thread's last
+ *  error (the caller handles that failure), so a later launch check
+ *  does not report it again. */
 bool cuda_ok(cudaError_t e);
 
 /**

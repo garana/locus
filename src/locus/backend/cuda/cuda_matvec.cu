@@ -41,7 +41,18 @@ namespace locus::backend {
 // The helpers cuda_conv.cu and cuda_attend.cu share (cuda_common.cuh).
 namespace cuda_detail {
 
-bool cuda_ok(cudaError_t e) { return e == cudaSuccess; }
+bool cuda_ok(cudaError_t e) {
+    if (e == cudaSuccess) {
+        return true;
+    }
+    // A failed runtime call (a cudaMalloc the pool falls back from) also
+    // sets the thread's last error, and the next cudaGetLastError after
+    // an unrelated launch would report it as that launch's failure. The
+    // caller of cuda_ok handles this failure, so drop it here. A sticky
+    // error (a fault in a kernel) stays, as the runtime keeps it.
+    (void)cudaGetLastError();
+    return false;
+}
 
 // i#24 inc 4: process-selected CUDA device ordinal (-1 = unset, i.e. the
 // runtime default device 0). Set once by cuda_set_device(). Every CUDA
