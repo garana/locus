@@ -59,7 +59,9 @@ enum class MsgType : std::uint16_t {
     kTextRows = 11,   /**< The reply to a kTextEncode: position = its
                        *   row count (at most max_length), data = those
                        *   rows (k x n_embd floats, or n_embd for T5),
-                       *   token-major. */
+                       *   token-major; token = the rows still to come
+                       *   in further kTextRows (0 but for Ideogram
+                       *   4.6's chunked replies, i#1626). */
     kTextEncodeEdit = 12, /**< Encode an edit's prompt and its resized
                        *   images (i#1626): position = max_length, token
                        *   = n u32 ids: the rule, the image count n,

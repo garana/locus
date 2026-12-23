@@ -1,5 +1,6 @@
 #include "locus/pipeline/text_encoder_server.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <exception>
@@ -56,6 +57,36 @@ class T5Service final : public TextEncodeService {
   private:
     const image::LocalT5Encoder& enc_;
     const backend::Ops& op_;
+};
+
+class Ideogram46Service final : public TextEncodeService {
+  public:
+    Ideogram46Service(const image::LocalIdeogram46Encoder& enc,
+                      std::uint32_t chunk)
+        : enc_(enc), chunk_(chunk) {}
+    TextInfo info() const override {
+        return {TextKind::kIdeogram46, enc_.n_embd(), enc_.n_layers(), 0,
+                false};
+    }
+    std::uint64_t row_floats(const TextRequest& r) const override {
+        return r.rule == TextRule::kIdeogram46 ||
+                       r.rule == TextRule::kIdeogram46Refs
+                   ? std::uint64_t{r.taps.size()} * enc_.n_embd()
+                   : 0;
+    }
+    std::vector<float> encode(const TextRequest& r) const override {
+        // Refused after tokenizing (and on bad taps), before a layer.
+        return enc_.encode(r.prompt, r.rule == TextRule::kIdeogram46, r.taps,
+                           r.max_length);
+    }
+    std::uint32_t chunk_rows(std::uint64_t row_floats) const override {
+        const std::uint32_t most = pipeline::chunk_rows(row_floats);
+        return chunk_ > 0 && chunk_ < most ? chunk_ : most;
+    }
+
+  private:
+    const image::LocalIdeogram46Encoder& enc_;
+    std::uint32_t chunk_;
 };
 
 class QwenImage21Service final : public TextEncodeService {
@@ -124,7 +155,34 @@ bool serve_edit(const TextEncodeService& svc, const TextInfo& info, int fd,
     return write_message(fd, out);
 }
 
+/** Sends all's rows as kTextRows chunks of at most per_chunk rows, each
+ *  with token = the rows still to come after it. @returns false on a
+ *  failed write. */
+bool write_chunks(int fd, const Message& all, std::uint64_t per_row,
+                  std::uint32_t per_chunk) {
+    const std::uint32_t total = all.position;
+    for (std::uint32_t at = 0; at < total;) {
+        const std::uint32_t n = std::min(per_chunk, total - at);
+        Message out;
+        out.type = MsgType::kTextRows;
+        out.request_id = all.request_id;
+        out.position = n;
+        out.token = static_cast<tok::TokenId>(total - at - n);
+        const auto first = all.data.begin() +
+                           static_cast<std::ptrdiff_t>(at * per_row);
+        out.data.assign(first,
+                        first + static_cast<std::ptrdiff_t>(n * per_row));
+        if (!write_message(fd, out)) return false;
+        at += n;
+    }
+    return true;
+}
+
 }  // namespace
+
+std::uint32_t TextEncodeService::chunk_rows(std::uint64_t row_floats) const {
+    return pipeline::chunk_rows(row_floats);
+}
 
 image::QwenImage21EditRows TextEncodeService::encode_edit(
     const TextEditRequest& /*r*/) const {
@@ -134,6 +192,11 @@ image::QwenImage21EditRows TextEncodeService::encode_edit(
 std::unique_ptr<TextEncodeService> qwen_image_21_service(
     const image::LocalQwenImage21Encoder& enc, const backend::Ops& op) {
     return std::make_unique<QwenImage21Service>(enc, op);
+}
+
+std::unique_ptr<TextEncodeService> ideogram46_service(
+    const image::LocalIdeogram46Encoder& enc, std::uint32_t chunk) {
+    return std::make_unique<Ideogram46Service>(enc, chunk);
 }
 
 std::unique_ptr<TextEncodeService> flux2_service(
@@ -172,7 +235,11 @@ std::uint64_t serve_text_encode(const TextEncodeService& svc, int fd) {
         }
         auto req = parse_text_encode(in);
         const std::uint64_t per_row = req ? svc.row_floats(*req) : 0;
-        if (!req || per_row == 0 || !text_rows_fit(req->max_length, per_row)) {
+        // A chunked reply needs one row to fit a frame; any other, all.
+        const std::uint32_t per_chunk =
+            req && per_row > 0 ? svc.chunk_rows(per_row) : 0;
+        if (!req || per_row == 0 || per_chunk == 0 ||
+            (!chunked(req->rule) && !text_rows_fit(req->max_length, per_row))) {
             std::fprintf(stderr,
                          "serve_text_encode: bad request (type %u, %zu "
                          "ids; another rule, or rows past a frame): "
@@ -201,7 +268,11 @@ std::uint64_t serve_text_encode(const TextEncodeService& svc, int fd) {
                          static_cast<unsigned long long>(per_row));
             return served;
         }
-        if (!write_message(fd, out)) return served;
+        if (!chunked(req->rule) || out.position <= per_chunk) {
+            if (!write_message(fd, out)) return served;  // token 0
+        } else if (!write_chunks(fd, out, per_row, per_chunk)) {
+            return served;
+        }
         ++served;
     }
 }

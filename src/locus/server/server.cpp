@@ -1552,7 +1552,7 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
     // whose error names both sets.
     if (opt_.image_model_dir.empty() && !opt_.text_encoder.empty()) {
         throw gguf::Error("--text-encoder needs --image-model with FLUX.2, "
-                          "FLUX.1, PixArt or Qwen-Image 2.1");
+                          "FLUX.1, PixArt, Qwen-Image 2.1 or Ideogram 4.6");
     }
     // --text-encoder's address and key (i#1621, i#1626). The metadata
     // comes at connect, so a wrong encoder fails at startup. 10 minutes:
@@ -1604,14 +1604,20 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
             }
             flux2_ = image::Flux2Pipeline::load_dir(opt_.image_model_dir,
                                                     std::move(enc));
-        } else if (!opt_.text_encoder.empty() && (ideogram46 || qwen)) {
+        } else if (!opt_.text_encoder.empty() && qwen) {
             throw gguf::Error("--text-encoder needs --image-model with "
-                              "FLUX.2, FLUX.1, PixArt or Qwen-Image 2.1");
+                              "FLUX.2, FLUX.1, PixArt, Qwen-Image 2.1 or "
+                              "Ideogram 4.6");
         } else if (ideogram46) {
             // Ideogram 4.6 dev: an ideogram46, a qwen3vl and an
             // autoencoder_kl GGUF (convert-ideogram46.py).
-            ideogram46_ =
-                image::Ideogram46Pipeline::load_dir(opt_.image_model_dir);
+            std::unique_ptr<image::Ideogram46TextEncoder> enc;
+            if (!opt_.text_encoder.empty()) {
+                enc = std::make_unique<pipeline::RemoteIdeogram46Encoder>(
+                    te_host, te_port, te_key, kTextEncoderTimeoutMs);
+            }
+            ideogram46_ = image::Ideogram46Pipeline::load_dir(
+                opt_.image_model_dir, std::move(enc));
         } else if (qwen21) {
             // Qwen-Image 2.1: a qwen_image_21, a qwen3vl and a
             // qwen_image_vae GGUF (convert-qwen-image-21.py). With

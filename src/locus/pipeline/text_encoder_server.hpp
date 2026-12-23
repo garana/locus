@@ -6,6 +6,7 @@
 
 #include "locus/backend/registry.hpp"
 #include "locus/image/flux2_text_encoder.hpp"
+#include "locus/image/ideogram46_text_encoder.hpp"
 #include "locus/image/qwen_image_21_text_encoder.hpp"
 #include "locus/image/t5_text_encoder.hpp"
 #include "locus/pipeline/text_encoder_client.hpp"
@@ -30,6 +31,9 @@ class TextEncodeService {
      *  std::invalid_argument. */
     virtual image::QwenImage21EditRows encode_edit(
         const TextEditRequest& r) const;
+    /** @returns The most rows one kTextRows chunk carries for a
+     *  chunked rule (pipeline::chunk_rows; tests may force fewer). */
+    virtual std::uint32_t chunk_rows(std::uint64_t row_floats) const;
 };
 
 /** @returns A service over a FLUX.2 encoder that must outlive it. */
@@ -43,12 +47,18 @@ std::unique_ptr<TextEncodeService> t5_service(const image::LocalT5Encoder& enc,
  *  on the backend ops op). */
 std::unique_ptr<TextEncodeService> qwen_image_21_service(
     const image::LocalQwenImage21Encoder& enc, const backend::Ops& op);
+/** @returns A service over Ideogram 4.6's text encoder (outliving it);
+ *  chunk > 0 caps its reply chunks at chunk rows (tests). */
+std::unique_ptr<TextEncodeService> ideogram46_service(
+    const image::LocalIdeogram46Encoder& enc, std::uint32_t chunk = 0);
 
 /**
  * Serves a remote image text encoder's connection (i#1621) until the
  * peer closes it: a kTextInfo probe gets the encoder's metadata; a
  * kTextEncode gets a kTextRows (position = its row count) with the
- * prompt's rows, as svc.encode gives them; when info().vision, a
+ * prompt's rows, as svc.encode gives them (for a chunked rule, as
+ * several, each with token = the rows still to come); when
+ * info().vision, a
  * kTextEncodeEdit gets a kTextRowsEdit (the rows and the image rows,
  * from svc.encode_edit). Requests are answered one at a time, in order.
  *

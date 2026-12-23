@@ -198,8 +198,11 @@ text and image tokens, and its logit-normal schedule takes 12 steps.
 8192 with an aspect ratio up to 6, within the VAE's 1024 x 1024 pixels
 of area; the default is 1024x1024. The DiT and the VAE run on Vulkan
 when the GPU maps host memory (unified memory), else on the CPU; the
-text encoder runs on the CPU. A request whose `model` starts with
-`ideogram` goes to it, and so does every request unless both a
+text encoder runs on the CPU. `--text-encoder HOST:PORT` runs its text
+encoder on a `locus-text-encoder --model <qwen3vl.gguf>` there, as for
+FLUX.2 below; reference images stay on the server. A prompt past 2048
+tokens fails (the encoder logs why). A request whose `model` starts
+with `ideogram` goes to it, and so does every request unless both a
 Janus-Pro model and its `--image-decoder` are loaded.
 
 A request whose `model` starts with `pixart` (or `flux`) goes to the

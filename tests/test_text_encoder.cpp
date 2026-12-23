@@ -24,6 +24,8 @@
 #include "locus/image/flux2_pipeline.hpp"
 #include "locus/image/flux2_text_encoder.hpp"
 #include "locus/image/flux_pipeline.hpp"
+#include "locus/image/ideogram46_pipeline.hpp"
+#include "locus/image/ideogram46_text_encoder.hpp"
 #include "locus/image/pixart_pipeline.hpp"
 #include "locus/image/qwen_image_21_pipeline.hpp"
 #include "locus/image/qwen_image_21_text_encoder.hpp"
@@ -187,7 +189,7 @@ TEST_CASE("text encoder messages round-trip", "[pipeline][text_encoder]") {
         m.ids[0] = lp::kTextInfoVersion + 1;
         CHECK_FALSE(lp::parse_text_info(m));
         m = lp::make_text_info(info);
-        m.ids[1] = 4;  // no such kind
+        m.ids[1] = 5;  // no such kind
         CHECK_FALSE(lp::parse_text_info(m));
         lp::TextRequest qq;
         qq.rule = lp::TextRule::kQwenImage21;
@@ -195,6 +197,20 @@ TEST_CASE("text encoder messages round-trip", "[pipeline][text_encoder]") {
         qq.max_length = 64;
         qq.taps = {1};  // Qwen-Image 2.1's rule with taps
         CHECK_FALSE(lp::parse_text_encode(lp::make_text_encode(qq)));
+        // Ideogram's rules need taps; the edit rule rides only
+        // kTextEncodeEdit; rule 7 does not exist.
+        qq.rule = lp::TextRule::kIdeogram46Refs;
+        const auto ideo = lp::parse_text_encode(lp::make_text_encode(qq));
+        REQUIRE(ideo);
+        CHECK(ideo->rule == lp::TextRule::kIdeogram46Refs);
+        qq.taps.clear();
+        CHECK_FALSE(lp::parse_text_encode(lp::make_text_encode(qq)));
+        qq.rule = lp::TextRule::kQwenImage21Edit;
+        CHECK_FALSE(lp::parse_text_encode(lp::make_text_encode(qq)));
+        m = lp::make_text_encode(qq);
+        m.ids[0] = 7;
+        CHECK_FALSE(lp::parse_text_encode(m));
+        CHECK(lp::chunk_rows(13 * 4096) == 1260);
     }
 
     SECTION("an edit request round-trips, and bad ones are refused") {
@@ -846,4 +862,253 @@ TEST_CASE("qwen image 21 with a remote text encoder",
         CHECK(lp::read_message(fd, in) == lp::ReadResult::kEof);
         ::close(fd);
     }
+}
+
+namespace {
+
+/**
+ * A fake Ideogram 4.6 encoder in a thread: it answers the probe with
+ * its metadata (n_embd 8, 4 layers), then answers one encode with the
+ * given chunks (row counts and their tokens), each row of taps x 8
+ * zeros. For the client's chunk checks.
+ */
+class FakeChunker {
+  public:
+    struct Chunk {
+        std::uint32_t rows;
+        std::int32_t to_come;
+    };
+    explicit FakeChunker(std::vector<Chunk> chunks)
+        : chunks_(std::move(chunks)) {
+        lfd_ = lp::listen_on("127.0.0.1", 0, &port_);
+        REQUIRE(lfd_ >= 0);
+        th_ = std::thread([this] { run(); });
+    }
+    ~FakeChunker() {
+        stop_ = true;
+        th_.join();
+        ::close(lfd_);
+    }
+    int port() const { return port_; }
+
+  private:
+    void run() {
+        while (!stop_) {
+            const int fd = lp::accept_one(lfd_, nullptr, 50);
+            if (fd < 0) continue;
+            lp::set_recv_timeout(fd, 5000);
+            lp::Message in;
+            while (lp::read_message(fd, in, 1u << 20) ==
+                   lp::ReadResult::kOk) {
+                if (in.type == lp::MsgType::kTextInfo) {
+                    lp::write_message(
+                        fd, lp::make_text_info({lp::TextKind::kIdeogram46, 8,
+                                                4, 0, false}));
+                    continue;
+                }
+                const auto q = lp::parse_text_encode(in);
+                if (!q) break;
+                for (const Chunk& c : chunks_) {
+                    lp::Message out;
+                    out.type = lp::MsgType::kTextRows;
+                    out.position = c.rows;
+                    out.token = c.to_come;
+                    out.data.assign(std::size_t{c.rows} * q->taps.size() * 8,
+                                    0.0f);
+                    if (!lp::write_message(fd, out)) break;
+                }
+            }
+            ::close(fd);
+        }
+    }
+
+    std::vector<Chunk> chunks_;
+    int lfd_ = -1, port_ = 0;
+    std::atomic<bool> stop_{false};
+    std::thread th_;
+};
+
+}  // namespace
+
+// Ideogram 4.6 with a remote text encoder: rows of 13 taps come in
+// chunks (forced to 4 rows here, so a prompt takes several); the rows
+// and the images, with and without a reference, are the local ones,
+// bit for bit, on the small parts of test_ideogram46_pipeline.cpp's
+// golden (the encoder cut to 4 layers, the DiT to 2 blocks).
+TEST_CASE("ideogram46 with a remote text encoder",
+          "[pipeline][text_encoder][ideogram46][e2e]") {
+    namespace fs = std::filesystem;
+    const fs::path models = kDir + "models";
+    const char* parts[] = {"ideogram46-text-4l-bf16.gguf",
+                           "ideogram46-2b-bf16.gguf", "ideogram46-vae.gguf"};
+    for (const char* p : parts) {
+        if (!fs::exists(models / p)) {
+            SKIP(std::string(p) + " absent");
+        }
+    }
+    const auto tg = locus::gguf::GgufFile::open((models / parts[0]).string());
+    const locus::image::LocalIdeogram46Encoder enc(tg);
+    const EncoderHost host(lp::ideogram46_service(enc, 4),
+                           "a shared test key 0123456789abcdef");
+    const lp::RemoteIdeogram46Encoder remote(
+        "127.0.0.1", host.port(), "a shared test key 0123456789abcdef",
+        60000);
+    CHECK(remote.n_embd() == enc.n_embd());
+    CHECK(remote.n_layers() == enc.n_layers());
+    const std::vector<std::uint32_t> taps = {1, 1, 1, 2, 2, 2, 3,
+                                             3, 3, 4, 4, 4, 4};
+    const std::string prompt =
+        "A red fox reading a map, poster with the word ATLAS";
+    for (const bool gen : {true, false}) {
+        const auto want = enc.encode(prompt, gen, taps);
+        const std::size_t rows = want.size() / (taps.size() * enc.n_embd());
+        REQUIRE(rows > 8);  // three chunks of 4 or more
+        CHECK(remote.encode(prompt, gen, taps) == want);
+    }
+    // A prompt of fewer rows than a chunk: one frame.
+    CHECK(remote.encode("a", true, taps) == enc.encode("a", true, taps));
+
+    SECTION("the pipeline's images") {
+        const fs::path d = fs::temp_directory_path() / "locus_ideo_remote";
+        fs::remove_all(d);
+        fs::create_directories(d);
+        for (const char* p : parts) {
+            fs::create_symlink(fs::absolute(models / p), d / p);
+        }
+        using locus::image::Ideogram46Pipeline;
+        const auto local = Ideogram46Pipeline::load_dir(d.string());
+        const auto far = Ideogram46Pipeline::load_dir(
+            d.string(), std::make_unique<lp::RemoteIdeogram46Encoder>(
+                            "127.0.0.1", host.port(),
+                            "a shared test key 0123456789abcdef", 60000));
+        CHECK(local->file_paths().size() == 3);
+        CHECK(far->file_paths().size() == 2);  // no qwen3vl
+        Ideogram46Pipeline::Request req;
+        req.prompt = prompt;
+        req.width = 256;
+        req.height = 256;
+        req.steps = 2;
+        req.text_taps = taps;
+        std::vector<float> noise(std::size_t{16} * 16 * local->channels());
+        std::uint32_t s = 4646;
+        for (float& x : noise) {
+            s = s * 1664525u + 1013904223u;
+            x = (static_cast<float>(s >> 8) / 16777216.0f - 0.5f) * 2.0f;
+        }
+        const auto& op = locus::backend::best_backend().ops;
+        const auto want = local->generate_from(noise, req, op, {});
+        REQUIRE(want.size() == std::size_t{3} * 256 * 256);
+        CHECK(far->generate_from(noise, req, op, {}) == want);
+        if (local->may_edit()) {
+            locus::image::Rgb8 img{256, 288, {}};
+            img.rgb.resize(std::size_t{256} * 288 * 3);
+            for (std::size_t i = 0; i < img.rgb.size(); ++i) {
+                img.rgb[i] = static_cast<std::uint8_t>((i * 7 + 3) % 256);
+            }
+            const std::vector<Ideogram46Pipeline::Reference> refs = {
+                local->encode_reference(img, op)};
+            const auto want_edit = local->edit_from(noise, req, refs, op, {});
+            CHECK(far->edit_from(noise, req, refs, op, {}) == want_edit);
+        }
+        fs::remove_all(d);
+    }
+
+    SECTION("bad requests are refused") {
+        // Taps the model cannot give: refused by the client.
+        const std::vector<std::uint32_t> past = {1, 5};
+        const std::vector<std::uint32_t> down = {2, 1};
+        CHECK_THROWS_AS(remote.encode(prompt, true, past),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(remote.encode(prompt, true, down),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(remote.encode("", true, taps), std::invalid_argument);
+        // Past max_length: refused after tokenizing, before a layer.
+        CHECK_THROWS_WITH(
+            enc.encode(prompt, true, taps, 3),
+            Catch::Matchers::ContainsSubstring("past the limit of 3"));
+        const int fd = lp::connect_to("127.0.0.1", host.port(), 2000);
+        REQUIRE(fd >= 0);
+        lp::set_recv_timeout(fd, 5000);
+        REQUIRE(lp::handshake_connect(
+            fd, "a shared test key 0123456789abcdef", 5000));
+        lp::TextRequest q;
+        q.rule = lp::TextRule::kIdeogram46;
+        q.prompt = prompt;
+        q.max_length = 3;
+        q.taps = taps;
+        REQUIRE(lp::write_message(fd, lp::make_text_encode(q)));
+        lp::Message in;
+        CHECK(lp::read_message(fd, in) == lp::ReadResult::kEof);
+        ::close(fd);
+        CHECK(remote.encode("a", true, taps) == enc.encode("a", true, taps));
+    }
+
+    SECTION("the client checks the chunks") {
+        const std::vector<std::uint32_t> two = {1, 4};
+        {
+            // Well-formed: 2 + 2 + 1 rows.
+            const FakeChunker ok({{2, 3}, {2, 1}, {1, 0}});
+            const lp::RemoteIdeogram46Encoder r("127.0.0.1", ok.port(), "",
+                                                5000);
+            CHECK(r.encode("x", true, two).size() == std::size_t{5} * 2 * 8);
+        }
+        {
+            // The second chunk's token does not drop by its rows.
+            const FakeChunker bad({{2, 3}, {2, 2}, {2, 0}});
+            const lp::RemoteIdeogram46Encoder r("127.0.0.1", bad.port(), "",
+                                                5000);
+            CHECK_THROWS_AS(r.encode("x", true, two), std::runtime_error);
+        }
+        {
+            // The first chunk announces more than max_length rows.
+            const FakeChunker big({{2, 2047}});
+            const lp::RemoteIdeogram46Encoder r("127.0.0.1", big.port(), "",
+                                                5000);
+            CHECK_THROWS_AS(r.encode("x", true, two), std::runtime_error);
+        }
+        {
+            // A negative token.
+            const FakeChunker neg({{2, -1}});
+            const lp::RemoteIdeogram46Encoder r("127.0.0.1", neg.port(), "",
+                                                5000);
+            CHECK_THROWS_AS(r.encode("x", true, two), std::runtime_error);
+        }
+    }
+}
+
+// An unchunked rule's reply must say no more rows come (token 0).
+TEST_CASE("an unchunked reply with rows to come is refused",
+          "[pipeline][text_encoder]") {
+    int lfd_port = 0;
+    const int lfd = lp::listen_on("127.0.0.1", 0, &lfd_port);
+    REQUIRE(lfd >= 0);
+    std::thread srv([lfd] {
+        for (int k = 0; k < 2; ++k) {
+            const int fd = lp::accept_one(lfd, nullptr, 5000);
+            if (fd < 0) return;
+            lp::Message in;
+            while (lp::read_message(fd, in, 1u << 20) ==
+                   lp::ReadResult::kOk) {
+                if (in.type == lp::MsgType::kTextInfo) {
+                    lp::write_message(
+                        fd, lp::make_text_info({lp::TextKind::kQwenImage21,
+                                                8, 2, 0, false}));
+                    continue;
+                }
+                lp::Message out;
+                out.type = lp::MsgType::kTextRows;
+                out.position = 2;
+                out.token = 1;  // "1 more row": not for this rule
+                out.data.assign(16, 0.0f);
+                lp::write_message(fd, out);
+            }
+            ::close(fd);
+        }
+    });
+    {
+        const lp::RemoteQwenImage21Encoder r("127.0.0.1", lfd_port, "", 5000);
+        CHECK_THROWS_AS(r.encode("x"), std::runtime_error);
+    }
+    srv.join();
+    ::close(lfd);
 }

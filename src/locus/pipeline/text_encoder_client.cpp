@@ -2,7 +2,9 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -79,12 +81,19 @@ Message make_text_info(const TextInfo& info) {
 std::optional<TextInfo> parse_text_info(const Message& m) {
     if (m.type != MsgType::kTextInfo || !m.data.empty() ||
         m.ids.size() != 6 || m.ids[0] != kTextInfoVersion ||
-        m.ids[1] > static_cast<std::uint32_t>(TextKind::kQwenImage21) ||
+        m.ids[1] > static_cast<std::uint32_t>(TextKind::kIdeogram46) ||
         m.ids[2] == 0 || m.ids[3] == 0 || m.ids[5] > 1) {
         return std::nullopt;
     }
     return TextInfo{static_cast<TextKind>(m.ids[1]), m.ids[2], m.ids[3],
                     m.ids[4], m.ids[5] == 1};
+}
+
+std::uint32_t chunk_rows(std::uint64_t row_floats) {
+    if (row_floats == 0) return 0;
+    // 64 bytes cover the frame's header fields (24).
+    return static_cast<std::uint32_t>(
+        (std::uint64_t{max_frame_bytes()} - 64) / (row_floats * sizeof(float)));
 }
 
 std::uint32_t edit_rows_cap(std::uint32_t n_embd) {
@@ -225,8 +234,9 @@ std::optional<TextRequest> parse_text_encode(const Message& m) {
     if (m.type != MsgType::kTextEncode || !m.data.empty() ||
         m.ids.size() < 3 || m.position < 1 ||
         m.position > kMaxTextLength ||
-        m.ids[0] > static_cast<std::uint32_t>(TextRule::kQwenImage21)) {
-        return std::nullopt;
+        m.ids[0] > static_cast<std::uint32_t>(TextRule::kIdeogram46Refs) ||
+        m.ids[0] == static_cast<std::uint32_t>(TextRule::kQwenImage21Edit)) {
+        return std::nullopt;  // the edit rule rides kTextEncodeEdit only
     }
     const std::uint32_t k = m.ids[1];
     if (k > kMaxTextTaps || m.ids.size() < std::size_t{k} + 3) {
@@ -246,10 +256,11 @@ std::optional<TextRequest> parse_text_encode(const Message& m) {
         r.prompt[i] = static_cast<char>(
             (m.ids[k + 3 + i / 4] >> (8 * (i % 4))) & 0xff);
     }
-    // FLUX.2's rule needs taps and 2 rows (its pipeline's minimum); the
-    // others take none.
+    // FLUX.2's rule needs taps and 2 rows (its pipeline's minimum), and
+    // Ideogram's taps; the others take none.
     const bool flux2 = r.rule == TextRule::kFlux2;
-    if (flux2 != !r.taps.empty() || (flux2 && r.max_length < 2)) {
+    if (needs_taps(r.rule) != !r.taps.empty() ||
+        (flux2 && r.max_length < 2)) {
         return std::nullopt;
     }
     return r;
@@ -305,7 +316,9 @@ int TextEncoderLink::dial() const {
 std::vector<std::vector<float>> TextEncoderLink::request(
     std::span<const TextRequest> requests, std::uint64_t row_floats) const {
     for (const TextRequest& q : requests) {
-        if (!text_rows_fit(q.max_length, row_floats)) {
+        // A chunked reply needs one row to fit a frame; any other, all.
+        if (chunked(q.rule) ? chunk_rows(row_floats) == 0
+                            : !text_rows_fit(q.max_length, row_floats)) {
             throw std::invalid_argument(
                 "text encoder: the reply would exceed a pipeline frame");
         }
@@ -317,23 +330,49 @@ std::vector<std::vector<float>> TextEncoderLink::request(
             throw std::runtime_error("text encoder at " + addr_ +
                                      ": cannot send the prompt");
         }
-        // At most max_length rows; a longer frame is refused unread
+        // Chunks until token (the rows still to come) is 0; one chunk
+        // for the unchunked rules. Each read is capped at one chunk and
+        // the total at max_length, so a longer frame is refused unread
         // (i#850).
-        const std::uint64_t cap = q.max_length * row_floats;
-        Message in;
-        const auto r =
-            read_message(c.fd, in, static_cast<std::uint32_t>(cap));
-        if (r != ReadResult::kOk) {
-            throw std::runtime_error("text encoder at " + addr_ + " " +
-                                     read_failure(r));
-        }
-        if (in.type != MsgType::kTextRows || in.position == 0 ||
-            in.position > q.max_length ||
-            in.data.size() != in.position * row_floats) {
-            throw std::runtime_error("text encoder at " + addr_ +
-                                     ": a reply of the wrong kind or size");
-        }
-        out.push_back(std::move(in.data));
+        const std::uint32_t per_chunk =
+            chunked(q.rule) ? chunk_rows(row_floats) : q.max_length;
+        std::vector<float> rows;
+        std::uint32_t got = 0;
+        std::int64_t left = -1;  // unknown until the first chunk
+        do {
+            const std::uint32_t most = std::min(per_chunk, q.max_length - got);
+            Message in;
+            const auto r = read_message(
+                c.fd, in, static_cast<std::uint32_t>(most * row_floats));
+            if (r != ReadResult::kOk) {
+                throw std::runtime_error("text encoder at " + addr_ + " " +
+                                         read_failure(r));
+            }
+            const std::int64_t to_come = in.token;
+            const bool ok =
+                in.type == MsgType::kTextRows && in.position >= 1 &&
+                in.position <= most &&
+                in.data.size() == in.position * row_floats && to_come >= 0 &&
+                (chunked(q.rule) || to_come == 0) &&
+                (left < 0 ? got + in.position + to_come <= q.max_length
+                          : to_come == left - in.position);
+            if (!ok) {
+                throw std::runtime_error(
+                    "text encoder at " + addr_ +
+                    ": a reply of the wrong kind or size");
+            }
+            got += in.position;
+            left = to_come;
+            if (rows.empty()) {
+                rows = std::move(in.data);
+                rows.reserve(std::size_t{got + static_cast<std::uint32_t>(
+                                                   left)} *
+                             row_floats);
+            } else {
+                rows.insert(rows.end(), in.data.begin(), in.data.end());
+            }
+        } while (left > 0);
+        out.push_back(std::move(rows));
     }
     return out;
 }
@@ -468,6 +507,43 @@ image::QwenImage21EditRows RemoteQwenImage21Encoder::encode_edit(
     r.prompt = std::string(prompt);
     r.images.assign(images.begin(), images.end());
     return link_.request_edit(std::move(r));
+}
+
+RemoteIdeogram46Encoder::RemoteIdeogram46Encoder(std::string host, int port,
+                                                 std::string key,
+                                                 int timeout_ms)
+    : link_(std::move(host), port, std::move(key), timeout_ms) {
+    if (link_.info().kind != TextKind::kIdeogram46) {
+        throw std::runtime_error("text encoder at " + link_.address() +
+                                 " does not serve Ideogram 4.6's text "
+                                 "encoder");
+    }
+}
+
+std::vector<float> RemoteIdeogram46Encoder::encode(
+    const std::string& prompt, bool generation_prompt,
+    std::span<const std::uint32_t> taps) const {
+    // embed's checks, here, so a bad request fails with its reason.
+    if (taps.empty() || taps.size() > kMaxTextTaps ||
+        taps.back() > n_layers() || !std::is_sorted(taps.begin(), taps.end())) {
+        throw std::invalid_argument(
+            "ideogram46 text: 1 to 16 non-decreasing taps within the "
+            "model's layers");
+    }
+    if (prompt.empty()) {
+        throw std::invalid_argument("ideogram46: an empty prompt");
+    }
+    if (prompt.size() > kMaxPromptBytes) {
+        throw std::invalid_argument("ideogram46: a prompt over 1 MiB");
+    }
+    TextRequest q;
+    q.rule = generation_prompt ? TextRule::kIdeogram46
+                               : TextRule::kIdeogram46Refs;
+    q.prompt = prompt;
+    q.max_length = image::kIdeogram46MaxTokens;
+    q.taps.assign(taps.begin(), taps.end());
+    auto rows = link_.request({&q, 1}, std::uint64_t{taps.size()} * n_embd());
+    return std::move(rows[0]);
 }
 
 RemoteT5Encoder::RemoteT5Encoder(std::string host, int port, std::string key,
