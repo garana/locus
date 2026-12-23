@@ -101,9 +101,10 @@ class FluxDit {
      * @param guidance The guidance scale; ignored without a guidance
      *     embedding.
      * @param op The backend ops the matrices run on. With
-     *     backend::vulkan_image_ops() the whole call runs on the GPU
-     *     (resident activations, one upload and one readback), unless
-     *     LOCUS_FLUX_GPU=0 keeps it per op.
+     *     backend::vulkan_image_ops() (or the Metal or CUDA image ops)
+     *     the whole call runs on the GPU (resident activations, one
+     *     upload and one readback), unless LOCUS_FLUX_GPU=0 keeps it
+     *     per op.
      * @param trace When not null, receives the intermediate states.
      * @returns n_img x channels() floats, token-major: the velocity.
      * @throws std::invalid_argument on wrong sizes.
