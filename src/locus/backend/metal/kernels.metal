@@ -2704,6 +2704,13 @@ struct MmaPagedT {
     float qv(uint t, uint h, uint i) const {
         return q[ulong(t) * pp->q_stride + h * pp->a.head_dim + i];
     }
+    // Query t's row of head h, and the stride between rows (attn_mma's
+    // QDEV reads; both structs carry them, as the template compiles both
+    // branches).
+    device const float* qp(uint t, uint h) const {
+        return q + ulong(t) * pp->q_stride + h * pp->a.head_dim;
+    }
+    ulong qs() const { return pp->q_stride; }
     ulong k_at(uint j, uint h) const {
         const uint kvh = h / (pp->a.n_heads / pp->a.n_kv_heads);
         return kv_row(pp->a, blocks, j) + kvh * pp->a.head_dim;
@@ -2742,6 +2749,10 @@ struct MmaRows {
     float qv(uint t, uint h, uint i) const {
         return q[pp->q_off + ulong(t) * pp->q_stride + h * pp->head_dim + i];
     }
+    device const float* qp(uint t, uint h) const {
+        return q + pp->q_off + ulong(t) * pp->q_stride + h * pp->head_dim;
+    }
+    ulong qs() const { return pp->q_stride; }
     ulong k_at(uint j, uint h) const {
         return pp->k_off + ulong(j) * pp->k_stride + h * pp->head_dim;
     }
@@ -2759,8 +2770,11 @@ struct MmaRows {
 // or 32), heads up to 8 ND wide, kv holding KV floats (C x the widest
 // head, so K and V share one pass when both fit): the defaults are the
 // heads up to 128 of every caller but seq_attn_mma_h256 (i#1542).
+// QDEV: Q's 8 x 8 tiles are read from device memory at each chunk, and
+// the scale goes on the scores, instead of all nd tiles held in
+// registers (heads of 256: 64 floats a lane fewer; i#1639).
 template <typename S, uint NSG, uint C = kFaC, uint ND = 16,
-          uint KV = kFaC * 128>
+          uint KV = kFaC * 128, bool QDEV = false>
 inline void attn_mma(thread const S& src, uint g, uint sg,
                      uint lane, threadgroup float* kv,
                      threadgroup float* spall, threadgroup float* dgall) {
@@ -2775,9 +2789,11 @@ inline void attn_mma(thread const S& src, uint g, uint sg,
     threadgroup float* dg = dgall + sg * 64;
 
     // Q, scaled, as nd 8 x 8 matrices through dg (rows past the queries
-    // as zero).
-    simdgroup_float8x8 qm[ND], om[ND];
+    // as zero), unless QDEV.
+    simdgroup_float8x8 qm[QDEV ? 1 : ND], om[ND];
     for (uint k = 0; k < nd; ++k) {
+        om[k] = simdgroup_float8x8(0.0f);
+        if (QDEV) continue;
         for (uint e = lane; e < 64; e += 32) {
             const uint r = e / 8, c = e % 8;
             dg[e] = q0 + r < n_q ? src.qv(q0 + r, h, k * 8 + c) * src.scale()
@@ -2841,10 +2857,27 @@ inline void attn_mma(thread const S& src, uint g, uint sg,
                 acc[cb] = simdgroup_float8x8(0.0f);
             }
             for (uint k = 0; k < nd; ++k) {
+                // QDEV: the tile from Q's rows, or through dg (rows past
+                // the queries as zero) in the last, partial simdgroup.
+                simdgroup_float8x8 qk;
+                if (QDEV && q0 + 8 <= n_q) {
+                    simdgroup_load(qk, src.qp(q0, h) + k * 8, src.qs());
+                } else if (QDEV) {
+                    for (uint e = lane; e < 64; e += 32) {
+                        const uint r = e / 8, cc = e % 8;
+                        dg[e] = q0 + r < n_q ? src.qv(q0 + r, h, k * 8 + cc)
+                                             : 0.0f;
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    simdgroup_load(qk, dg, 8);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                } else {
+                    qk = qm[QDEV ? 0 : k];
+                }
                 for (uint cb = 0; cb < C / 8; ++cb) {
                     simdgroup_float8x8 kb;
                     simdgroup_load(kb, kv + k * 8 * C + cb * 8, C);
-                    simdgroup_multiply_accumulate(acc[cb], qm[k], kb,
+                    simdgroup_multiply_accumulate(acc[cb], qk, kb,
                                                   acc[cb]);
                 }
             }
@@ -2864,7 +2897,8 @@ inline void attn_mma(thread const S& src, uint g, uint sg,
             for (uint e = 0; e < kE; ++e) {
                 const uint j = c + my_c + e;
                 const bool see = qi < n_q && j < last && src.sees(qi, j);
-                sv[e] = see ? srow[e] : -INFINITY;
+                sv[e] = see ? (QDEV ? srow[e] * src.scale() : srow[e])
+                            : -INFINITY;
                 mx = max(mx, sv[e]);
             }
             mx = max(mx, simd_shuffle_xor(mx, 1));
@@ -3231,7 +3265,9 @@ kernel void seq_attn_mma(device const float* q [[buffer(0)]],
 
 // seq_attn_mma for heads of 136 to 256 (Ideogram 4.6's 256, i#1542):
 // 16-position chunks, so K (then V) of a chunk takes 16 KB of the 32 KB
-// of threadgroup memory; Q and O as 32 matrices of 8 x 8.
+// of threadgroup memory; O as 32 matrices of 8 x 8, Q read from device
+// memory a tile at a time (QDEV: M4 Max, 4200 x 18 heads, 296 to 155 ms;
+// i#1639).
 constant constexpr uint kFaC256 = 16;
 kernel void seq_attn_mma_h256(device const float* q [[buffer(0)]],
                               device const float* k [[buffer(1)]],
@@ -3245,7 +3281,7 @@ kernel void seq_attn_mma_h256(device const float* q [[buffer(0)]],
     threadgroup float spall[kSeqAttnSg * 8 * kFaC256];
     threadgroup float dgall[kSeqAttnSg * 64];
     const MmaRows src{q, k, v, out, &p};
-    attn_mma<MmaRows, kSeqAttnSg, kFaC256, 32, kFaC256 * 256>(
+    attn_mma<MmaRows, kSeqAttnSg, kFaC256, 32, kFaC256 * 256, true>(
         src, g, sg, lane, kv, spall, dgall);
 }
 
