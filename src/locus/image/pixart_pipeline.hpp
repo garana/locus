@@ -13,6 +13,7 @@
 #include "locus/image/pixart_dit.hpp"
 #include "locus/image/sd_vae.hpp"
 #include "locus/image/t5_encoder.hpp"
+#include "locus/image/t5_text_encoder.hpp"
 #include "locus/tok/ugm_tokenizer.hpp"
 
 namespace locus::image {
@@ -54,10 +55,15 @@ class PixArtPipeline {
      * general.architecture: "t5encoder" (with the T5 tokenizer),
      * "pixart" and "autoencoder_kl".
      *
+     * @param t5 A T5 to use instead of the folder's (a
+     *     pipeline::RemoteT5Encoder, i#1626), or null. With one, a
+     *     t5encoder GGUF in dir is unmapped after its header is read:
+     *     its weights are never read, and it is not in file_paths().
      * @throws gguf::Error when a part is missing, twice, or the parts
      *     do not fit together (T5 width, latent channels).
      */
-    static std::unique_ptr<PixArtPipeline> load_dir(const std::string& dir);
+    static std::unique_ptr<PixArtPipeline> load_dir(
+        const std::string& dir, std::unique_ptr<T5TextEncoder> t5 = nullptr);
 
     /** @returns The image side in pixels (512). */
     std::uint32_t image_size() const {
@@ -123,8 +129,7 @@ class PixArtPipeline {
   private:
     std::vector<std::unique_ptr<gguf::GgufFile>> files_;
     std::vector<std::string> paths_;
-    std::unique_ptr<tok::UgmTokenizer> tok_;
-    std::unique_ptr<T5Encoder> t5_;
+    std::unique_ptr<T5TextEncoder> t5_;
     std::unique_ptr<PixArtDit> dit_;
     std::unique_ptr<SdVaeDecoder> vae_;
     const gguf::GgufFile* dit_file_ = nullptr;

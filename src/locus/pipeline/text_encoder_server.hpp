@@ -1,25 +1,56 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <vector>
 
+#include "locus/backend/registry.hpp"
 #include "locus/image/flux2_text_encoder.hpp"
+#include "locus/image/t5_text_encoder.hpp"
+#include "locus/pipeline/text_encoder_client.hpp"
 
 namespace locus::pipeline {
+
+/** The text encoder a locus-text-encoder serves. */
+class TextEncodeService {
+  public:
+    virtual ~TextEncodeService() = default;
+    /** @returns The metadata kTextInfo sends. */
+    virtual TextInfo info() const = 0;
+    /** @returns The floats of each reply row for r (taps x n_embd for
+     *  FLUX.2, n_embd for T5), or 0 when this encoder refuses r's rule
+     *  (T5's for a FLUX.2 encoder, say). */
+    virtual std::uint64_t row_floats(const TextRequest& r) const = 0;
+    /** @returns r's rows, at most r.max_length of row_floats(r) floats.
+     *  @throws std::exception when the model refuses r. */
+    virtual std::vector<float> encode(const TextRequest& r) const = 0;
+};
+
+/** @returns A service over a FLUX.2 encoder that must outlive it. */
+std::unique_ptr<TextEncodeService> flux2_service(
+    const image::LocalTextEncoder& enc);
+/** @returns A service over T5 (outliving it), on the backend ops op. */
+std::unique_ptr<TextEncodeService> t5_service(const image::LocalT5Encoder& enc,
+                                              const backend::Ops& op);
 
 /**
  * Serves a remote image text encoder's connection (i#1621) until the
  * peer closes it: a kTextInfo probe gets the encoder's metadata; a
- * kTextEncode gets a kTextRows with the prompt's rows, as
- * enc.encode gives them. Requests are answered one at a time, in order.
+ * kTextEncode gets a kTextRows (position = its row count) with the
+ * prompt's rows, as svc.encode gives them. Requests are answered one at
+ * a time, in order.
  *
  * Anything else ends the connection: another message kind, a malformed
- * request, one whose rows would not fit a frame (text_rows_fit), or one
- * the encoder refuses (taps past its layers, say; the
- * reason goes to stderr).
+ * request, one of a rule this encoder does not serve, one whose rows
+ * would not fit a frame (text_rows_fit), or one the encoder refuses
+ * (taps past its layers, say; the reason goes to stderr).
  *
  * @param fd A connected socket; the caller closes it.
  * @returns The number of prompts encoded.
  */
+std::uint64_t serve_text_encode(const TextEncodeService& svc, int fd);
+
+/** As serve_text_encode, over flux2_service(enc). */
 std::uint64_t serve_text_encode(const image::LocalTextEncoder& enc, int fd);
 
 }  // namespace locus::pipeline

@@ -57,7 +57,8 @@ void FluxPipeline::validate(const Request& req) {
     }
 }
 
-std::unique_ptr<FluxPipeline> FluxPipeline::load_dir(const std::string& dir) {
+std::unique_ptr<FluxPipeline> FluxPipeline::load_dir(
+    const std::string& dir, std::unique_ptr<T5TextEncoder> remote_t5) {
     namespace fs = std::filesystem;
     std::vector<fs::path> paths;
     std::error_code ec;
@@ -79,6 +80,9 @@ std::unique_ptr<FluxPipeline> FluxPipeline::load_dir(const std::string& dir) {
         const auto arch = g->get_string("general.architecture");
         const gguf::GgufFile** slot = nullptr;
         if (arch == "t5encoder") {
+            if (remote_t5) {
+                continue;  // the remote encoder's; g closes here
+            }
             slot = &t5;
         } else if (arch == "clip_text") {
             slot = &clip;
@@ -97,18 +101,23 @@ std::unique_ptr<FluxPipeline> FluxPipeline::load_dir(const std::string& dir) {
         p->files_.push_back(std::move(g));
         p->paths_.push_back(path.string());
     }
-    if (t5 == nullptr || clip == nullptr || dit == nullptr || vae == nullptr) {
+    if ((t5 == nullptr && !remote_t5) || clip == nullptr || dit == nullptr ||
+        vae == nullptr) {
         throw gguf::Error("flux: " + dir +
-                          " needs a t5encoder, a clip_text, a flux and an "
-                          "autoencoder_kl GGUF");
+                          (remote_t5 ? " needs a clip_text, a flux and an "
+                                       "autoencoder_kl GGUF"
+                                     : " needs a t5encoder, a clip_text, a "
+                                       "flux and an autoencoder_kl GGUF"));
     }
-    p->t5_tok_ = std::make_unique<tok::UgmTokenizer>(
-        tok::UgmTokenizer::from_gguf(*t5));
     p->clip_tok_ = std::make_unique<tok::ClipTokenizer>(
         tok::ClipTokenizer::from_gguf(*clip));
-    p->t5_bytes_ = tensor_bytes(*t5);
     p->dit_bytes_ = tensor_bytes(*dit);
-    p->t5_ = std::make_unique<T5Encoder>(T5Encoder::load(*t5));
+    if (remote_t5) {
+        p->t5_ = std::move(remote_t5);  // t5_bytes_ stays empty
+    } else {
+        p->t5_bytes_ = tensor_bytes(*t5);
+        p->t5_ = std::make_unique<LocalT5Encoder>(*t5);
+    }
     p->clip_ = std::make_unique<ClipTextEncoder>(ClipTextEncoder::load(*clip));
     p->dit_ = std::make_unique<FluxDit>(FluxDit::load(*dit));
     p->sampler_ = std::make_unique<FluxSampler>(FluxSampler::load(*dit));
@@ -125,13 +134,12 @@ std::unique_ptr<FluxPipeline> FluxPipeline::load_dir(const std::string& dir) {
 
 std::vector<tok::TokenId> FluxPipeline::t5_ids(
     const std::string& prompt, std::uint32_t max_length) const {
-    auto ids = t5_tok_->encode(prompt, true);
-    if (ids.size() > max_length) {
-        ids.resize(max_length - 1);
-        ids.push_back(t5_tok_->eos_id());
+    const auto* local = dynamic_cast<const LocalT5Encoder*>(t5_.get());
+    if (local == nullptr) {
+        throw std::logic_error("flux: t5_ids needs the local T5 tokenizer");
     }
-    ids.resize(max_length, t5_tok_->pad_id());
-    return ids;
+    return t5_prompt_ids(local->tokenizer(), prompt, T5Prompt::kFlux1,
+                         max_length);
 }
 
 std::pair<std::uint32_t, std::uint32_t> FluxPipeline::kontext_size(
@@ -212,18 +220,22 @@ std::vector<float> FluxPipeline::generate_from(
     const auto clip_ids = clip_tok_->encode(req.prompt, clip_->context());
     const auto pooled = clip_->encode(clip_ids, eop).pooled;
     if (alive && !alive()) return {};
-    const auto ids = t5_ids(req.prompt, req.max_sequence_length);
-    const auto text = t5_->encode(ids, eop);
+    const auto t5_rows = t5_->encode({&req.prompt, 1}, T5Prompt::kFlux1,
+                                     req.max_sequence_length, eop);
+    const auto& text = t5_rows[0];
     // T5-XXL (9.5 GB) and the 12B DiT (23.8 GB in BF16) together pass
     // what a 36 GB Apple GPU can hold (its submits then fail), so on
     // Vulkan each leaves the GPU before the other runs. Their BF16
     // tensors are imported in place from the mappings, so taking them
     // back costs no copy.
     const bool vk = &op == &backend::vulkan_image_ops();
-    if (&eop == &backend::vulkan_image_ops()) {
+    if (&eop == &backend::vulkan_image_ops() && !t5_bytes_.empty()) {
         backend::vulkan_release_weights(t5_bytes_.data(), t5_bytes_.size());
     }
-    const auto n_txt = static_cast<std::uint32_t>(ids.size());
+    const auto n_txt = static_cast<std::uint32_t>(text.size() / t5_->width());
+    if (n_txt != req.max_sequence_length) {
+        throw std::runtime_error("flux: T5 gave the wrong row count");
+    }
     const std::vector<float> txt_ids(std::size_t{n_txt} * 3, 0.0f);
 
     // Kontext: the reference's packed latent follows the image tokens,

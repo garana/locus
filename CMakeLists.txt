@@ -132,6 +132,7 @@ add_library(locus
     src/locus/image/ideogram46_pipeline.cpp
     src/locus/image/flux2_text.cpp
     src/locus/image/flux2_text_encoder.cpp
+    src/locus/image/t5_text_encoder.cpp
     src/locus/image/flux2_pipeline.cpp
     src/locus/image/flux_dit_vulkan.cpp
     src/locus/image/flux_sampler.cpp

@@ -27,7 +27,7 @@ bool is_space(char c) {
 }  // namespace
 
 std::unique_ptr<PixArtPipeline> PixArtPipeline::load_dir(
-    const std::string& dir) {
+    const std::string& dir, std::unique_ptr<T5TextEncoder> remote_t5) {
     namespace fs = std::filesystem;
     std::vector<fs::path> paths;
     std::error_code ec;
@@ -48,6 +48,9 @@ std::unique_ptr<PixArtPipeline> PixArtPipeline::load_dir(
         const auto arch = g->get_string("general.architecture");
         const gguf::GgufFile** slot = nullptr;
         if (arch == "t5encoder") {
+            if (remote_t5) {
+                continue;  // the remote encoder's; g closes here
+            }
             slot = &t5;
         } else if (arch == "pixart") {
             slot = &dit;
@@ -64,14 +67,18 @@ std::unique_ptr<PixArtPipeline> PixArtPipeline::load_dir(
         p->files_.push_back(std::move(g));
         p->paths_.push_back(path.string());
     }
-    if (t5 == nullptr || dit == nullptr || vae == nullptr) {
+    if ((t5 == nullptr && !remote_t5) || dit == nullptr || vae == nullptr) {
         throw gguf::Error("pixart: " + dir +
-                          " needs a t5encoder, a pixart and an "
-                          "autoencoder_kl GGUF");
+                          (remote_t5 ? " needs a pixart and an "
+                                       "autoencoder_kl GGUF"
+                                     : " needs a t5encoder, a pixart and an "
+                                       "autoencoder_kl GGUF"));
     }
-    p->tok_ = std::make_unique<tok::UgmTokenizer>(
-        tok::UgmTokenizer::from_gguf(*t5));
-    p->t5_ = std::make_unique<T5Encoder>(T5Encoder::load(*t5));
+    if (remote_t5) {
+        p->t5_ = std::move(remote_t5);
+    } else {
+        p->t5_ = std::make_unique<LocalT5Encoder>(*t5);
+    }
     p->dit_ = std::make_unique<PixArtDit>(PixArtDit::load(*dit));
     p->vae_ = std::make_unique<SdVaeDecoder>(SdVaeDecoder::load(*vae));
     p->dit_file_ = dit;
@@ -147,17 +154,20 @@ std::vector<float> PixArtPipeline::generate_from(
         throw std::invalid_argument("guidance must be finite and >= 0");
     }
     const auto t0 = Clock::now();
-    const auto pos_ids = prompt_ids(*tok_, req.prompt);
-    const auto neg_ids = prompt_ids(*tok_, req.negative_prompt);
-    const auto pos = t5_->encode(pos_ids, eop);
-    if (alive && !alive()) return {};
-    const auto neg = t5_->encode(neg_ids, eop);
+    // Both prompts in one call: a remote T5 encodes them in one turn
+    // (i#1626).
+    const std::string prompts[2] = {req.prompt, req.negative_prompt};
+    const auto rows = t5_->encode(prompts, T5Prompt::kPixArt, 120, eop);
+    const auto& pos = rows[0];
+    const auto& neg = rows[1];
+    const std::uint32_t w = t5_->width();
     const auto t1 = Clock::now();
+    if (alive && !alive()) return {};
     auto sched = DpmSolverPP::from_gguf(*dit_file_, req.steps);
     std::vector<float> x(latent.begin(), latent.end());
     const bool done = pixart_denoise(
-        *dit_, sched, x, neg, static_cast<std::uint32_t>(neg_ids.size()), pos,
-        static_cast<std::uint32_t>(pos_ids.size()), req.guidance, op,
+        *dit_, sched, x, neg, static_cast<std::uint32_t>(neg.size() / w), pos,
+        static_cast<std::uint32_t>(pos.size() / w), req.guidance, op,
         [&](std::uint32_t) { return !alive || alive(); });
     if (!done) return {};
     const auto t2 = Clock::now();
