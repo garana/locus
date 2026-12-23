@@ -196,8 +196,15 @@ def add_vision(out, sd, cfg, big, n_blocks):
     # The reference's LayerNorm eps (Qwen3VLVisionBlock and the mergers).
     w.add_float32(k + "attention.layer_norm_epsilon", 1e-6)
     w.add_array(k + "deepstack_layers", [ds[j] for j in kept])
-    # preprocessor_config.json's image_mean / image_std.
-    pre = json.loads((out.mdir / "preprocessor_config.json").read_text())
+    # The image processor's image_mean / image_std: preprocessor_config.json,
+    # or processor_config.json's "image_processor" (newer checkpoints, as
+    # Qwen-Image 2.1 at fc13ba19).
+    pp = out.mdir / "preprocessor_config.json"
+    if pp.exists():
+        pre = json.loads(pp.read_text())
+    else:
+        pre = json.loads((out.mdir / "processor_config.json").read_text())
+        pre = pre["image_processor"]
     w.add_array(k + "image_mean", [float(x) for x in pre["image_mean"]])
     w.add_array(k + "image_std", [float(x) for x in pre["image_std"]])
 
