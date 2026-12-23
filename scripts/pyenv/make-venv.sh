@@ -7,11 +7,13 @@
 # --require-hashes (each wheel must match the lock's sha256) and
 # --only-binary=:all: (wheels only, so no setup.py runs). The locks
 # hold macOS arm64 wheels, and the torch-free ones (snapback, piper,
-# antigravity) also manylinux x86_64 and aarch64 wheels
-# (pin_by_date.py --linux); torch goldens are made on macOS.
+# antigravity, convert) also manylinux x86_64 and aarch64 wheels
+# (pin_by_date.py --linux); torch goldens are made on macOS. convert
+# holds what the numpy-only GGUF converters need (numpy, gguf), at
+# qwen21's versions, so a Linux host converts with the same bytes.
 #
 # Usage: make-venv.sh <name>  (vl, lora, antigravity, piper, hidream,
-#   qwen2511, qwen21, snapback, janus, snac)
+#   qwen2511, qwen21, snapback, janus, snac, convert)
 # PYTHON overrides the interpreter (default: pyenv's 3.12.13; e.g.
 # Homebrew's /opt/homebrew/bin/python3.12 where there is no pyenv).
 set -eu
