@@ -25,6 +25,11 @@ class TextEncodeService {
     /** @returns r's rows, at most r.max_length of row_floats(r) floats.
      *  @throws std::exception when the model refuses r. */
     virtual std::vector<float> encode(const TextRequest& r) const = 0;
+    /** @returns An edit's rows (at most r.max_length) and image rows;
+     *  called only when info().vision. The default throws
+     *  std::invalid_argument. */
+    virtual image::QwenImage21EditRows encode_edit(
+        const TextEditRequest& r) const;
 };
 
 /** @returns A service over a FLUX.2 encoder that must outlive it. */
@@ -34,16 +39,18 @@ std::unique_ptr<TextEncodeService> flux2_service(
 std::unique_ptr<TextEncodeService> t5_service(const image::LocalT5Encoder& enc,
                                               const backend::Ops& op);
 /** @returns A service over Qwen-Image 2.1's text encoder (outliving
- *  it), for text to image. */
+ *  it), for text to image and, with its vision tower, edits (the tower
+ *  on the backend ops op). */
 std::unique_ptr<TextEncodeService> qwen_image_21_service(
-    const image::LocalQwenImage21Encoder& enc);
+    const image::LocalQwenImage21Encoder& enc, const backend::Ops& op);
 
 /**
  * Serves a remote image text encoder's connection (i#1621) until the
  * peer closes it: a kTextInfo probe gets the encoder's metadata; a
  * kTextEncode gets a kTextRows (position = its row count) with the
- * prompt's rows, as svc.encode gives them. Requests are answered one at
- * a time, in order.
+ * prompt's rows, as svc.encode gives them; when info().vision, a
+ * kTextEncodeEdit gets a kTextRowsEdit (the rows and the image rows,
+ * from svc.encode_edit). Requests are answered one at a time, in order.
  *
  * Anything else ends the connection: another message kind, a malformed
  * request, one of a rule this encoder does not serve, one whose rows

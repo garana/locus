@@ -10,26 +10,15 @@
 
 #include "locus/image/flux_sampler.hpp"
 #include "locus/image/pixart_pipeline.hpp"
-#include "locus/image/qwen_image_21_text.hpp"
 
 namespace locus::image {
 
 std::unique_ptr<QwenImage21Pipeline> QwenImage21Pipeline::from_parts(
     const gguf::GgufFile& text, const gguf::GgufFile& dit,
     const gguf::GgufFile& vae) {
-    auto local = std::make_unique<LocalQwenImage21Encoder>(text);
-    const std::uint32_t width = local->n_embd();
-    auto p = from_parts(std::move(local), dit, vae);
-    // Edits (i#1528) need the vision tower in the text GGUF.
-    if (Qwen3Vision::present(text)) {
-        p->vision_ = std::make_unique<Qwen3Vision>(Qwen3Vision::load(text));
-        if (p->vision_->out_dim() != width) {
-            throw gguf::Error(
-                "qwen image 21: the vision tower's width is not the text "
-                "encoder's");
-        }
-    }
-    return p;
+    // The encoder loads the vision tower when the GGUF has it (edits).
+    return from_parts(std::make_unique<LocalQwenImage21Encoder>(text), dit,
+                      vae);
 }
 
 std::unique_ptr<QwenImage21Pipeline> QwenImage21Pipeline::from_parts(
@@ -211,7 +200,7 @@ std::vector<float> QwenImage21Pipeline::edit_from(
     std::uint32_t resolution, const backend::Ops& op,
     const std::function<bool()>& alive) const {
     validate(r);
-    if (vision_ == nullptr) {
+    if (!enc_->has_vision()) {
         throw std::invalid_argument(
             "qwen image 21: edits need the vision tower in the text GGUF");
     }
@@ -227,11 +216,11 @@ std::vector<float> QwenImage21Pipeline::edit_from(
         throw std::invalid_argument(
             "qwen image 21: need (h / 16) (w / 16) tokens of 64");
     }
-    namespace qt = qwen_image_21_text;
-    std::vector<qt::Grid> merged;
     std::vector<QwenImage21Dit::Grid> lat_grids;
-    std::vector<float> latents, embeds;
-    std::vector<Qwen3Vision::Encoded> enc;
+    std::vector<float> latents;
+    // The resized images: the VAE's input here, and the vision tower's
+    // in the text encoder (local or remote, i#1626).
+    std::vector<Rgb8> resized;
     const double area = static_cast<double>(resolution) * resolution;
     for (const Rgb8& ref : refs) {
         if (ref.w == 0 || ref.h == 0) {
@@ -246,7 +235,8 @@ std::vector<float> QwenImage21Pipeline::edit_from(
                 "vision tower");
         }
         // The reference ran under Pillow 13 (the qwen21 lock, i#1553).
-        const Rgb8 img = resize_lanczos(ref, iw, ih, Pillow::v13);
+        resized.push_back(resize_lanczos(ref, iw, ih, Pillow::v13));
+        const Rgb8& img = resized.back();
         // The VAE's RGBA input: x / 255 * 2 - 1, alpha 1 (opaque).
         const std::size_t plane = std::size_t{ih} * iw;
         std::vector<float> chw(4 * plane, 1.0f);
@@ -269,36 +259,12 @@ std::vector<float> QwenImage21Pipeline::edit_from(
             }
         }
         lat_grids.push_back({lh, lw});
-        const std::uint32_t unit = vision_->patch_size();
-        enc.push_back(vision_->encode(vision_->patches(img.rgb, ih, iw),
-                                      ih / unit, iw / unit, op));
-        merged.push_back({ih / unit / vision_->merge_size(),
-                          iw / unit / vision_->merge_size()});
     }
-    // The tower's tokens image by image; each deepstack layer likewise.
-    std::vector<float> deepstack;
-    for (const auto& e : enc) {
-        embeds.insert(embeds.end(), e.embeds.begin(), e.embeds.end());
-    }
-    for (std::size_t l = 0; l < enc.front().deepstack.size(); ++l) {
-        for (const auto& e : enc) {
-            deepstack.insert(deepstack.end(), e.deepstack[l].begin(),
-                             e.deepstack[l].end());
-        }
-    }
-    // vision_ is set only with a local encoder (from_parts(text, ...)).
-    const auto& local = dynamic_cast<const LocalQwenImage21Encoder&>(*enc_);
-    const auto prompt =
-        qt::prompt_ids_edit(local.tokenizer(), r.prompt, merged);
-    const auto text = qt::embed_edit(local.lm(), prompt, embeds, deepstack);
+    const auto text = enc_->encode_edit(r.prompt, resized, op);
     const auto n_text =
-        static_cast<std::uint32_t>(text.size() / dit_->context_dim());
-    std::vector<std::uint32_t> pads;
-    for (const std::uint32_t row : prompt.image_rows) {
-        pads.push_back(static_cast<std::uint32_t>(row - prompt.drop));
-    }
-    const auto prefix =
-        dit_->prefill_edit(text, n_text, pads, latents, lat_grids, op);
+        static_cast<std::uint32_t>(text.rows.size() / dit_->context_dim());
+    const auto prefix = dit_->prefill_edit(text.rows, n_text, text.pads,
+                                           latents, lat_grids, op);
     return denoise(prefix, noise, r, op, alive);
 }
 

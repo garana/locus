@@ -145,13 +145,14 @@ TEST_CASE("text encoder messages round-trip", "[pipeline][text_encoder]") {
         ::close(fds[0]);
         ::close(fds[1]);
     }
-    const lp::TextInfo info{lp::TextKind::kFlux2Dev, 5120, 40, 11};
+    const lp::TextInfo info{lp::TextKind::kFlux2Dev, 5120, 40, 11, false};
     const auto got = lp::parse_text_info(lp::make_text_info(info));
     REQUIRE(got);
     CHECK(got->kind == lp::TextKind::kFlux2Dev);
     CHECK(got->n_embd == 5120);
     CHECK(got->n_layers == 40);
     CHECK(got->pad == 11);
+    CHECK_FALSE(got->vision);
 
     // A T5 request: its rule, no taps, max_length 1 allowed.
     lp::TextRequest t5q;
@@ -196,11 +197,84 @@ TEST_CASE("text encoder messages round-trip", "[pipeline][text_encoder]") {
         CHECK_FALSE(lp::parse_text_encode(lp::make_text_encode(qq)));
     }
 
+    SECTION("an edit request round-trips, and bad ones are refused") {
+        lp::TextEditRequest e;
+        e.prompt = "Make the sky purple";  // 19 bytes: a padded word
+        e.max_length = 2000;
+        for (const auto [w, h] : {std::pair{256u, 288u}, {320u, 224u}}) {
+            locus::image::Rgb8 img{w, h, {}};
+            img.rgb.resize(std::size_t{w} * h * 3);
+            for (std::size_t i = 0; i < img.rgb.size(); ++i) {
+                img.rgb[i] = static_cast<std::uint8_t>((i * 97 + 5) % 256);
+            }
+            e.images.push_back(img);
+        }
+        int fds[2];
+        REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        std::thread writer([&] {
+            CHECK(lp::write_message(fds[0], lp::make_text_encode_edit(e)));
+        });
+        lp::Message in;
+        REQUIRE(lp::read_message(fds[1], in) == lp::ReadResult::kOk);
+        writer.join();
+        ::close(fds[0]);
+        ::close(fds[1]);
+        const auto r = lp::parse_text_encode_edit(in);
+        REQUIRE(r);
+        CHECK(r->prompt == e.prompt);
+        CHECK(r->max_length == 2000);
+        REQUIRE(r->images.size() == 2);
+        for (std::size_t i = 0; i < 2; ++i) {
+            CHECK(r->images[i].w == e.images[i].w);
+            CHECK(r->images[i].h == e.images[i].h);
+            CHECK(r->images[i].rgb == e.images[i].rgb);
+        }
+        CHECK(in.ids.size() == lp::text_encode_edit_ids(e));
+
+        auto m = lp::make_text_encode_edit(e);
+        m.ids.pop_back();  // a word short
+        CHECK_FALSE(lp::parse_text_encode_edit(m));
+        m = lp::make_text_encode_edit(e);
+        m.ids[2] = 290;  // h not a multiple of 32
+        CHECK_FALSE(lp::parse_text_encode_edit(m));
+        m = lp::make_text_encode_edit(e);
+        m.ids[2] = 0x10000000;  // a huge side: the u64 sum disagrees
+        m.ids[3] = 0x10000000;
+        CHECK_FALSE(lp::parse_text_encode_edit(m));
+        m = lp::make_text_encode_edit(e);
+        m.ids[0] = static_cast<std::uint32_t>(lp::TextRule::kQwenImage21);
+        CHECK_FALSE(lp::parse_text_encode_edit(m));  // another rule
+        m = lp::make_text_encode_edit(e);
+        m.ids[1] = 0;  // no images
+        CHECK_FALSE(lp::parse_text_encode_edit(m));
+        m = lp::make_text_encode_edit(e);
+        m.position = 0;  // max_length 0
+        CHECK_FALSE(lp::parse_text_encode_edit(m));
+        // The plain kTextEncode refuses the edit rule.
+        lp::TextRequest er;
+        er.rule = lp::TextRule::kQwenImage21Edit;
+        er.prompt = "x";
+        er.max_length = 8;
+        CHECK_FALSE(lp::parse_text_encode(lp::make_text_encode(er)));
+        // Too big for a frame (10 x 3200 x 3200 x 3 B, 293 MiB): refused
+        // from the sizes, before the bytes are looked at.
+        lp::TextEditRequest huge;
+        huge.prompt = "x";
+        huge.images.resize(10);
+        for (auto& img : huge.images) img.w = img.h = 3200;
+        CHECK_THROWS_AS(lp::make_text_encode_edit(huge),
+                        std::invalid_argument);
+    }
+
     SECTION("Qwen-Image 2.1's kind and rule") {
-        const lp::TextInfo qi{lp::TextKind::kQwenImage21, 4096, 36, 0};
+        const lp::TextInfo qi{lp::TextKind::kQwenImage21, 4096, 36, 0, true};
         const auto q = lp::parse_text_info(lp::make_text_info(qi));
         REQUIRE(q);
         CHECK(q->kind == lp::TextKind::kQwenImage21);
+        CHECK(q->vision);
+        auto m = lp::make_text_info(qi);
+        m.ids[5] = 2;  // the vision flag is 0 or 1
+        CHECK_FALSE(lp::parse_text_info(m));
         lp::TextRequest qq;
         qq.rule = lp::TextRule::kQwenImage21;
         qq.prompt = "a fox";
@@ -586,12 +660,14 @@ TEST_CASE("qwen image 21 with a remote text encoder",
     }
     const auto tg = locus::gguf::GgufFile::open((models / parts[0]).string());
     const locus::image::LocalQwenImage21Encoder enc(tg);
-    const EncoderHost host(lp::qwen_image_21_service(enc),
+    const auto& ops = locus::backend::best_backend().ops;
+    const EncoderHost host(lp::qwen_image_21_service(enc, ops),
                            "a shared test key 0123456789abcdef");
     const lp::RemoteQwenImage21Encoder remote(
         "127.0.0.1", host.port(), "a shared test key 0123456789abcdef",
         60000);
     CHECK(remote.n_embd() == enc.n_embd());
+    CHECK(remote.has_vision() == enc.has_vision());
     for (const char* prompt :
          {"A red fox in fresh snow, morning light", "", "a"}) {
         const auto want = enc.encode(prompt);
@@ -643,7 +719,7 @@ TEST_CASE("qwen image 21 with a remote text encoder",
                             "a shared test key 0123456789abcdef", 60000));
         CHECK(local->file_paths().size() == 3);
         CHECK(far->file_paths().size() == 2);  // no qwen3vl
-        CHECK_FALSE(far->may_edit());
+        CHECK(far->may_edit() == local->may_edit());
         QwenImage21Pipeline::Request r;
         r.prompt = "A red fox in fresh snow, morning light";
         r.width = 96;
@@ -657,7 +733,83 @@ TEST_CASE("qwen image 21 with a remote text encoder",
         const auto want = local->generate_from(noise, r, op, {});
         REQUIRE(want.size() == std::size_t{4} * 64 * 96);
         CHECK(far->generate_from(noise, r, op, {}) == want);
+
+        // Edits: the edit golden's inputs (test_qwen_image_21.cpp), two
+        // references; the resized pixels cross the wire.
+        if (local->may_edit()) {
+            r.prompt = "Make the sky purple";
+            const auto reference = [](std::uint32_t k, std::uint32_t side) {
+                locus::image::Rgb8 im{side, side, {}};
+                im.rgb.resize(std::size_t{side} * side * 3);
+                for (std::uint32_t y = 0; y < side; ++y) {
+                    for (std::uint32_t x = 0; x < side; ++x) {
+                        for (std::uint32_t c = 0; c < 3; ++c) {
+                            im.rgb[(std::size_t{y} * side + x) * 3 + c] =
+                                static_cast<std::uint8_t>(
+                                    (y * 7 + x * 13 + c * 61 + k * 37) %
+                                    256);
+                        }
+                    }
+                }
+                return im;
+            };
+            const std::vector<locus::image::Rgb8> refs = {reference(1, 300),
+                                                          reference(2, 270)};
+            const auto want_edit = local->edit_from(noise, r, refs, 256, op,
+                                                    {});
+            REQUIRE(want_edit.size() == std::size_t{4} * 64 * 96);
+            CHECK(far->edit_from(noise, r, refs, 256, op, {}) == want_edit);
+        }
         fs::remove_all(d);
+    }
+
+    SECTION("edit rows equal the local ones, and bad edits are refused") {
+        if (!enc.has_vision()) SKIP("the text GGUF has no vision tower");
+        locus::image::Rgb8 img{256, 288, {}};  // w 256, h 288
+        img.rgb.resize(std::size_t{256} * 288 * 3);
+        for (std::size_t i = 0; i < img.rgb.size(); ++i) {
+            img.rgb[i] = static_cast<std::uint8_t>((i * 31) % 251);
+        }
+        const std::vector<locus::image::Rgb8> one = {img};
+        const auto want = enc.encode_edit("Make it red", one, ops);
+        const auto got = remote.encode_edit("Make it red", one, ops);
+        CHECK(got.rows == want.rows);
+        CHECK(got.pads == want.pads);
+        CHECK(got.pads.size() == std::size_t{(288 / 32) * (256 / 32)});
+        // Before the tower: a too-long prompt for max_length.
+        CHECK_THROWS_WITH(
+            enc.encode_edit("Make it red", one, ops, 3),
+            Catch::Matchers::ContainsSubstring("past the limit of 3"));
+        // The client refuses what the tower would (sides not multiples
+        // of 32, too few pixels, no images, more than 10).
+        locus::image::Rgb8 odd{250, 288, {}};
+        odd.rgb.resize(std::size_t{250} * 288 * 3);
+        const std::vector<locus::image::Rgb8> bad = {odd};
+        CHECK_THROWS_AS(remote.encode_edit("x", bad, ops),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(remote.encode_edit("x", {}, ops),
+                        std::invalid_argument);
+        const std::vector<locus::image::Rgb8> eleven(11, img);
+        CHECK_THROWS_AS(remote.encode_edit("x", eleven, ops),
+                        std::invalid_argument);
+        // A raw request whose sizes disagree with its bytes: the
+        // encoder closes before decoding a pixel, then serves the next.
+        lp::TextEditRequest q;
+        q.prompt = "Make it red";
+        q.max_length = 1000;
+        q.images = one;
+        auto m = lp::make_text_encode_edit(q);
+        m.ids[2] = 320;  // h 320, but the bytes are for 288
+        const int fd = lp::connect_to("127.0.0.1", host.port(), 2000);
+        REQUIRE(fd >= 0);
+        lp::set_recv_timeout(fd, 5000);
+        REQUIRE(lp::handshake_connect(
+            fd, "a shared test key 0123456789abcdef", 5000));
+        REQUIRE(lp::write_message(fd, m));
+        lp::Message in;
+        CHECK(lp::read_message(fd, in) == lp::ReadResult::kEof);
+        ::close(fd);
+        CHECK(remote.encode_edit("Make it red", one, ops).rows == want.rows);
     }
 
     SECTION("encoders refuse the other kind's clients") {
