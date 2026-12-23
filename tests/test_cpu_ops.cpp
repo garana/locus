@@ -1494,8 +1494,8 @@ TEST_CASE("matvec_cuda matches the scalar reference for K-/IQ-quants",
 // matvec_cuda() calls (row-major out[r*n + t]), also past 32 tokens,
 // where it runs in 32-token slices. Not arch-guarded: gated at
 // runtime on a usable CUDA device.
-TEST_CASE("matvec_batch_cuda Q4_K/Q5_K/Q6_K/Q8_0/IQ4_NL/IQ4_XS/Q4_0/Q5_0 "
-          "matches per-token matvec_cuda (R11; exact below the GEMM)",
+TEST_CASE("matvec_batch_cuda (K-quants / Q8_0 / IQ4 / Q4_0 / Q5_0 / BF16 / "
+          "F16) matches per-token matvec_cuda (R11; exact below the GEMM)",
           "[ops][batch][cuda]") {
     if (!cuda_backend_usable()) {
         SKIP("no CUDA device or non-CUDA build");
@@ -1518,12 +1518,32 @@ TEST_CASE("matvec_batch_cuda Q4_K/Q5_K/Q6_K/Q8_0/IQ4_NL/IQ4_XS/Q4_0/Q5_0 "
         for (TensorType t : {TensorType::kQ4_K, TensorType::kQ5_K,
                              TensorType::kQ6_K, TensorType::kQ8_0,
                              TensorType::kIQ4_NL, TensorType::kIQ4_XS,
-                             TensorType::kQ4_0, TensorType::kQ5_0}) {
+                             TensorType::kQ4_0, TensorType::kQ5_0,
+                             TensorType::kBF16, TensorType::kF16}) {
             std::vector<std::byte> w;
             std::uniform_int_distribution<int> qd(-127, 127);
             std::uniform_real_distribution<float> dd(0.01f, 0.2f);
             std::uniform_int_distribution<int> byte_d(0, 255);
+            std::uniform_real_distribution<float> wd(-0.2f, 0.2f);
             for (std::uint32_t r = 0; r < rows; ++r) {
+                if (t == TensorType::kBF16 || t == TensorType::kF16) {
+                    // 16-bit weights from random floats (random bit
+                    // patterns hold NaN and infinity).
+                    for (std::uint32_t c = 0; c < cols; ++c) {
+                        const float f = wd(rng);
+                        std::uint16_t h;
+                        if (t == TensorType::kF16) {
+                            h = locus::backend::f32_to_f16(f);
+                        } else {
+                            std::uint32_t u;
+                            std::memcpy(&u, &f, 4);
+                            h = static_cast<std::uint16_t>(u >> 16);
+                        }
+                        const auto* p = reinterpret_cast<const std::byte*>(&h);
+                        w.insert(w.end(), p, p + 2);
+                    }
+                    continue;
+                }
                 if (t == TensorType::kIQ4_NL || t == TensorType::kQ4_0 ||
                     t == TensorType::kQ5_0) {
                     // 18- or 22-byte blocks: random nibbles (and high

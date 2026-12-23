@@ -2,9 +2,9 @@
 // R8-GPU pager): each weight is uploaded once, keyed by host pointer,
 // and reused across tokens under a byte budget with LRU eviction;
 // weights too big for the budget fall back to an uncached per-call
-// upload. Kernels dequantize F32/Q8_0/Q5_0/Q4_0/Q2_K/Q4_K/Q5_K/Q6_K
+// upload. Kernels read F32/BF16/F16/Q8_0/Q5_0/Q4_0/Q2_K/Q4_K/Q5_K/Q6_K
 // and the IQ1_S/IQ2_XXS/IQ3_XXS/IQ4_XS families on-device (the pool
-// stores the source quantized bytes); other types delegate to scalar.
+// stores the source bytes); other types delegate to scalar.
 
 #include "locus/backend/cuda/cuda_common.cuh"
 #include "locus/backend/cuda/cuda_profile.cuh"
@@ -2974,6 +2974,91 @@ __global__ void matvec_q4_5_0_warp_kernel(const std::uint8_t* w,
     }
 }
 
+/** @returns The float of 16-bit weight h: BF16 (the high half of an
+ *  f32) when kBF, else F16. */
+template <bool kBF>
+__device__ inline float w16_to_f32(std::uint32_t h) {
+    if constexpr (kBF) {
+        return __uint_as_float(h << 16);
+    } else {
+        return __half2float(__ushort_as_half(static_cast<unsigned short>(h)));
+    }
+}
+
+/**
+ * BF16 (kBF true) or F16 weights, cols even (rows start 4-byte
+ * aligned): one warp per row, lane L reads the 32-bit pairs L, L + 32,
+ * ... (consecutive lanes, consecutive words, so the loads coalesce) and
+ * sums element 2 p and 2 p + 1 of each pair p, then the warp sums the
+ * lanes; the result matches the CPU's dot_bf16 / dot_f16 only to
+ * rounding. Launch with 32 * kWarpRows threads per block.
+ */
+template <bool kBF>
+__global__ void matvec_w16_warp_kernel(const std::uint8_t* w, const float* x,
+                                       float* out, std::uint32_t rows,
+                                       std::uint32_t cols) {
+    const std::uint32_t lane = threadIdx.x % 32;
+    const std::uint32_t r = blockIdx.x * kWarpRows + threadIdx.x / 32;
+    if (r >= rows) {
+        return;  // a whole warp leaves together: no partial shuffles
+    }
+    const std::uint32_t pairs = cols / 2;
+    const auto* row = reinterpret_cast<const std::uint32_t*>(
+        w + static_cast<std::size_t>(r) * cols * 2);
+    const auto* x2 = reinterpret_cast<const float2*>(x);
+    float acc = 0.0f;
+    for (std::uint32_t p = lane; p < pairs; p += 32) {
+        const std::uint32_t v = __ldg(row + p);
+        const float2 xv = __ldg(x2 + p);
+        acc += w16_to_f32<kBF>(v & 0xffffu) * xv.x +
+               w16_to_f32<kBF>(v >> 16) * xv.y;
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        out[r] = acc;
+    }
+}
+
+/** Batched matvec_w16_warp_kernel: each lane reads its weight pairs
+ *  once for all n tokens and sums each token in the per-token kernel's
+ *  order, with the same warp sum, so the result is byte-identical to n
+ *  per-token calls. Launch with 32 * kWarpRows threads per block. */
+template <bool kBF>
+__global__ void matvec_batch_w16_kernel(const std::uint8_t* w,
+                                        const float* x, float* out,
+                                        std::uint32_t rows, std::uint32_t cols,
+                                        std::uint32_t n) {
+    const std::uint32_t lane = threadIdx.x % 32;
+    const std::uint32_t r = blockIdx.x * kWarpRows + threadIdx.x / 32;
+    if (r >= rows) {
+        return;  // a whole warp leaves together: no partial shuffles
+    }
+    const std::uint32_t pairs = cols / 2;
+    const auto* row = reinterpret_cast<const std::uint32_t*>(
+        w + static_cast<std::size_t>(r) * cols * 2);
+    float acc[kMaxBatch];
+    for (std::uint32_t t = 0; t < n; ++t) {
+        acc[t] = 0.0f;
+    }
+    for (std::uint32_t p = lane; p < pairs; p += 32) {
+        const std::uint32_t v = __ldg(row + p);
+        const float lo = w16_to_f32<kBF>(v & 0xffffu);
+        const float hi = w16_to_f32<kBF>(v >> 16);
+        for (std::uint32_t t = 0; t < n; ++t) {
+            const float2 xv = __ldg(
+                reinterpret_cast<const float2*>(
+                    x + static_cast<std::size_t>(t) * cols) + p);
+            acc[t] += lo * xv.x + hi * xv.y;
+        }
+    }
+    for (std::uint32_t t = 0; t < n; ++t) {
+        const float s = warp_sum(acc[t]);
+        if (lane == 0) {
+            out[static_cast<std::size_t>(r) * n + t] = s;
+        }
+    }
+}
+
 /** Batched matvec_iq4_nl_warp_kernel: the same shared-memory staging of
  *  32 blocks per pass, read once for all n tokens; each lane looks its
  *  block's 32 codebook values up once, then per token sums them in the
@@ -4026,7 +4111,9 @@ enum class Kind {
     kTQ1_0,
     kTQ2_0,
     kQ4_0,
-    kQ5_0
+    kQ5_0,
+    kBF16,
+    kF16
 };
 
 /** Device lookup tables threaded to the grid/codebook kernels; unused
@@ -4181,6 +4268,16 @@ void launch_kernel(Kind kind, const void* dw,
                 (rows + kWarpRows - 1) / kWarpRows, 32 * kWarpRows>>>(
                 dwb, dxf, doutf, rows, cols);
             break;
+        case Kind::kBF16:
+            matvec_w16_warp_kernel<true><<<
+                (rows + kWarpRows - 1) / kWarpRows, 32 * kWarpRows>>>(
+                dwb, dxf, doutf, rows, cols);
+            break;
+        case Kind::kF16:
+            matvec_w16_warp_kernel<false><<<
+                (rows + kWarpRows - 1) / kWarpRows, 32 * kWarpRows>>>(
+                dwb, dxf, doutf, rows, cols);
+            break;
     }
 }
 
@@ -4309,6 +4406,13 @@ std::size_t device_weight_bytes(const Mat& w) {
         case gguf::TensorType::kQ5_0:
             return static_cast<std::size_t>(w.rows) *
                    (w.cols / 32ull) * 22ull;
+        case gguf::TensorType::kBF16:
+        case gguf::TensorType::kF16:
+            // The kernels read 32-bit pairs, so a row must hold whole
+            // pairs; an odd width stays on the host.
+            return w.cols % 2 == 0
+                       ? static_cast<std::size_t>(w.rows) * w.cols * 2ull
+                       : 0;
         default:
             return 0;
     }
@@ -4352,6 +4456,10 @@ Kind kind_for(gguf::TensorType t) {
             return Kind::kQ4_0;
         case gguf::TensorType::kQ5_0:
             return Kind::kQ5_0;
+        case gguf::TensorType::kBF16:
+            return Kind::kBF16;
+        case gguf::TensorType::kF16:
+            return Kind::kF16;
         default:
             return Kind::kF32;
     }
@@ -4369,6 +4477,8 @@ bool has_batch_kernel(gguf::TensorType type) {
         case gguf::TensorType::kIQ4_XS:
         case gguf::TensorType::kQ4_0:
         case gguf::TensorType::kQ5_0:
+        case gguf::TensorType::kBF16:
+        case gguf::TensorType::kF16:
             return true;
         default:
             return false;
@@ -4406,6 +4516,14 @@ bool launch_batch(gguf::TensorType type, const std::uint8_t* w,
             return true;
         case gguf::TensorType::kQ5_0:
             matvec_batch_q4_5_0_kernel<true><<<blocks, 32 * kWarpRows>>>(
+                w, x, out, rows, cols, n);
+            return true;
+        case gguf::TensorType::kBF16:
+            matvec_batch_w16_kernel<true><<<blocks, 32 * kWarpRows>>>(
+                w, x, out, rows, cols, n);
+            return true;
+        case gguf::TensorType::kF16:
+            matvec_batch_w16_kernel<false><<<blocks, 32 * kWarpRows>>>(
                 w, x, out, rows, cols, n);
             return true;
         default:

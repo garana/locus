@@ -1258,6 +1258,54 @@ TEST_CASE("cuda iq / q4_0 / q5_0 matvec matches scalar across row blocks",
     }
 }
 
+// i#1619: BF16 and F16 weights on CUDA, one warp per row over 32-bit
+// pairs: partial and full 4-row blocks, rows shorter than one warp's
+// pass (64 columns) and longer (1312), and an odd width (67), which the
+// GPU leaves to the host. Weights come from random floats, since many
+// random 16-bit patterns are NaN or infinity.
+TEST_CASE("cuda bf16 / f16 matvec matches scalar across row blocks",
+          "[backend]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    using TT = locus::gguf::TensorType;
+    std::mt19937 rng(1619);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const auto to_bf16 = [](float f) {
+        std::uint32_t u;
+        std::memcpy(&u, &f, 4);
+        return static_cast<std::uint16_t>(u >> 16);
+    };
+    for (const TT type : {TT::kBF16, TT::kF16}) {
+        for (std::uint32_t rows : {1u, 5u, 9u, 130u}) {
+            for (std::uint32_t cols : {64u, 67u, 1312u}) {
+                std::vector<std::uint16_t> w(static_cast<std::size_t>(rows) *
+                                             cols);
+                for (auto& v : w) {
+                    const float f = dist(rng);
+                    v = type == TT::kBF16 ? to_bf16(f) : f32_to_f16(f);
+                }
+                std::vector<float> x(cols);
+                for (auto& v : x) {
+                    v = dist(rng);
+                }
+                Mat m{type, reinterpret_cast<const std::byte*>(w.data()),
+                      rows, cols};
+                std::vector<float> a(rows), b(rows);
+                matvec(m, x, a);
+                cuda_pool_reset();
+                matvec_cuda(m, x, b);
+                for (std::uint32_t r = 0; r < rows; ++r) {
+                    INFO("type " << static_cast<int>(type) << " rows " << rows
+                                 << " cols " << cols << " row " << r);
+                    REQUIRE(b[r] ==
+                            Catch::Approx(a[r]).epsilon(1e-4).margin(1e-4));
+                }
+            }
+        }
+    }
+}
+
 // R16 ggml-parity: the CUDA Q8_K-activation dot must match the scalar
 // matvec_q8k bit-for-bit (same host quant, same accumulation order).
 TEST_CASE("cuda q8k matvec matches scalar q8k (all QK_K types)",
