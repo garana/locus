@@ -17,24 +17,35 @@ namespace locus::image {
 std::unique_ptr<QwenImage21Pipeline> QwenImage21Pipeline::from_parts(
     const gguf::GgufFile& text, const gguf::GgufFile& dit,
     const gguf::GgufFile& vae) {
-    std::unique_ptr<QwenImage21Pipeline> p(new QwenImage21Pipeline());
-    p->tok_ = tok::tokenizer_from_gguf(text);
-    p->lm_ = std::make_unique<model::TransformerModel>(
-        model::TransformerModel::load(text));
-    p->dit_ = std::make_unique<QwenImage21Dit>(QwenImage21Dit::load(dit));
-    p->sampler_ = std::make_unique<QwenImageSampler>(
-        QwenImageSampler::load(dit, "qwen_image_21.sampler."));
-    p->vae_ = std::make_unique<QwenVae>(QwenVae::load(vae));
+    auto local = std::make_unique<LocalQwenImage21Encoder>(text);
+    const std::uint32_t width = local->n_embd();
+    auto p = from_parts(std::move(local), dit, vae);
     // Edits (i#1528) need the vision tower in the text GGUF.
     if (Qwen3Vision::present(text)) {
         p->vision_ = std::make_unique<Qwen3Vision>(Qwen3Vision::load(text));
-        if (p->vision_->out_dim() != p->lm_->hparams().n_embd) {
+        if (p->vision_->out_dim() != width) {
             throw gguf::Error(
                 "qwen image 21: the vision tower's width is not the text "
                 "encoder's");
         }
     }
-    if (p->lm_->hparams().n_embd != p->dit_->context_dim()) {
+    return p;
+}
+
+std::unique_ptr<QwenImage21Pipeline> QwenImage21Pipeline::from_parts(
+    std::unique_ptr<QwenImage21TextEncoder> encoder,
+    const gguf::GgufFile& dit, const gguf::GgufFile& vae) {
+    if (!encoder) {
+        throw gguf::Error("qwen image 21: no text encoder");
+    }
+    std::unique_ptr<QwenImage21Pipeline> p(new QwenImage21Pipeline());
+    p->enc_ = std::move(encoder);
+    p->dit_ = std::make_unique<QwenImage21Dit>(QwenImage21Dit::load(dit));
+    p->sampler_ = std::make_unique<QwenImageSampler>(
+        QwenImageSampler::load(dit, "qwen_image_21.sampler."));
+    p->vae_ = std::make_unique<QwenVae>(QwenVae::load(vae));
+    // The same check for a local and a remote encoder (i#1626).
+    if (p->enc_->n_embd() != p->dit_->context_dim()) {
         throw gguf::Error(
             "qwen image 21: the text encoder's width is not the "
             "transformer's context_in_dim");
@@ -49,7 +60,7 @@ std::unique_ptr<QwenImage21Pipeline> QwenImage21Pipeline::from_parts(
 }
 
 std::unique_ptr<QwenImage21Pipeline> QwenImage21Pipeline::load_dir(
-    const std::string& dir) {
+    const std::string& dir, std::unique_ptr<QwenImage21TextEncoder> encoder) {
     namespace fs = std::filesystem;
     std::vector<fs::path> paths;
     std::error_code ec;
@@ -72,6 +83,9 @@ std::unique_ptr<QwenImage21Pipeline> QwenImage21Pipeline::load_dir(
         const auto arch = g->get_string("general.architecture");
         const gguf::GgufFile** slot = nullptr;
         if (arch == "qwen3vl") {
+            if (encoder) {
+                continue;  // the remote encoder's; g closes here
+            }
             slot = &text;
         } else if (arch == "qwen_image_21") {
             slot = &dit;
@@ -88,13 +102,16 @@ std::unique_ptr<QwenImage21Pipeline> QwenImage21Pipeline::load_dir(
         files.push_back(std::move(g));
         used.push_back(path.string());
     }
-    if (text == nullptr || dit == nullptr || vae == nullptr) {
+    if ((text == nullptr && !encoder) || dit == nullptr || vae == nullptr) {
         throw gguf::Error("qwen image 21: " + dir +
-                          " needs a qwen3vl, a qwen_image_21 and a "
-                          "qwen_image_vae GGUF "
-                          "(scripts/image/convert-qwen-image-21.py)");
+                          (encoder ? " needs a qwen_image_21 and a "
+                                     "qwen_image_vae GGUF"
+                                   : " needs a qwen3vl, a qwen_image_21 and "
+                                     "a qwen_image_vae GGUF") +
+                          " (scripts/image/convert-qwen-image-21.py)");
     }
-    auto p = from_parts(*text, *dit, *vae);
+    auto p = encoder ? from_parts(std::move(encoder), *dit, *vae)
+                     : from_parts(*text, *dit, *vae);
     p->owned_ = std::move(files);
     p->paths_ = std::move(used);
     return p;
@@ -123,9 +140,7 @@ std::vector<float> QwenImage21Pipeline::generate_from(
         throw std::invalid_argument(
             "qwen image 21: need (h / 16) (w / 16) tokens of 64");
     }
-    namespace qt = qwen_image_21_text;
-    const auto prompt = qt::prompt_ids(*tok_, r.prompt);
-    const auto text = qt::embed(*lm_, prompt);
+    const auto text = enc_->encode(r.prompt);
     const auto n_text =
         static_cast<std::uint32_t>(text.size() / dit_->context_dim());
     return denoise(dit_->prefill(text, n_text, op), noise, r, op, alive);
@@ -271,8 +286,11 @@ std::vector<float> QwenImage21Pipeline::edit_from(
                              e.deepstack[l].end());
         }
     }
-    const auto prompt = qt::prompt_ids_edit(*tok_, r.prompt, merged);
-    const auto text = qt::embed_edit(*lm_, prompt, embeds, deepstack);
+    // vision_ is set only with a local encoder (from_parts(text, ...)).
+    const auto& local = dynamic_cast<const LocalQwenImage21Encoder&>(*enc_);
+    const auto prompt =
+        qt::prompt_ids_edit(local.tokenizer(), r.prompt, merged);
+    const auto text = qt::embed_edit(local.lm(), prompt, embeds, deepstack);
     const auto n_text =
         static_cast<std::uint32_t>(text.size() / dit_->context_dim());
     std::vector<std::uint32_t> pads;

@@ -1552,7 +1552,7 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
     // whose error names both sets.
     if (opt_.image_model_dir.empty() && !opt_.text_encoder.empty()) {
         throw gguf::Error("--text-encoder needs --image-model with FLUX.2, "
-                          "FLUX.1 or PixArt");
+                          "FLUX.1, PixArt or Qwen-Image 2.1");
     }
     // --text-encoder's address and key (i#1621, i#1626). The metadata
     // comes at connect, so a wrong encoder fails at startup. 10 minutes:
@@ -1604,10 +1604,9 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
             }
             flux2_ = image::Flux2Pipeline::load_dir(opt_.image_model_dir,
                                                     std::move(enc));
-        } else if (!opt_.text_encoder.empty() &&
-                   (ideogram46 || qwen21 || qwen)) {
+        } else if (!opt_.text_encoder.empty() && (ideogram46 || qwen)) {
             throw gguf::Error("--text-encoder needs --image-model with "
-                              "FLUX.2, FLUX.1 or PixArt");
+                              "FLUX.2, FLUX.1, PixArt or Qwen-Image 2.1");
         } else if (ideogram46) {
             // Ideogram 4.6 dev: an ideogram46, a qwen3vl and an
             // autoencoder_kl GGUF (convert-ideogram46.py).
@@ -1615,9 +1614,15 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
                 image::Ideogram46Pipeline::load_dir(opt_.image_model_dir);
         } else if (qwen21) {
             // Qwen-Image 2.1: a qwen_image_21, a qwen3vl and a
-            // qwen_image_vae GGUF (convert-qwen-image-21.py).
-            qwen21_ =
-                image::QwenImage21Pipeline::load_dir(opt_.image_model_dir);
+            // qwen_image_vae GGUF (convert-qwen-image-21.py). With
+            // --text-encoder, text to image only (no vision tower here).
+            std::unique_ptr<image::QwenImage21TextEncoder> enc;
+            if (!opt_.text_encoder.empty()) {
+                enc = std::make_unique<pipeline::RemoteQwenImage21Encoder>(
+                    te_host, te_port, te_key, kTextEncoderTimeoutMs);
+            }
+            qwen21_ = image::QwenImage21Pipeline::load_dir(
+                opt_.image_model_dir, std::move(enc));
         } else if (qwen && clip) {
             qwen_edit_ =
                 image::QwenEditPipeline::load_dir(opt_.image_model_dir);

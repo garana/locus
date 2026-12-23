@@ -176,7 +176,11 @@ without guidance: the prompt's states fill the transformer's prefix
 once, then each step runs the image tokens. `size` is any "WxH" with
 both sides multiples of 32 from 64 to 2048; the default is 1024x1024.
 A Qwen-Image-2.1-Turbo folder runs the schedule its checkpoint stores
-(8 steps; `steps` is ignored). It runs on the CPU for now. A request
+(8 steps; `steps` is ignored). It runs on the CPU for now.
+`--text-encoder HOST:PORT` runs its text encoder on a
+`locus-text-encoder --model <qwen3vl.gguf>` there, as for FLUX.2
+below; the server then does not edit, and a prompt past 4096 tokens
+fails (the encoder logs why). A request
 whose `model` starts with `qwen-image-2.1` goes to it, and so does every
 request unless both a Janus-Pro model and its `--image-decoder` are
 loaded.

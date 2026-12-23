@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "locus/image/flux2_text_encoder.hpp"
+#include "locus/image/qwen_image_21_text_encoder.hpp"
 #include "locus/image/t5_text_encoder.hpp"
 #include "locus/pipeline/message.hpp"
 
@@ -18,6 +19,9 @@ enum class TextKind : std::uint32_t {
     kFlux2Klein = 0,  ///< FLUX.2 klein's Qwen3 (i#1621)
     kFlux2Dev = 1,    ///< FLUX.2 dev's Mistral (i#1621)
     kT5 = 2,          ///< T5-XXL, for PixArt and FLUX.1 (i#1626)
+    /** Qwen-Image 2.1's Qwen3-VL language model (i#1626), by its GGUF's
+     *  general.name (image::kQwenImage21TextName). */
+    kQwenImage21 = 3,
 };
 
 /** Which prompt rule a kTextEncode asks for. */
@@ -25,6 +29,9 @@ enum class TextRule : std::uint32_t {
     kFlux2 = 0,   ///< the FLUX.2 encoder's own template, with taps
     kPixArt = 1,  ///< image::T5Prompt::kPixArt
     kFlux1 = 2,   ///< image::T5Prompt::kFlux1
+    /** Qwen-Image 2.1's text to image: one row per id after the system
+     *  part, unpadded (at most max_length). */
+    kQwenImage21 = 3,
 };
 
 /**
@@ -157,6 +164,25 @@ class RemoteTextEncoder final : public image::Flux2TextEncoder {
                               std::uint32_t max_length,
                               std::span<const std::uint32_t> taps)
         const override;
+
+  private:
+    TextEncoderLink link_;
+};
+
+/** Qwen-Image 2.1's text encoder on another host, for text to image
+ *  (i#1626). */
+class RemoteQwenImage21Encoder final : public image::QwenImage21TextEncoder {
+  public:
+    /** As TextEncoderLink's; also throws std::runtime_error when the
+     *  encoder is not Qwen-Image 2.1's. */
+    RemoteQwenImage21Encoder(std::string host, int port, std::string key,
+                             int timeout_ms);
+
+    std::uint32_t n_embd() const override { return link_.info().n_embd; }
+    const std::string& address() const { return link_.address(); }
+
+    /** At most kMaxTextLength rows. */
+    std::vector<float> encode(std::string_view prompt) const override;
 
   private:
     TextEncoderLink link_;
