@@ -13,6 +13,7 @@
 #include "locus/image/image_input.hpp"
 #include "locus/image/qwen3_vision.hpp"
 #include "locus/image/qwen_image_21_dit.hpp"
+#include "locus/image/qwen_image_21_text_encoder.hpp"
 #include "locus/image/qwen_image_sampler.hpp"
 #include "locus/image/qwen_vae.hpp"
 #include "locus/model/transformer.hpp"
@@ -44,16 +45,28 @@ class QwenImage21Pipeline {
      * wrote: the text encoder (qwen3vl), the transformer
      * (qwen_image_21) and the VAE (qwen_image_vae with is_residual).
      *
+     * @param encoder A text encoder to use instead of the folder's (a
+     *     pipeline::RemoteQwenImage21Encoder, i#1626), or null. With
+     *     one, a qwen3vl GGUF in dir is unmapped after its header is
+     *     read (its weights never read, not in file_paths()), and the
+     *     pipeline has no vision tower, so it does not edit.
      * @throws gguf::Error on a missing or extra part.
      */
     static std::unique_ptr<QwenImage21Pipeline> load_dir(
-        const std::string& dir);
+        const std::string& dir,
+        std::unique_ptr<QwenImage21TextEncoder> encoder = nullptr);
 
     /** The parts, already open; the files must outlive the pipeline.
      *  @throws gguf::Error on a mismatch (widths, channels). */
     static std::unique_ptr<QwenImage21Pipeline> from_parts(
         const gguf::GgufFile& text, const gguf::GgufFile& dit,
         const gguf::GgufFile& vae);
+
+    /** As from_parts, with a given text encoder (a remote one, i#1626)
+     *  and no vision tower. @throws gguf::Error on a mismatch. */
+    static std::unique_ptr<QwenImage21Pipeline> from_parts(
+        std::unique_ptr<QwenImage21TextEncoder> encoder,
+        const gguf::GgufFile& dit, const gguf::GgufFile& vae);
 
     /** @returns The GGUFs load_dir opened (empty after from_parts). */
     std::vector<std::string> file_paths() const { return paths_; }
@@ -140,8 +153,7 @@ class QwenImage21Pipeline {
                                             std::uint32_t h, std::uint32_t w);
     std::vector<std::unique_ptr<gguf::GgufFile>> owned_;
     std::vector<std::string> paths_;
-    std::unique_ptr<model::TransformerModel> lm_;
-    std::unique_ptr<tok::Tokenizer> tok_;
+    std::unique_ptr<QwenImage21TextEncoder> enc_;
     std::unique_ptr<QwenImage21Dit> dit_;
     std::unique_ptr<QwenVae> vae_;
     std::unique_ptr<QwenImageSampler> sampler_;

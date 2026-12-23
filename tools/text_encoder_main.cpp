@@ -17,6 +17,7 @@
 #include "locus/backend/registry.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/image/flux2_text_encoder.hpp"
+#include "locus/image/qwen_image_21_text_encoder.hpp"
 #include "locus/image/t5_text_encoder.hpp"
 #include "locus/pipeline/handshake.hpp"
 #include "locus/pipeline/net.hpp"
@@ -30,8 +31,10 @@ const char* kUsage = R"(usage: locus-text-encoder --model <text.gguf>
 
 Serves an image model's text encoder for a locus-server started with
 --text-encoder HOST:PORT: FLUX.2's (klein's Qwen3 or dev's Mistral
-GGUF, as convert-flux2.py --text-out writes it) or T5-XXL (a t5encoder
-GGUF, for PixArt and FLUX.1; it runs on the best backend here). A peer
+GGUF, as convert-flux2.py --text-out writes it), T5-XXL (a t5encoder
+GGUF, for PixArt and FLUX.1; it runs on the best backend here) or
+Qwen-Image 2.1's (convert-qwen-image-21.py --text-out; text to image
+only, edits keep the encoder on the image server). A peer
 sends a prompt, and gets the encoder's rows back. It tokenizes too, so
 the image server needs no text GGUF.
 One connection is served at a time; the others wait in arrival order.
@@ -125,8 +128,22 @@ int main(int argc, char** argv) {
         std::unique_ptr<locus::image::LocalTextEncoder> flux2;
         std::unique_ptr<locus::image::LocalT5Encoder> t5;
         std::unique_ptr<locus::pipeline::TextEncodeService> svc;
+        std::unique_ptr<locus::image::LocalQwenImage21Encoder> qwen21;
         const char* what = "";
-        if (g.get_string("general.architecture") == "t5encoder") {
+        const auto arch = g.get_string("general.architecture");
+        if (arch == "qwen3vl") {
+            // Qwen-Image 2.1's; Ideogram 4.6's is a qwen3vl too (not
+            // served yet, i#1626).
+            if (g.get_string("general.name") !=
+                locus::image::kQwenImage21TextName) {
+                throw locus::gguf::Error(
+                    "this qwen3vl GGUF is not Qwen-Image 2.1's text "
+                    "encoder (convert-qwen-image-21.py --text-out)");
+            }
+            qwen21 = std::make_unique<locus::image::LocalQwenImage21Encoder>(g);
+            svc = locus::pipeline::qwen_image_21_service(*qwen21);
+            what = "Qwen-Image 2.1";
+        } else if (arch == "t5encoder") {
             t5 = std::make_unique<locus::image::LocalT5Encoder>(g);
             const auto& be = locus::backend::best_backend();
             svc = locus::pipeline::t5_service(*t5, be.ops);

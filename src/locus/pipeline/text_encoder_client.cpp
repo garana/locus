@@ -54,7 +54,7 @@ Message make_text_info(const TextInfo& info) {
 std::optional<TextInfo> parse_text_info(const Message& m) {
     if (m.type != MsgType::kTextInfo || !m.data.empty() ||
         m.ids.size() != 5 || m.ids[0] != kTextInfoVersion ||
-        m.ids[1] > static_cast<std::uint32_t>(TextKind::kT5) ||
+        m.ids[1] > static_cast<std::uint32_t>(TextKind::kQwenImage21) ||
         m.ids[2] == 0 || m.ids[3] == 0) {
         return std::nullopt;
     }
@@ -102,7 +102,7 @@ std::optional<TextRequest> parse_text_encode(const Message& m) {
     if (m.type != MsgType::kTextEncode || !m.data.empty() ||
         m.ids.size() < 3 || m.position < 1 ||
         m.position > kMaxTextLength ||
-        m.ids[0] > static_cast<std::uint32_t>(TextRule::kFlux1)) {
+        m.ids[0] > static_cast<std::uint32_t>(TextRule::kQwenImage21)) {
         return std::nullopt;
     }
     const std::uint32_t k = m.ids[1];
@@ -124,7 +124,7 @@ std::optional<TextRequest> parse_text_encode(const Message& m) {
             (m.ids[k + 3 + i / 4] >> (8 * (i % 4))) & 0xff);
     }
     // FLUX.2's rule needs taps and 2 rows (its pipeline's minimum); the
-    // T5 rules take none.
+    // others take none.
     const bool flux2 = r.rule == TextRule::kFlux2;
     if (flux2 != !r.taps.empty() || (flux2 && r.max_length < 2)) {
         return std::nullopt;
@@ -218,9 +218,10 @@ std::vector<std::vector<float>> TextEncoderLink::request(
 RemoteTextEncoder::RemoteTextEncoder(std::string host, int port,
                                      std::string key, int timeout_ms)
     : link_(std::move(host), port, std::move(key), timeout_ms) {
-    if (link_.info().kind == TextKind::kT5) {
+    const TextKind kind = link_.info().kind;
+    if (kind != TextKind::kFlux2Klein && kind != TextKind::kFlux2Dev) {
         throw std::runtime_error("text encoder at " + link_.address() +
-                                 " serves T5, not a FLUX.2 encoder");
+                                 " does not serve a FLUX.2 encoder");
     }
 }
 
@@ -255,6 +256,30 @@ std::vector<float> RemoteTextEncoder::encode(
         throw std::runtime_error("text encoder at " + address() +
                                  ": a reply of the wrong size");
     }
+    return std::move(rows[0]);
+}
+
+RemoteQwenImage21Encoder::RemoteQwenImage21Encoder(std::string host,
+                                                   int port, std::string key,
+                                                   int timeout_ms)
+    : link_(std::move(host), port, std::move(key), timeout_ms) {
+    if (link_.info().kind != TextKind::kQwenImage21) {
+        throw std::runtime_error("text encoder at " + link_.address() +
+                                 " does not serve Qwen-Image 2.1's text "
+                                 "encoder");
+    }
+}
+
+std::vector<float> RemoteQwenImage21Encoder::encode(
+    std::string_view prompt) const {
+    if (prompt.size() > kMaxPromptBytes) {
+        throw std::invalid_argument("qwen image 21: a prompt over 1 MiB");
+    }
+    TextRequest q;
+    q.rule = TextRule::kQwenImage21;
+    q.prompt = std::string(prompt);
+    q.max_length = kMaxTextLength;
+    auto rows = link_.request({&q, 1}, n_embd());
     return std::move(rows[0]);
 }
 

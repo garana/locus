@@ -56,7 +56,30 @@ class T5Service final : public TextEncodeService {
     const backend::Ops& op_;
 };
 
+class QwenImage21Service final : public TextEncodeService {
+  public:
+    explicit QwenImage21Service(const image::LocalQwenImage21Encoder& enc)
+        : enc_(enc) {}
+    TextInfo info() const override {
+        return {TextKind::kQwenImage21, enc_.n_embd(), enc_.n_layers(), 0};
+    }
+    std::uint64_t row_floats(const TextRequest& r) const override {
+        return r.rule == TextRule::kQwenImage21 ? enc_.n_embd() : 0;
+    }
+    std::vector<float> encode(const TextRequest& r) const override {
+        return enc_.encode(r.prompt);
+    }
+
+  private:
+    const image::LocalQwenImage21Encoder& enc_;
+};
+
 }  // namespace
+
+std::unique_ptr<TextEncodeService> qwen_image_21_service(
+    const image::LocalQwenImage21Encoder& enc) {
+    return std::make_unique<QwenImage21Service>(enc);
+}
 
 std::unique_ptr<TextEncodeService> flux2_service(
     const image::LocalTextEncoder& enc) {
@@ -105,10 +128,14 @@ std::uint64_t serve_text_encode(const TextEncodeService& svc, int fd) {
             return served;
         }
         out.position = static_cast<std::uint32_t>(out.data.size() / per_row);
-        if (out.data.size() % per_row != 0 ||
+        if (out.data.size() % per_row != 0 || out.position == 0 ||
             out.position > req->max_length) {
-            std::fprintf(stderr, "serve_text_encode: the encoder gave a "
-                                 "wrong row count: closing\n");
+            std::fprintf(stderr,
+                         "serve_text_encode: the encoder gave %zu floats, "
+                         "not 1 to %u rows of %llu: closing\n",
+                         out.data.size(),
+                         static_cast<unsigned>(req->max_length),
+                         static_cast<unsigned long long>(per_row));
             return served;
         }
         if (!write_message(fd, out)) return served;

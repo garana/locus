@@ -25,6 +25,8 @@
 #include "locus/image/flux2_text_encoder.hpp"
 #include "locus/image/flux_pipeline.hpp"
 #include "locus/image/pixart_pipeline.hpp"
+#include "locus/image/qwen_image_21_pipeline.hpp"
+#include "locus/image/qwen_image_21_text_encoder.hpp"
 #include "locus/image/t5_text_encoder.hpp"
 #include "locus/pipeline/handshake.hpp"
 #include "locus/pipeline/message.hpp"
@@ -184,8 +186,30 @@ TEST_CASE("text encoder messages round-trip", "[pipeline][text_encoder]") {
         m.ids[0] = lp::kTextInfoVersion + 1;
         CHECK_FALSE(lp::parse_text_info(m));
         m = lp::make_text_info(info);
-        m.ids[1] = 3;  // no such kind
+        m.ids[1] = 4;  // no such kind
         CHECK_FALSE(lp::parse_text_info(m));
+        lp::TextRequest qq;
+        qq.rule = lp::TextRule::kQwenImage21;
+        qq.prompt = "a fox";
+        qq.max_length = 64;
+        qq.taps = {1};  // Qwen-Image 2.1's rule with taps
+        CHECK_FALSE(lp::parse_text_encode(lp::make_text_encode(qq)));
+    }
+
+    SECTION("Qwen-Image 2.1's kind and rule") {
+        const lp::TextInfo qi{lp::TextKind::kQwenImage21, 4096, 36, 0};
+        const auto q = lp::parse_text_info(lp::make_text_info(qi));
+        REQUIRE(q);
+        CHECK(q->kind == lp::TextKind::kQwenImage21);
+        lp::TextRequest qq;
+        qq.rule = lp::TextRule::kQwenImage21;
+        qq.prompt = "a fox";
+        qq.max_length = lp::kMaxTextLength;
+        const auto r = lp::parse_text_encode(lp::make_text_encode(qq));
+        REQUIRE(r);
+        CHECK(r->rule == lp::TextRule::kQwenImage21);
+        CHECK(r->max_length == lp::kMaxTextLength);
+        CHECK(r->taps.empty());
     }
 }
 
@@ -541,4 +565,105 @@ TEST_CASE("flux pipeline with a remote T5",
     CHECK(remote->file_paths().size() == 3);  // no t5encoder
     CHECK_THROWS_AS(remote->t5_ids(req.prompt, 8), std::logic_error);
     CHECK(remote->generate_from(latent, req, ops, nullptr) == want);
+}
+
+// Qwen-Image 2.1's text to image with a remote text encoder: the rows
+// and the image are the local ones, bit for bit, on the small parts of
+// test_qwen_image_21.cpp's golden (the encoder cut to 2 layers, the
+// transformer to 2 blocks); the folder's qwen3vl GGUF is skipped, and
+// the pipeline does not edit.
+TEST_CASE("qwen image 21 with a remote text encoder",
+          "[pipeline][text_encoder][qwen-image-21][e2e]") {
+    namespace fs = std::filesystem;
+    const fs::path models = kDir + "models";
+    const char* parts[] = {"qwen-image-21-text-2l-bf16.gguf",
+                           "qwen-image-21-2b-bf16.gguf",
+                           "qwen-image-21-vae.gguf"};
+    for (const char* p : parts) {
+        if (!fs::exists(models / p)) {
+            SKIP(std::string(p) + " absent");
+        }
+    }
+    const auto tg = locus::gguf::GgufFile::open((models / parts[0]).string());
+    const locus::image::LocalQwenImage21Encoder enc(tg);
+    const EncoderHost host(lp::qwen_image_21_service(enc),
+                           "a shared test key 0123456789abcdef");
+    const lp::RemoteQwenImage21Encoder remote(
+        "127.0.0.1", host.port(), "a shared test key 0123456789abcdef",
+        60000);
+    CHECK(remote.n_embd() == enc.n_embd());
+    for (const char* prompt :
+         {"A red fox in fresh snow, morning light", "", "a"}) {
+        const auto want = enc.encode(prompt);
+        CHECK(want.size() % enc.n_embd() == 0);
+        CHECK(remote.encode(prompt) == want);
+    }
+
+    SECTION("the pipeline's image") {
+        const fs::path d =
+            fs::temp_directory_path() / "locus_qwen21_remote_text";
+        fs::remove_all(d);
+        fs::create_directories(d);
+        for (const char* p : parts) {
+            fs::create_symlink(fs::absolute(models / p), d / p);
+        }
+        using locus::image::QwenImage21Pipeline;
+        const auto local = QwenImage21Pipeline::load_dir(d.string());
+        const auto far = QwenImage21Pipeline::load_dir(
+            d.string(), std::make_unique<lp::RemoteQwenImage21Encoder>(
+                            "127.0.0.1", host.port(),
+                            "a shared test key 0123456789abcdef", 60000));
+        CHECK(local->file_paths().size() == 3);
+        CHECK(far->file_paths().size() == 2);  // no qwen3vl
+        CHECK_FALSE(far->may_edit());
+        QwenImage21Pipeline::Request r;
+        r.prompt = "A red fox in fresh snow, morning light";
+        r.width = 96;
+        r.height = 64;
+        r.steps = 2;
+        std::vector<float> noise(std::size_t{4} * 6 * 64);
+        for (std::size_t i = 0; i < noise.size(); ++i) {
+            noise[i] = static_cast<float>(static_cast<int>(i % 17) - 8) / 4.0f;
+        }
+        const auto& op = locus::backend::best_backend().ops;
+        const auto want = local->generate_from(noise, r, op, {});
+        REQUIRE(want.size() == std::size_t{4} * 64 * 96);
+        CHECK(far->generate_from(noise, r, op, {}) == want);
+        fs::remove_all(d);
+    }
+
+    SECTION("encoders refuse the other kind's clients") {
+        CHECK_THROWS_AS(
+            lp::RemoteT5Encoder("127.0.0.1", host.port(),
+                                "a shared test key 0123456789abcdef", 2000),
+            std::runtime_error);
+        CHECK_THROWS_AS(
+            lp::RemoteTextEncoder("127.0.0.1", host.port(),
+                                  "a shared test key 0123456789abcdef", 2000),
+            std::runtime_error);
+        const std::string dev_p =
+            kDir + "models/flux2-dev-text-3l-q8_0.gguf";
+        if (!fs::exists(dev_p)) {
+            SKIP("flux2-dev-text-3l-q8_0.gguf absent");
+        }
+        const auto dg = locus::gguf::GgufFile::open(dev_p);
+        const LocalTextEncoder dev(dg);
+        const EncoderHost dev_host(dev);
+        CHECK_THROWS_AS(lp::RemoteQwenImage21Encoder(
+                            "127.0.0.1", dev_host.port(), "", 2000),
+                        std::runtime_error);
+        // Qwen-Image 2.1's rule sent to the FLUX.2 encoder ends the
+        // connection.
+        const int fd = lp::connect_to("127.0.0.1", dev_host.port(), 2000);
+        REQUIRE(fd >= 0);
+        lp::set_recv_timeout(fd, 5000);
+        lp::TextRequest q;
+        q.rule = lp::TextRule::kQwenImage21;
+        q.prompt = "a fox";
+        q.max_length = 8;
+        REQUIRE(lp::write_message(fd, lp::make_text_encode(q)));
+        lp::Message in;
+        CHECK(lp::read_message(fd, in) == lp::ReadResult::kEof);
+        ::close(fd);
+    }
 }

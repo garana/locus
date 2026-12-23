@@ -6,6 +6,7 @@
 
 #include "locus/backend/registry.hpp"
 #include "locus/image/flux2_text_encoder.hpp"
+#include "locus/image/qwen_image_21_text_encoder.hpp"
 #include "locus/image/t5_text_encoder.hpp"
 #include "locus/pipeline/text_encoder_client.hpp"
 
@@ -32,6 +33,10 @@ std::unique_ptr<TextEncodeService> flux2_service(
 /** @returns A service over T5 (outliving it), on the backend ops op. */
 std::unique_ptr<TextEncodeService> t5_service(const image::LocalT5Encoder& enc,
                                               const backend::Ops& op);
+/** @returns A service over Qwen-Image 2.1's text encoder (outliving
+ *  it), for text to image. */
+std::unique_ptr<TextEncodeService> qwen_image_21_service(
+    const image::LocalQwenImage21Encoder& enc);
 
 /**
  * Serves a remote image text encoder's connection (i#1621) until the
@@ -42,8 +47,9 @@ std::unique_ptr<TextEncodeService> t5_service(const image::LocalT5Encoder& enc,
  *
  * Anything else ends the connection: another message kind, a malformed
  * request, one of a rule this encoder does not serve, one whose rows
- * would not fit a frame (text_rows_fit), or one the encoder refuses
- * (taps past its layers, say; the reason goes to stderr).
+ * would not fit a frame (text_rows_fit), one the encoder refuses (taps
+ * past its layers, say), or an encode that gives no rows or more than
+ * max_length (the reason goes to stderr).
  *
  * @param fd A connected socket; the caller closes it.
  * @returns The number of prompts encoded.
