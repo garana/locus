@@ -101,7 +101,7 @@ class Ideogram46Dit {
 
   private:
     /** forward() with every block on the GPU sequence Seq
-     *  (backend::VulkanSeq or backend::metal::Seq;
+     *  (backend::VulkanSeq, metal::Seq or CudaSeq;
      *  ideogram46_dit_vulkan.cpp, i#1556): c is the conditioning
      *  silu(adaln_proj(.)), cosv / sinv the RoPE tables of the
      *  sequence; op runs the host's per-step modulation linears. */

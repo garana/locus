@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "locus/backend/cuda_seq.hpp"
 #include "locus/backend/metal/matvec.hpp"
 #include "locus/backend/metal/seq.hpp"
 #include "locus/backend/variants.hpp"
@@ -244,21 +245,30 @@ std::vector<float> Ideogram46Dit::forward(
     std::vector<float> cosv, sinv;
     rope(pos, n, cosv, sinv);
 
-    // On the Vulkan or Metal image ops every block runs on the GPU
-    // (i#1556), which builds the stream itself (i#1559);
+    // On the Vulkan, Metal or CUDA image ops every block runs on the GPU
+    // (i#1556, i#1615), which builds the stream itself (i#1559);
     // LOCUS_FLUX_GPU=0 keeps it on the CPU, as for FLUX.
     const bool vk = &op == &backend::vulkan_image_ops() &&
                     backend::VulkanSeq::available();
     const bool mt = &op == &backend::metal::image_ops() &&
                     backend::metal::Seq::available();
+    const bool cu = &op == &backend::cuda_image_ops() &&
+                    backend::CudaSeq::available();
     const char* env = std::getenv("LOCUS_FLUX_GPU");
-    if ((vk || mt) && (env == nullptr || std::string(env) != "0")) {
-        return vk ? forward_gpu<backend::VulkanSeq>(text, n_txt, ref, n_ref,
-                                                    x, n_img, c, cosv, sinv,
-                                                    op, trace)
-                  : forward_gpu<backend::metal::Seq>(text, n_txt, ref, n_ref,
-                                                     x, n_img, c, cosv, sinv,
-                                                     op, trace);
+    if ((vk || mt || cu) && (env == nullptr || std::string(env) != "0")) {
+        if (vk) {
+            return forward_gpu<backend::VulkanSeq>(text, n_txt, ref, n_ref, x,
+                                                   n_img, c, cosv, sinv, op,
+                                                   trace);
+        }
+        if (cu) {
+            return forward_gpu<backend::CudaSeq>(text, n_txt, ref, n_ref, x,
+                                                 n_img, c, cosv, sinv, op,
+                                                 trace);
+        }
+        return forward_gpu<backend::metal::Seq>(text, n_txt, ref, n_ref, x,
+                                                n_img, c, cosv, sinv, op,
+                                                trace);
     }
 
     // The stream: each kind's projection, plus both indicator rows.
