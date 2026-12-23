@@ -47,6 +47,17 @@ enum class MsgType : std::uint16_t {
     kExpertOutBatch = 8,  /**< The reply to a kExpertCallBatch: token =
                        *   n, data = the n outputs (n x n_embd), in call
                        *   order. */
+    kTextInfo = 9,    /**< A remote image text encoder (i#1621): empty
+                       *   from the client, the probe; from the encoder,
+                       *   its metadata as token = n u32 ids (see
+                       *   TextInfo in text_encoder_client.hpp). */
+    kTextEncode = 10, /**< Encode one prompt: position = max_length,
+                       *   token = n u32 ids: the tap count k, the k
+                       *   taps, the prompt's byte length, then its
+                       *   UTF-8 bytes packed 4 a u32, little-endian. */
+    kTextRows = 11,   /**< The reply to a kTextEncode: position =
+                       *   max_length, data = max_length rows of
+                       *   k x n_embd floats, token-major. */
 };
 
 /** Most (expert, hidden state) pairs in one kExpertCallBatch: a larger
@@ -68,7 +79,9 @@ struct Message {
     std::uint32_t position = 0;
     tok::TokenId token = 0;      /**< kToken only. */
     std::vector<float> data;     /**< kActivation / kLogits payload. */
-    /** kExpertCallBatch only: the expert id of each hidden state. */
+    /** kExpertCallBatch: the expert id of each hidden state;
+     *  kTextInfo and kTextEncode: their u32 fields. On the wire, after
+     *  the floats; their count is `token`. */
     std::vector<std::uint32_t> ids;
 };
 

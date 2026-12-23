@@ -371,6 +371,8 @@ OpenAI + Anthropic compatible inference server (default port 8080):
         }
         opt.image_decoder_path = args.image_decoder;
         opt.image_model_dir = args.image_model;
+        opt.text_encoder = args.text_encoder;
+        opt.text_encoder_key_file = args.text_encoder_key_file;
         opt.lora_dir = args.lora_dir;
         opt.video_model_dir = args.video_model;
         opt.ffmpeg_path = args.ffmpeg;

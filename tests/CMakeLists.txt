@@ -121,6 +121,7 @@ add_executable(locus_tests
     test_chunk_attend.cpp
     test_flux2_text.cpp
     test_flux2_pipeline.cpp
+    test_text_encoder.cpp
     test_flux_sampler.cpp
     test_flux_pipeline.cpp
     test_lora_convert.cpp

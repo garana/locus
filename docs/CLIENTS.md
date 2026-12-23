@@ -160,6 +160,11 @@ with its llama text encoder (Mistral Small 3.1's first 30 layers,
 `convert-flux2.py --text-type q8_0`, 18 GB) and its 32B DiT; on a 36 GB
 host the DiT takes Q5_0 (`--dit-type q5_0`, 22 GB) or Q4_0 (18 GB). M4
 Max, Vulkan, 512x512: about 20 s a step (Q5_0) or 21 s (Q4_0).
+`--text-encoder HOST:PORT` runs the text encoder (klein's or dev's)
+on a `locus-text-encoder --model <text.gguf>` there instead, so the
+image host never maps the text GGUF's weights; with
+`--text-encoder-key-file F` both ends prove they hold one key.
+Startup fails when the remote encoder does not fit the DiT.
 
 (****) Qwen-Image 2.1 (`scripts/image/convert-qwen-image-21.py`: its
 qwen3vl text encoder, qwen_image_21 transformer and qwen_image_vae

@@ -173,6 +173,12 @@ cost above.
   most; Q4_0 (18.1 GB) in 420 s, 21 s a step, with 20.5 GB, and a
   similar image by eye on one prompt (its DiT error is twice Q5_0's,
   #1588). Its 20.5 GB peak should fit a 32 GB Mac (not run on one).
+  With `--text-encoder` (#1621), dev's Q8_0 encoder in a
+  locus-text-encoder on the same host, over loopback, page cache
+  warm, the miner stopped: a 9-word prompt encodes in 0.99 s, 71
+  words in 1.85 s, 284 words in 5.40 s (512 rows, CPU); the first
+  after a cold start took 10.4 s. The image server then maps no text
+  GGUF.
 
 Against llama.cpp (Homebrew, ggml 1.1.1). The Metal columns are main
 1f99a6ec (2026-12-04; prefill 2048 is 2117 tokens, Qwen 2148). The CPU
