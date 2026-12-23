@@ -181,11 +181,12 @@ license, gated on Hugging Face) runs as the reference pipeline
 (ideogram-oss/ideogram4.6) without guidance: the outputs of 13 of
 Qwen3-VL-8B's 36 layers (all 36 run) condition one packed sequence of
 text and image tokens, and its logit-normal schedule takes 12 steps.
-`size` is any "WxH" with both
-sides multiples of 16, each from 256 to 8192 with an aspect ratio up
-to 6, within the VAE's 1024 x 1024 pixels of area; the default is
-1024x1024. It runs on the CPU for now. A request whose `model` starts
-with `ideogram` goes to it, and so does every request unless both a
+`size` is any "WxH" with both sides multiples of 16, each from 256 to
+8192 with an aspect ratio up to 6, within the VAE's 1024 x 1024 pixels
+of area; the default is 1024x1024. The DiT and the VAE run on Vulkan
+when the GPU maps host memory (unified memory), else on the CPU; the
+text encoder runs on the CPU. A request whose `model` starts with
+`ideogram` goes to it, and so does every request unless both a
 Janus-Pro model and its `--image-decoder` are loaded.
 
 A request whose `model` starts with `pixart` (or `flux`) goes to the

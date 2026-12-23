@@ -88,8 +88,9 @@ small, vendored dependency set.
   RGBA VAE; CPU for now, up to 2048 a side; Qwen Research License,
   non-commercial), or its Turbo checkpoint (its stored 8-step schedule), or with
   Ideogram 4.6 dev (13 taps over Qwen3-VL-8B's 36 layers, the 9.3B
-  single-stream DiT, 12 CFG-free steps, the FLUX.2 VAE; each DiT step
-  on the GPU as FLUX's; Ideogram 4.6 Non-Commercial license).
+  single-stream DiT, 12 CFG-free steps, the FLUX.2 VAE; the DiT and
+  the VAE on Vulkan when the GPU maps host memory, else on the CPU;
+  Ideogram 4.6 Non-Commercial license).
   `/v1/images/edits` runs Qwen-Image-Edit, 2509 or 2511
   (instruction-based edits with true CFG) or FLUX.1 Kontext dev on a
   reference image (its VAE-encoded tokens join the image tokens), for
