@@ -380,6 +380,11 @@ TEST_CASE("flux2 pipeline with a remote text encoder",
           lp_local->generate_from(noise, req, ops, {}));
 }
 
+// The remote T5 tests' deadline: one T5-XXL f16 encode takes about 85 s
+// warm (185 s cold) on a 4-core SSE4 host, so 10 minutes, as the
+// server's kTextEncoderTimeoutMs.
+constexpr int kT5DeadlineMs = 600000;
+
 // T5 for PixArt and FLUX.1 (i#1626): the remote rows are the local
 // ones, bit for bit, for both prompt rules; PixArt's pair goes on one
 // connection; a FLUX.2 encoder and a T5 one refuse each other's
@@ -398,7 +403,7 @@ TEST_CASE("remote T5 equals the local one",
                            "a shared test key 0123456789abcdef");
     const lp::RemoteT5Encoder remote("127.0.0.1", host.port(),
                                      "a shared test key 0123456789abcdef",
-                                     60000);
+                                     kT5DeadlineMs);
     CHECK(remote.width() == local.width());
     using locus::image::T5Prompt;
 
@@ -480,7 +485,7 @@ TEST_CASE("pixart pipeline with a remote T5",
     const auto local = locus::image::PixArtPipeline::load_dir(d.string());
     const auto remote = locus::image::PixArtPipeline::load_dir(
         d.string(), std::make_unique<lp::RemoteT5Encoder>(
-                        "127.0.0.1", host.port(), "", 60000));
+                        "127.0.0.1", host.port(), "", kT5DeadlineMs));
     CHECK(local->file_paths().size() == 3);
     CHECK(remote->file_paths().size() == 2);  // no t5encoder
     locus::image::PixArtPipeline::Request req;
@@ -531,8 +536,8 @@ TEST_CASE("flux pipeline with a remote T5",
     const locus::image::LocalT5Encoder t5(g);
     const EncoderHost host(lp::t5_service(t5, ops));
     const auto remote = locus::image::FluxPipeline::load_dir(
-        models, std::make_unique<lp::RemoteT5Encoder>("127.0.0.1",
-                                                      host.port(), "", 60000));
+        models, std::make_unique<lp::RemoteT5Encoder>(
+                    "127.0.0.1", host.port(), "", kT5DeadlineMs));
     CHECK(remote->file_paths().size() == 3);  // no t5encoder
     CHECK_THROWS_AS(remote->t5_ids(req.prompt, 8), std::logic_error);
     CHECK(remote->generate_from(latent, req, ops, nullptr) == want);
