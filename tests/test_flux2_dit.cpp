@@ -74,6 +74,10 @@ std::vector<Leg> legs() {
     if (locus::backend::metal::Context::usable()) {
         v.push_back({"metal", &locus::backend::metal::image_ops()});
     }
+    // The whole-step CUDA forward (CudaSeq, i#1612).
+    if (locus::backend::cuda_backend_usable()) {
+        v.push_back({"cuda", &locus::backend::cuda_image_ops()});
+    }
     return v;
 }
 
