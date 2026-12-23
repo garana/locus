@@ -1467,12 +1467,25 @@ TEST_CASE("cuda_linear_tokens matches the scalar matvec per token",
             cuda_pool_reset();  // w's address may be the last case's
             std::vector<float> got(std::size_t{n} * c.rows, -9.0f);
             cuda_linear_tokens(m, x, n, got);
+            // Q8_0 below 32 tokens runs the per-token rule, with 8-bit
+            // activations (i#1254): matvec_cuda is its reference. From
+            // 32 tokens it runs the prefill GEMM on f32 activations, in
+            // its own sum order: the CPU matvec, within 1e-3.
+            const bool q8x = c.type == TT::kQ8_0 && n < 32 && cuda_q8_int8_on();
+            const bool gemm = c.type == TT::kQ8_0 && n >= 32;
+            const double tol = gemm ? 1e-3 : 1e-4;
             std::vector<float> want(c.rows);
             for (std::uint32_t t = 0; t < n; ++t) {
-                matvec(m, {x.data() + std::size_t{t} * c.cols, c.cols}, want);
+                const std::span<const float> xt(
+                    x.data() + std::size_t{t} * c.cols, c.cols);
+                if (q8x) {
+                    matvec_cuda(m, xt, want);
+                } else {
+                    matvec(m, xt, want);
+                }
                 for (std::uint32_t r = 0; r < c.rows; ++r) {
                     REQUIRE(got[std::size_t{t} * c.rows + r] ==
-                            Catch::Approx(want[r]).epsilon(1e-4).margin(2e-4));
+                            Catch::Approx(want[r]).epsilon(tol).margin(2 * tol));
                 }
             }
         }
