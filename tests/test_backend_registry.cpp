@@ -1362,6 +1362,54 @@ TEST_CASE("cuda bf16 / f16 batches of an odd width stay on the host",
     }
 }
 
+// A cudaMalloc that fails and is handled (the weight pool falls back when
+// the card is full) sets the thread's last error; the next launch check
+// (cuda_ok(cudaGetLastError())) must not report it as its own failure,
+// or the device forward drops to the host for no reason.
+TEST_CASE("a handled CUDA allocation failure does not fail the next launch",
+          "[backend]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    constexpr std::uint32_t rows = 4, cols = 8, n = 2;
+    std::vector<float> w(std::size_t{rows} * cols), x(std::size_t{n} * cols);
+    for (std::size_t i = 0; i < w.size(); ++i) {
+        w[i] = 0.01f * static_cast<float>(i);
+    }
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        x[i] = 1.0f - 0.1f * static_cast<float>(i);
+    }
+    const Mat m{locus::gguf::TensorType::kF32,
+                reinterpret_cast<const std::byte*>(w.data()), rows, cols};
+    cuda_pool_reset();
+    float* dx = cuda_dev_alloc(x.size());
+    float* dout = cuda_dev_alloc(std::size_t{rows} * n);
+    float* scratch = cuda_dev_alloc(std::size_t{rows} * n);
+    REQUIRE(dx != nullptr);
+    REQUIRE(dout != nullptr);
+    REQUIRE(scratch != nullptr);
+    REQUIRE(cuda_dev_upload(dx, x.data(), x.size()));
+    // 1 TiB: no card holds it, so cudaMalloc fails and the call returns
+    // nullptr, as a full pool's allocation does.
+    REQUIRE(cuda_dev_alloc(std::size_t{1} << 38) == nullptr);
+    CHECK(cuda_dev_matvec(m, dx, dout));
+    REQUIRE(cuda_dev_alloc(std::size_t{1} << 38) == nullptr);
+    CHECK(cuda_dev_matvec_batch(m, dx, dout, n, scratch));
+    std::vector<float> got(std::size_t{rows} * n), want(rows);
+    REQUIRE(cuda_dev_download(got.data(), dout, got.size()));
+    for (std::uint32_t t = 0; t < n; ++t) {
+        matvec(m, {x.data() + std::size_t{t} * cols, cols}, want);
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            REQUIRE(got[std::size_t{t} * rows + r] ==
+                    Catch::Approx(want[r]).epsilon(1e-5).margin(1e-6));
+        }
+    }
+    CHECK(cuda_dev_finish());
+    cuda_dev_free(dx);
+    cuda_dev_free(dout);
+    cuda_dev_free(scratch);
+}
+
 // R16 ggml-parity: the CUDA Q8_K-activation dot must match the scalar
 // matvec_q8k bit-for-bit (same host quant, same accumulation order).
 TEST_CASE("cuda q8k matvec matches scalar q8k (all QK_K types)",
