@@ -81,6 +81,7 @@ add_executable(locus_tests
     test_server.cpp
     test_server_errors.cpp
     test_request_checks.cpp
+    test_image_engine.cpp
     test_tools.cpp
     test_vulkan.cpp
     test_vulkan_attn.cpp
