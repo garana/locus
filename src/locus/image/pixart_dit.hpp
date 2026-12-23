@@ -60,8 +60,8 @@ class PixArtDit {
      *     reference, so leaving it out gives the same output.
      * @param n_text Rows in text, at least 1.
      * @param op The backend ops the matrices run on. With
-     *     backend::vulkan_image_ops() the blocks and final layer run as
-     *     one GPU step (resident activations, one upload and one
+     *     backend::vulkan_image_ops() (or the Metal or CUDA image ops)
+     *     the blocks and final layer run as one GPU step (resident activations, one upload and one
      *     readback), unless LOCUS_PIXART_GPU=0 keeps them per op.
      * @returns [out_channels][latent_size][latent_size].
      * @throws std::invalid_argument on wrong sizes.
@@ -112,7 +112,7 @@ class PixArtDit {
                                    std::span<const float> scale,
                                    const backend::Ops& op) const;
     /** forward_cpu() as one resident step on the GPU sequence Seq
-     *  (VulkanSeq or metal::Seq; pixart_dit_vulkan.cpp):
+     *  (VulkanSeq, metal::Seq or CudaSeq; pixart_dit_vulkan.cpp):
      *  mods holds each block's [6][width] modulation, then the final
      *  shift and scale. */
     template <class Seq>

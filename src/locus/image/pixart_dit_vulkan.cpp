@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "locus/backend/cuda_seq.hpp"
 #include "locus/backend/metal/seq.hpp"
 #include "locus/backend/vulkan_seq.hpp"
 #include "locus/image/pixart_dit.hpp"
@@ -118,6 +119,9 @@ template std::vector<float> PixArtDit::forward_gpu<backend::VulkanSeq>(
     std::span<const float> patches, std::span<const float> text,
     std::uint32_t n_text, const std::vector<float>& mods) const;
 template std::vector<float> PixArtDit::forward_gpu<backend::metal::Seq>(
+    std::span<const float> patches, std::span<const float> text,
+    std::uint32_t n_text, const std::vector<float>& mods) const;
+template std::vector<float> PixArtDit::forward_gpu<backend::CudaSeq>(
     std::span<const float> patches, std::span<const float> text,
     std::uint32_t n_text, const std::vector<float>& mods) const;
 

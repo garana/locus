@@ -125,16 +125,28 @@ TEST_CASE("pixart dit matches torch on a synthetic model",
     if (locus::backend::metal::Context::usable()) {
         legs.push_back({"metal", &locus::backend::metal::image_ops()});
     }
+    // The whole-step CUDA forward (CudaSeq, i#1614), and with a tiny
+    // score budget, so both attentions run their queries in blocks.
+    if (locus::backend::cuda_backend_usable()) {
+        legs.push_back({"cuda", &locus::backend::cuda_image_ops()});
+        legs.push_back({"cuda blocks", &locus::backend::cuda_image_ops()});
+    }
     struct Reset {
         ~Reset() {
             locus::backend::vulkan_set_attn_scratch_floats(0);
             ::unsetenv("LOCUS_PIXART_GPU");
+            ::unsetenv("LOCUS_CUDA_ATTN_SCORE_FLOATS");
         }
     } reset;
     for (const auto& [name, op] : legs) {
         if (locus::backend::vulkan_backend_usable()) {
             locus::backend::vulkan_set_attn_scratch_floats(
                 std::string_view(name) == "vulkan blocks" ? 40 : 0);
+        }
+        if (std::string_view(name) == "cuda blocks") {
+            ::setenv("LOCUS_CUDA_ATTN_SCORE_FLOATS", "40", 1);
+        } else {
+            ::unsetenv("LOCUS_CUDA_ATTN_SCORE_FLOATS");
         }
         if (std::string_view(name) == "vulkan per op") {
             ::setenv("LOCUS_PIXART_GPU", "0", 1);
