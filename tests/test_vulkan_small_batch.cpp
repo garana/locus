@@ -214,9 +214,13 @@ TEST_CASE("vulkan MoE pair matvecs match the CPU routed experts",
                                  {0.25f, 0.75f}};
     std::vector<std::uint32_t> route;
     route.reserve(std::size_t{n_tok} * 2 * k);
+    // push_back, not insert of an initializer list: GCC 13 warns
+    // (-Wstringop-overflow, a false positive) on the latter.
     for (std::uint32_t t = 0; t < n_tok; ++t) {
-        route.insert(route.end(), {ids[t][0], ids[t][1], fbits(wts[t][0]),
-                                   fbits(wts[t][1])});
+        for (const std::uint32_t v : {ids[t][0], ids[t][1], fbits(wts[t][0]),
+                                      fbits(wts[t][1])}) {
+            route.push_back(v);
+        }
     }
     const auto resid = random_floats(n_tok * cols, rng);
 
@@ -332,9 +336,13 @@ TEST_CASE("vulkan K-quant MoE pair matvecs match the CPU routed experts",
     const float wts[n_tok][k] = {{0.6f, 0.4f}, {-0.3f, 1.2f},
                                  {0.25f, 0.75f}};
     std::vector<std::uint32_t> route;
+    // push_back, not insert of an initializer list: GCC 13 warns
+    // (-Wstringop-overflow, a false positive) on the latter.
     for (std::uint32_t t = 0; t < n_tok; ++t) {
-        route.insert(route.end(), {ids[t][0], ids[t][1], fbits(wts[t][0]),
-                                   fbits(wts[t][1])});
+        for (const std::uint32_t v : {ids[t][0], ids[t][1], fbits(wts[t][0]),
+                                      fbits(wts[t][1])}) {
+            route.push_back(v);
+        }
     }
     for (const TensorType down_t : {TensorType::kQ4_K, TensorType::kQ6_K}) {
         DYNAMIC_SECTION("down " << (down_t == TensorType::kQ4_K ? "Q4_K"
