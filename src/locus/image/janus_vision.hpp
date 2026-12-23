@@ -51,8 +51,9 @@ class JanusVision {
      * @param chw [3][image_size][image_size] pixels in [-1, 1]
      *     (to_pixels).
      * @param op The backend ops the matrices run on. With
-     *     backend::vulkan_image_ops() the whole tower runs on the GPU
-     *     with its activations resident.
+     *     backend::vulkan_image_ops() (or the Metal or CUDA image ops)
+     *     the whole tower runs on the GPU with its activations
+     *     resident.
      * @returns tokens() x 1024 floats, token-major.
      */
     std::vector<float> features(std::span<const float> chw,
@@ -78,7 +79,8 @@ class JanusVision {
     std::vector<float> to_pixels(std::span<const std::uint8_t> rgb) const;
 
   private:
-    /** features() on the GPU sequence Seq (VulkanSeq or metal::Seq;
+    /** features() on the GPU sequence Seq (VulkanSeq, metal::Seq or
+     *  CudaSeq;
      *  janus_vision_vulkan.cpp): the patch
      *  embedding as one matmul over the image's patches, then the
      *  blocks and the post LayerNorm, activations resident. */

@@ -7,6 +7,7 @@
 #include <string>
 #include <thread>
 
+#include "locus/backend/cuda_seq.hpp"
 #include "locus/backend/metal/matvec.hpp"
 #include "locus/backend/metal/seq.hpp"
 #include "locus/backend/variants.hpp"
@@ -198,6 +199,9 @@ std::vector<float> JanusVision::features(std::span<const float> chw,
     }
     if (mt) {
         return features_gpu<backend::metal::Seq>(chw);
+    }
+    if (&op == &backend::cuda_image_ops() && backend::CudaSeq::available()) {
+        return features_gpu<backend::CudaSeq>(chw);  // i#1616
     }
     // Patch embed: [w][grid][grid] -> token-major [n][w], plus positions.
     std::vector<float> conv(std::size_t{w} * n);
