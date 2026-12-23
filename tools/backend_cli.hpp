@@ -382,7 +382,7 @@ inline constexpr const char* kCommonHelp =
     "                          locus-server: where the diffusion\n"
     "                          models run (default: unified-memory\n"
     "                          Vulkan, else CUDA, else the CPU)\n"
-    "  LOCUS_MOE_STATS=1      print expert-routing telemetry\n"
+    "  LOCUS_MOE_STATS=1       print expert-routing telemetry\n"
     "                          at exit (R8 working-set data)\n"
     "  LOCUS_MOE_DISK_BYTES=1  count each picked expert's bytes\n"
     "                          not in RAM (mincore) for /metrics;\n"
