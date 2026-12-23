@@ -178,9 +178,10 @@ loaded.
 qwen3vl text encoder, ideogram46 transformer and autoencoder_kl VAE
 GGUFs in one `--image-model` folder; Ideogram 4.6 Non-Commercial
 license, gated on Hugging Face) runs as the reference pipeline
-(ideogram-oss/ideogram4.6) without guidance: 13 of Qwen3-VL-8B's
-layers condition one packed sequence of text and image tokens, and its
-logit-normal schedule takes 12 steps. `size` is any "WxH" with both
+(ideogram-oss/ideogram4.6) without guidance: the outputs of 13 of
+Qwen3-VL-8B's 36 layers (all 36 run) condition one packed sequence of
+text and image tokens, and its logit-normal schedule takes 12 steps.
+`size` is any "WxH" with both
 sides multiples of 16, each from 256 to 8192 with an aspect ratio up
 to 6, within the VAE's 1024 x 1024 pixels of area; the default is
 1024x1024. It runs on the CPU for now. A request whose `model` starts
