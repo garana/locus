@@ -13,6 +13,7 @@
 #include "locus/gguf/gguf.hpp"
 #include "locus/image/qwen_image_dit.hpp"
 #include "locus/image/qwen_image_sampler.hpp"
+#include "locus/image/qwen_image_text_encoder.hpp"
 #include "locus/image/qwen_vae.hpp"
 #include "locus/model/transformer.hpp"
 #include "locus/tok/tokenizer.hpp"
@@ -98,11 +99,14 @@ class QwenImagePipeline {
      * vision tower) is not a part: a directory with one is a
      * Qwen-Image-Edit set (QwenEditPipeline).
      *
+     * @param encoder The text encoder to use (a remote one, i#1626); the
+     *     directory's qwen2vl GGUF is then skipped. nullptr: load it.
      * @throws gguf::Error when a part is missing, twice, or the parts
      *     do not fit together.
      */
     static std::unique_ptr<QwenImagePipeline> load_dir(
-        const std::string& dir);
+        const std::string& dir,
+        std::unique_ptr<QwenImageTextEncoder> encoder = nullptr);
 
     /**
      * Builds the pipeline from GGUFs the caller keeps alive (tests).
@@ -114,6 +118,11 @@ class QwenImagePipeline {
     static std::unique_ptr<QwenImagePipeline> from_parts(
         const gguf::GgufFile& lm, const gguf::GgufFile& dit,
         const gguf::GgufFile& vae, const gguf::GgufFile& tok);
+    /** from_parts with a given text encoder (local or remote).
+     *  @throws gguf::Error when the parts do not fit together. */
+    static std::unique_ptr<QwenImagePipeline> from_parts(
+        std::unique_ptr<QwenImageTextEncoder> encoder,
+        const gguf::GgufFile& dit, const gguf::GgufFile& vae);
 
     /**
      * The image, as RGB bytes.
@@ -171,8 +180,7 @@ class QwenImagePipeline {
 
     std::vector<std::unique_ptr<gguf::GgufFile>> files_;
     std::vector<std::string> paths_;
-    std::unique_ptr<tok::Tokenizer> tok_;
-    std::unique_ptr<model::TransformerModel> lm_;
+    std::unique_ptr<QwenImageTextEncoder> enc_;
     std::unique_ptr<QwenImageDit> dit_;
     std::unique_ptr<QwenImageSampler> sampler_;
     std::unique_ptr<QwenVae> vae_;

@@ -68,11 +68,15 @@ enum class MsgType : std::uint16_t {
                        *   n (h, w) pairs, the prompt's byte length and
                        *   bytes packed 4 a u32, then each image's h x w
                        *   x 3 RGB bytes packed 4 a u32 (the last
-                       *   zero-padded). */
+                       *   zero-padded). Qwen-Image-Edit's rule puts,
+                       *   after the pairs: plus (0 or 1), has_negative
+                       *   (0 or 1), both prompts' byte lengths, then
+                       *   both prompts' bytes. */
     kTextRowsEdit = 13, /**< The reply to a kTextEncodeEdit: position =
                        *   its row count, data = those rows (n_embd
                        *   floats each), ids = the image tokens' rows,
-                       *   increasing. */
+                       *   increasing (Qwen-Image-Edit: the prompt's and
+                       *   the negative prompt's row counts). */
 };
 
 /** Most (expert, hidden state) pairs in one kExpertCallBatch: a larger

@@ -31,10 +31,11 @@ std::vector<float> embed(const model::TransformerModel& lm,
     const auto n = static_cast<std::uint32_t>(ids.size());
     const std::uint32_t E = lm.hparams().n_embd;
     const auto nt = static_cast<std::uint32_t>(taps.size());
-    if (n == 0 || nt == 0 || taps.back() > lm.hparams().n_layers ||
+    if (n == 0 || nt == 0 || taps.front() == 0 ||
+        taps.back() > lm.hparams().n_layers ||
         !std::is_sorted(taps.begin(), taps.end())) {
         throw std::invalid_argument(
-            "ideogram46 text: ids, and non-decreasing taps within the "
+            "ideogram46 text: ids, and non-decreasing taps from 1 to the "
             "model's layers");
     }
     // forward_batch takes each layer count once; a repeated tap reads

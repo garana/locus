@@ -1345,24 +1345,29 @@ An image model's text encoder can run on another host:
 FLUX.2's (dev's is 18 GB at Q8_0, #1621), T5-XXL (9.5 GB, for
 PixArt and FLUX.1, #1626; FLUX.1 keeps CLIP-L local), Qwen-Image
 2.1's Qwen3-VL-8B (17.5 GB at BF16, #1626, with its vision tower
-for edits) and Ideogram 4.6's (#1626; its reference images reach the
-DiT through the VAE, so only the prompt crosses).
+for edits), Ideogram 4.6's (#1626; its reference images reach the
+DiT through the VAE, so only the prompt crosses) and Qwen-Image's
+Qwen2.5-VL-7B (#1626, with its clip vision tower for
+Qwen-Image-Edit, `--vision`).
 `locus-text-encoder` loads the text GGUF, and `locus-server
 --text-encoder HOST:PORT` sends it the prompt text. The encoder
 tokenizes too, since the tokenizer and the pad id live in the text
 GGUF. Five message kinds ride the pipeline frames: kTextInfo (an
 empty probe; the reply holds a layout version, the kind (klein, dev,
-T5, Qwen-Image 2.1 or Ideogram 4.6), n_embd, n_layers, the pad id and
-whether it edits), kTextEncode
+T5, Qwen-Image 2.1, Ideogram 4.6 or Qwen-Image), n_embd, n_layers,
+the pad id and whether it edits), kTextEncode
 (max_length in position; the prompt rule (FLUX.2's, PixArt's,
-FLUX.1's, Qwen-Image 2.1's, or Ideogram 4.6's with or without
-references), the taps and the UTF-8 prompt packed
+FLUX.1's, Qwen-Image 2.1's, Ideogram 4.6's with or without
+references, or Qwen-Image's), the taps and the UTF-8 prompt packed
 four bytes a u32 in the ids) and kTextRows (its row count in position,
 then the rows: taps × n_embd floats each for FLUX.2 and Ideogram,
 n_embd for the others; at most 4096 rows for Qwen-Image 2.1, 64 MiB,
 and 2048 for Ideogram; a longer prompt is refused once tokenized,
-before a layer runs). Ideogram's rows (13 taps × 4096 floats, 208 KiB
-each, 2048 rows past a 256 MiB frame) come in chunks of at most 1260
+before a layer runs; Qwen-Image's rows are cut to
+max_sequence_length, at most 1024, as its pipeline cuts them, and the
+tokenizer's cap of 1024 + 34 tokens bounds the work). Ideogram's rows
+(13 taps × 4096 floats, 208 KiB each, 2048 rows past a 256 MiB
+frame) come in chunks of at most 1260
 rows, each with its token field set to the rows still to come; the
 client caps each read at one chunk and checks that the count drops by
 each chunk's rows and stays within max_length. The other kinds send
@@ -1375,8 +1380,17 @@ the sides against the tower's (multiples of 32, at least 65536
 pixels) and their sum against the ids, in u64, before it unpacks a
 byte. The kTextRowsEdit reply adds the image tokens' rows in its ids,
 which the client checks (one per merged vision token, increasing,
-inside the rows). At startup the server probes the encoder and runs
-the checks it runs on a local text GGUF (the encoder's kind
+inside the rows). A Qwen-Image-Edit edit goes the same way with its
+own rule: one reference (its vision tower image, sides multiples of
+28, at most 12845056 pixels), the Plus flag, and the prompt and the
+negative prompt together, so the tower runs once for both (#671).
+The reply holds both prompts' rows, and its ids the two counts, which
+the client checks (the prompt's at least 1, the negative's at least 1
+only when one was sent, their sum the rows). With `--text-encoder`,
+the transformer's checkpoint kind picks Qwen-Image or its Edit, so
+the folder needs neither the qwen2vl nor the clip GGUF. At startup
+the server probes the encoder and runs the checks it runs on a local
+text GGUF (the encoder's kind
 against the model, dev's encoder with dev's DiT, the width against
 the DiT's), so a wrong encoder fails then; the text GGUF in
 `--image-model` is unmapped after its header is read, its weights

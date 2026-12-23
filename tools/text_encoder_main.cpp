@@ -1,7 +1,8 @@
 // locus-text-encoder: serves an image model's text encoder (i#1621).
 //
-//   locus-text-encoder --model <text.gguf> --listen HOST:PORT
-//                      [--allow CIDR]... [--key-file F] [--idle-timeout MS]
+//   locus-text-encoder --model <text.gguf> [--vision <clip.gguf>]
+//                      --listen HOST:PORT [--allow CIDR]... [--key-file F]
+//                      [--idle-timeout MS]
 
 #include <unistd.h>
 
@@ -19,6 +20,7 @@
 #include "locus/image/flux2_text_encoder.hpp"
 #include "locus/image/ideogram46_text_encoder.hpp"
 #include "locus/image/qwen_image_21_text_encoder.hpp"
+#include "locus/image/qwen_image_text_encoder.hpp"
 #include "locus/image/t5_text_encoder.hpp"
 #include "locus/pipeline/handshake.hpp"
 #include "locus/pipeline/net.hpp"
@@ -27,19 +29,24 @@
 namespace {
 
 const char* kUsage = R"(usage: locus-text-encoder --model <text.gguf>
-       --listen HOST:PORT [--allow CIDR]... [--key-file F]
-       [--idle-timeout MS]
+       [--vision <clip.gguf>] --listen HOST:PORT [--allow CIDR]...
+       [--key-file F] [--idle-timeout MS]
 
 Serves an image model's text encoder for a locus-server started with
 --text-encoder HOST:PORT: FLUX.2's (klein's Qwen3 or dev's Mistral
 GGUF, as convert-flux2.py --text-out writes it), T5-XXL (a t5encoder
 GGUF, for PixArt and FLUX.1; it runs on the best backend here),
 Qwen-Image 2.1's (convert-qwen-image-21.py --text-out; edits too when
-the GGUF has the vision tower, which runs on the best backend here) or
-Ideogram 4.6's (convert-ideogram46.py --text-out). A peer sends a
-prompt, and gets the encoder's rows back. It tokenizes too, so the
-image server needs no text GGUF.
+the GGUF has the vision tower, which runs on the best backend here),
+Ideogram 4.6's (convert-ideogram46.py --text-out) or Qwen-Image's
+Qwen2.5-VL (the qwen2vl GGUF of a Qwen-Image or Qwen-Image-Edit
+folder). A peer sends a prompt, and gets the encoder's rows back. It
+tokenizes too, so the image server needs no text GGUF.
 One connection is served at a time; the others wait in arrival order.
+
+  --vision F         Qwen-Image only: the clip (mmproj) GGUF of a
+                     Qwen-Image-Edit folder, so the encoder serves its
+                     edits too (the tower runs on the best backend here)
 
   --allow CIDR       peers allowed to connect (repeatable); without it
                      only loopback (127.0.0.0/8, ::1), since the port
@@ -57,7 +64,7 @@ One connection is served at a time; the others wait in arrival order.
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string model_path, listen, key_file;
+    std::string model_path, vision_path, listen, key_file;
     int idle_ms = 60000;
     std::vector<std::string> allow_str;
     for (int i = 1; i < argc; ++i) {
@@ -72,6 +79,8 @@ int main(int argc, char** argv) {
         };
         if (a == "--model") {
             model_path = next();
+        } else if (a == "--vision") {
+            vision_path = next();
         } else if (a == "--listen") {
             listen = next();
         } else if (a == "--allow") {
@@ -132,10 +141,41 @@ int main(int argc, char** argv) {
         std::unique_ptr<locus::pipeline::TextEncodeService> svc;
         std::unique_ptr<locus::image::LocalQwenImage21Encoder> qwen21;
         std::unique_ptr<locus::image::LocalIdeogram46Encoder> ideogram46;
+        std::unique_ptr<locus::image::LocalQwenImageEncoder> qwen;
+        std::unique_ptr<locus::gguf::GgufFile> vision;
         const char* what = "";
         const auto arch = g.get_string("general.architecture");
         const auto name = g.get_string("general.name");
-        if (arch == "qwen3vl" && name == locus::image::kIdeogram46TextName) {
+        if (!vision_path.empty() && arch != "qwen2vl") {
+            throw locus::gguf::Error(
+                "--vision is for Qwen-Image's qwen2vl text encoder only");
+        }
+        if (arch == "qwen2vl") {
+            // Qwen-Image's Qwen2.5-VL, with the edit tower when given.
+            if (!vision_path.empty()) {
+                vision = std::make_unique<locus::gguf::GgufFile>(
+                    locus::gguf::GgufFile::open(vision_path));
+                if (vision->get_string("general.architecture") != "clip") {
+                    throw locus::gguf::Error(
+                        "--vision needs the clip (mmproj) GGUF");
+                }
+            }
+            qwen = std::make_unique<locus::image::LocalQwenImageEncoder>(
+                g, vision.get(), g);
+            const auto& be = locus::backend::best_backend();
+            svc = locus::pipeline::qwen_image_service(*qwen, be.ops);
+            what = qwen->has_vision()
+                       ? "Qwen-Image, with edits (the vision tower)"
+                       : "Qwen-Image (no vision tower: no edits)";
+            if (qwen->has_vision()) {
+                std::fprintf(stderr,
+                             "locus-text-encoder: the vision tower on the "
+                             "%.*s backend\n",
+                             static_cast<int>(be.name.size()),
+                             be.name.data());
+            }
+        } else if (arch == "qwen3vl" &&
+                   name == locus::image::kIdeogram46TextName) {
             // Ideogram 4.6's: its rows may come in several frames.
             ideogram46 =
                 std::make_unique<locus::image::LocalIdeogram46Encoder>(g);
