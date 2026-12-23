@@ -5429,9 +5429,12 @@ struct DemandBuf {
     void* p = nullptr;
     std::size_t cap = 0;
 
-    /** @returns Room for `bytes`, grown if needed; nullptr if
-     *  cudaMalloc fails. */
+    /** @returns Room for `bytes`, grown if needed; nullptr for 0 bytes
+     *  (not the last call's buffer, i#1625) or if cudaMalloc fails. */
     void* get(std::size_t bytes) {
+        if (bytes == 0) {
+            return nullptr;
+        }
         if (bytes <= cap) {
             return p;
         }
@@ -5468,9 +5471,13 @@ DemandBuf& dev_demand() {
  *     a copy in the demand buffer for this call (i#1291), so the token
  *     stays on the device forward instead of leaving it for the host
  *     per-op path, whose norms round differently. nullptr when not even
- *     that fits.
+ *     that fits, or for 0 bytes (device_weight_bytes of a weight the
+ *     device does not take, i#1625).
  */
 const void* dev_weight(const Mat& w, std::size_t bytes) {
+    if (bytes == 0) {
+        return nullptr;
+    }
     if (const void* dw = pool().acquire(w.data, bytes)) {
         dev_pins().push_back(w.data);
         return dw;
