@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "locus/image/flux2_text_encoder.hpp"
+#include "locus/image/ideogram46_text_encoder.hpp"
 #include "locus/image/qwen_image_21_text_encoder.hpp"
 #include "locus/image/t5_text_encoder.hpp"
 #include "locus/pipeline/message.hpp"
@@ -22,6 +23,9 @@ enum class TextKind : std::uint32_t {
     /** Qwen-Image 2.1's Qwen3-VL language model (i#1626), by its GGUF's
      *  general.name (image::kQwenImage21TextName). */
     kQwenImage21 = 3,
+    /** Ideogram 4.6's Qwen3-VL language model (i#1626), by its GGUF's
+     *  general.name (image::kIdeogram46TextName). */
+    kIdeogram46 = 4,
 };
 
 /** Which prompt rule a kTextEncode asks for. */
@@ -34,7 +38,28 @@ enum class TextRule : std::uint32_t {
     kQwenImage21 = 3,
     /** Qwen-Image 2.1's edit template, in a kTextEncodeEdit only. */
     kQwenImage21Edit = 4,
+    /** Ideogram 4.6 without reference images (the chat turn ends with
+     *  the assistant's), with taps; the rows may come in chunks. */
+    kIdeogram46 = 5,
+    /** Ideogram 4.6 with reference images (no assistant turn). */
+    kIdeogram46Refs = 6,
 };
+
+/** @returns Whether a rule's requests carry taps (FLUX.2, Ideogram). */
+inline bool needs_taps(TextRule r) {
+    return r == TextRule::kFlux2 || r == TextRule::kIdeogram46 ||
+           r == TextRule::kIdeogram46Refs;
+}
+
+/** @returns Whether a rule's reply may come as several kTextRows
+ *  chunks (Ideogram 4.6's rows can pass one frame). */
+inline bool chunked(TextRule r) {
+    return r == TextRule::kIdeogram46 || r == TextRule::kIdeogram46Refs;
+}
+
+/** @returns The most rows of row_floats floats one kTextRows chunk
+ *  holds (1260 at 13 x 4096). */
+std::uint32_t chunk_rows(std::uint64_t row_floats);
 
 /**
  * A remote image text encoder's metadata (i#1621), sent at connect so
@@ -235,6 +260,30 @@ class RemoteQwenImage21Encoder final : public image::QwenImage21TextEncoder {
     image::QwenImage21EditRows encode_edit(
         std::string_view prompt, std::span<const image::Rgb8> images,
         const backend::Ops& op) const override;
+
+  private:
+    TextEncoderLink link_;
+};
+
+/** Ideogram 4.6's text encoder on another host (i#1626); its rows come
+ *  in chunks when they pass one frame. */
+class RemoteIdeogram46Encoder final : public image::Ideogram46TextEncoder {
+  public:
+    /** As TextEncoderLink's; also throws std::runtime_error when the
+     *  encoder is not Ideogram 4.6's. */
+    RemoteIdeogram46Encoder(std::string host, int port, std::string key,
+                            int timeout_ms);
+
+    std::uint32_t n_embd() const override { return link_.info().n_embd; }
+    std::uint32_t n_layers() const override {
+        return link_.info().n_layers;
+    }
+    const std::string& address() const { return link_.address(); }
+
+    /** At most image::kIdeogram46MaxTokens rows. */
+    std::vector<float> encode(
+        const std::string& prompt, bool generation_prompt,
+        std::span<const std::uint32_t> taps) const override;
 
   private:
     TextEncoderLink link_;

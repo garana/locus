@@ -31,16 +31,21 @@ constexpr std::int32_t kImageOffset = 65536;
 std::unique_ptr<Ideogram46Pipeline> Ideogram46Pipeline::from_parts(
     const gguf::GgufFile& text, const gguf::GgufFile& dit,
     const gguf::GgufFile& vae) {
+    return from_parts(std::make_unique<LocalIdeogram46Encoder>(text), dit,
+                      vae);
+}
+
+std::unique_ptr<Ideogram46Pipeline> Ideogram46Pipeline::from_parts(
+    std::unique_ptr<Ideogram46TextEncoder> encoder,
+    const gguf::GgufFile& dit, const gguf::GgufFile& vae) {
+    if (!encoder) throw gguf::Error("ideogram46: no text encoder");
     auto p = std::unique_ptr<Ideogram46Pipeline>(new Ideogram46Pipeline());
-    p->tok_ = tok::tokenizer_from_gguf(text);
-    p->lm_ = std::make_unique<model::TransformerModel>(
-        model::TransformerModel::load(text));
+    p->enc_ = std::move(encoder);
     p->dit_ = std::make_unique<Ideogram46Dit>(Ideogram46Dit::load(dit));
     p->sampler_ = Ideogram46Sampler::load(dit);
     p->vae_ = std::make_unique<SdVaeDecoder>(SdVaeDecoder::load(vae));
-    if (p->dit_->context_width() %
-            static_cast<std::uint32_t>(p->lm_->hparams().n_embd) !=
-        0) {
+    // The same check for a local and a remote encoder (i#1626).
+    if (p->dit_->context_width() % p->enc_->n_embd() != 0) {
         throw gguf::Error(
             "ideogram46: the DiT's text width is not a whole number of the "
             "text encoder's hidden states");
@@ -56,7 +61,7 @@ std::unique_ptr<Ideogram46Pipeline> Ideogram46Pipeline::from_parts(
 }
 
 std::unique_ptr<Ideogram46Pipeline> Ideogram46Pipeline::load_dir(
-    const std::string& dir) {
+    const std::string& dir, std::unique_ptr<Ideogram46TextEncoder> encoder) {
     namespace fs = std::filesystem;
     std::vector<fs::path> paths;
     std::error_code ec;
@@ -79,6 +84,9 @@ std::unique_ptr<Ideogram46Pipeline> Ideogram46Pipeline::load_dir(
         const auto arch = g->get_string("general.architecture");
         const gguf::GgufFile** slot = nullptr;
         if (arch == "qwen3vl") {
+            if (encoder) {
+                continue;  // the remote encoder's; g closes here
+            }
             slot = &text;
         } else if (arch == "ideogram46") {
             slot = &dit;
@@ -95,13 +103,16 @@ std::unique_ptr<Ideogram46Pipeline> Ideogram46Pipeline::load_dir(
         files.push_back(std::move(g));
         used.push_back(path.string());
     }
-    if (text == nullptr || dit == nullptr || vae == nullptr) {
+    if ((text == nullptr && !encoder) || dit == nullptr || vae == nullptr) {
         throw gguf::Error(
             "ideogram46: " + dir +
-            " needs a qwen3vl, an ideogram46 and an autoencoder_kl GGUF "
-            "(scripts/image/convert-ideogram46.py)");
+            (encoder ? " needs an ideogram46 and an autoencoder_kl GGUF"
+                     : " needs a qwen3vl, an ideogram46 and an "
+                       "autoencoder_kl GGUF") +
+            " (scripts/image/convert-ideogram46.py)");
     }
-    auto p = from_parts(*text, *dit, *vae);
+    auto p = encoder ? from_parts(std::move(encoder), *dit, *vae)
+                     : from_parts(*text, *dit, *vae);
     p->files_ = std::move(files);
     p->paths_ = std::move(used);
     return p;
@@ -228,7 +239,7 @@ std::vector<float> Ideogram46Pipeline::edit_from(
     if (noise.size() != std::size_t{n_img} * ch) {
         throw std::invalid_argument("ideogram46: noise size");
     }
-    const auto E = static_cast<std::uint32_t>(lm_->hparams().n_embd);
+    const std::uint32_t E = enc_->n_embd();
     if (req.text_taps.empty() ||
         req.text_taps.size() * E != dit_->context_width()) {
         throw std::invalid_argument(
@@ -236,15 +247,11 @@ std::vector<float> Ideogram46Pipeline::edit_from(
     }
 
     auto t0 = std::chrono::steady_clock::now();
-    // Without a reference image the chat turn ends with the assistant's.
-    const auto ids =
-        ideogram46_text::prompt_ids(*tok_, req.prompt, refs.empty());
-    if (ids.size() > kMaxTextTokens) {
-        throw std::invalid_argument("ideogram46: the prompt is over 2048 "
-                                    "tokens");
-    }
-    const auto n_txt = static_cast<std::uint32_t>(ids.size());
-    const auto text = ideogram46_text::embed(*lm_, ids, req.text_taps);
+    // Without a reference image the chat turn ends with the assistant's;
+    // the encoder refuses a prompt past kMaxTextTokens.
+    const auto text = enc_->encode(req.prompt, refs.empty(), req.text_taps);
+    const auto n_txt = static_cast<std::uint32_t>(
+        text.size() / (req.text_taps.size() * std::size_t{E}));
     // _build_inputs: text (l, l, l); the references
     // (_reference_position_ids: grid k's (0, h, w) + offset_k, offset_0 =
     // 1, offset_k+1 = offset_k + max(gh, gw) + 1, all shifted by n_txt -

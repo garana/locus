@@ -1343,22 +1343,30 @@ run: the client's error reaches the caller and nothing retries.
 
 An image model's text encoder can run on another host:
 FLUX.2's (dev's is 18 GB at Q8_0, #1621), T5-XXL (9.5 GB, for
-PixArt and FLUX.1, #1626; FLUX.1 keeps CLIP-L local) and Qwen-Image
+PixArt and FLUX.1, #1626; FLUX.1 keeps CLIP-L local), Qwen-Image
 2.1's Qwen3-VL-8B (17.5 GB at BF16, #1626, with its vision tower
-for edits).
+for edits) and Ideogram 4.6's (#1626; its reference images reach the
+DiT through the VAE, so only the prompt crosses).
 `locus-text-encoder` loads the text GGUF, and `locus-server
 --text-encoder HOST:PORT` sends it the prompt text. The encoder
 tokenizes too, since the tokenizer and the pad id live in the text
 GGUF. Five message kinds ride the pipeline frames: kTextInfo (an
 empty probe; the reply holds a layout version, the kind (klein, dev,
-T5 or Qwen-Image 2.1), n_embd, n_layers, the pad id and whether it
-edits), kTextEncode
+T5, Qwen-Image 2.1 or Ideogram 4.6), n_embd, n_layers, the pad id and
+whether it edits), kTextEncode
 (max_length in position; the prompt rule (FLUX.2's, PixArt's,
-FLUX.1's or Qwen-Image 2.1's), the taps and the UTF-8 prompt packed
+FLUX.1's, Qwen-Image 2.1's, or Ideogram 4.6's with or without
+references), the taps and the UTF-8 prompt packed
 four bytes a u32 in the ids) and kTextRows (its row count in position,
-then the rows: taps × n_embd floats each for FLUX.2, n_embd for the
-others; at most 4096 rows for Qwen-Image 2.1, 64 MiB, and a longer
-prompt is refused once tokenized, before a layer runs). A Qwen-Image
+then the rows: taps × n_embd floats each for FLUX.2 and Ideogram,
+n_embd for the others; at most 4096 rows for Qwen-Image 2.1, 64 MiB,
+and 2048 for Ideogram; a longer prompt is refused once tokenized,
+before a layer runs). Ideogram's rows (13 taps × 4096 floats, 208 KiB
+each, 2048 rows past a 256 MiB frame) come in chunks of at most 1260
+rows, each with its token field set to the rows still to come; the
+client caps each read at one chunk and checks that the count drops by
+each chunk's rows and stays within max_length. The other kinds send
+one frame with token 0, and their readers refuse another. A Qwen-Image
 2.1 edit goes as kTextEncodeEdit: the image server resizes each
 reference once, for its VAE and for the vision tower, and sends the
 pixels, 3 bytes each packed four a u32 in the ids (never through a

@@ -134,7 +134,8 @@ small, vendored dependency set.
   #781, a prefill's picks in one batched call per host and layer,
   #1186; `locus-run --remote-experts HOST:PORT=LO:HI` uses it);
   `locus-text-encoder` (serves FLUX.2's text encoder, #1621, T5-XXL
-  for PixArt and FLUX.1, or Qwen-Image 2.1's with its edits, #1626,
+  for PixArt and FLUX.1, Qwen-Image 2.1's with its edits, or Ideogram
+  4.6's, #1626,
   to image servers started with `--text-encoder HOST:PORT`);
   `locus-router` (or `locus-server
   --router`: one URL in front of several locus-server instances, given

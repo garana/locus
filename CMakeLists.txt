@@ -130,6 +130,7 @@ add_library(locus
     src/locus/image/snapback.cpp
     src/locus/image/ideogram46_sampler.cpp
     src/locus/image/ideogram46_text.cpp
+    src/locus/image/ideogram46_text_encoder.cpp
     src/locus/image/ideogram46_pipeline.cpp
     src/locus/image/flux2_text.cpp
     src/locus/image/flux2_text_encoder.cpp

@@ -17,6 +17,7 @@
 #include "locus/backend/registry.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/image/flux2_text_encoder.hpp"
+#include "locus/image/ideogram46_text_encoder.hpp"
 #include "locus/image/qwen_image_21_text_encoder.hpp"
 #include "locus/image/t5_text_encoder.hpp"
 #include "locus/pipeline/handshake.hpp"
@@ -32,11 +33,12 @@ const char* kUsage = R"(usage: locus-text-encoder --model <text.gguf>
 Serves an image model's text encoder for a locus-server started with
 --text-encoder HOST:PORT: FLUX.2's (klein's Qwen3 or dev's Mistral
 GGUF, as convert-flux2.py --text-out writes it), T5-XXL (a t5encoder
-GGUF, for PixArt and FLUX.1; it runs on the best backend here) or
+GGUF, for PixArt and FLUX.1; it runs on the best backend here),
 Qwen-Image 2.1's (convert-qwen-image-21.py --text-out; edits too when
-the GGUF has the vision tower, which runs on the best backend here). A
-peer sends a prompt, and gets the encoder's rows back. It tokenizes too, so
-the image server needs no text GGUF.
+the GGUF has the vision tower, which runs on the best backend here) or
+Ideogram 4.6's (convert-ideogram46.py --text-out). A peer sends a
+prompt, and gets the encoder's rows back. It tokenizes too, so the
+image server needs no text GGUF.
 One connection is served at a time; the others wait in arrival order.
 
   --allow CIDR       peers allowed to connect (repeatable); without it
@@ -129,16 +131,22 @@ int main(int argc, char** argv) {
         std::unique_ptr<locus::image::LocalT5Encoder> t5;
         std::unique_ptr<locus::pipeline::TextEncodeService> svc;
         std::unique_ptr<locus::image::LocalQwenImage21Encoder> qwen21;
+        std::unique_ptr<locus::image::LocalIdeogram46Encoder> ideogram46;
         const char* what = "";
         const auto arch = g.get_string("general.architecture");
-        if (arch == "qwen3vl") {
-            // Qwen-Image 2.1's; Ideogram 4.6's is a qwen3vl too (not
-            // served yet, i#1626).
-            if (g.get_string("general.name") !=
-                locus::image::kQwenImage21TextName) {
+        const auto name = g.get_string("general.name");
+        if (arch == "qwen3vl" && name == locus::image::kIdeogram46TextName) {
+            // Ideogram 4.6's: its rows may come in several frames.
+            ideogram46 =
+                std::make_unique<locus::image::LocalIdeogram46Encoder>(g);
+            svc = locus::pipeline::ideogram46_service(*ideogram46);
+            what = "Ideogram 4.6";
+        } else if (arch == "qwen3vl") {
+            // Qwen-Image 2.1's, by its general.name.
+            if (name != locus::image::kQwenImage21TextName) {
                 throw locus::gguf::Error(
-                    "this qwen3vl GGUF is not Qwen-Image 2.1's text "
-                    "encoder (convert-qwen-image-21.py --text-out)");
+                    "this qwen3vl GGUF is neither Qwen-Image 2.1's nor "
+                    "Ideogram 4.6's text encoder");
             }
             qwen21 = std::make_unique<locus::image::LocalQwenImage21Encoder>(g);
             const auto& be = locus::backend::best_backend();
