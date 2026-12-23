@@ -4,9 +4,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -395,6 +397,131 @@ TEST_CASE("CudaSeq runs Q8_0 on f32 activations", "[cuda]") {
                              want[r]) <= tol);
         }
     }
+}
+
+namespace {
+
+/** Sets an environment variable for its scope, then puts the old value
+ *  (or its absence) back. */
+struct ScopedEnv {
+    std::string name, old;
+    bool had = false;
+    ScopedEnv(const char* n, const char* value) : name(n) {
+        if (const char* e = std::getenv(n)) {
+            old = e;
+            had = true;
+        }
+        if (value != nullptr) {
+            ::setenv(n, value, 1);
+        } else {
+            ::unsetenv(n);
+        }
+    }
+    ~ScopedEnv() {
+        if (had) {
+            ::setenv(name.c_str(), old.c_str(), 1);
+        } else {
+            ::unsetenv(name.c_str());
+        }
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+};
+
+}  // namespace
+
+// i#1609: attention and cross attention on the GEMM path (one block of
+// queries, and blocks split by a small score budget) and on the warp
+// kernel, against a double-precision reference.
+TEST_CASE("CudaSeq attention matches a CPU reference", "[cuda]") {
+    if (!CudaSeq::available()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    // 0: GEMM, one block; 1: GEMM, blocks of a few queries; 2: warp.
+    const int mode = GENERATE(0, 1, 2);
+    CAPTURE(mode);
+    const ScopedEnv gemm("LOCUS_CUDA_ATTN_GEMM", mode == 2 ? "0" : nullptr);
+    const ScopedEnv split("LOCUS_CUDA_ATTN_SCORE_FLOATS",
+                          mode == 1 ? "1000" : nullptr);
+    std::mt19937 rng(1609);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const auto rnd = [&](std::size_t n) {
+        std::vector<float> v(n);
+        for (auto& x : v) {
+            x = dist(rng);
+        }
+        return v;
+    };
+    const std::uint32_t n = 45, d = 256, off = 8, st = d + 12;
+    const std::size_t slot_n = off + std::size_t{n} * st;
+    const auto at = [&](std::uint32_t t, std::uint32_t i) {
+        return off + std::size_t{t} * st + i;
+    };
+    CudaSeq q;
+    for (CudaSeq::Slot s = 0; s < 4; ++s) {
+        q.reserve(s, slot_n);
+    }
+    const CudaSeq::Rows qr{0, off, st}, kr{1, off, st}, vr{3, off, st},
+        orr{2, off, st};
+    std::vector<float> got(slot_n);
+    // Heads of 64, of 72 (PixArt's), 128 and 256 (Ideogram 4.6's);
+    // token counts on and off a 32-row tile, queries and keys apart.
+    for (const auto& [heads, hd, n_q, n_kv] :
+         {std::tuple<std::uint32_t, std::uint32_t, std::uint32_t,
+                     std::uint32_t>{4, 64, n, n},
+          {3, 72, 37, n}, {2, 128, n, 40}, {1, 256, n, n}, {1, 256, 37, 40},
+          {2, 128, 32, 32}}) {
+        CAPTURE(heads, hd, n_q, n_kv);
+        const auto x = rnd(slot_n), y = rnd(slot_n), kv = rnd(slot_n);
+        q.write(0, 0, x);
+        q.write(1, 0, y);
+        q.write(3, 0, kv);
+        q.write(2, 0, std::vector<float>(slot_n, 7.0f));
+        if (n_q == n_kv) {
+            q.attention(qr, kr, vr, orr, n_q, heads, hd, 4, 5, 6);
+        } else {
+            q.cross_attention(qr, n_q, kr, vr, n_kv, orr, heads, hd, 4, 5,
+                              6);
+        }
+        q.read(2, 0, got);
+        const double sc = 1.0 / std::sqrt(double(hd));
+        std::vector<double> s(n_kv);
+        for (std::uint32_t t = 0; t < n_q; ++t) {
+            for (std::uint32_t h = 0; h < heads; ++h) {
+                double mx = -1e300;
+                for (std::uint32_t j = 0; j < n_kv; ++j) {
+                    double dd = 0;
+                    for (std::uint32_t i = 0; i < hd; ++i) {
+                        dd += x[at(t, h * hd + i)] * y[at(j, h * hd + i)];
+                    }
+                    s[j] = dd * sc;
+                    mx = std::max(mx, s[j]);
+                }
+                double sum = 0;
+                for (auto& e : s) {
+                    e = std::exp(e - mx);
+                    sum += e;
+                }
+                for (std::uint32_t i = 0; i < hd; ++i) {
+                    double o = 0;
+                    for (std::uint32_t j = 0; j < n_kv; ++j) {
+                        o += s[j] * kv[at(j, h * hd + i)];
+                    }
+                    REQUIRE(got[at(t, h * hd + i)] ==
+                            Catch::Approx(o / sum).margin(1e-4).epsilon(1e-4));
+                }
+            }
+        }
+        // Rows past n_q and the stride's padding are untouched.
+        REQUIRE(got[at(0, heads * hd)] == 7.0f);
+        if (n_q < n) {
+            REQUIRE(got[at(n_q, 0)] == 7.0f);
+        }
+    }
+    CHECK_THROWS_AS(q.attention(qr, kr, vr, orr, n, 1, 0, 4, 5, 6),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(q.attention(qr, kr, vr, orr, n, 1, 264, 4, 5, 6),
+                    std::invalid_argument);
 }
 
 TEST_CASE("CudaSeq without CUDA throws on construction", "[cuda]") {

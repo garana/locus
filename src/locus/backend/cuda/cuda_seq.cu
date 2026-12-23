@@ -11,8 +11,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -150,6 +152,129 @@ __global__ void seq_head_norm_rope_kernel(
         xr[i0] = a * cs[tab + i0] - b * sn[tab + i0];
         xr[i1] = b * cs[tab + i1] + a * sn[tab + i1];
     }
+}
+
+/** The max of v over the block, as block_sum. */
+__device__ float block_max(float v, float* sh) {
+    const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    for (int o = 16; o > 0; o >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    }
+    if (lane == 0) {
+        sh[warp] = v;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        v = lane < blockDim.x / 32 ? sh[lane] : -INFINITY;
+        for (int o = 16; o > 0; o >>= 1) {
+            v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+        }
+        if (lane == 0) {
+            sh[0] = v;
+        }
+    }
+    __syncthreads();
+    const float r = sh[0];
+    __syncthreads();
+    return r;
+}
+
+/** Softmax in place over each block's row of w (already scaled)
+ *  scores. */
+__global__ void seq_softmax_kernel(float* s, std::uint32_t w) {
+    __shared__ float part[32];
+    float* r = s + std::size_t{blockIdx.x} * w;
+    float mx = -INFINITY;
+    for (std::uint32_t i = threadIdx.x; i < w; i += blockDim.x) {
+        mx = fmaxf(mx, r[i]);
+    }
+    mx = block_max(mx, part);
+    float sum = 0.0f;
+    for (std::uint32_t i = threadIdx.x; i < w; i += blockDim.x) {
+        const float e = expf(r[i] - mx);
+        r[i] = e;
+        sum += e;
+    }
+    const float inv = 1.0f / block_sum(sum, part);
+    for (std::uint32_t i = threadIdx.x; i < w; i += blockDim.x) {
+        r[i] *= inv;
+    }
+}
+
+/** The largest head the warp attention kernel holds (8 floats a lane). */
+constexpr std::uint32_t kAttnHdMax = 256;
+
+/**
+ * Attention without cuBLAS: one warp per (query, head) walks the keys
+ * with an online softmax; lane l holds head elements l, l + 32, ...
+ * (hd at most kAttnHdMax).
+ */
+__global__ void seq_attn_warp_kernel(
+    const float* __restrict__ q, std::uint32_t qs,
+    const float* __restrict__ k, std::uint32_t ks,
+    const float* __restrict__ v, std::uint32_t vs, float* __restrict__ o,
+    std::uint32_t os, std::uint32_t n_q, std::uint32_t n_kv,
+    std::uint32_t heads, std::uint32_t hd, float scale) {
+    constexpr int kPer = kAttnHdMax / 32;
+    const std::size_t id =
+        (std::size_t{blockIdx.x} * blockDim.x + threadIdx.x) / 32;
+    if (id >= std::size_t{n_q} * heads) {
+        return;  // the whole warp: id is the same for its lanes
+    }
+    const unsigned lane = threadIdx.x % 32;
+    const std::size_t t = id / heads, h = id % heads;
+    float qv[kPer], acc[kPer];
+    for (int j = 0; j < kPer; ++j) {
+        const std::uint32_t i = lane + 32u * j;
+        qv[j] = i < hd ? q[t * qs + h * hd + i] * scale : 0.0f;
+        acc[j] = 0.0f;
+    }
+    float m = -INFINITY, l = 0.0f;
+    for (std::uint32_t key = 0; key < n_kv; ++key) {
+        const float* kr = k + std::size_t{key} * ks + h * hd;
+        float dot = 0.0f;
+        for (int j = 0; j < kPer; ++j) {
+            const std::uint32_t i = lane + 32u * j;
+            if (i < hd) {
+                dot += qv[j] * kr[i];
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        }
+        const float mn = fmaxf(m, dot);
+        const float c = expf(m - mn), p = expf(dot - mn);
+        l = l * c + p;
+        const float* vr = v + std::size_t{key} * vs + h * hd;
+        for (int j = 0; j < kPer; ++j) {
+            const std::uint32_t i = lane + 32u * j;
+            if (i < hd) {
+                acc[j] = acc[j] * c + p * vr[i];
+            }
+        }
+        m = mn;
+    }
+    for (int j = 0; j < kPer; ++j) {
+        const std::uint32_t i = lane + 32u * j;
+        if (i < hd) {
+            o[t * os + h * hd + i] = acc[j] / l;
+        }
+    }
+}
+
+/** @returns false when LOCUS_CUDA_ATTN_GEMM=0 asks for the warp
+ *  kernel (tests compare the two). */
+bool attn_gemm_enabled() {
+    const char* e = std::getenv("LOCUS_CUDA_ATTN_GEMM");
+    return e == nullptr || std::string(e) != "0";
+}
+
+/** @returns The score floats one block of queries may use: 64 MB, or
+ *  LOCUS_CUDA_ATTN_SCORE_FLOATS (tests split the queries with it). */
+std::size_t score_floats() {
+    const char* e = std::getenv("LOCUS_CUDA_ATTN_SCORE_FLOATS");
+    const std::size_t v = e != nullptr ? std::strtoull(e, nullptr, 10) : 0;
+    return v != 0 ? v : std::size_t{1} << 24;
 }
 
 enum class Elem : int { kGeluTanh, kGeluErf, kSwiglu, kGatedAdd };
@@ -450,6 +575,72 @@ void CudaSeq::head_norm_rope(Rows x, std::uint32_t n, std::uint32_t heads,
         im_->rows(x, n, heads * hd), x.stride, heads, hd, dn, cs, sn,
         rope_row0, eps, rotate_half);
     check(cuda_ok(cudaGetLastError()), "head_norm_rope");
+}
+
+void CudaSeq::attention(Rows q, Rows k, Rows v, Rows out, std::uint32_t n,
+                        std::uint32_t heads, std::uint32_t hd, Slot kh,
+                        Slot vt, Slot scores) {
+    cross_attention(q, n, k, v, n, out, heads, hd, kh, vt, scores);
+}
+
+void CudaSeq::cross_attention(Rows q, std::uint32_t n_q, Rows k, Rows v,
+                              std::uint32_t n_kv, Rows out,
+                              std::uint32_t heads, std::uint32_t hd, Slot kh,
+                              Slot vt, Slot scores) {
+    (void)kh, (void)vt;
+    if (n_q == 0 || n_kv == 0 || heads == 0 || hd == 0 || hd > kAttnHdMax) {
+        throw std::invalid_argument("CudaSeq::attention: bad sizes");
+    }
+    const std::uint32_t width = heads * hd;
+    const float* qp = im_->rows(q, n_q, width);
+    const float* kp = im_->rows(k, n_kv, width);
+    const float* vp = im_->rows(v, n_kv, width);
+    float* op = im_->rows(out, n_q, width);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    if (attn_gemm_enabled()) {
+        // Per head h (batch entry h, every operand hd floats further):
+        // S = K_h Q_h^T column-major is the token-major score rows
+        // [h][t][j] (n_kv long); then out_h^T = V_h^T P^T writes the
+        // token-major out rows.
+        const std::size_t row = std::size_t{heads} * n_kv;
+        const auto mb = static_cast<std::uint32_t>(
+            std::clamp<std::size_t>(score_floats() / row, 1, n_q));
+        reserve(scores, row * mb);
+        float* sp = im_->slot(scores);
+        const int ihd = static_cast<int>(hd), ikv = static_cast<int>(n_kv);
+        for (std::uint32_t t0 = 0; t0 < n_q; t0 += mb) {
+            const std::uint32_t m = std::min(mb, n_q - t0);
+            const long long sstride = static_cast<long long>(m) * n_kv;
+            const bool ok = sgemm_strided_batched(
+                true, false, ikv, static_cast<int>(m), ihd, scale, kp,
+                static_cast<int>(k.stride), hd,
+                qp + std::size_t{t0} * q.stride, static_cast<int>(q.stride),
+                hd, 0.0f, sp, ikv, sstride, static_cast<int>(heads));
+            if (!ok && t0 == 0) {
+                break;  // no cuBLAS: the warp kernel below
+            }
+            check(ok, "attention scores");
+            seq_softmax_kernel<<<heads * m, kThreads>>>(sp, n_kv);
+            check(cuda_ok(cudaGetLastError()), "attention softmax");
+            check(sgemm_strided_batched(
+                      false, false, ihd, static_cast<int>(m), ikv, 1.0f, vp,
+                      static_cast<int>(v.stride), hd, sp, ikv, sstride, 0.0f,
+                      op + std::size_t{t0} * out.stride,
+                      static_cast<int>(out.stride), hd,
+                      static_cast<int>(heads)),
+                  "attention output");
+            if (t0 + m == n_q) {
+                return;
+            }
+        }
+    }
+    const std::size_t threads = std::size_t{n_q} * heads * 32;
+    seq_attn_warp_kernel<<<static_cast<unsigned>((threads + kThreads - 1) /
+                                                 kThreads),
+                           kThreads>>>(qp, q.stride, kp, k.stride, vp,
+                                       v.stride, op, out.stride, n_q, n_kv,
+                                       heads, hd, scale);
+    check(cuda_ok(cudaGetLastError()), "attention");
 }
 
 void CudaSeq::gelu_tanh(Rows x, std::uint32_t n, std::uint32_t d) {

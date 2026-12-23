@@ -3393,6 +3393,35 @@ void release_device_cublas() {
 }
 #endif
 
+}  // namespace
+
+bool cuda_detail::sgemm_strided_batched(
+    bool ta, bool tb, int m, int n, int k, float alpha, const float* a,
+    int lda, long long stride_a, const float* b, int ldb, long long stride_b,
+    float beta, float* c, int ldc, long long stride_c, int batch) {
+#ifdef LOCUS_HAS_CUBLAS
+    // Held to the end, as launch_gemm holds it: release_device_cublas
+    // waits for it before freeing the handle.
+    std::shared_lock<std::shared_mutex> use(g_cublas_use);
+    cublasHandle_t handle = device_cublas();
+    if (handle == nullptr) {
+        return false;
+    }
+    return cublasSgemmStridedBatched(
+               handle, ta ? CUBLAS_OP_T : CUBLAS_OP_N,
+               tb ? CUBLAS_OP_T : CUBLAS_OP_N, m, n, k, &alpha, a, lda,
+               stride_a, b, ldb, stride_b, &beta, c, ldc, stride_c,
+               batch) == CUBLAS_STATUS_SUCCESS;
+#else
+    (void)ta, (void)tb, (void)m, (void)n, (void)k, (void)alpha, (void)a;
+    (void)lda, (void)stride_a, (void)b, (void)ldb, (void)stride_b;
+    (void)beta, (void)c, (void)ldc, (void)stride_c, (void)batch;
+    return false;
+#endif
+}
+
+namespace {
+
 /**
  * Device weight pool (R8-GPU pager). Caches one device buffer per
  * weight, keyed by host pointer, so a weight is uploaded once and
