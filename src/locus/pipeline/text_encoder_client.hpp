@@ -32,24 +32,30 @@ enum class TextRule : std::uint32_t {
     /** Qwen-Image 2.1's text to image: one row per id after the system
      *  part, unpadded (at most max_length). */
     kQwenImage21 = 3,
+    /** Qwen-Image 2.1's edit template, in a kTextEncodeEdit only. */
+    kQwenImage21Edit = 4,
 };
 
 /**
  * A remote image text encoder's metadata (i#1621), sent at connect so
  * the image server runs its load checks without the text GGUF. On the
  * wire, a kTextInfo's ids: kTextInfoVersion, kind, n_embd, n_layers,
- * pad id (0 for T5).
+ * pad id (0 for T5), vision (0 or 1).
  */
 struct TextInfo {
     TextKind kind = TextKind::kFlux2Klein;
     std::uint32_t n_embd = 0;
     std::uint32_t n_layers = 0;
     std::uint32_t pad = 0;
+    /** Whether the encoder runs edits (Qwen-Image 2.1's vision tower):
+     *  the image server lists edits from it at load. */
+    bool vision = false;
 };
 
 /** The kTextInfo layout this build speaks: 2 added the kind (and T5),
- *  the request's rule and the reply's row count (i#1626). */
-inline constexpr std::uint32_t kTextInfoVersion = 2;
+ *  the request's rule and the reply's row count; 3 the vision flag and
+ *  the edit kinds (i#1626). */
+inline constexpr std::uint32_t kTextInfoVersion = 3;
 /** The longest prompt a kTextEncode carries, in bytes. */
 inline constexpr std::uint32_t kMaxPromptBytes = 1u << 20;
 /** The most taps a kTextEncode carries. */
@@ -95,6 +101,34 @@ Message make_text_encode(std::string_view prompt, std::uint32_t max_length,
  *  over the k* limits above. */
 std::optional<TextRequest> parse_text_encode(const Message& m);
 
+/** A decoded kTextEncodeEdit: a prompt and its resized images. */
+struct TextEditRequest {
+    TextRule rule = TextRule::kQwenImage21Edit;
+    std::string prompt;
+    std::uint32_t max_length = 0;
+    std::vector<image::Rgb8> images;
+};
+
+/** @returns The most rows a kTextRowsEdit of n_embd-wide rows (and one
+ *  pad id a row at most) carries in one frame. */
+std::uint32_t edit_rows_cap(std::uint32_t n_embd);
+
+/** @returns The kTextEncodeEdit's ids count for r, in u64 (it may not
+ *  fit a frame; see max_frame_bytes). */
+std::uint64_t text_encode_edit_ids(const TextEditRequest& r);
+
+/** @returns A kTextEncodeEdit (layout in MsgType::kTextEncodeEdit).
+ *  @throws std::invalid_argument when it would not fit a frame. */
+Message make_text_encode_edit(const TextEditRequest& r);
+/**
+ * @returns The request in a kTextEncodeEdit, or nullopt when malformed:
+ *     another rule, 0 or more than image::kQwenImage21MaxRefs images, an
+ *     image the vision tower refuses (image::check_edit_image), or ids
+ *     that do not match the sizes (checked in u64 before any byte is
+ *     unpacked).
+ */
+std::optional<TextEditRequest> parse_text_encode_edit(const Message& m);
+
 /**
  * A link to a locus-text-encoder (i#1621): its metadata, read once at
  * construction, and requests. Each request connects, runs the key
@@ -134,6 +168,17 @@ class TextEncoderLink {
         std::span<const TextRequest> requests,
         std::uint64_t row_floats) const;
 
+    /**
+     * Sends one edit, max_length = edit_rows_cap(info().n_embd).
+     *
+     * @returns The rows and the image tokens' rows, checked: as many
+     *     pads as the images' merged vision tokens, increasing, inside
+     *     the rows.
+     * @throws std::invalid_argument when the request would not fit a
+     *     frame, std::runtime_error on a failed or wrong reply.
+     */
+    image::QwenImage21EditRows request_edit(TextEditRequest r) const;
+
   private:
     /** @returns A connected socket past the handshake; throws
      *  std::runtime_error. */
@@ -169,8 +214,8 @@ class RemoteTextEncoder final : public image::Flux2TextEncoder {
     TextEncoderLink link_;
 };
 
-/** Qwen-Image 2.1's text encoder on another host, for text to image
- *  (i#1626). */
+/** Qwen-Image 2.1's text encoder on another host, for text to image and
+ *  edits (i#1626). */
 class RemoteQwenImage21Encoder final : public image::QwenImage21TextEncoder {
   public:
     /** As TextEncoderLink's; also throws std::runtime_error when the
@@ -179,10 +224,17 @@ class RemoteQwenImage21Encoder final : public image::QwenImage21TextEncoder {
                              int timeout_ms);
 
     std::uint32_t n_embd() const override { return link_.info().n_embd; }
+    bool has_vision() const override { return link_.info().vision; }
     const std::string& address() const { return link_.address(); }
 
     /** At most kMaxTextLength rows. */
     std::vector<float> encode(std::string_view prompt) const override;
+
+    /** The images go as their RGB bytes; at most edit_rows_cap rows.
+     *  @throws std::invalid_argument without the encoder's tower. */
+    image::QwenImage21EditRows encode_edit(
+        std::string_view prompt, std::span<const image::Rgb8> images,
+        const backend::Ops& op) const override;
 
   private:
     TextEncoderLink link_;

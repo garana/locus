@@ -48,8 +48,8 @@ class QwenImage21Pipeline {
      * @param encoder A text encoder to use instead of the folder's (a
      *     pipeline::RemoteQwenImage21Encoder, i#1626), or null. With
      *     one, a qwen3vl GGUF in dir is unmapped after its header is
-     *     read (its weights never read, not in file_paths()), and the
-     *     pipeline has no vision tower, so it does not edit.
+     *     read (its weights never read, not in file_paths()); the
+     *     pipeline edits when that encoder has the vision tower.
      * @throws gguf::Error on a missing or extra part.
      */
     static std::unique_ptr<QwenImage21Pipeline> load_dir(
@@ -62,8 +62,8 @@ class QwenImage21Pipeline {
         const gguf::GgufFile& text, const gguf::GgufFile& dit,
         const gguf::GgufFile& vae);
 
-    /** As from_parts, with a given text encoder (a remote one, i#1626)
-     *  and no vision tower. @throws gguf::Error on a mismatch. */
+    /** As from_parts, with a given text encoder (a remote one, i#1626).
+     *  @throws gguf::Error on a mismatch. */
     static std::unique_ptr<QwenImage21Pipeline> from_parts(
         std::unique_ptr<QwenImage21TextEncoder> encoder,
         const gguf::GgufFile& dit, const gguf::GgufFile& vae);
@@ -101,8 +101,9 @@ class QwenImage21Pipeline {
     /** @throws std::invalid_argument on a bad request. */
     static void validate(const Request& r);
 
-    /** @returns Whether the text GGUF holds the vision tower (edits). */
-    bool may_edit() const { return vision_ != nullptr; }
+    /** @returns Whether the text encoder, local or remote, has the
+     *  vision tower (edits). */
+    bool may_edit() const { return enc_->has_vision(); }
 
     /**
      * The pipeline's calculate_dimensions: (width, height) of about
@@ -157,7 +158,6 @@ class QwenImage21Pipeline {
     std::unique_ptr<QwenImage21Dit> dit_;
     std::unique_ptr<QwenVae> vae_;
     std::unique_ptr<QwenImageSampler> sampler_;
-    std::unique_ptr<Qwen3Vision> vision_;  ///< null without a tower
 };
 
 }  // namespace locus::image

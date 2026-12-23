@@ -33,9 +33,9 @@ Serves an image model's text encoder for a locus-server started with
 --text-encoder HOST:PORT: FLUX.2's (klein's Qwen3 or dev's Mistral
 GGUF, as convert-flux2.py --text-out writes it), T5-XXL (a t5encoder
 GGUF, for PixArt and FLUX.1; it runs on the best backend here) or
-Qwen-Image 2.1's (convert-qwen-image-21.py --text-out; text to image
-only, edits keep the encoder on the image server). A peer
-sends a prompt, and gets the encoder's rows back. It tokenizes too, so
+Qwen-Image 2.1's (convert-qwen-image-21.py --text-out; edits too when
+the GGUF has the vision tower, which runs on the best backend here). A
+peer sends a prompt, and gets the encoder's rows back. It tokenizes too, so
 the image server needs no text GGUF.
 One connection is served at a time; the others wait in arrival order.
 
@@ -141,8 +141,18 @@ int main(int argc, char** argv) {
                     "encoder (convert-qwen-image-21.py --text-out)");
             }
             qwen21 = std::make_unique<locus::image::LocalQwenImage21Encoder>(g);
-            svc = locus::pipeline::qwen_image_21_service(*qwen21);
-            what = "Qwen-Image 2.1";
+            const auto& be = locus::backend::best_backend();
+            svc = locus::pipeline::qwen_image_21_service(*qwen21, be.ops);
+            what = qwen21->has_vision()
+                       ? "Qwen-Image 2.1, with edits (the vision tower)"
+                       : "Qwen-Image 2.1 (no vision tower: no edits)";
+            if (qwen21->has_vision()) {
+                std::fprintf(stderr,
+                             "locus-text-encoder: the vision tower on the "
+                             "%.*s backend\n",
+                             static_cast<int>(be.name.size()),
+                             be.name.data());
+            }
         } else if (arch == "t5encoder") {
             t5 = std::make_unique<locus::image::LocalT5Encoder>(g);
             const auto& be = locus::backend::best_backend();

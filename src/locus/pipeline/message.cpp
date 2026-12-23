@@ -31,14 +31,18 @@ bool valid_type(std::uint16_t t) {
            t == static_cast<std::uint16_t>(MsgType::kExpertOutBatch) ||
            t == static_cast<std::uint16_t>(MsgType::kTextInfo) ||
            t == static_cast<std::uint16_t>(MsgType::kTextEncode) ||
-           t == static_cast<std::uint16_t>(MsgType::kTextRows);
+           t == static_cast<std::uint16_t>(MsgType::kTextRows) ||
+           t == static_cast<std::uint16_t>(MsgType::kTextEncodeEdit) ||
+           t == static_cast<std::uint16_t>(MsgType::kTextRowsEdit);
 }
 
 // The kinds that carry `token` u32 ids after their floats.
 bool carries_ids(std::uint16_t t) {
     return t == static_cast<std::uint16_t>(MsgType::kExpertCallBatch) ||
            t == static_cast<std::uint16_t>(MsgType::kTextInfo) ||
-           t == static_cast<std::uint16_t>(MsgType::kTextEncode);
+           t == static_cast<std::uint16_t>(MsgType::kTextEncode) ||
+           t == static_cast<std::uint16_t>(MsgType::kTextEncodeEdit) ||
+           t == static_cast<std::uint16_t>(MsgType::kTextRowsEdit);
 }
 
 // Little-endian integer append helpers (portable regardless of host
@@ -97,8 +101,8 @@ bool parse_payload(const char* p, std::uint32_t len, Message& out) {
     const std::int32_t token =
         static_cast<std::int32_t>(get_u32(p + 16));
     const std::uint32_t nf = get_u32(p + 20);
-    // A kExpertCallBatch, kTextInfo or kTextEncode carries token u32 ids
-    // after its floats.
+    // A kExpertCallBatch, kTextInfo, kTextEncode, kTextEncodeEdit or
+    // kTextRowsEdit carries token u32 ids after its floats.
     const bool with_ids = carries_ids(type);
     const std::uint64_t ni =
         with_ids ? static_cast<std::uint32_t>(token) : 0u;
@@ -231,8 +235,9 @@ Message make_expert_out_batch(std::uint64_t request_id, std::uint32_t layer,
 void encode(const Message& m, std::string& out) {
     const std::uint32_t nf = static_cast<std::uint32_t>(m.data.size());
     // A kExpertCallBatch's ids follow its floats as u32 (i#1186), as do
-    // a kTextInfo's and a kTextEncode's (i#1621); its token holds their
-    // count, so the frame length says where they end.
+    // a kTextInfo's and a kTextEncode's (i#1621) and the edit kinds'
+    // (i#1626); its token holds their count, so the frame length says
+    // where they end.
     const bool with_ids = carries_ids(static_cast<std::uint16_t>(m.type));
     const std::uint32_t ni =
         with_ids ? static_cast<std::uint32_t>(m.ids.size()) : 0u;

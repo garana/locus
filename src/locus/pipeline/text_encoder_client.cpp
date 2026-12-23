@@ -40,26 +40,149 @@ const char* read_failure(ReadResult r) {
     }
 }
 
+/** Appends bytes packed 4 a u32, little-endian, the last zero-padded. */
+void pack_bytes(std::span<const std::uint8_t> bytes,
+                std::vector<std::uint32_t>& ids) {
+    for (std::size_t i = 0; i < bytes.size(); i += 4) {
+        std::uint32_t w = 0;
+        for (std::size_t b = 0; b < 4 && i + b < bytes.size(); ++b) {
+            w |= std::uint32_t{bytes[i + b]} << (8 * b);
+        }
+        ids.push_back(w);
+    }
+}
+
+/** Unpacks n bytes from ids starting at word `at`. */
+void unpack_bytes(const std::vector<std::uint32_t>& ids, std::size_t at,
+                  std::uint8_t* out, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i] = static_cast<std::uint8_t>((ids[at + i / 4] >> (8 * (i % 4))) &
+                                           0xff);
+    }
+}
+
+/** @returns The words n bytes take, packed 4 a u32. */
+std::uint64_t words_of(std::uint64_t n) { return (n + 3) / 4; }
+
 }  // namespace
 
 Message make_text_info(const TextInfo& info) {
     Message m;
     m.type = MsgType::kTextInfo;
     m.ids = {kTextInfoVersion, static_cast<std::uint32_t>(info.kind),
-             info.n_embd, info.n_layers, info.pad};
+             info.n_embd,      info.n_layers,
+             info.pad,         info.vision ? 1u : 0u};
     m.token = static_cast<tok::TokenId>(m.ids.size());
     return m;
 }
 
 std::optional<TextInfo> parse_text_info(const Message& m) {
     if (m.type != MsgType::kTextInfo || !m.data.empty() ||
-        m.ids.size() != 5 || m.ids[0] != kTextInfoVersion ||
+        m.ids.size() != 6 || m.ids[0] != kTextInfoVersion ||
         m.ids[1] > static_cast<std::uint32_t>(TextKind::kQwenImage21) ||
-        m.ids[2] == 0 || m.ids[3] == 0) {
+        m.ids[2] == 0 || m.ids[3] == 0 || m.ids[5] > 1) {
         return std::nullopt;
     }
     return TextInfo{static_cast<TextKind>(m.ids[1]), m.ids[2], m.ids[3],
-                    m.ids[4]};
+                    m.ids[4], m.ids[5] == 1};
+}
+
+std::uint32_t edit_rows_cap(std::uint32_t n_embd) {
+    // 64 bytes cover the frame's header fields (24); a row takes n_embd
+    // floats and at most one pad id.
+    return static_cast<std::uint32_t>(
+        (std::uint64_t{max_frame_bytes()} - 64) /
+        ((std::uint64_t{n_embd} + 1) * sizeof(float)));
+}
+
+std::uint64_t text_encode_edit_ids(const TextEditRequest& r) {
+    std::uint64_t n = 3 + 2 * std::uint64_t{r.images.size()} +
+                      words_of(r.prompt.size());
+    for (const image::Rgb8& img : r.images) {
+        n += words_of(std::uint64_t{img.h} * img.w * 3);
+    }
+    return n;
+}
+
+Message make_text_encode_edit(const TextEditRequest& r) {
+    if (r.prompt.size() > kMaxPromptBytes) {
+        throw std::invalid_argument("text encoder: a prompt over 1 MiB");
+    }
+    const std::uint64_t n = text_encode_edit_ids(r);
+    if (n * 4 + 64 > max_frame_bytes()) {
+        throw std::invalid_argument(
+            "text encoder: the edit's images (" +
+            std::to_string(n * 4 / (1024 * 1024)) +
+            " MiB) exceed a pipeline frame");
+    }
+    for (const image::Rgb8& img : r.images) {
+        if (img.rgb.size() != std::uint64_t{img.h} * img.w * 3) {
+            throw std::invalid_argument(
+                "text encoder: an edit image's bytes are not h x w x 3");
+        }
+    }
+    Message m;
+    m.type = MsgType::kTextEncodeEdit;
+    m.position = r.max_length;
+    m.ids.reserve(static_cast<std::size_t>(n));
+    m.ids.push_back(static_cast<std::uint32_t>(r.rule));
+    m.ids.push_back(static_cast<std::uint32_t>(r.images.size()));
+    for (const image::Rgb8& img : r.images) {
+        m.ids.push_back(img.h);
+        m.ids.push_back(img.w);
+    }
+    m.ids.push_back(static_cast<std::uint32_t>(r.prompt.size()));
+    pack_bytes({reinterpret_cast<const std::uint8_t*>(r.prompt.data()),
+                r.prompt.size()},
+               m.ids);
+    for (const image::Rgb8& img : r.images) pack_bytes(img.rgb, m.ids);
+    m.token = static_cast<tok::TokenId>(m.ids.size());
+    return m;
+}
+
+std::optional<TextEditRequest> parse_text_encode_edit(const Message& m) {
+    if (m.type != MsgType::kTextEncodeEdit || !m.data.empty() ||
+        m.ids.size() < 3 || m.position < 1 ||
+        m.position > edit_rows_cap(1) ||
+        m.ids[0] != static_cast<std::uint32_t>(TextRule::kQwenImage21Edit)) {
+        return std::nullopt;
+    }
+    const std::uint32_t n = m.ids[1];
+    if (n == 0 || n > image::kQwenImage21MaxRefs ||
+        m.ids.size() < 3 + 2 * std::size_t{n}) {
+        return std::nullopt;
+    }
+    TextEditRequest r;
+    r.max_length = m.position;
+    r.images.resize(n);
+    std::uint64_t words = 3 + 2 * std::uint64_t{n};
+    for (std::uint32_t i = 0; i < n; ++i) {
+        r.images[i].h = m.ids[2 + 2 * i];
+        r.images[i].w = m.ids[3 + 2 * i];
+        try {
+            image::check_edit_image(r.images[i].h, r.images[i].w);
+        } catch (const std::invalid_argument&) {
+            return std::nullopt;
+        }
+        // In u64: a huge side cannot wrap the product.
+        words += words_of(std::uint64_t{r.images[i].h} * r.images[i].w * 3);
+    }
+    const std::uint32_t nb = m.ids[2 + 2 * std::size_t{n}];
+    if (nb > kMaxPromptBytes) return std::nullopt;
+    words += words_of(nb);
+    if (words != m.ids.size()) return std::nullopt;
+    std::size_t at = 3 + 2 * std::size_t{n};
+    r.prompt.resize(nb);
+    unpack_bytes(m.ids, at, reinterpret_cast<std::uint8_t*>(r.prompt.data()),
+                 nb);
+    at += static_cast<std::size_t>(words_of(nb));
+    for (image::Rgb8& img : r.images) {
+        const std::size_t bytes = std::size_t{img.h} * img.w * 3;
+        img.rgb.resize(bytes);
+        unpack_bytes(m.ids, at, img.rgb.data(), bytes);
+        at += static_cast<std::size_t>(words_of(bytes));
+    }
+    return r;
 }
 
 bool text_rows_fit(std::uint32_t max_length, std::uint64_t row_floats) {
@@ -215,6 +338,46 @@ std::vector<std::vector<float>> TextEncoderLink::request(
     return out;
 }
 
+image::QwenImage21EditRows TextEncoderLink::request_edit(
+    TextEditRequest r) const {
+    const std::uint32_t n_embd = info_.n_embd;
+    r.max_length = edit_rows_cap(n_embd);
+    // The pads the reply must hold: each image's merged vision tokens.
+    std::uint64_t want_pads = 0;
+    for (const image::Rgb8& img : r.images) {
+        want_pads += std::uint64_t{img.h / image::kQwenImage21EditUnit} *
+                     (img.w / image::kQwenImage21EditUnit);
+    }
+    const Message req = make_text_encode_edit(r);  // throws past a frame
+    const FdCloser c{dial()};
+    if (!write_message(c.fd, req)) {
+        throw std::runtime_error("text encoder at " + addr_ +
+                                 ": cannot send the edit");
+    }
+    // At most max_length rows and a pad id each; a longer frame is
+    // refused unread (i#850).
+    const std::uint64_t cap =
+        std::uint64_t{r.max_length} * (std::uint64_t{n_embd} + 1);
+    Message in;
+    const auto res = read_message(c.fd, in, static_cast<std::uint32_t>(cap));
+    if (res != ReadResult::kOk) {
+        throw std::runtime_error("text encoder at " + addr_ + " " +
+                                 read_failure(res));
+    }
+    bool ok = in.type == MsgType::kTextRowsEdit && in.position >= 1 &&
+              in.position <= r.max_length &&
+              in.data.size() == std::uint64_t{in.position} * n_embd &&
+              in.ids.size() == want_pads;
+    for (std::size_t i = 0; ok && i < in.ids.size(); ++i) {
+        ok = in.ids[i] < in.position && (i == 0 || in.ids[i - 1] < in.ids[i]);
+    }
+    if (!ok) {
+        throw std::runtime_error("text encoder at " + addr_ +
+                                 ": an edit reply of the wrong kind or size");
+    }
+    return {std::move(in.data), std::move(in.ids)};
+}
+
 RemoteTextEncoder::RemoteTextEncoder(std::string host, int port,
                                      std::string key, int timeout_ms)
     : link_(std::move(host), port, std::move(key), timeout_ms) {
@@ -281,6 +444,30 @@ std::vector<float> RemoteQwenImage21Encoder::encode(
     q.max_length = kMaxTextLength;
     auto rows = link_.request({&q, 1}, n_embd());
     return std::move(rows[0]);
+}
+
+image::QwenImage21EditRows RemoteQwenImage21Encoder::encode_edit(
+    std::string_view prompt, std::span<const image::Rgb8> images,
+    const backend::Ops& /*op*/) const {
+    if (!has_vision()) {
+        throw std::invalid_argument(
+            "qwen image 21: the text encoder at " + address() +
+            " has no vision tower, so it does not edit");
+    }
+    if (images.empty() || images.size() > image::kQwenImage21MaxRefs) {
+        throw std::invalid_argument(
+            "qwen image 21: an edit takes 1 to 10 images");
+    }
+    for (const image::Rgb8& img : images) {
+        image::check_edit_image(img.h, img.w);
+    }
+    if (prompt.size() > kMaxPromptBytes) {
+        throw std::invalid_argument("qwen image 21: a prompt over 1 MiB");
+    }
+    TextEditRequest r;
+    r.prompt = std::string(prompt);
+    r.images.assign(images.begin(), images.end());
+    return link_.request_edit(std::move(r));
 }
 
 RemoteT5Encoder::RemoteT5Encoder(std::string host, int port, std::string key,

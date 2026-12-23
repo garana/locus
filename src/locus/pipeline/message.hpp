@@ -60,6 +60,17 @@ enum class MsgType : std::uint16_t {
                        *   row count (at most max_length), data = those
                        *   rows (k x n_embd floats, or n_embd for T5),
                        *   token-major. */
+    kTextEncodeEdit = 12, /**< Encode an edit's prompt and its resized
+                       *   images (i#1626): position = max_length, token
+                       *   = n u32 ids: the rule, the image count n,
+                       *   n (h, w) pairs, the prompt's byte length and
+                       *   bytes packed 4 a u32, then each image's h x w
+                       *   x 3 RGB bytes packed 4 a u32 (the last
+                       *   zero-padded). */
+    kTextRowsEdit = 13, /**< The reply to a kTextEncodeEdit: position =
+                       *   its row count, data = those rows (n_embd
+                       *   floats each), ids = the image tokens' rows,
+                       *   increasing. */
 };
 
 /** Most (expert, hidden state) pairs in one kExpertCallBatch: a larger

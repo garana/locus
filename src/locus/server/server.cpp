@@ -1615,7 +1615,8 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
         } else if (qwen21) {
             // Qwen-Image 2.1: a qwen_image_21, a qwen3vl and a
             // qwen_image_vae GGUF (convert-qwen-image-21.py). With
-            // --text-encoder, text to image only (no vision tower here).
+            // --text-encoder, edits run when that encoder has the vision
+            // tower (its kTextInfo says so).
             std::unique_ptr<image::QwenImage21TextEncoder> enc;
             if (!opt_.text_encoder.empty()) {
                 enc = std::make_unique<pipeline::RemoteQwenImage21Encoder>(
