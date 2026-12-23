@@ -1,6 +1,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "locus/backend/cuda_seq.hpp"
 #include "locus/backend/metal/seq.hpp"
 #include "locus/backend/vulkan_seq.hpp"
 #include "locus/image/mmdit_vulkan.hpp"
@@ -49,6 +50,12 @@ template std::vector<float> QwenImageDit::forward_gpu<backend::VulkanSeq>(
     const std::vector<float>& cosv, const std::vector<float>& sinv,
     Trace* trace) const;
 template std::vector<float> QwenImageDit::forward_gpu<backend::metal::Seq>(
+    std::span<const float> x, std::uint32_t n_img,
+    std::span<const float> text_normed, std::uint32_t n_txt,
+    const std::vector<float>& st, std::uint32_t n_ref,
+    const std::vector<float>& cosv, const std::vector<float>& sinv,
+    Trace* trace) const;
+template std::vector<float> QwenImageDit::forward_gpu<backend::CudaSeq>(
     std::span<const float> x, std::uint32_t n_img,
     std::span<const float> text_normed, std::uint32_t n_txt,
     const std::vector<float>& st, std::uint32_t n_ref,

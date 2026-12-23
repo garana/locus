@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "locus/backend/cuda_seq.hpp"
 #include "locus/backend/metal/matvec.hpp"
 #include "locus/backend/metal/seq.hpp"
 #include "locus/backend/variants.hpp"
@@ -275,15 +276,21 @@ std::vector<float> QwenImageDit::forward(std::span<const float> x,
                     backend::VulkanSeq::available();
     const bool mt = &op == &backend::metal::image_ops() &&
                     backend::metal::Seq::available();
-    if (vk || mt) {
+    const bool cu = &op == &backend::cuda_image_ops() &&
+                    backend::CudaSeq::available();
+    if (vk || mt || cu) {
         const char* env = std::getenv("LOCUS_QWEN_IMAGE_GPU");
         if (env == nullptr || std::string(env) != "0") {
-            return vk ? forward_gpu<backend::VulkanSeq>(x, n_img, tn, n_txt, st,
-                                                        n_ref, cosv, sinv,
-                                                        trace)
-                      : forward_gpu<backend::metal::Seq>(x, n_img, tn, n_txt,
-                                                         st, n_ref, cosv, sinv,
-                                                         trace);
+            if (vk) {
+                return forward_gpu<backend::VulkanSeq>(
+                    x, n_img, tn, n_txt, st, n_ref, cosv, sinv, trace);
+            }
+            if (cu) {  // i#1613
+                return forward_gpu<backend::CudaSeq>(
+                    x, n_img, tn, n_txt, st, n_ref, cosv, sinv, trace);
+            }
+            return forward_gpu<backend::metal::Seq>(x, n_img, tn, n_txt, st,
+                                                    n_ref, cosv, sinv, trace);
         }
     }
 

@@ -87,9 +87,10 @@ class QwenImageDit {
      * @param n_txt Text tokens, at least 1.
      * @param sigma The noise level in [0, 1] (the pipeline's t / 1000).
      * @param op The backend ops the matrices run on. With
-     *     backend::vulkan_image_ops() the whole call runs on the GPU
-     *     (resident activations, one upload and one readback), unless
-     *     LOCUS_QWEN_IMAGE_GPU=0 keeps it per op.
+     *     backend::vulkan_image_ops() (or the Metal or CUDA image ops)
+     *     the whole call runs on the GPU (resident activations, one
+     *     upload and one readback), unless LOCUS_QWEN_IMAGE_GPU=0 keeps
+     *     it per op.
      * @param trace When not null, receives the intermediate states.
      * @returns One out_channels() row per image token, token-major (the
      *     pipeline keeps the first segment's).
@@ -117,8 +118,8 @@ class QwenImageDit {
               std::vector<float>& sin_out) const;
 
   private:
-    /** forward() with every block on the GPU sequence Seq (VulkanSeq or
-     *  metal::Seq; qwen_image_dit_vulkan.cpp):
+    /** forward() with every block on the GPU sequence Seq (VulkanSeq,
+     *  metal::Seq or CudaSeq; qwen_image_dit_vulkan.cpp):
      *  text_normed is the text rows after txt_norm, st silu of the
      *  conditioning vector (2 w with n_ref > 0: the last n_ref image
      *  rows take the second half, zero_cond_t), cosv / sinv the RoPE

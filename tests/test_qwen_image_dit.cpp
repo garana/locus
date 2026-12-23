@@ -94,6 +94,10 @@ std::vector<Leg> legs(double cpu_bound) {
     if (locus::backend::metal::Seq::available()) {
         v.push_back({"metal", &locus::backend::metal::image_ops(), 1e-3});
     }
+    // The whole-step CUDA forward (CudaSeq, i#1613).
+    if (locus::backend::cuda_backend_usable()) {
+        v.push_back({"cuda", &locus::backend::cuda_image_ops(), 1e-3});
+    }
     return v;
 }
 
