@@ -309,4 +309,22 @@ std::string gpu_idle_warning(bool defaulted, const Backend& picked,
     return {};
 }
 
+const Ops& cuda_image_ops() {
+    // Not the cuda backend entry's Ops: the image models test for this
+    // object to run their convs and token-major linears on CUDA too
+    // (i#1610), as for vulkan_image_ops. No Q8_K, KV or pool hooks: the
+    // image models use none.
+    static const Ops ops{.matvec = &matvec_cuda,
+                         .dequant_row = &dequant_row,
+                         .matvec_batch = &matvec_batch_cuda,
+                         .self_parallel = true,
+                         .alloc_kv = nullptr,
+                         .free_kv = nullptr,
+                         .prefetch = nullptr,
+                         .evict = nullptr,
+                         .pool_budget = nullptr,
+                         .pool_expect = nullptr};
+    return ops;
+}
+
 }  // namespace locus::backend

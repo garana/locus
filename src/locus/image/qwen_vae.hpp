@@ -159,6 +159,10 @@ class QwenVae {
     /** Set by a call on the Vulkan image ops (see ~QwenVae); atomic, as
      *  encode / decode are const and may run on several threads. */
     mutable Flag gpu_used_;
+    /** Set by a call on the CUDA image ops: ~QwenVae then drops the
+     *  conv weights' pages from the CUDA pool, keyed by these vectors'
+     *  addresses, which a later allocation may reuse. */
+    mutable Flag cuda_used_;
 
     std::uint32_t z_ = 0, downs_ = 0;
     std::uint32_t in_ch_ = 3, out_ch_ = 3;  ///< image channels

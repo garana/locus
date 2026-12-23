@@ -319,21 +319,44 @@ bool run_conv2d_dev(std::span<const float> in, std::uint32_t in_ch,
     if (blocks > 0x7fffffffu) {
         return false;  // past sm_50's gridDim.x limit (2^31 - 1)
     }
-    ConvBufs d;
-    if (!d.upload(in, weight, bias, out.size())) {
-        return false;
+    // The weight and bias come from the weight pool by host pointer
+    // (i#1610), as conv2d_vulkan caches them, so a VAE's convs upload
+    // each weight once; one the pool cannot hold is copied for the call.
+    const float* dw = cuda_dev_const(weight.data(), weight.size());
+    const float* db =
+        bias.empty() ? nullptr : cuda_dev_const(bias.data(), bias.size());
+    DevBuf din, dout, wcopy, bcopy;
+    bool ok = din.alloc(in.size() * sizeof(float)) &&
+              dout.alloc(out.size() * sizeof(float)) &&
+              cuda_ok(cudaMemcpy(din.p, in.data(), in.size() * sizeof(float),
+                                 cudaMemcpyHostToDevice));
+    if (ok && dw == nullptr) {
+        ok = wcopy.alloc(weight.size() * sizeof(float)) &&
+             cuda_ok(cudaMemcpy(wcopy.p, weight.data(),
+                                weight.size() * sizeof(float),
+                                cudaMemcpyHostToDevice));
+        dw = static_cast<const float*>(wcopy.p);
     }
-    conv2d_kernel<<<static_cast<unsigned>(blocks),
-                    static_cast<unsigned>(threads)>>>(
-        static_cast<const float*>(d.in.p), static_cast<const float*>(d.w.p),
-        d.bias, static_cast<float*>(d.out.p), in_h, in_w, out_ch, out_h,
-        out_w, kh, kw, stride, pad, icg, ocg);
-    if (!cuda_ok(cudaGetLastError()) || !sync_counted()) {
-        return false;
+    if (ok && !bias.empty() && db == nullptr) {
+        ok = bcopy.alloc(bias.size() * sizeof(float)) &&
+             cuda_ok(cudaMemcpy(bcopy.p, bias.data(),
+                                bias.size() * sizeof(float),
+                                cudaMemcpyHostToDevice));
+        db = static_cast<const float*>(bcopy.p);
     }
-    return cuda_ok(cudaMemcpy(out.data(), d.out.p,
-                              out.size() * sizeof(float),
-                              cudaMemcpyDeviceToHost));
+    if (ok) {
+        conv2d_kernel<<<static_cast<unsigned>(blocks),
+                        static_cast<unsigned>(threads)>>>(
+            static_cast<const float*>(din.p), dw, db,
+            static_cast<float*>(dout.p), in_h, in_w, out_ch, out_h, out_w,
+            kh, kw, stride, pad, icg, ocg);
+        ok = cuda_ok(cudaGetLastError()) && sync_counted() &&
+             cuda_ok(cudaMemcpy(out.data(), dout.p,
+                                out.size() * sizeof(float),
+                                cudaMemcpyDeviceToHost));
+    }
+    cuda_dev_finish();  // after the sync: unpins the weight and bias
+    return ok;
 }
 
 }  // namespace

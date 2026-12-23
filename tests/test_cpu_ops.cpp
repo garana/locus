@@ -3521,6 +3521,15 @@ TEST_CASE("conv2d_cuda is bit-identical to conv2d", "[conv2d][cuda]") {
         std::vector<float> got(ref.size(), -1.0f);
         conv2d(in, c.in_ch, c.in_h, c.in_w, w, c.out_ch, c.kh, c.kw, bias,
                c.stride, c.pad, c.groups, ref);
+        // The weight pool keys the conv weight by its host address
+        // (i#1610), which the next case's vector may reuse: drop it.
+        cuda_pool_reset();
+        conv2d_cuda(in, c.in_ch, c.in_h, c.in_w, w, c.out_ch, c.kh, c.kw,
+                    bias, c.stride, c.pad, c.groups, got);
+        REQUIRE(std::memcmp(ref.data(), got.data(),
+                            ref.size() * sizeof(float)) == 0);
+        // Again on the cached weight and bias.
+        std::fill(got.begin(), got.end(), -1.0f);
         conv2d_cuda(in, c.in_ch, c.in_h, c.in_w, w, c.out_ch, c.kh, c.kw,
                     bias, c.stride, c.pad, c.groups, got);
         REQUIRE(std::memcmp(ref.data(), got.data(),

@@ -152,6 +152,9 @@ std::vector<float> conv2d(const Conv& c, std::span<const float> x,
     if (&op == &backend::vulkan_image_ops()) {
         backend::conv2d_vulkan(x, c.in, h, w, c.w, c.out, c.k, c.k, c.b,
                                stride, pad, 1, out);
+    } else if (&op == &backend::cuda_image_ops()) {
+        backend::conv2d_cuda(x, c.in, h, w, c.w, c.out, c.k, c.k, c.b,
+                             stride, pad, 1, out);
     } else if (&op == &backend::metal::image_ops() &&
                backend::metal::conv2d(x, c.in, h, w, c.w, c.out, c.k, c.k,
                                       c.b, stride, pad, 1, out)) {
@@ -497,6 +500,19 @@ QwenVae QwenVae::load(const gguf::GgufFile& g) {
 std::uint32_t QwenVae::scale() const { return 1u << downs_; }
 
 QwenVae::~QwenVae() {
+    if (cuda_used_.v.load()) {
+        // The pool keys each conv weight by its vector's address (i#1610).
+        each_conv([](const Conv& k) {
+            for (const auto* v : {&k.w, &k.b}) {
+                if (!v->empty()) {
+                    backend::cuda_evict(backend::Mat{
+                        gguf::TensorType::kF32,
+                        reinterpret_cast<const std::byte*>(v->data()), 1,
+                        static_cast<std::uint32_t>(v->size())});
+                }
+            }
+        });
+    }
     if (!gpu_used_.v.load()) return;
     // vulkan_release_weights throws inside an open batch; a destructor
     // must not throw (it may run while unwinding), so such a release is
@@ -616,6 +632,7 @@ std::vector<float> QwenVae::encode(std::span<const float> chw,
             "scale()");
     }
     if (&op == &backend::vulkan_image_ops()) gpu_used_.v.store(true);
+    if (&op == &backend::cuda_image_ops()) cuda_used_.v.store(true);
     std::uint32_t c = enc_in_.out;
     auto x = run(enc_, conv2d(enc_in_, chw, h, w, 1, 1, op), c, h, w, op);
     x = conv2d(enc_out_, norm(x, enc_norm_, c, std::size_t{h} * w, true),
@@ -632,6 +649,7 @@ std::vector<float> QwenVae::decode(std::span<const float> z, std::uint32_t h,
         throw std::invalid_argument("qwen vae: need [z_dim][h][w]");
     }
     if (&op == &backend::vulkan_image_ops()) gpu_used_.v.store(true);
+    if (&op == &backend::cuda_image_ops()) cuda_used_.v.store(true);
     auto x = conv2d(post_quant_, z, h, w, 1, 0, op);
     std::uint32_t c = dec_in_.out;
     x = run(dec_, conv2d(dec_in_, x, h, w, 1, 1, op), c, h, w, op);

@@ -82,6 +82,10 @@ std::vector<Leg> legs() {
     if (locus::backend::metal::Context::usable()) {
         v.push_back({"metal", &locus::backend::metal::image_ops(), 1e-4});
     }
+    // The CUDA image ops' convs (i#1610), in conv2d's sum order.
+    if (locus::backend::cuda_backend_usable()) {
+        v.push_back({"cuda", &locus::backend::cuda_image_ops(), 1e-4});
+    }
     return v;
 }
 

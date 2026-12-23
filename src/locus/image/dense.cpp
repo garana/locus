@@ -47,9 +47,14 @@ void linear(const backend::Ops& op, const backend::Mat& w,
             std::span<const float> b, std::span<const float> x,
             std::uint32_t n, std::span<float> out) {
     const std::uint32_t rows = w.rows, cols = w.cols;
-    if (&op == &backend::vulkan_image_ops()) {
+    const bool vk = &op == &backend::vulkan_image_ops();
+    if (vk || &op == &backend::cuda_image_ops()) {
         // Token-major straight from the GPU, then the bias.
-        backend::vulkan_linear_tokens(w, x, n, out);
+        if (vk) {
+            backend::vulkan_linear_tokens(w, x, n, out);
+        } else {
+            backend::cuda_linear_tokens(w, x, n, out);
+        }
         if (!b.empty()) {
             parallel(n, [&](std::size_t t) {
                 float* o = &out[t * rows];

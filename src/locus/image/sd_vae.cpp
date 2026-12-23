@@ -236,6 +236,9 @@ struct SdVaeDecoder::Run {
         if (&op == &backend::vulkan_image_ops()) {
             backend::conv2d_vulkan(x->data, x->ch, x->h, x->w, wt, out_ch, k,
                                    k, bs, stride, pad, 1, o.data);
+        } else if (&op == &backend::cuda_image_ops()) {
+            backend::conv2d_cuda(x->data, x->ch, x->h, x->w, wt, out_ch, k, k,
+                                 bs, stride, pad, 1, o.data);
         } else if (&op == &backend::metal::image_ops() &&
                    backend::metal::conv2d(x->data, x->ch, x->h, x->w, wt,
                                           out_ch, k, k, bs, stride, pad, 1,

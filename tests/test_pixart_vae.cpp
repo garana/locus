@@ -76,6 +76,11 @@ TEST_CASE("vae decoder matches torch on a synthetic model",
         const auto gpu = vae.decode(z, 8, 8, locus::backend::vulkan_image_ops());
         REQUIRE(rel_error(gpu, ref) <= 1e-5);
     }
+    // The CUDA convolutions and linears (i#1610).
+    if (locus::backend::cuda_backend_usable()) {
+        const auto gpu = vae.decode(z, 8, 8, locus::backend::cuda_image_ops());
+        REQUIRE(rel_error(gpu, ref) <= 1e-5);
+    }
     REQUIRE_THROWS_AS(vae.decode(z, 4, 8, op), std::invalid_argument);
     // latent_fits: at most 256 a side and 128^2 positions.
     const std::vector<float> wide(std::size_t{4} * 257 * 1);
@@ -103,6 +108,9 @@ TEST_CASE("pixart vae decode matches the reference image",
         {"cpu", &locus::backend::best_backend().ops}};
     if (locus::backend::vulkan_backend_usable()) {
         legs.push_back({"vulkan", &locus::backend::vulkan_image_ops()});
+    }
+    if (locus::backend::cuda_backend_usable()) {  // i#1610
+        legs.push_back({"cuda", &locus::backend::cuda_image_ops()});
     }
     if (locus::backend::metal::Context::usable()) {
         legs.push_back({"metal", &locus::backend::metal::image_ops()});
@@ -174,6 +182,9 @@ TEST_CASE("flux2 vae decode_packed matches diffusers",
     if (locus::backend::vulkan_backend_usable()) {
         legs.push_back({"vulkan", &locus::backend::vulkan_image_ops()});
     }
+    if (locus::backend::cuda_backend_usable()) {  // i#1610
+        legs.push_back({"cuda", &locus::backend::cuda_image_ops()});
+    }
     if (locus::backend::metal::Context::usable()) {
         legs.push_back({"metal", &locus::backend::metal::image_ops()});
     }
@@ -227,6 +238,9 @@ TEST_CASE("flux2 vae encode_packed matches diffusers",
         {"cpu", &locus::backend::best_backend().ops}};
     if (locus::backend::vulkan_backend_usable()) {
         legs.push_back({"vulkan", &locus::backend::vulkan_image_ops()});
+    }
+    if (locus::backend::cuda_backend_usable()) {  // i#1610
+        legs.push_back({"cuda", &locus::backend::cuda_image_ops()});
     }
     if (locus::backend::metal::Context::usable()) {
         legs.push_back({"metal", &locus::backend::metal::image_ops()});

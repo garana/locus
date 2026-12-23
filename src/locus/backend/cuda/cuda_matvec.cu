@@ -5781,6 +5781,36 @@ bool cuda_dev_matvec_batch(const Mat& w, const float* dx, float* dout,
     return cuda_ok(cudaGetLastError());
 }
 
+void cuda_linear_tokens(const Mat& w, std::span<const float> x,
+                        std::uint32_t n, std::span<float> out) {
+    ensure_device();
+    const std::size_t xn = std::size_t{n} * w.cols;
+    const std::size_t on = std::size_t{n} * w.rows;
+    if (n == 0) {
+        return;
+    }
+    float* dx = cuda_dev_alloc(xn);
+    float* dout = cuda_dev_alloc(on);
+    float* scratch =
+        cuda_dev_alloc(std::size_t{w.rows} * std::min(n, kMaxBatch));
+    bool ok = dx != nullptr && dout != nullptr && scratch != nullptr &&
+              cuda_dev_upload(dx, x.data(), xn) &&
+              cuda_dev_matvec_batch(w, dx, dout, n, scratch) &&
+              cuda_dev_download(out.data(), dout, on);
+    ok = cuda_dev_finish() && ok;  // unpins w; the download waited
+    cuda_dev_free(dx);
+    cuda_dev_free(dout);
+    cuda_dev_free(scratch);
+    if (!ok) {
+        // No device path for w (or a device error): per token, which
+        // falls back to the scalar matvec itself.
+        for (std::uint32_t t = 0; t < n; ++t) {
+            matvec_cuda(w, x.subspan(std::size_t{t} * w.cols, w.cols),
+                        out.subspan(std::size_t{t} * w.rows, w.rows));
+        }
+    }
+}
+
 bool cuda_dev_rmsnorm(const float* dx, const float* dw, float eps,
                       float* dout, std::uint32_t n, std::uint32_t tokens) {
     const ProfScope prof("rmsnorm");

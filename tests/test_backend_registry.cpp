@@ -1410,6 +1410,75 @@ TEST_CASE("a handled CUDA allocation failure does not fail the next launch",
     cuda_dev_free(scratch);
 }
 
+// i#1610: cuda_linear_tokens writes token-major rows: the batch kernels
+// (BF16), the prefill GEMM (Q8_0 from 32 tokens), the per-token kernel
+// (F32), and the host path for a weight the device cannot take (an odd
+// BF16 width), each against the scalar matvec per token.
+TEST_CASE("cuda_linear_tokens matches the scalar matvec per token",
+          "[backend]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    using TT = locus::gguf::TensorType;
+    std::mt19937 rng(1610);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    struct Case {
+        TT type;
+        std::uint32_t rows, cols;
+    };
+    for (const Case c : {Case{TT::kBF16, 70, 256}, Case{TT::kQ8_0, 40, 256},
+                         Case{TT::kF32, 33, 100}, Case{TT::kBF16, 9, 67}}) {
+        for (const std::uint32_t n : {1u, 5u, 40u}) {
+            INFO("type " << static_cast<int>(c.type) << " rows " << c.rows
+                         << " cols " << c.cols << " n " << n);
+            std::vector<std::byte> w;
+            if (c.type == TT::kQ8_0) {
+                std::uniform_int_distribution<int> q(-127, 127);
+                for (std::uint32_t b = 0; b < c.rows * (c.cols / 32); ++b) {
+                    const std::uint16_t d = f32_to_f16(0.01f);
+                    const auto* dp = reinterpret_cast<const std::byte*>(&d);
+                    w.insert(w.end(), dp, dp + 2);
+                    for (int i = 0; i < 32; ++i) {
+                        w.push_back(static_cast<std::byte>(
+                            static_cast<std::int8_t>(q(rng))));
+                    }
+                }
+            } else {
+                const std::size_t count = std::size_t{c.rows} * c.cols;
+                for (std::size_t i = 0; i < count; ++i) {
+                    const float f = dist(rng);
+                    std::uint32_t u;
+                    std::memcpy(&u, &f, 4);
+                    if (c.type == TT::kF32) {
+                        const auto* p = reinterpret_cast<const std::byte*>(&f);
+                        w.insert(w.end(), p, p + 4);
+                    } else {
+                        const auto h = static_cast<std::uint16_t>(u >> 16);
+                        const auto* p = reinterpret_cast<const std::byte*>(&h);
+                        w.insert(w.end(), p, p + 2);
+                    }
+                }
+            }
+            std::vector<float> x(std::size_t{n} * c.cols);
+            for (auto& v : x) {
+                v = dist(rng);
+            }
+            const Mat m{c.type, w.data(), c.rows, c.cols};
+            cuda_pool_reset();  // w's address may be the last case's
+            std::vector<float> got(std::size_t{n} * c.rows, -9.0f);
+            cuda_linear_tokens(m, x, n, got);
+            std::vector<float> want(c.rows);
+            for (std::uint32_t t = 0; t < n; ++t) {
+                matvec(m, {x.data() + std::size_t{t} * c.cols, c.cols}, want);
+                for (std::uint32_t r = 0; r < c.rows; ++r) {
+                    REQUIRE(got[std::size_t{t} * c.rows + r] ==
+                            Catch::Approx(want[r]).epsilon(1e-4).margin(2e-4));
+                }
+            }
+        }
+    }
+}
+
 // R16 ggml-parity: the CUDA Q8_K-activation dot must match the scalar
 // matvec_q8k bit-for-bit (same host quant, same accumulation order).
 TEST_CASE("cuda q8k matvec matches scalar q8k (all QK_K types)",
