@@ -50,6 +50,15 @@ class LocalQwenImage21Encoder final : public QwenImage21TextEncoder {
     std::uint32_t n_embd() const override;
     std::vector<float> encode(std::string_view prompt) const override;
 
+    /**
+     * As encode, refusing a prompt of more than max_rows rows after it
+     * is tokenized and before any layer runs.
+     *
+     * @throws std::invalid_argument naming the row count and the limit.
+     */
+    std::vector<float> encode(std::string_view prompt,
+                              std::uint32_t max_rows) const;
+
     /** @returns The tokenizer, for edits' image-conditioned prompts. */
     const tok::Tokenizer& tokenizer() const { return *tok_; }
     /** @returns The language model, for edits. */

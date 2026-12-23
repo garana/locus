@@ -67,7 +67,8 @@ class QwenImage21Service final : public TextEncodeService {
         return r.rule == TextRule::kQwenImage21 ? enc_.n_embd() : 0;
     }
     std::vector<float> encode(const TextRequest& r) const override {
-        return enc_.encode(r.prompt);
+        // Refused after tokenizing, before the LM runs (i#1626).
+        return enc_.encode(r.prompt, r.max_length);
     }
 
   private:

@@ -599,6 +599,34 @@ TEST_CASE("qwen image 21 with a remote text encoder",
         CHECK(remote.encode(prompt) == want);
     }
 
+    SECTION("a prompt past max_length is refused before the encode") {
+        const std::string prompt = "A red fox in fresh snow, morning light";
+        const std::size_t rows = enc.encode(prompt).size() / enc.n_embd();
+        REQUIRE(rows > 3);
+        CHECK_NOTHROW(enc.encode(prompt, static_cast<std::uint32_t>(rows)));
+        // The refusal comes from the row count of prompt_ids, before
+        // embed runs a layer.
+        CHECK_THROWS_WITH(
+            enc.encode(prompt, 3),
+            Catch::Matchers::ContainsSubstring("past the limit of 3"));
+        // Over the wire: the encoder closes the connection.
+        const int fd = lp::connect_to("127.0.0.1", host.port(), 2000);
+        REQUIRE(fd >= 0);
+        lp::set_recv_timeout(fd, 5000);
+        REQUIRE(lp::handshake_connect(fd, "a shared test key 0123456789abcdef",
+                                      5000));
+        lp::TextRequest q;
+        q.rule = lp::TextRule::kQwenImage21;
+        q.prompt = prompt;
+        q.max_length = 3;
+        REQUIRE(lp::write_message(fd, lp::make_text_encode(q)));
+        lp::Message in;
+        CHECK(lp::read_message(fd, in) == lp::ReadResult::kEof);
+        ::close(fd);
+        // The next client is served.
+        CHECK(remote.encode("a") == enc.encode("a"));
+    }
+
     SECTION("the pipeline's image") {
         const fs::path d =
             fs::temp_directory_path() / "locus_qwen21_remote_text";

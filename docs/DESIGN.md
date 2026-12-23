@@ -1356,7 +1356,8 @@ T5 or Qwen-Image 2.1), n_embd, n_layers and the pad id), kTextEncode
 FLUX.1's or Qwen-Image 2.1's), the taps and the UTF-8 prompt packed
 four bytes a u32 in the ids) and kTextRows (its row count in position,
 then the rows: taps × n_embd floats each for FLUX.2, n_embd for the
-others; at most 4096 rows for Qwen-Image 2.1, 64 MiB). At startup the
+others; at most 4096 rows for Qwen-Image 2.1, 64 MiB, and a longer
+prompt is refused once tokenized, before a layer runs). At startup the
 server probes the encoder
 and runs the checks it runs on a local text GGUF (the encoder's kind
 against the model, dev's encoder with dev's DiT, the width against
