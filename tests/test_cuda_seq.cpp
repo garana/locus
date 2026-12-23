@@ -113,6 +113,7 @@ TEST_CASE("CudaSeq ops match CPU references", "[cuda]") {
                 const std::uint32_t rows = 200;
                 const auto wv = seq_weights(ty, rows, d, 5);
                 const Mat w{ty, wv.data(), rows, d};
+                locus::backend::cuda_pool_reset();  // as below
                 const auto b = rnd(rows);
                 q.write(0, 0, x);
                 q.linear(w, b, xr, CudaSeq::Rows{2, pad, rows + pad}, n);
@@ -141,6 +142,7 @@ TEST_CASE("CudaSeq ops match CPU references", "[cuda]") {
         const std::uint32_t rows = 64;
         const auto wv = seq_weights(TensorType::kBF16, rows, d, 6);
         const Mat w{TensorType::kBF16, wv.data(), rows, d};
+        locus::backend::cuda_pool_reset();
         q.write(0, 0, x);
         q.write(2, 0, y);
         q.linear_add(w, xr, orr, n, 0.5f);
@@ -163,6 +165,10 @@ TEST_CASE("CudaSeq ops match CPU references", "[cuda]") {
                 CAPTURE(static_cast<int>(ty), rank);
                 const auto wv = seq_weights(ty, rows, rank, rank + 7);
                 const Mat w{ty, wv.data(), rows, rank};
+                // The pool keys a weight by its host address, which the
+                // next vector may reuse (F16 and BF16 at one rank are
+                // the same size): drop the last weight's page.
+                locus::backend::cuda_pool_reset();
                 q.write(0, 0, x);
                 q.write(2, 0, y);
                 q.linear_add(w, {0, off, rank}, orr, n, 0.75f);
