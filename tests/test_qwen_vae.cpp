@@ -7,9 +7,11 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "gguf_builder.hpp"
 #include "locus/backend/metal/context.hpp"
 #include "locus/backend/metal/matvec.hpp"
 #include "locus/backend/registry.hpp"
@@ -142,6 +144,41 @@ TEST_CASE("qwen vae rejects bad sizes", "[qwen-vae][image]") {
     REQUIRE_THROWS_AS(v.encode(img, 30, 32), std::invalid_argument);
     std::vector<float> z(3);
     REQUIRE_THROWS_AS(v.decode(z, 1, 1), std::invalid_argument);
+}
+
+// R55: a channel width (base_dim * a dim_mult entry) past 2^16, or one
+// that wrapped to 0 in 32 bits, divided by zero in the convs; a size
+// past 2^16 is refused, before any tensor is read.
+TEST_CASE("qwen vae refuses widths past 2^16", "[qwen-vae][image]") {
+    const auto header = [](std::uint32_t base, std::int32_t m) {
+        GgufBuilder b;
+        b.header(0, 7);
+        b.kv_string("general.architecture", "qwen_image_vae");
+        b.kv_u32("qwen_image_vae.base_dim", base);
+        b.kv_u32("qwen_image_vae.z_dim", 1);
+        b.kv_u32("qwen_image_vae.num_res_blocks", 1);
+        const std::int32_t mult[] = {1, m};
+        b.kv_i32_array("qwen_image_vae.dim_mult", mult);
+        const float zero[] = {0.0f};
+        b.kv_f32_array("qwen_image_vae.latents_mean", zero);
+        const float one[] = {1.0f};
+        b.kv_f32_array("qwen_image_vae.latents_std", one);
+        b.pad();
+        const auto span = b.bytes();
+        return std::vector<std::byte>(span.begin(), span.end());
+    };
+    // 96 * 700 = 67200 channels; 65536 * 65537 wraps 32 bits to 65536.
+    for (const auto& [base, m] :
+         {std::pair<std::uint32_t, std::int32_t>{96, 700},
+          {65536, 65537}}) {
+        const auto bytes = header(base, m);
+        CHECK_THROWS_WITH(
+            QwenVae::load(locus::gguf::GgufFile::parse(bytes)),
+            Catch::Matchers::ContainsSubstring("bad dim_mult"));
+    }
+    const auto big = header((1u << 16) + 1, 1);
+    CHECK_THROWS_WITH(QwenVae::load(locus::gguf::GgufFile::parse(big)),
+                      Catch::Matchers::ContainsSubstring("base_dim"));
 }
 
 // i#531 VALUES, with the real VAE: Qwen/Qwen-Image-Edit at ac7f931's

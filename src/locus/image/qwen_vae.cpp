@@ -65,7 +65,8 @@ struct Reader {
               std::uint32_t k) const {
         const auto w = f32(p + ".weight");
         const std::size_t kk = std::size_t{k} * k, per = std::size_t{in} * kk;
-        if (w.size() % (std::size_t{out} * per) != 0 || w.empty()) {
+        if (per == 0 || out == 0 || w.empty() ||
+            w.size() % (std::size_t{out} * per) != 0) {
             throw gguf::Error("qwen vae: " + p + ".weight is not " +
                               std::to_string(out) + " x " +
                               std::to_string(in) + " x k x " +
@@ -305,9 +306,14 @@ std::vector<float> avg_down(const QwenVae::Shortcut& s,
 
 QwenVae QwenVae::load(const gguf::GgufFile& g) {
     const std::string p = "qwen_image_vae.";
+    // Sizes and channel widths are at most 2^16, so no product below
+    // wraps (R55: a width that wrapped to 0 divided by zero).
+    constexpr std::uint64_t kMaxSize = 1u << 16;
     auto u = [&](const std::string& k) -> std::uint32_t {
         const auto x = g.get_uint(p + k);
-        if (!x || *x == 0) throw gguf::Error("qwen vae: missing " + p + k);
+        if (!x || *x == 0 || *x > kMaxSize) {
+            throw gguf::Error("qwen vae: missing or bad " + p + k);
+        }
         return static_cast<std::uint32_t>(*x);
     };
     QwenVae v;
@@ -315,6 +321,27 @@ QwenVae QwenVae::load(const gguf::GgufFile& g) {
     v.z_ = u("z_dim");
     const std::uint32_t nres = u("num_res_blocks");
     const auto mult = uints(g, p + "dim_mult");
+    /** A level's channels: base * m, in 64 bits, 1 to 2^16. */
+    const auto width = [&](std::uint32_t b, std::uint32_t m) {
+        const std::uint64_t c = std::uint64_t{b} * m;
+        if (c == 0 || c > kMaxSize) {
+            throw gguf::Error("qwen vae: bad dim_mult");
+        }
+        return static_cast<std::uint32_t>(c);
+    };
+    /** A Shortcut copies (up) or averages (down) whole channel groups:
+     *  the ratio must divide evenly (R55: an uneven one read past the
+     *  saved input). */
+    const auto shortcut = [](QwenVae::Shortcut s, bool up) {
+        const std::uint64_t spread = std::uint64_t{s.ft} * s.fs * s.fs;
+        const std::uint64_t num = (up ? s.out : s.in) * spread;
+        const std::uint32_t den = up ? s.in : s.out;
+        if (den == 0 || num % den != 0 || num / den == 0) {
+            throw gguf::Error("qwen vae: a shortcut's channels do not "
+                              "divide evenly");
+        }
+        return s;
+    };
     // An empty attn_scales (the real model's) may be left out.
     const auto attn_scales = g.get_array(p + "attn_scales") != nullptr
                                  ? floats(g, p + "attn_scales", 0)
@@ -327,6 +354,9 @@ QwenVae QwenVae::load(const gguf::GgufFile& g) {
     // Qwen-Image 2.1's keys (i#1519); absent, Qwen-Image's VAE.
     const auto u_or = [&](const std::string& k, std::uint32_t d) {
         const auto x = g.get_uint(p + k);
+        if (x && *x > kMaxSize) {
+            throw gguf::Error("qwen vae: bad " + p + k);
+        }
         return x && *x != 0 ? static_cast<std::uint32_t>(*x) : d;
     };
     v.in_ch_ = u_or("in_channels", 3);
@@ -350,7 +380,7 @@ QwenVae QwenVae::load(const gguf::GgufFile& g) {
         Layer save{Layer::Kind::kSave, {}, {}, {}, {}};
         if (g.find_tensor("encoder.conv_in.weight") != nullptr) {
             std::vector<std::uint32_t> dims = {base};
-            for (auto m : mult) dims.push_back(base * m);
+            for (auto m : mult) dims.push_back(width(base, m));
             v.enc_in_ = r.conv("encoder.conv_in", v.in_ch_, dims[0], 3);
             for (std::size_t i = 0; i < nb; ++i) {
                 const std::string b =
@@ -371,8 +401,9 @@ QwenVae QwenVae::load(const gguf::GgufFile& g) {
                     v.enc_.push_back(std::move(l));
                 }
                 Layer s{Layer::Kind::kAvgDown, {}, {}, {}, {}};
-                s.sc = {dims[i], out, down && tdown[i] ? 2u : 1u,
-                        down ? 2u : 1u};
+                s.sc = shortcut({dims[i], out, down && tdown[i] ? 2u : 1u,
+                                 down ? 2u : 1u},
+                                false);
                 v.enc_.push_back(s);
             }
             const std::uint32_t top = dims.back();
@@ -388,9 +419,9 @@ QwenVae QwenVae::load(const gguf::GgufFile& g) {
         }
         // Decoder: dim_mult reversed at decoder_base_dim; the time
         // flags reversed (temperal_upsample).
-        std::vector<std::uint32_t> dims = {dec_base * mult.back()};
+        std::vector<std::uint32_t> dims = {width(dec_base, mult.back())};
         for (auto it = mult.rbegin(); it != mult.rend(); ++it) {
-            dims.push_back(dec_base * *it);
+            dims.push_back(width(dec_base, *it));
         }
         v.post_quant_ = r.conv("post_quant_conv", v.z_, v.z_, 1);
         v.dec_in_ = r.conv("decoder.conv_in", v.z_, dims[0], 3);
@@ -416,7 +447,8 @@ QwenVae QwenVae::load(const gguf::GgufFile& g) {
                 l.conv = r.conv(b + ".upsampler.resample.1", out, out, 3);
                 v.dec_.push_back(std::move(l));
                 Layer s{Layer::Kind::kDupUp, {}, {}, {}, {}};
-                s.sc = {dims[i], out, tdown[nb - 2 - i] ? 2u : 1u, 2u};
+                s.sc = shortcut(
+                    {dims[i], out, tdown[nb - 2 - i] ? 2u : 1u, 2u}, true);
                 v.dec_.push_back(s);
             }
         }
@@ -428,7 +460,7 @@ QwenVae QwenVae::load(const gguf::GgufFile& g) {
     // Encoder, when present (a decoder-only GGUF is allowed).
     if (g.find_tensor("encoder.conv_in.weight") != nullptr) {
         std::vector<std::uint32_t> dims = {base};
-        for (auto m : mult) dims.push_back(base * m);
+        for (auto m : mult) dims.push_back(width(base, m));
         v.enc_in_ = r.conv("encoder.conv_in", 3, dims[0], 3);
         float scale = 1.0f;
         std::uint32_t idx = 0;
@@ -466,9 +498,9 @@ QwenVae QwenVae::load(const gguf::GgufFile& g) {
 
     // Decoder: widths dim_mult reversed, each up block's input halved
     // by the upsampler before it.
-    std::vector<std::uint32_t> dims = {base * mult.back()};
+    std::vector<std::uint32_t> dims = {width(base, mult.back())};
     for (auto it = mult.rbegin(); it != mult.rend(); ++it) {
-        dims.push_back(base * *it);
+        dims.push_back(width(base, *it));
     }
     v.post_quant_ = r.conv("post_quant_conv", v.z_, v.z_, 1);
     v.dec_in_ = r.conv("decoder.conv_in", v.z_, dims[0], 3);

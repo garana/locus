@@ -111,9 +111,11 @@ std::unique_ptr<QwenEditPipeline> QwenEditPipeline::from_parts(
             "qwen edit: the vision tower, the language model and the "
             "MMDiT's text width do not match");
     }
+    // The edit decode reads 3 planes of the VAE's output (R55).
     if (!p->vae_->has_encoder() ||
         p->vae_->z_dim() * 4 != p->dit_->channels() ||
-        p->dit_->out_channels() != p->dit_->channels()) {
+        p->dit_->out_channels() != p->dit_->channels() ||
+        p->vae_->out_channels() != 3) {
         throw gguf::Error(
             "qwen edit: the VAE (with its encoder) and the MMDiT's "
             "channels do not match");

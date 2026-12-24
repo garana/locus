@@ -141,8 +141,10 @@ std::unique_ptr<QwenImagePipeline> QwenImagePipeline::from_parts(
             "qwen image: the language model and the MMDiT's text width "
             "do not match");
     }
+    // The sampler reads 3 planes of the VAE's output (R55).
     if (p->vae_->z_dim() * 4 != p->dit_->channels() ||
-        p->dit_->out_channels() != p->dit_->channels()) {
+        p->dit_->out_channels() != p->dit_->channels() ||
+        p->vae_->out_channels() != 3) {
         throw gguf::Error(
             "qwen image: the VAE and the MMDiT's channels do not match");
     }
