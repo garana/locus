@@ -18,7 +18,7 @@ namespace {
 
 constexpr const char* kName = "qwen_image_21";
 
-float silu(float x) { return x / (1.0f + std::exp(-x)); }
+using dense::silu;
 
 /** RMSNorm over each of n rows of width d: x * rsqrt(mean(x^2) + eps) *
  *  (w + add), in place (add 1 for the zero-centered norm). */

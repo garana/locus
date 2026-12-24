@@ -19,11 +19,8 @@ namespace {
 /** Tokens per matvec_batch call: keeps the inputs in cache. */
 constexpr std::uint32_t kTokenBlock = 64;
 
-/**
- * out[r * n + t] = w[r] . x[t] for n token-major inputs: the backend's
- * matvec_batch layout (row-major output), or n matvec calls when the
- * backend has none.
- */
+}  // namespace
+
 void mat_batch(const backend::Ops& op, const backend::Mat& w,
                std::span<const float> x, std::uint32_t n,
                std::span<float> out) {
@@ -40,8 +37,6 @@ void mat_batch(const backend::Ops& op, const backend::Mat& w,
         }
     }
 }
-
-}  // namespace
 
 void linear(const backend::Ops& op, const backend::Mat& w,
             std::span<const float> b, std::span<const float> x,
