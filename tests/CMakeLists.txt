@@ -168,6 +168,7 @@ add_executable(locus_tests
     test_inception.cpp
     test_png.cpp
     test_image_input.cpp
+    test_part_dir.cpp
     test_png_decode.cpp
     test_jpeg_decode.cpp
     test_jpeg_speed.cpp

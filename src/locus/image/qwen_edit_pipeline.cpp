@@ -3,82 +3,32 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <filesystem>
 #include <stdexcept>
 #include <string>
 
 #include "locus/image/flux_sampler.hpp"
+#include "locus/image/part_dir.hpp"
 #include "locus/image/pixart_pipeline.hpp"
 #include "locus/image/qwen_edit_image.hpp"
 #include "locus/image/qwen_edit_text.hpp"
 
 namespace locus::image {
 
-namespace {
-
-double ms_since(std::chrono::steady_clock::time_point t0) {
-    return std::chrono::duration<double, std::milli>(
-               std::chrono::steady_clock::now() - t0)
-        .count();
-}
-
-}  // namespace
-
 std::unique_ptr<QwenEditPipeline> QwenEditPipeline::load_dir(
     const std::string& dir, std::unique_ptr<QwenImageTextEncoder> encoder) {
-    namespace fs = std::filesystem;
-    std::vector<fs::path> paths;
-    std::error_code ec;
-    for (const auto& e : fs::directory_iterator(dir, ec)) {
-        if (e.is_regular_file() && e.path().extension() == ".gguf") {
-            paths.push_back(e.path());
-        }
-    }
-    if (ec) {
-        throw gguf::Error("qwen edit: cannot list " + dir + ": " +
-                          ec.message());
-    }
-    std::sort(paths.begin(), paths.end());
-    std::vector<std::unique_ptr<gguf::GgufFile>> files;
-    std::vector<std::string> used;
-    const gguf::GgufFile *lm = nullptr, *vision = nullptr, *dit = nullptr,
-                         *vae = nullptr;
-    for (const auto& path : paths) {
-        auto g = std::make_unique<gguf::GgufFile>(
-            gguf::GgufFile::open(path.string()));
-        const auto arch = g->get_string("general.architecture");
-        const gguf::GgufFile** slot = nullptr;
-        if (arch == "qwen2vl" && !encoder) {
-            slot = &lm;
-        } else if (arch == "clip" && !encoder) {
-            slot = &vision;
-        } else if (arch == "qwen_image") {
-            slot = &dit;
-        } else if (arch == "qwen_image_vae") {
-            slot = &vae;
-        } else {
-            continue;  // not a part (or the text encoder runs elsewhere)
-        }
-        if (*slot != nullptr) {
-            throw gguf::Error("qwen edit: two " + std::string(*arch) +
-                              " GGUFs in " + dir);
-        }
-        *slot = g.get();
-        files.push_back(std::move(g));
-        used.push_back(path.string());
-    }
-    if (((lm == nullptr || vision == nullptr) && !encoder) ||
-        dit == nullptr || vae == nullptr) {
-        throw gguf::Error(
-            "qwen edit: " + dir +
-            (encoder ? " needs a qwen_image and a qwen_image_vae GGUF"
-                     : " needs a qwen2vl, a clip (mmproj), a qwen_image "
-                       "and a qwen_image_vae GGUF"));
-    }
+    const bool remote = encoder != nullptr;
+    const PartSpec specs[] = {
+        {.arch = "qwen2vl", .skip = remote},
+        {.arch = "clip", .label = "clip (mmproj)", .skip = remote},
+        {.arch = "qwen_image"},
+        {.arch = "qwen_image_vae"}};
+    Parts parts = find_parts(dir, specs, "qwen edit");
+    const gguf::GgufFile *lm = parts.slot[0], *vision = parts.slot[1],
+                         *dit = parts.slot[2], *vae = parts.slot[3];
     auto p = encoder ? from_parts(std::move(encoder), *dit, *vae)
                      : from_parts(*lm, *vision, *dit, *vae, *lm);
-    p->files_ = std::move(files);
-    p->paths_ = std::move(used);
+    p->files_ = std::move(parts.files);
+    p->paths_ = std::move(parts.paths);
     return p;
 }
 
