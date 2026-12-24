@@ -381,6 +381,38 @@ TEST_CASE("auth makes one respawn per backoff window for a crashing key",
     CHECK(f.spawns.load() == 2);
 }
 
+// i#1678 (review): good answers between the crashes of a bad key do not
+// bring the backoff back to its start, so the waits keep doubling (100,
+// 200, 400, 800 ms): over 1 s of rounds, 4 respawns, not one per round.
+// After a full respawn_backoff_max with no respawn, an answer resets it.
+TEST_CASE("auth keeps the backoff when good answers come between crashes",
+          "[auth]") {
+    AuthConfig cfg;
+    cfg.request_timeout = 300ms;
+    RespawnFixture f(cfg, [](FakeHelper& h) { h.crash_on.insert("boom"); });
+    for (int i = 0; i < 10; ++i) {
+        f.clock.advance(cfg.respawn_backoff_ns);
+        f.client->resolve("good" + std::to_string(i));
+        CHECK(f.client->resolve("boom").unavailable);
+    }
+    // Respawns at 200 ms (the first break), 300, 500 and 900 ms.
+    CHECK(f.spawns.load() == 4);
+    // A respawn, then a full backoff_max of health: the next answer
+    // resets the wait, so after a crash one base window allows a respawn.
+    f.clock.advance(cfg.respawn_backoff_max_ns);
+    CHECK(f.client->resolve("after1").ok);  // respawns (the window ended)
+    CHECK(f.spawns.load() == 5);
+    f.clock.advance(cfg.respawn_backoff_max_ns);
+    CHECK(f.client->resolve("after2").ok);  // healthy 5 s: reset
+    CHECK(f.client->resolve("boom").unavailable);
+    CHECK(f.client->resolve("after3").ok);  // the first break: at once
+    CHECK(f.spawns.load() == 6);
+    CHECK(f.client->resolve("boom").unavailable);
+    f.clock.advance(cfg.respawn_backoff_ns);
+    CHECK(f.client->resolve("after4").ok);  // one base window later
+    CHECK(f.spawns.load() == 7);
+}
+
 // i#1678: a respawn that fails is a 503-kind miss (not cached), logged,
 // and not retried until its backoff ends.
 TEST_CASE("auth waits out the backoff after a failed respawn", "[auth]") {

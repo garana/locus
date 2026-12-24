@@ -75,6 +75,7 @@ bool AuthClient::respawn_locked(Slot& s, std::size_t index,
     }
     retired = std::move(s.conn);  // dropped (and reaped) after s.m
     s.conn = std::move(c);
+    s.respawned_at = now;
     s.break_logged = false;
     log(name + " respawned");
     return true;
@@ -118,9 +119,14 @@ AuthClient::Outcome AuthClient::query_helper(
         return o;  // transport_ok stays false -> fail closed, no cache
     }
     {
-        // A helper that answers ends its slot's backoff.
+        // An answer ends the slot's backoff only after a full
+        // respawn_backoff_max with no respawn: good traffic between
+        // crashes of a bad key must not bring the wait back to its
+        // start each time.
         std::lock_guard<std::mutex> lk(p.slot->m);
-        if (p.slot->conn == p.conn) {
+        if (p.slot->conn == p.conn && p.slot->backoff > 0 &&
+            clock_.now() - p.slot->respawned_at >=
+                cfg_.respawn_backoff_max_ns) {
             p.slot->backoff = 0;
         }
     }

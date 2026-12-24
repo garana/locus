@@ -42,7 +42,8 @@ struct AuthConfig {
     std::size_t max_credential_bytes = 8192;
     /** Wait before a broken helper's first respawn after a failed or
      * crashed one, doubling per respawn up to respawn_backoff_max; back
-     * to the start once a respawned helper answers. */
+     * to the start once a helper answers after a full
+     * respawn_backoff_max without a respawn. */
     Nanos respawn_backoff_ns = 100'000'000;       // 100 ms
     Nanos respawn_backoff_max_ns = 5'000'000'000;  // 5 s
 };
@@ -132,6 +133,7 @@ class AuthClient {
         std::shared_ptr<HelperConnection> conn;
         Nanos backoff = 0;      // the wait after the next respawn
         Nanos next_try = 0;     // no respawn before this time
+        Nanos respawned_at = 0;  // when the last respawn happened
         bool break_logged = false;
     };
     /** A picked connection and the slot it came from. */
