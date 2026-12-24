@@ -43,13 +43,21 @@ that backend, the build still succeeds. Confirmed recipes:
   No env needed. No CUDA.
 - Raspberry Pi 5 (arm64, Debian 12): NEON + Vulkan (Mesa V3DV). Stock
   apt packages, no SDK paths. No CUDA.
-- x86-64 Linux (Ubuntu 24.04) with an NVIDIA GPU: SSE4/AVX2 + CUDA.
-  The only knob is making nvcc discoverable: export
-  `CUDACXX=/usr/local/cuda/bin/nvcc` (or put `/usr/local/cuda/bin` on
-  PATH) so `find_package(CUDAToolkit)` resolves. `CUDA_ARCHITECTURES`
-  is set inside CMakeLists, not on the command line. Without the
-  Vulkan dev headers, configure reports "locus Vulkan: not found, GPU
-  backend disabled" and skips that backend; expected, not an error.
+- x86-64 Linux with an NVIDIA GPU: SSE4/AVX2 + CUDA.
+  - Make nvcc discoverable: export `CUDACXX=/usr/local/cuda/bin/nvcc`
+    (or put `/usr/local/cuda/bin` on PATH) so
+    `find_package(CUDAToolkit)` resolves.
+  - GPU targets: `-DLOCUS_CUDA_ARCHITECTURES=<sm>` (default `50`, which
+    any card runs as JIT'd PTX; `61` for a Pascal card such as a GT
+    1030). `CMAKE_CUDA_ARCHITECTURES` is ignored.
+  - When the distro's default g++ is newer than nvcc supports (Ubuntu
+    26.04: g++ 15, nvcc wants 13), build all C++ with the older one:
+    `CXX=g++-13 CC=gcc-13 -DCMAKE_CUDA_HOST_COMPILER=g++-13`. Mixed
+    g++ 15 objects and nvcc's GCC 13 runtime fail to link
+    (`__cxa_call_terminate`).
+  - Without the Vulkan dev headers, configure reports "locus Vulkan:
+    not found, GPU backend disabled" and skips that backend; expected,
+    not an error.
 - Shaders: CMake uses `glslc` when present and falls back to
   `glslangValidator` automatically; either satisfies the shader
   custom-command.
