@@ -38,9 +38,10 @@ std::string ns_error(NSError* err) {
 
 /**
  * metal_early_commit()'s default. M4 Max, one split a batch: decode
- * +3.5% (Llama 3.2 1B) and +1.6% (Qwen3-Coder-30B-A3B), prefill as
- * before. More splits, or a later one, slowed a short prompt's first
- * token by up to 2x on the MoE model (i#1689).
+ * +3.1% (Llama 3.2 1B) and +2.7% (Qwen3-Coder-30B-A3B), prefill as
+ * before (docs/HOSTS.md has the numbers). More splits, or a later
+ * one, slowed a short prompt's first token by up to 2x on the MoE
+ * model (i#1689).
  */
 constexpr std::size_t kEarlyCommit = 16;
 
