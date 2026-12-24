@@ -1,6 +1,7 @@
 #include "locus/image/qwen_image_21_pipeline.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <filesystem>
@@ -119,9 +120,20 @@ void QwenImage21Pipeline::validate(const Request& r) {
     }
 }
 
+namespace {
+
+/** @returns Milliseconds since t0. */
+double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - t0)
+        .count();
+}
+
+}  // namespace
+
 std::vector<float> QwenImage21Pipeline::generate_from(
     std::span<const float> noise, const Request& r, const backend::Ops& op,
-    const std::function<bool()>& alive) const {
+    const std::function<bool()>& alive, Timing* timing) const {
     validate(r);
     const std::uint32_t gh = r.height / 16, gw = r.width / 16, n = gh * gw;
     const std::uint32_t ch = dit_->channels();
@@ -129,28 +141,37 @@ std::vector<float> QwenImage21Pipeline::generate_from(
         throw std::invalid_argument(
             "qwen image 21: need (h / 16) (w / 16) tokens of 64");
     }
+    auto t0 = std::chrono::steady_clock::now();
     const auto text = enc_->encode(r.prompt);
+    if (timing != nullptr) timing->encode = ms_since(t0);
     const auto n_text =
         static_cast<std::uint32_t>(text.size() / dit_->context_dim());
-    return denoise(dit_->prefill(text, n_text, op), noise, r, op, alive);
+    // The transformer's text prefix counts as denoise (the DiT's work).
+    t0 = std::chrono::steady_clock::now();
+    const auto prefix = dit_->prefill(text, n_text, op);
+    if (timing != nullptr) timing->denoise = ms_since(t0);
+    return denoise(prefix, noise, r, op, alive, timing);
 }
 
 std::vector<float> QwenImage21Pipeline::denoise(
     const QwenImage21Dit::Prefix& prefix, std::span<const float> noise,
     const Request& r, const backend::Ops& op,
-    const std::function<bool()>& alive) const {
+    const std::function<bool()>& alive, Timing* timing) const {
     const std::uint32_t gh = r.height / 16, gw = r.width / 16, n = gh * gw;
     const std::uint32_t ch = dit_->channels();
     // A stored schedule (Turbo's sample_sigmas) fixes the step count.
     const auto sig = sampler_->sigmas(r.steps, n);
     const auto steps = static_cast<std::uint32_t>(sig.size() - 1);
     std::vector<float> x(noise.begin(), noise.end()), v(x.size());
+    auto t0 = std::chrono::steady_clock::now();
     for (std::uint32_t i = 0; i < steps; ++i) {
         if (alive && !alive()) return {};
         dit_->step(prefix, x, gh, gw, FluxSampler::model_sigma(sig[i]), op,
                    v);
         FluxSampler::step(x, v, sig[i], sig[i + 1]);
     }
+    if (timing != nullptr) timing->denoise += ms_since(t0);
+    t0 = std::chrono::steady_clock::now();
     // _unpack_latents: tokens [h w][c] to [c][h][w]; then
     // latents * std + mean, and the VAE.
     std::vector<float> z(x.size());
@@ -160,7 +181,9 @@ std::vector<float> QwenImage21Pipeline::denoise(
         }
     }
     vae_->denormalize(z);
-    return vae_->decode(z, gh, gw, op);
+    auto img = vae_->decode(z, gh, gw, op);
+    if (timing != nullptr) timing->decode = ms_since(t0);
+    return img;
 }
 
 std::vector<float> QwenImage21Pipeline::start_noise(const Request& r) const {
@@ -180,9 +203,9 @@ std::vector<float> QwenImage21Pipeline::start_noise(const Request& r) const {
 
 std::vector<std::uint8_t> QwenImage21Pipeline::generate(
     const Request& r, const backend::Ops& op,
-    const std::function<bool()>& alive) const {
+    const std::function<bool()>& alive, Timing* timing) const {
     validate(r);
-    const auto img = generate_from(start_noise(r), r, op, alive);
+    const auto img = generate_from(start_noise(r), r, op, alive, timing);
     if (img.empty()) return {};
     return to_rgb(img, r.height, r.width);
 }

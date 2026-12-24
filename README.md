@@ -489,7 +489,13 @@ measurements behind each choice: [docs/HOSTS.md](docs/HOSTS.md).
 The Qwen-Image DiT and Janus's vision tower have Metal paths too,
 tested against the CPU, but the server runs them on Vulkan where the
 device shares host memory, else on the CPU (`diffusion_engine()` and
-`vision_engine()` in `server.cpp`).
+`vision_engine()` in `server.cpp`). `LOCUS_IMAGE_ENGINE=cpu`, `vulkan`
+or `cuda` forces the diffusion models' engine (LTX-Video stays on the
+CPU); the start log names the engine and why. `cuda` runs them on the
+CUDA image ops, but it is not the default yet: on a GT 1030 the
+Qwen-Image 2.1 DiT ran 4.6x faster there, yet the whole image ran
+slower, as the VAE's convs fall back to one thread on a full 2 GB card
+(#1659).
 
 Without `--backend` or `LOCUS_BACKEND`, a Mac runs a model on metal
 when metal's whole-token forward takes it (an f32 or f16 KV cache),

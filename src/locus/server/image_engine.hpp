@@ -1,0 +1,103 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+/**
+ * The image models' engine choice (i#1617), apart from the GPU probes, so
+ * a test covers every case on a host with no GPU. The server feeds it
+ * what the host has and LOCUS_IMAGE_ENGINE, and runs the models' linears
+ * on the engine it returns.
+ */
+namespace locus::server {
+
+/** Where the diffusion models run their linears. */
+enum class ImageEngine : std::uint8_t { kCpu, kVulkan, kCuda };
+
+/** @returns "cpu", "vulkan" or "cuda". */
+inline std::string_view image_engine_name(ImageEngine e) {
+    switch (e) {
+        case ImageEngine::kVulkan: return "vulkan";
+        case ImageEngine::kCuda: return "cuda";
+        case ImageEngine::kCpu: break;
+    }
+    return "cpu";
+}
+
+/** @returns The engine a name ("cpu", "vulkan", "cuda") names, or
+ *  nullopt for any other text. */
+inline std::optional<ImageEngine> parse_image_engine(std::string_view s) {
+    if (s == "cpu") return ImageEngine::kCpu;
+    if (s == "vulkan") return ImageEngine::kVulkan;
+    if (s == "cuda") return ImageEngine::kCuda;
+    return std::nullopt;
+}
+
+/** What the host offers the image models. */
+struct ImageEngineHost {
+    /** A Vulkan device that imports host memory (unified memory): the
+     *  mapped weights cost it nothing. */
+    bool unified_vulkan = false;
+    /** A usable Vulkan device of any kind. */
+    bool vulkan_usable = false;
+    /** A usable CUDA device. */
+    bool cuda_usable = false;
+};
+
+/** An engine and why it was picked, for the startup engine line. */
+struct ImageEnginePick {
+    ImageEngine engine = ImageEngine::kCpu;
+    std::string why;
+};
+
+/**
+ * The diffusion models' engine: the one `forced` names when set (the
+ * operator's LOCUS_IMAGE_ENGINE); else Vulkan when its device imports
+ * host memory; else the CPU. A discrete Vulkan device and a CUDA device
+ * are taken only when forced: on the 2 GB cards a whole image ran slower
+ * on CUDA than on the CPU (the VAE's convs fall back to one thread on a
+ * full card, i#1659; F32 weights take no GEMM, i#1642), though its DiT
+ * steps ran 4.6x faster (Qwen-Image 2.1 on a GT 1030).
+ *
+ * @param host What the host has.
+ * @param forced LOCUS_IMAGE_ENGINE's value, or null when unset.
+ * @returns The engine and the reason.
+ * @throws std::invalid_argument when forced is not a known engine, or
+ *     names one the host cannot run.
+ */
+inline ImageEnginePick pick_image_engine(const ImageEngineHost& host,
+                                         const char* forced) {
+    if (forced != nullptr) {
+        const auto e = parse_image_engine(forced);
+        if (!e) {
+            throw std::invalid_argument(
+                std::string("LOCUS_IMAGE_ENGINE=") + forced +
+                ": not one of cpu, vulkan, cuda");
+        }
+        const bool ok = *e == ImageEngine::kCpu ||
+                        (*e == ImageEngine::kVulkan && host.vulkan_usable) ||
+                        (*e == ImageEngine::kCuda && host.cuda_usable);
+        if (!ok) {
+            throw std::invalid_argument(
+                std::string("LOCUS_IMAGE_ENGINE=") + forced +
+                ": no usable " + std::string(image_engine_name(*e)) +
+                " device");
+        }
+        return {*e, std::string("LOCUS_IMAGE_ENGINE=") + forced};
+    }
+    if (host.unified_vulkan) {
+        return {ImageEngine::kVulkan, "a unified-memory Vulkan device"};
+    }
+    if (host.cuda_usable) {
+        return {ImageEngine::kCpu,
+                "the CPU by default; LOCUS_IMAGE_ENGINE=cuda uses the CUDA "
+                "device (its VAE convs fall back to one thread on a full "
+                "card, i#1659)"};
+    }
+    return {ImageEngine::kCpu, "no unified-memory Vulkan device"};
+}
+
+}  // namespace locus::server
