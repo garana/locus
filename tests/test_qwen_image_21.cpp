@@ -373,8 +373,14 @@ TEST_CASE("qwen image 21 pipeline matches diffusers on small parts",
     auto noise = qwen_tiny::lcg(s, n * 64);
     for (float& v : noise) v *= 4.0f;
     const auto& op = locus::backend::best_backend().ops;
-    const auto img = p->generate_from(noise, r, op, {});
+    // Each stage reports its time (i#1617), and timing changes no bits.
+    locus::image::QwenImage21Pipeline::Timing took;
+    const auto img = p->generate_from(noise, r, op, {}, &took);
     REQUIRE(img.size() == std::size_t{4} * kH * kW);
+    CHECK(took.encode > 0.0);
+    CHECK(took.denoise > 0.0);
+    CHECK(took.decode > 0.0);
+    CHECK(p->generate_from(noise, r, op, {}) == img);
     const std::size_t plane = std::size_t{kH} * kW;
     double err = 0.0, norm = 0.0;
     for (std::size_t px = 0; px < plane; ++px) {

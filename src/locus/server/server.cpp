@@ -4574,9 +4574,9 @@ void OpenAiServer::install_routes() {
                 p.true_cfg_scale = static_cast<float>(g.get<double>());
             }
             p.seed = read_seed(body);
-            // The MMDiT and the VAE run on the GPU where it maps host
-            // memory, else on the CPU; the language model always on the
-            // CPU.
+            // The MMDiT and the VAE run on diffusion_engine()'s pick
+            // (unified-memory Vulkan, else CUDA, else the CPU; i#1617);
+            // the language model always on the CPU.
             const auto& op = *diffusion_engine().ops;
             image::QwenImagePipeline::Timing took;
             std::vector<std::uint8_t> rgb;
@@ -4905,16 +4905,18 @@ void OpenAiServer::install_routes() {
             }
             p.seed = read_seed(body);
             image::QwenImage21Pipeline::validate(p);
-            // The text encoder, the transformer and the VAE on the CPU.
+            // The transformer and the VAE on diffusion_engine()'s pick
+            // (i#1617); the text encoder on the CPU.
             const auto& op = *diffusion_engine().ops;
             using Clock = std::chrono::steady_clock;
             std::vector<std::uint8_t> rgb;
             Clock::time_point t0, t1;
+            image::QwenImage21Pipeline::Timing took;
             {
                 const auto lk = try_image_lock(image_mu_, res, 60);
                 if (!lk.owns_lock()) return;
                 t0 = Clock::now();
-                rgb = qwen21_->generate(p, op, ctx.client_alive);
+                rgb = qwen21_->generate(p, op, ctx.client_alive, &took);
                 t1 = Clock::now();
             }
             if (rgb.empty()) {
@@ -4925,9 +4927,14 @@ void OpenAiServer::install_routes() {
                 image::encode_png(rgb, {.w = p.width, .h = p.height});
             res.set_header("X-Image-Seed", std::to_string(p.seed));
             set_model_headers(res, image_headers_);
+            // Each stage, as the other image routes give it, and the
+            // whole call (i#1617).
             res.set_header(
                 "Server-Timing",
-                "total;dur=" +
+                "encode;dur=" + std::to_string(took.encode) +
+                    ", denoise;dur=" + std::to_string(took.denoise) +
+                    ", decode;dur=" + std::to_string(took.decode) +
+                    ", total;dur=" +
                     std::to_string(
                         std::chrono::duration<double, std::milli>(t1 - t0)
                             .count()));
@@ -5373,9 +5380,9 @@ void OpenAiServer::install_routes() {
                 p.true_cfg_scale = static_cast<float>(g.get<double>());
             }
             p.seed = read_seed(body);
-            // The MMDiT and the VAE run on the GPU where it maps host
-            // memory, else on the CPU; the language model always on the
-            // CPU.
+            // The MMDiT and the VAE run on diffusion_engine()'s pick
+            // (unified-memory Vulkan, else CUDA, else the CPU; i#1617);
+            // the language model always on the CPU.
             const auto& op = *diffusion_engine().ops;
             image::QwenEditPipeline::Timing took;
             std::vector<std::uint8_t> rgb;

@@ -71,19 +71,27 @@ class QwenImage21Pipeline {
     /** @returns The GGUFs load_dir opened (empty after from_parts). */
     std::vector<std::string> file_paths() const { return paths_; }
 
+    /** Milliseconds per stage (i#1617): the text encoder; the
+     *  transformer's text prefix and steps; the VAE. */
+    struct Timing {
+        double encode = 0, denoise = 0, decode = 0;
+    };
+
     /**
      * The denoising loop and the decode from given start tokens.
      *
      * @param noise (h / 16) (w / 16) tokens of 64, row-major, as the
      *     pipeline's packed latents.
      * @param alive Polled before each step; false stops (may be empty).
+     * @param timing Filled with each stage's time when not null.
      * @returns [4][h][w] in [-1, 1]; empty when stopped.
      * @throws std::invalid_argument on a bad size.
      */
     std::vector<float> generate_from(std::span<const float> noise,
                                      const Request& r,
                                      const backend::Ops& op,
-                                     const std::function<bool()>& alive) const;
+                                     const std::function<bool()>& alive,
+                                     Timing* timing = nullptr) const;
 
     /**
      * generate_from with locus's seeded start noise
@@ -95,8 +103,8 @@ class QwenImage21Pipeline {
      */
     std::vector<std::uint8_t> generate(const Request& r,
                                        const backend::Ops& op,
-                                       const std::function<bool()>& alive)
-        const;
+                                       const std::function<bool()>& alive,
+                                       Timing* timing = nullptr) const;
 
     /** @throws std::invalid_argument on a bad request. */
     static void validate(const Request& r);
@@ -142,11 +150,13 @@ class QwenImage21Pipeline {
 
   private:
     QwenImage21Pipeline() = default;
-    /** The loop and the decode from a filled prefix. */
+    /** The loop and the decode from a filled prefix; adds the steps'
+     *  time to timing->denoise and the VAE's to timing->decode. */
     std::vector<float> denoise(const QwenImage21Dit::Prefix& prefix,
                                std::span<const float> noise,
                                const Request& r, const backend::Ops& op,
-                               const std::function<bool()>& alive) const;
+                               const std::function<bool()>& alive,
+                               Timing* timing = nullptr) const;
     /** locus's seeded start noise, packed. */
     std::vector<float> start_noise(const Request& r) const;
     /** h x w x 3 bytes from [4][h][w]. */
