@@ -147,11 +147,11 @@ const backend::Ops& cuda_diffusion_ops() { return backend::cuda_image_ops(); }
 
 /** The diffusion models' engine (PixArt, FLUX, Qwen-Image and its
  *  edits, Qwen-Image 2.1, Ideogram 4.6): pick_image_engine (i#1617), so
- *  unified-memory Vulkan, else CUDA, else the CPU backend, whatever
- *  --backend picked for the LLM; LOCUS_IMAGE_ENGINE=cpu, vulkan or cuda
- *  forces one. Picked once; an engine the host cannot run throws, and
- *  the server calls this at start (check_image_engine) so that fails
- *  there. */
+ *  unified-memory Vulkan, else the CPU backend, whatever --backend
+ *  picked for the LLM; LOCUS_IMAGE_ENGINE=cpu, vulkan or cuda forces
+ *  one. Picked once; an engine the host cannot run throws, and the
+ *  server calls this when it loads an image model, so that fails at
+ *  start. */
 EngineChoice diffusion_engine() {
     static const ImageEnginePick pick = [] {
         const char* forced = std::getenv("LOCUS_IMAGE_ENGINE");
@@ -4575,8 +4575,7 @@ void OpenAiServer::install_routes() {
             }
             p.seed = read_seed(body);
             // The MMDiT and the VAE run on diffusion_engine()'s pick
-            // (unified-memory Vulkan, else CUDA, else the CPU; i#1617);
-            // the language model always on the CPU.
+            // (i#1617); the language model always on the CPU.
             const auto& op = *diffusion_engine().ops;
             image::QwenImagePipeline::Timing took;
             std::vector<std::uint8_t> rgb;
@@ -5381,8 +5380,7 @@ void OpenAiServer::install_routes() {
             }
             p.seed = read_seed(body);
             // The MMDiT and the VAE run on diffusion_engine()'s pick
-            // (unified-memory Vulkan, else CUDA, else the CPU; i#1617);
-            // the language model always on the CPU.
+            // (i#1617); the language model always on the CPU.
             const auto& op = *diffusion_engine().ops;
             image::QwenEditPipeline::Timing took;
             std::vector<std::uint8_t> rgb;

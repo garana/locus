@@ -56,9 +56,11 @@ struct ImageEnginePick {
 /**
  * The diffusion models' engine: the one `forced` names when set (the
  * operator's LOCUS_IMAGE_ENGINE); else Vulkan when its device imports
- * host memory; else CUDA when a CUDA device is usable; else the CPU. A
- * discrete Vulkan device is taken only when forced: it copies the
- * weights into its pool.
+ * host memory; else the CPU. A discrete Vulkan device and a CUDA device
+ * are taken only when forced: on the 2 GB cards a whole image ran slower
+ * on CUDA than on the CPU (the VAE's convs fall back to one thread on a
+ * full card, i#1659; F32 weights take no GEMM, i#1642), though its DiT
+ * steps ran 4.6x faster (Qwen-Image 2.1 on a GT 1030).
  *
  * @param host What the host has.
  * @param forced LOCUS_IMAGE_ENGINE's value, or null when unset.
@@ -90,10 +92,12 @@ inline ImageEnginePick pick_image_engine(const ImageEngineHost& host,
         return {ImageEngine::kVulkan, "a unified-memory Vulkan device"};
     }
     if (host.cuda_usable) {
-        return {ImageEngine::kCuda,
-                "a CUDA device and no unified-memory Vulkan one"};
+        return {ImageEngine::kCpu,
+                "the CPU by default; LOCUS_IMAGE_ENGINE=cuda uses the CUDA "
+                "device (its VAE convs fall back to one thread on a full "
+                "card, i#1659)"};
     }
-    return {ImageEngine::kCpu, "no unified-memory Vulkan or CUDA device"};
+    return {ImageEngine::kCpu, "no unified-memory Vulkan device"};
 }
 
 }  // namespace locus::server

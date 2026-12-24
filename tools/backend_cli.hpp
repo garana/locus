@@ -381,7 +381,7 @@ inline constexpr const char* kCommonHelp =
     "  LOCUS_IMAGE_ENGINE=cpu|vulkan|cuda\n"
     "                          locus-server: where the diffusion\n"
     "                          models run (default: unified-memory\n"
-    "                          Vulkan, else CUDA, else the CPU)\n"
+    "                          Vulkan, else the CPU)\n"
     "  LOCUS_MOE_STATS=1       print expert-routing telemetry\n"
     "                          at exit (R8 working-set data)\n"
     "  LOCUS_MOE_DISK_BYTES=1  count each picked expert's bytes\n"

@@ -9,8 +9,9 @@ using locus::server::ImageEngine;
 using locus::server::ImageEngineHost;
 using locus::server::pick_image_engine;
 
-// i#1617: with LOCUS_IMAGE_ENGINE unset, unified-memory Vulkan first,
-// then CUDA, then the CPU; a discrete Vulkan device alone is not taken.
+// i#1617: with LOCUS_IMAGE_ENGINE unset, unified-memory Vulkan, else the
+// CPU; a discrete Vulkan device or a CUDA device is not taken (a whole
+// image ran slower on the 2 GB cards' CUDA than on the CPU, i#1659).
 TEST_CASE("the image engine follows the host's devices", "[server]") {
     struct Row {
         bool unified, vulkan, cuda;
@@ -19,8 +20,8 @@ TEST_CASE("the image engine follows the host's devices", "[server]") {
     const Row rows[] = {
         {false, false, false, ImageEngine::kCpu},
         {false, true, false, ImageEngine::kCpu},  // a discrete Vulkan GPU
-        {false, false, true, ImageEngine::kCuda},
-        {false, true, true, ImageEngine::kCuda},
+        {false, false, true, ImageEngine::kCpu},  // a CUDA GPU
+        {false, true, true, ImageEngine::kCpu},
         {true, true, false, ImageEngine::kVulkan},
         {true, true, true, ImageEngine::kVulkan},
     };
@@ -32,6 +33,10 @@ TEST_CASE("the image engine follows the host's devices", "[server]") {
         CHECK(pick.engine == r.want);
         CHECK_FALSE(pick.why.empty());
     }
+    // A host with a CUDA device is told how to use it.
+    const auto cu = pick_image_engine(ImageEngineHost{false, false, true},
+                                      nullptr);
+    CHECK(cu.why.find("LOCUS_IMAGE_ENGINE=cuda") != std::string::npos);
 }
 
 // LOCUS_IMAGE_ENGINE picks any engine the host can run, the CPU always,

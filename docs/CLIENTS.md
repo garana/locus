@@ -197,9 +197,9 @@ text and image tokens, and its logit-normal schedule takes 12 steps.
 `size` is any "WxH" with both sides multiples of 16, each from 256 to
 8192 with an aspect ratio up to 6, within the VAE's 1024 x 1024 pixels
 of area; the default is 1024x1024. The DiT and the VAE run on Vulkan
-when the GPU maps host memory (unified memory), else their linears on
-a CUDA device when there is one, else on the CPU
-(`LOCUS_IMAGE_ENGINE=cpu`, `vulkan` or `cuda` forces one); the text
+when the GPU maps host memory (unified memory), else on the CPU
+(`LOCUS_IMAGE_ENGINE=cuda` puts them on a CUDA device, `vulkan` on any
+Vulkan one, `cpu` on the CPU); the text
 encoder runs on the CPU. `--text-encoder HOST:PORT` runs its text
 encoder on a `locus-text-encoder --model <qwen3vl.gguf>` there, as for
 FLUX.2 below; reference images stay on the server. A prompt past 2048
