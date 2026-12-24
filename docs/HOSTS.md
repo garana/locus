@@ -172,6 +172,11 @@ cost above.
   against 16.9 s. The VAE decode is faster on Vulkan: 512 x 512 1.06
   against 1.11 s, 1024 x 1024 4.27 against 5.25 s. The server runs the
   DiT on Metal and the VAE on Vulkan.
+- Served 512 x 512 images, warm, the miner stopped (i#1622): FLUX.2
+  klein 4B BF16 (4 steps) 13.2 s with 9.1 GB wired; Ideogram 4.6, Q8_0
+  DiT on Metal (#1664) and BF16 text encoder (12 steps), 33 to 41 s
+  with 6.5 GB wired and a 12.8 GB footprint. Which models fit together:
+  ops/image-hosts/.
 - FLUX.2 dev (#1595, #1601), 512 x 512, 20 steps, guidance 4, the
   miner stopped: the DiT on Vulkan (MoltenVK), the Q8_0 text encoder
   (18 GB) on the CPU, its pages dropped while the DiT runs. A Q5_0 DiT
