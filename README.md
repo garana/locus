@@ -144,7 +144,9 @@ small, vendored dependency set.
   address range, or registering themselves with a key (`locus-server
   --register`), each request sent to an instance that serves its kind
   and model; `--guard HOST:PORT` checks each text request with a
-  guard instance first; experimental, #388);
+  guard instance first; experimental, #388; `ops/image-hosts/` serves
+  the image models from several hosts behind one, with each host's
+  memory budget);
   `locus-auth-helper` (a reference auth helper,
   see docs/CLIENTS.md); `locus-prefix-helper` (a reference prefix
   cache helper that keeps the blobs in a directory, see
