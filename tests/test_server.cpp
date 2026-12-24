@@ -1106,6 +1106,73 @@ TEST_CASE("embeddings endpoint returns normalized vectors",
     }
 }
 
+// i#1743: a chat-model embedding that cannot fit gives a 400 and leaves
+// every block of the private embedding cache free, so a later request
+// still works (a failed one used to keep every block until restart).
+TEST_CASE("a too-long embedding input is a 400 and frees its blocks",
+          "[server][e2e]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    model.use_backend(*locus::backend::find_backend("scalar"));
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    // A 64-token embedding cache, under the model's context: an input
+    // between the two hits the cache's limit, as a long-context model's
+    // min(n_ctx, 4096) cache does.
+    constexpr std::uint32_t kBlocks = 4;
+    const std::uint32_t n_ctx = model.hparams().n_ctx;
+    REQUIRE(n_ctx > 200);
+    locus::server::OpenAiServer::Options opt;
+    opt.embed_cache_blocks = kBlocks;
+    TestServer ts(model, tok, opt);
+    httplib::Client client("127.0.0.1", ts.port);
+    const auto words = [](std::uint32_t n) {
+        std::string s;
+        for (std::uint32_t i = 0; i < n; ++i) s += " a";
+        return s;
+    };
+    const auto post = [&](const std::string& input) {
+        auto res = client.Post("/v1/embeddings",
+                               json{{"input", input}}.dump(),
+                               "application/json");
+        REQUIRE(res);
+        return std::pair{res->status, json::parse(res->body)};
+    };
+    const auto all_free = [&] {
+        const auto [free, total] = ts.server.embed_cache_usage();
+        CHECK(total == kBlocks);
+        CHECK(free == total);
+    };
+    const auto refused = [&](const std::string& input, const char* why) {
+        const auto [status, body] = post(input);
+        CHECK(status == 400);
+        const auto msg = body["error"]["message"].get<std::string>();
+        INFO(msg);
+        CHECK(msg.find(why) != std::string::npos);
+        all_free();
+    };
+    // Twice in a row: a second failure leaves the pool whole too.
+    refused(words(100), "the embedding cache holds 64");
+    refused(words(100), "the embedding cache holds 64");
+    refused(words(n_ctx + 8), "the model takes at most");
+    {
+        const auto [status, body] = post("hi");
+        REQUIRE(status == 200);
+        CHECK(body["data"][0]["embedding"].size() ==
+              model.hparams().n_embd);
+        all_free();
+    }
+    // An input that just fits still runs.
+    {
+        const auto [status, body] = post(words(40));
+        CHECK(status == 200);
+        all_free();
+    }
+    refused(words(100), "the embedding cache holds 64");
+}
+
 TEST_CASE("embedding model serves embeddings beside the chat model",
           "[server][e2e]") {
     const std::string bge = std::string(LOCUS_SOURCE_DIR) +
