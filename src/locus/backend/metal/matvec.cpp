@@ -120,7 +120,9 @@ struct Cached {
     Context::Buffer buf;
     gguf::TensorType type;
     std::uint32_t rows, cols;
-    std::uint64_t print;  // fingerprint() of the bytes when uploaded
+    std::uint64_t print;  // fingerprint() of the bytes when cached
+    std::uint64_t off = 0;  // the matrix's bytes from buf's start
+    bool wrapped = false;   // buf wraps file pages, no copy
 };
 
 /**
@@ -171,7 +173,7 @@ std::size_t weight_bytes(const Mat& w, const Kind& k) {
     return (el * k.bytes + k.block - 1) / k.block;
 }
 
-const Context::Buffer& weight(Context& ctx, const Mat& w, const Kind& k) {
+WeightRef weight(Context& ctx, const Mat& w, const Kind& k) {
     auto& ws = state().weights;
     const std::size_t bytes = weight_bytes(w, k);
     const std::uint64_t print = fingerprint(w.data, bytes);
@@ -180,7 +182,7 @@ const Context::Buffer& weight(Context& ctx, const Mat& w, const Kind& k) {
         Cached& c = it->second;
         if (c.type == w.type && c.rows == w.rows && c.cols == w.cols &&
             c.print == print) {
-            return c.buf;
+            return {&c.buf, c.off};
         }
         // Another matrix at a freed one's address: upload it afresh.
         ctx.free(c.buf);
@@ -193,8 +195,33 @@ const Context::Buffer& weight(Context& ctx, const Mat& w, const Kind& k) {
         return true;
     }();
     (void)hooked;
-    Cached c{ctx.upload({w.data, bytes}), w.type, w.rows, w.cols, print};
-    return ws.emplace(w.data, c).first->second.buf;
+    // A model file's pages are wrapped, not copied (i#868, as the text
+    // forward does): an image DiT's weights stayed twice in memory, the
+    // mapping and an anonymous copy the OS cannot drop (a 9.9 GB DiT
+    // gave a 12.8 GB footprint). The unmap hook frees the wrap first.
+    // GGUF data is 32-byte aligned, so the offset suits every kernel; a
+    // heap matrix (a test, a LoRA merge) or an odd offset is copied.
+    Cached c{{}, w.type, w.rows, w.cols, print};
+    if (sys::in_file_mapping(w.data, bytes)) {
+        try {
+            const Context::Wrapped wr = ctx.wrap(w.data, bytes);
+            if (wr.offset % 32 == 0) {
+                c.buf = wr.buf;
+                c.off = wr.offset;
+                c.wrapped = true;
+            } else {
+                Context::Buffer b = wr.buf;
+                ctx.free(b);
+            }
+        } catch (const std::runtime_error&) {
+            // The device refused the range: copy it, as before.
+        }
+    }
+    if (!c.wrapped) {
+        c.buf = ctx.upload({w.data, bytes});
+    }
+    Cached& got = ws.emplace(w.data, c).first->second;
+    return {&got.buf, got.off};
 }
 
 /** Checks the shape and stages x; @returns the kernel's kind. */
@@ -216,13 +243,14 @@ Kind prepare(Context& ctx, const Mat& w, std::span<const float> x,
 
 void record(Context& ctx, const Mat& w, const Kind& k) {
     State& s = state();
-    record_matvec(ctx, w.type, w.rows, w.cols, weight(ctx, w, k), 0, s.x,
-                  0, s.out, 0, false);
+    const WeightRef wr = weight(ctx, w, k);
+    record_matvec(ctx, w.type, w.rows, w.cols, *wr.buf, wr.off, s.x, 0,
+                  s.out, 0, false);
 }
 
 }  // namespace
 
-const Context::Buffer& cached_weight(Context& ctx, const Mat& w) {
+WeightRef cached_weight(Context& ctx, const Mat& w) {
     const Kind k = kind_of(w.type);
     if (k.kernel == nullptr) {
         throw std::invalid_argument("metal cached_weight: no kernel");
@@ -665,17 +693,18 @@ void matvec_batch(const Mat& w, std::span<const float> x,
     grow(ctx, s.x, std::size_t{n} * w.cols * 4);
     grow(ctx, s.out, std::size_t{n} * w.rows * 4);
     std::memcpy(s.x.data, x.data(), std::size_t{n} * w.cols * 4);
-    const Context::Buffer& wb = weight(ctx, w, k);
+    const WeightRef wr = weight(ctx, w, k);
+    const Context::Buffer& wb = *wr.buf;
     ctx.begin_batch();
     try {
         // The matmul where the type has one, else a matvec a token.
-        if (!record_matmul(ctx, w.type, w.rows, w.cols, n, wb, 0, s.x, 0,
-                           w.cols, s.out, 0, w.rows, false)) {
+        if (!record_matmul(ctx, w.type, w.rows, w.cols, n, wb, wr.off, s.x,
+                           0, w.cols, s.out, 0, w.rows, false)) {
             for (std::uint32_t t = 0; t < n; ++t) {
                 if (t > 0) {
                     ctx.overlap_next();
                 }
-                record_matvec(ctx, w.type, w.rows, w.cols, wb, 0, s.x,
+                record_matvec(ctx, w.type, w.rows, w.cols, wb, wr.off, s.x,
                               t * w.cols, s.out, std::uint64_t{t} * w.rows,
                               false);
             }
@@ -736,9 +765,21 @@ std::size_t cached_weight_bytes() {
     std::lock_guard lk(device_mutex());
     std::size_t b = 0;
     for (const auto& [ptr, c] : state().weights) {
-        b += c.buf.bytes;
+        b += c.wrapped ? 0 : c.buf.bytes;
     }
     return b;
+}
+
+std::size_t wrapped_weight_count() {
+    if (!Context::made()) {
+        return 0;
+    }
+    std::lock_guard lk(device_mutex());
+    std::size_t n = 0;
+    for (const auto& [ptr, c] : state().weights) {
+        n += c.wrapped ? 1 : 0;
+    }
+    return n;
 }
 
 void drop_weights() {

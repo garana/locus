@@ -77,8 +77,12 @@ void drop_weights();
  */
 void release_weights(const void* p, std::size_t n);
 
-/** @returns The bytes of the cached weight buffers (tests). */
+/** @returns The bytes of the cached weight copies, not counting the
+ *  wrapped file pages (tests). */
 std::size_t cached_weight_bytes();
+
+/** @returns How many cached weights wrap a file's pages (tests). */
+std::size_t wrapped_weight_count();
 
 /**
  * Records out[out_off + r] (+)= dot(row r of the matrix, x[x_off ..])
@@ -214,13 +218,22 @@ bool record_matmul8(Context& ctx, gguf::TensorType t, std::uint32_t rows,
                     std::uint64_t out_off, std::uint32_t out_stride,
                     bool accumulate);
 
+/** A cached weight on the device: its buffer and where w starts in it. */
+struct WeightRef {
+    const Context::Buffer* buf;
+    std::uint64_t off;  ///< bytes from the buffer's start
+};
+
 /**
- * The device copy of w, from the matvec weight cache (uploaded on
- * first use, keyed by its address and a fingerprint of its bytes). The
- * caller holds device_mutex(); the buffer lives until drop_weights().
+ * w on the device, from the matvec weight cache (keyed by its address
+ * and a fingerprint of its bytes): wrapped without a copy when w lies
+ * in a model file's mapping (i#868, as the text forward does), else
+ * uploaded on first use. The caller holds device_mutex(); the buffer
+ * lives until drop_weights() or the file's unmap.
+ * @returns The buffer and w's offset in it (a multiple of 32).
  * @throws std::invalid_argument for a type without a matvec kernel.
  */
-const Context::Buffer& cached_weight(Context& ctx, const Mat& w);
+WeightRef cached_weight(Context& ctx, const Mat& w);
 
 /** The tiles moe_tiles may write for n_slots slots of n_expert. */
 std::uint32_t moe_max_tiles(std::uint32_t n_slots, std::uint32_t n_expert);

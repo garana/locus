@@ -194,16 +194,17 @@ void Seq::linear(const Mat& w, std::span<const float> b, Rows x, Rows out,
         throw std::invalid_argument("metal::Seq::linear: bias size");
     }
     Context& ctx = im_->ctx;
-    const auto& wb = cached_weight(ctx, w);
+    const WeightRef wr = cached_weight(ctx, w);
+    const auto& wb = *wr.buf;
     const auto& xb = im_->slot(x.slot);
     const auto& ob = im_->slot(out.slot);
-    if (!record_matmul(ctx, w.type, w.rows, w.cols, n, wb, 0, xb, x.off,
-                       x.stride, ob, out.off, out.stride, false)) {
+    if (!record_matmul(ctx, w.type, w.rows, w.cols, n, wb, wr.off, xb,
+                       x.off, x.stride, ob, out.off, out.stride, false)) {
         for (std::uint32_t t = 0; t < n; ++t) {
             if (t > 0) {
                 ctx.overlap_next();
             }
-            record_matvec(ctx, w.type, w.rows, w.cols, wb, 0, xb,
+            record_matvec(ctx, w.type, w.rows, w.cols, wb, wr.off, xb,
                           x.off + t * x.stride, ob,
                           out.off + std::uint64_t{t} * out.stride, false);
         }
@@ -219,8 +220,9 @@ void Seq::linear(const Mat& w, std::span<const float> b, Rows x, Rows out,
 void Seq::linear_add(const Mat& w, Rows x, Rows out, std::uint32_t n,
                      float scale) {
     Context& ctx = im_->ctx;
-    if (record_matmul(ctx, w.type, w.rows, w.cols, n, cached_weight(ctx, w),
-                       0, im_->slot(x.slot), x.off, x.stride,
+    const WeightRef wr = cached_weight(ctx, w);
+    if (record_matmul(ctx, w.type, w.rows, w.cols, n, *wr.buf, wr.off,
+                       im_->slot(x.slot), x.off, x.stride,
                        im_->slot(out.slot), out.off, out.stride, true,
                        scale)) {
         return;
@@ -238,7 +240,7 @@ void Seq::linear_add(const Mat& w, Rows x, Rows out, std::uint32_t n,
     }
     const SeqThinParams p{w.rows,     w.cols,  n,  x.off, x.stride,
                           out.off,    out.stride, ty, scale};
-    const Context::Arg a[] = {{&cached_weight(ctx, w), 0},
+    const Context::Arg a[] = {{wr.buf, wr.off},
                               {&im_->slot(x.slot), 0},
                               {&im_->slot(out.slot), 0}};
     ctx.dispatch("seq_thin_add", a, bytes_of(p), n * w.rows, 256);

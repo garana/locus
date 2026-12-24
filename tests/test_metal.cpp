@@ -1523,9 +1523,10 @@ struct TempFloats {
 
 }  // namespace
 
-// i#1029: unmapping a model file drops the Metal copies of its weights
-// (whichever model held them), so a process that loads model after
-// model keeps only the live ones on the device.
+// i#1029: unmapping a model file drops the Metal cache entries of its
+// weights (whichever model held them), so a process that loads model
+// after model keeps only the live ones on the device. A mapped weight
+// is wrapped, not copied: the cache holds no second copy of a model.
 TEST_CASE("unmapping a file releases its Metal cached weights", "[metal]") {
     if (!Context::usable()) {
         SKIP("no Metal device");
@@ -1534,16 +1535,53 @@ TEST_CASE("unmapping a file releases its Metal cached weights", "[metal]") {
     const std::uint32_t rows = 64, cols = 256;
     const TempFloats f(std::size_t{rows} * cols);
     const std::size_t base = mb::cached_weight_bytes();
+    const std::size_t wraps = mb::wrapped_weight_count();
     {
         const locus::sys::MappedFile map(f.path);
         const locus::backend::Mat w{TensorType::kF32, map.bytes().data(),
                                     rows, cols};
-        std::vector<float> x(cols, 0.5f), out(rows);
+        std::vector<float> x(cols, 0.5f), out(rows), want(rows);
         mb::matvec(w, x, out);
-        REQUIRE(mb::cached_weight_bytes() ==
-                base + std::size_t{rows} * cols * 4);
+        locus::backend::matvec(w, x, want);
+        CHECK(mb::cached_weight_bytes() == base);
+        CHECK(mb::wrapped_weight_count() == wraps + 1);
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            CHECK(out[r] == Catch::Approx(want[r]).epsilon(1e-5));
+        }
+        // matvec_batch (the image ops' path) reads the same wrap.
+        std::vector<float> xb(std::size_t{3} * cols, 0.25f);
+        std::vector<float> ob(std::size_t{3} * rows), wb(ob.size());
+        mb::matvec_batch(w, xb, ob, 3);
+        locus::backend::matvec_batch_scalar(w, xb, wb, 3);
+        for (std::size_t i = 0; i < ob.size(); ++i) {
+            CHECK(ob[i] == Catch::Approx(wb[i]).epsilon(1e-5));
+        }
+        CHECK(mb::wrapped_weight_count() == wraps + 1);
     }
-    REQUIRE(mb::cached_weight_bytes() == base);
+    CHECK(mb::wrapped_weight_count() == wraps);
+    CHECK(mb::cached_weight_bytes() == base);
+}
+
+// A weight in heap memory (a test's, a merged LoRA's) is copied: its
+// page rounding could reach past the allocation.
+TEST_CASE("a heap weight is copied into the Metal weight cache",
+          "[metal]") {
+    if (!Context::usable()) {
+        SKIP("no Metal device");
+    }
+    namespace mb = locus::backend::metal;
+    const std::uint32_t rows = 32, cols = 128;
+    std::vector<float> wt(std::size_t{rows} * cols, 0.125f);
+    const locus::backend::Mat w{
+        TensorType::kF32, reinterpret_cast<const std::byte*>(wt.data()), rows,
+        cols};
+    mb::drop_weights();
+    std::vector<float> x(cols, 1.0f), out(rows);
+    mb::matvec(w, x, out);
+    CHECK(mb::wrapped_weight_count() == 0);
+    CHECK(mb::cached_weight_bytes() == std::size_t{rows} * cols * 4);
+    CHECK(out[0] == Catch::Approx(16.0f));
+    mb::drop_weights();
 }
 
 // The unmap hook cleans only a cache that exists: in a process that
