@@ -110,8 +110,8 @@ class Flux2Dit {
 
   private:
     /** forward() with every block on the GPU sequence Seq
-     *  (backend::VulkanSeq or backend::metal::Seq; flux2_dit_vulkan.cpp,
-     *  i#1517): mods holds the image, text and single-block modulations
+     *  (backend::VulkanSeq, metal::Seq or CudaSeq; flux2_dit_vulkan.cpp,
+     *  i#1517, i#1612): mods holds the image, text and single-block modulations
      *  and norm_out's (6 w, 6 w, 3 w, 2 w floats), cosv / sinv the RoPE
      *  tables of the joined sequence. */
     template <class Seq>
