@@ -126,13 +126,19 @@ JanusVision JanusVision::load(const gguf::GgufFile& g, std::uint32_t n_embd) {
         return std::span<const float>(
             reinterpret_cast<const float*>(bytes.data()), n);
     };
+    // A linear is F32, F16, BF16 (convert-janus.py --outtype) or Q8_0:
+    // the parser takes types with no matvec kernel (Q4_1, Q8_1, ...),
+    // and those reached a null dot function on the first image (R54).
     const auto mat = [&](const std::string& name, std::uint32_t rows,
                          std::uint32_t cols) {
         const gguf::TensorInfo* ti = info(name);
-        if (ti->ne[0] != cols || ti->ne[1] != rows || ti->n_dims != 2) {
-            throw gguf::Error("janus vision: " + name + " is not " +
-                              std::to_string(rows) + " x " +
-                              std::to_string(cols));
+        using TT = gguf::TensorType;
+        if ((ti->type != TT::kF32 && ti->type != TT::kF16 &&
+             ti->type != TT::kBF16 && ti->type != TT::kQ8_0) ||
+            ti->ne[0] != cols || ti->ne[1] != rows || ti->n_dims != 2) {
+            throw gguf::Error("janus vision: " + name + " is not an F32, "
+                              "F16, BF16 or Q8_0 " + std::to_string(rows) +
+                              " x " + std::to_string(cols) + " matrix");
         }
         return backend::Mat{ti->type, g.tensor_data(*ti).data(), rows, cols};
     };
