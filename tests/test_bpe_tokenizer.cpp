@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -223,6 +224,37 @@ TEST_CASE("bpe pretokenizers: deepseek-llm splits digits and newlines",
     REQUIRE(tok_for("deepseek-llm").encode("12\n\n", false) ==
             V{0, 1, 3, 3});
     REQUIRE(tok_for("gpt2").encode("12\n\n", false) == V{2, 4});
+}
+
+// i#1681: the deepseek-llm `\s+$` stage finds a piece's trailing
+// whitespace run once, not by a scan from every position: a long run of
+// spaces before a digit (which no earlier stage splits off) took about
+// W * W / 2 steps. Short inputs keep their pieces ("Ġ Ġ" merges only
+// inside one piece); 1M spaces then "1" encodes in well under the bound
+// (the quadratic scan took hours).
+TEST_CASE("bpe pretokenizers: deepseek-llm trailing spaces are linear",
+          "[tok]") {
+    BpeTokenizer::Config cfg;
+    cfg.tokens = {"a", "1", "\xC4\xA0", "\xC4\xA0\xC4\xA0"};
+    cfg.types = std::vector<std::int32_t>(cfg.tokens.size(), 1);
+    cfg.merges = {"\xC4\xA0 \xC4\xA0"};
+    cfg.pre = "deepseek-llm";
+    const BpeTokenizer tok(cfg);
+    using V = std::vector<TokenId>;
+    REQUIRE(tok.encode("a  ", false) == V{0, 3});
+    REQUIRE(tok.encode("  1  ", false) == V{3, 1, 3});
+    REQUIRE(tok.encode("   1", false) == V{3, 2, 1});
+
+    const std::string text = std::string(1000000, ' ') + "1";
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto ids = tok.encode(text, false);
+    const double s = std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - t0)
+                         .count();
+    REQUIRE(ids.size() == 500001);
+    CHECK(ids.front() == 3);
+    CHECK(ids.back() == 1);
+    CHECK(s < 10.0);
 }
 
 // i#226: the deepseek-llm pre-tokenizer (Janus-Pro), token-exact

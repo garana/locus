@@ -180,11 +180,18 @@ std::vector<Chunk> pretokenize_deepseek_llm(
     });
     stage(ws_run(kDsLetters));
     stage(ws_run(kDsPunct));
-    stage([&](std::size_t, std::size_t e, std::size_t i) {  // \s+$
-        for (std::size_t k = i; k < e; ++k) {
-            if (!is_white(cps[k])) return i;
+    // \s+$: [i, e) is all whitespace iff i is at or past t, the start of
+    // the piece's trailing whitespace run. t is found once per piece
+    // (i#1681: a scan from every i was quadratic in a run of spaces).
+    std::size_t tail_b = 0, tail_e = 0, tail_t = 0;
+    stage([&](std::size_t b, std::size_t e, std::size_t i) {
+        if (b != tail_b || e != tail_e) {
+            tail_b = b;
+            tail_e = e;
+            tail_t = e;
+            while (tail_t > b && is_white(cps[tail_t - 1])) --tail_t;
         }
-        return e;
+        return i >= tail_t ? e : i;
     });
     stage([&](std::size_t, std::size_t e, std::size_t i) {  // [cjk]+
         std::size_t k = i;
