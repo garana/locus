@@ -1,8 +1,13 @@
+#include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "catch_amalgamated.hpp"
@@ -177,6 +182,119 @@ TEST_CASE("clip tokenizer matches CLIPTokenizer", "[clip][tokenizer]") {
         ++cases;
     }
     REQUIRE(cases >= 10);
+}
+
+// i#1682: the CLIP BPE merges through a heap, not a rescan of every
+// pair per merge (quadratic in a long word). Model-free: random merges
+// over "a", "b", "c" (with "</w>" forms) against the old algorithm,
+// kept here as the reference (merge every non-overlapping occurrence
+// of the lowest-ranked pair, left to right, then look again), on words
+// with runs that overlap; then 1 MB of letters in one word, timed.
+TEST_CASE("clip tokenizer bpe matches the rescan on random merges",
+          "[clip][tokenizer]") {
+    std::vector<std::string> vocab = {"a",     "b",     "c",
+                                      "a</w>", "b</w>", "c</w>"};
+    std::vector<std::string> merges;
+    std::uint32_t lcg = 1682;
+    const auto next = [&](std::uint32_t n) {
+        lcg = lcg * 1664525u + 1013904223u;
+        return (lcg >> 8) % n;
+    };
+    while (merges.size() < 80) {
+        const std::string& x = vocab[next(vocab.size())];
+        const std::string& y = vocab[next(vocab.size())];
+        if (x.size() >= 4 && x.ends_with("</w>")) continue;
+        const std::string m = x + " " + y;
+        if (std::find(merges.begin(), merges.end(), m) != merges.end()) {
+            continue;
+        }
+        merges.push_back(m);
+        vocab.push_back(x + y);
+    }
+    vocab.push_back("<|startoftext|>");
+    vocab.push_back("<|endoftext|>");
+    const auto n_vocab = static_cast<std::uint32_t>(vocab.size());
+    std::vector<std::string_view> tv(vocab.begin(), vocab.end());
+    std::vector<std::string_view> mv(merges.begin(), merges.end());
+    GgufBuilder b;
+    b.header(0, 7)
+        .kv_string("tokenizer.ggml.model", "clip")
+        .kv_str_array("tokenizer.ggml.tokens", tv)
+        .kv_str_array("tokenizer.ggml.merges", mv)
+        .kv_u32("tokenizer.ggml.bos_token_id", n_vocab - 2)
+        .kv_u32("tokenizer.ggml.eos_token_id", n_vocab - 1)
+        .kv_u32("tokenizer.ggml.padding_token_id", n_vocab - 1)
+        .kv_u32("tokenizer.ggml.unknown_token_id", n_vocab - 1);
+    const auto g = locus::gguf::GgufFile::parse(b.bytes());
+    const auto tok = ClipTokenizer::from_gguf(g);
+
+    std::map<std::string, std::uint32_t> rank;
+    for (std::size_t i = 0; i < merges.size(); ++i) {
+        rank.emplace(merges[i], static_cast<std::uint32_t>(i));
+    }
+    const auto reference = [&](const std::string& word) {
+        std::vector<std::string> sym;
+        for (const char c : word) sym.emplace_back(1, c);
+        sym.back() += "</w>";
+        while (sym.size() > 1) {
+            std::uint32_t best = UINT32_MAX;
+            std::size_t at = 0;
+            for (std::size_t k = 0; k + 1 < sym.size(); ++k) {
+                const auto it = rank.find(sym[k] + " " + sym[k + 1]);
+                if (it != rank.end() && it->second < best) {
+                    best = it->second;
+                    at = k;
+                }
+            }
+            if (best == UINT32_MAX) break;
+            const std::string first = sym[at], second = sym[at + 1];
+            std::vector<std::string> merged;
+            for (std::size_t k = 0; k < sym.size();) {
+                if (k + 1 < sym.size() && sym[k] == first &&
+                    sym[k + 1] == second) {
+                    merged.push_back(first + second);
+                    k += 2;
+                } else {
+                    merged.push_back(sym[k++]);
+                }
+            }
+            sym = std::move(merged);
+        }
+        std::vector<TokenId> ids;
+        for (const auto& s : sym) {
+            const auto it = std::find(vocab.begin(), vocab.end(), s);
+            ids.push_back(it != vocab.end()
+                              ? static_cast<TokenId>(it - vocab.begin())
+                              : static_cast<TokenId>(n_vocab - 1));
+        }
+        return ids;
+    };
+    for (int w = 0; w < 2000; ++w) {
+        std::string word;
+        const std::uint32_t len = 1 + next(40);
+        // Runs of one letter half the time, so occurrences overlap.
+        const bool runs = next(2) == 0;
+        for (std::uint32_t i = 0; i < len; ++i) {
+            word += runs && !word.empty() && next(3) != 0
+                        ? word.back()
+                        : static_cast<char>('a' + next(3));
+        }
+        INFO("word: " << word);
+        REQUIRE(tok.tokenize(word) == reference(word));
+    }
+
+    std::string big;
+    big.reserve(1 << 20);
+    while (big.size() < (1u << 20)) {
+        big += static_cast<char>('a' + next(3));
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto ids = tok.encode(big, 77);
+    const double s = std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - t0)
+                         .count();
+    CHECK(ids.size() == 77);
+    CHECK(s < 10.0);
 }
 
 TEST_CASE("clip-l pooled output matches transformers", "[clip][image]") {

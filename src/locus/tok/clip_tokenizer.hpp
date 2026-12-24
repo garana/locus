@@ -72,8 +72,12 @@ class ClipTokenizer {
 
   private:
     void bpe(const std::string& word, std::vector<TokenId>& out) const;
-    /** Cleans, splits and BPE-encodes text with no special token. */
-    void tokenize_piece(std::string_view text,
+    /** tokenize(), stopping once out holds at least limit ids. */
+    std::vector<TokenId> tokenize_upto(std::string_view text,
+                                       std::size_t limit) const;
+    /** Cleans, splits and BPE-encodes text with no special token,
+     *  until out holds at least limit ids. */
+    void tokenize_piece(std::string_view text, std::size_t limit,
                         std::vector<TokenId>& out) const;
 
     std::unordered_map<std::string, TokenId> vocab_;

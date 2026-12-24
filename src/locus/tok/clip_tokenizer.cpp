@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <limits>
+#include <queue>
 
 #include "locus/tok/unicode.hpp"
 
@@ -294,56 +295,93 @@ ClipTokenizer ClipTokenizer::from_gguf(const gguf::GgufFile& g) {
 
 void ClipTokenizer::bpe(const std::string& word,
                         std::vector<TokenId>& out) const {
-    // Symbols are the word's codepoints; the last carries "</w>".
-    std::vector<std::string> sym;
+    // Symbols are the word's codepoints, the last carrying "</w>", in a
+    // linked list; a symbol keeps its index when it absorbs its right
+    // neighbour, so index order is word order.
+    constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
+    struct Sym {
+        std::string s;
+        std::size_t prev, next;
+        bool alive;
+    };
+    std::vector<Sym> sym;
     for (std::size_t i = 0; i < word.size();) {
         const std::size_t b = i;
         next_cp(word, i);
-        sym.emplace_back(word.substr(b, i - b));
+        const std::size_t k = sym.size();
+        sym.push_back({word.substr(b, i - b), k == 0 ? kNone : k - 1,
+                       i < word.size() ? k + 1 : kNone, true});
     }
     if (sym.empty()) return;
-    sym.back() += "</w>";
+    sym.back().s += "</w>";
+
+    // The reference merges every non-overlapping occurrence of the
+    // lowest-ranked pair, left to right, then looks again. A heap of
+    // (rank, left) gives the same (i#1682: the rescan of every pair per
+    // merge was quadratic in a long word): one rank is one pair, so all
+    // of a rank's entries are popped together and merged in word order.
+    // A merged pair cannot form that same pair again (it is longer), so
+    // the batch is complete. An entry is stale when its left symbol has
+    // died, has a new right neighbour, or either symbol grew.
+    struct Cand {
+        std::uint32_t rank;
+        std::size_t left, right, llen, rlen;
+    };
+    const auto later = [](const Cand& a, const Cand& b) {
+        return a.rank != b.rank ? a.rank > b.rank : a.left > b.left;
+    };
+    std::priority_queue<Cand, std::vector<Cand>, decltype(later)> heap(
+        later);
     std::string key;
-    while (sym.size() > 1) {
-        std::uint32_t best = std::numeric_limits<std::uint32_t>::max();
-        std::size_t at = 0;
-        for (std::size_t k = 0; k + 1 < sym.size(); ++k) {
-            key.assign(sym[k]).append(" ").append(sym[k + 1]);
-            const auto it = ranks_.find(key);
-            if (it != ranks_.end() && it->second < best) {
-                best = it->second;
-                at = k;
-            }
+    const auto push = [&](std::size_t l) {
+        const std::size_t r = sym[l].next;
+        if (r == kNone) return;
+        key.assign(sym[l].s).append(" ").append(sym[r].s);
+        const auto it = ranks_.find(key);
+        if (it != ranks_.end()) {
+            heap.push({it->second, l, r, sym[l].s.size(), sym[r].s.size()});
         }
-        if (best == std::numeric_limits<std::uint32_t>::max()) break;
-        // Merge every non-overlapping occurrence of that pair, left to
-        // right, as the reference does.
-        const std::string first = sym[at], second = sym[at + 1];
-        std::vector<std::string> next;
-        next.reserve(sym.size());
-        for (std::size_t k = 0; k < sym.size();) {
-            if (k + 1 < sym.size() && sym[k] == first &&
-                sym[k + 1] == second) {
-                next.push_back(first + second);
-                k += 2;
-            } else {
-                next.push_back(std::move(sym[k]));
-                ++k;
-            }
+    };
+    for (std::size_t k = 0; k + 1 < sym.size(); ++k) push(k);
+    std::vector<Cand> same;
+    while (!heap.empty()) {
+        const std::uint32_t rank = heap.top().rank;
+        same.clear();
+        while (!heap.empty() && heap.top().rank == rank) {
+            same.push_back(heap.top());
+            heap.pop();
         }
-        sym = std::move(next);
+        for (const Cand& c : same) {
+            Sym& l = sym[c.left];
+            if (!l.alive || l.next != c.right || l.s.size() != c.llen ||
+                sym[c.right].s.size() != c.rlen) {
+                continue;
+            }
+            Sym& r = sym[c.right];
+            l.s += r.s;
+            r.alive = false;
+            l.next = r.next;
+            if (r.next != kNone) sym[r.next].prev = c.left;
+            if (l.prev != kNone) push(l.prev);
+            push(c.left);
+        }
     }
-    for (const auto& s : sym) {
-        const auto it = vocab_.find(s);
+    for (std::size_t k = 0; k != kNone; k = sym[k].next) {
+        const auto it = vocab_.find(sym[k].s);
         out.push_back(it != vocab_.end() ? it->second : unk_);
     }
 }
 
 std::vector<TokenId> ClipTokenizer::tokenize(std::string_view text) const {
+    return tokenize_upto(text, std::numeric_limits<std::size_t>::max());
+}
+
+std::vector<TokenId> ClipTokenizer::tokenize_upto(std::string_view text,
+                                                  std::size_t limit) const {
     // The special tokens split the text first, wherever they are, as the
     // reference's added-token split does; each piece is cleaned alone.
     std::vector<TokenId> out;
-    while (!text.empty()) {
+    while (!text.empty() && out.size() < limit) {
         std::size_t at = std::string_view::npos;
         std::string_view special;
         for (const std::string_view s : {kStart, kEnd}) {
@@ -353,7 +391,7 @@ std::vector<TokenId> ClipTokenizer::tokenize(std::string_view text) const {
                 special = s;
             }
         }
-        tokenize_piece(text.substr(0, at), out);
+        tokenize_piece(text.substr(0, at), limit, out);
         if (at == std::string_view::npos) break;
         const auto it = vocab_.find(std::string(special));
         out.push_back(it != vocab_.end() ? it->second : unk_);
@@ -362,7 +400,7 @@ std::vector<TokenId> ClipTokenizer::tokenize(std::string_view text) const {
     return out;
 }
 
-void ClipTokenizer::tokenize_piece(std::string_view text,
+void ClipTokenizer::tokenize_piece(std::string_view text, std::size_t limit,
                                    std::vector<TokenId>& out) const {
     // Clean: whitespace runs to one space, ends trimmed; then lower.
     const std::vector<std::uint32_t> fixed = ftfy_subset(text);
@@ -399,7 +437,7 @@ void ClipTokenizer::tokenize_piece(std::string_view text,
         bpe(mapped, out);
     };
     const std::size_t n = cps.size();
-    for (std::size_t i = 0; i < n;) {
+    for (std::size_t i = 0; i < n && out.size() < limit;) {
         if (cps[i] == ' ') {
             ++i;
             continue;
@@ -449,8 +487,10 @@ void ClipTokenizer::tokenize_piece(std::string_view text,
 
 std::vector<TokenId> ClipTokenizer::encode(std::string_view text,
                                            std::uint32_t length) const {
-    std::vector<TokenId> ids = tokenize(text);
+    // Ids are only appended, so tokenizing stops once room are out (a
+    // long prompt is not tokenized past what is kept).
     const std::size_t room = length >= 2 ? length - 2 : 0;
+    std::vector<TokenId> ids = tokenize_upto(text, room);
     if (ids.size() > room) ids.resize(room);
     ids.insert(ids.begin(), bos_);
     ids.push_back(eos_);
