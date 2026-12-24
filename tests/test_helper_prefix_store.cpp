@@ -1,7 +1,9 @@
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -252,4 +254,32 @@ TEST_CASE("HelperPrefixStore finds another store's writes after a refresh",
     auto out = blocks(2, 0);
     REQUIRE(reader.read(kPrompt, 2, dsts(out)));
     REQUIRE(out == b);
+}
+
+// i#1712: CAP_MIB went through strtoull with no check, so "abc" was no
+// cap (the disk fills) and "4G" was 4 MiB. With stdin at EOF a helper
+// that starts exits 0 at once; a refused argument exits 2 first.
+TEST_CASE("locus-prefix-helper refuses a bad CAP_MIB or --exit-after",
+          "[disk_prefix]") {
+    DirGuard g{temp_dir("locus-hps-args")};
+    const auto status = [&](const std::string& args) {
+        const std::string cmd = std::string("'") + LOCUS_PREFIX_HELPER_BIN +
+                                "' '" + g.dir.string() + "' " + args +
+                                " </dev/null >/dev/null 2>&1";
+        INFO(cmd);
+        const int rc = std::system(cmd.c_str());
+        REQUIRE(WIFEXITED(rc));
+        return WEXITSTATUS(rc);
+    };
+    CHECK(status("") == 0);
+    CHECK(status("4096") == 0);
+    CHECK(status("4096 --exit-after 0") == 0);
+    for (const char* bad :
+         {"4G", "abc", "-1", "0", "17592186044417", "''", "12abc"}) {
+        CHECK(status(bad) == 2);
+    }
+    CHECK(status("4096 --exit-after x") == 2);
+    CHECK(status("4096 --exit-after") == 2);
+    CHECK(status("4096 --bogus") == 2);
+    CHECK(status("4096 extra") == 2);
 }

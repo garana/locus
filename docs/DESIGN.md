@@ -934,7 +934,8 @@ guarding the default path.
   misses. A helper that dies is started again once; when that one
   dies too, the tier turns off with a warning. `locus-prefix-helper
   DIR [CAP_MIB]` is a reference helper that keeps the blobs as files
-  in DIR, which the disk tier can also open.
+  in DIR, which the disk tier can also open. CAP_MIB is 1 or more;
+  without it there is no cap.
 - Speculative decoding: prompt lookup (no draft model). An n-gram
   match against the context proposes drafts, verified in one batched
   forward; the longest correct prefix is accepted. Greedy only, so
