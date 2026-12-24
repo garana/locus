@@ -26,6 +26,7 @@
 
 #include "catch_amalgamated.hpp"
 #include "locus/backend/cpu_ops.hpp"
+#include "locus/backend/gpu_metrics.hpp"
 #include "locus/backend/gpu_profile.hpp"
 #include "locus/backend/metal/attention.hpp"
 #include "locus/backend/metal/context.hpp"
@@ -158,6 +159,64 @@ TEST_CASE("metal add_f32 matches the CPU", "[metal]") {
                                  1u << 20),
                     std::invalid_argument);
     ctx.free(ba);
+    ctx.free(bb);
+    ctx.free(out);
+}
+
+// i#1689: a batch commits its first N dispatches early, without
+// waiting, and the rest in a second command buffer; the two run in
+// order on the one queue, so each dispatch still sees the one before.
+// 50 in-place adds of b into out give 50 b at any N, and the batch
+// counts two submits when N < 50, one otherwise (no empty tail; N = 49
+// leaves a tail of one dispatch, which must still run).
+TEST_CASE("metal early commit keeps a batch's order", "[metal]") {
+    if (!Context::usable()) {
+        SKIP("no Metal device");
+    }
+    Context& ctx = Context::get();
+    const std::size_t saved = ctx.early_commit();
+    constexpr std::uint32_t n = 4096, k = 50;
+    std::vector<float> b(n);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        b[i] = 0.25f * static_cast<float>(i % 7) + 1.0f;
+    }
+    Context::Buffer bb = ctx.upload(std::as_bytes(std::span(b)));
+    Context::Buffer out = ctx.alloc(n * sizeof(float));
+    auto& submits =
+        locus::backend::gpu_metrics(locus::backend::GpuApi::kMetal).submits;
+    for (const std::size_t early : {0u, 1u, 3u, 16u, 49u, 50u, 64u}) {
+        INFO("early commit " << early);
+        ctx.set_early_commit(early);
+        std::memset(out.data, 0, n * sizeof(float));
+        const Context::Arg args[] = {{&out, 0}, {&bb, 0}, {&out, 0}};
+        const std::uint64_t s0 = submits.load();
+        ctx.begin_batch();
+        for (std::uint32_t j = 0; j < k; ++j) {
+            ctx.dispatch("add_f32", args, bytes_of(n), n, 256);
+        }
+        ctx.end_batch();
+        const std::uint64_t parts = early != 0 && early < k ? 2 : 1;
+        CHECK(submits.load() - s0 == parts);
+        const auto* got = static_cast<const float*>(out.data);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            REQUIRE(got[i] == static_cast<float>(k) * b[i]);
+        }
+    }
+    // An abandoned batch waits for its early part: out holds its 3
+    // adds, not the 8 after it, never committed.
+    ctx.set_early_commit(3);
+    std::memset(out.data, 0, n * sizeof(float));
+    const Context::Arg args[] = {{&out, 0}, {&bb, 0}, {&out, 0}};
+    ctx.begin_batch();
+    for (std::uint32_t j = 0; j < 11; ++j) {
+        ctx.dispatch("add_f32", args, bytes_of(n), n, 256);
+    }
+    ctx.abandon_batch();
+    const auto* got = static_cast<const float*>(out.data);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        REQUIRE(got[i] == 3.0f * b[i]);
+    }
+    ctx.set_early_commit(saved);
     ctx.free(bb);
     ctx.free(out);
 }

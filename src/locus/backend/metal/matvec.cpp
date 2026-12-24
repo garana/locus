@@ -283,10 +283,12 @@ void record_mv(Context& ctx, gguf::TensorType t, std::uint32_t rows,
     const std::uint32_t groups = (rows + k.rows - 1) / k.rows;
     // The Q6_K layout by GPU family (i#1058). The prenorm form is its
     // own kernel, so the plain one keeps its code (Q6_K has none).
-    const std::string name =
-        std::string(t == TensorType::kQ6_K ? q6k_kernel(ctx) : k.kernel) +
-        (fuse.norm_w != nullptr ? "_pn" : "");
-    ctx.dispatch(name.c_str(), args, std::as_bytes(std::span(&p, 1)),
+    // Only the prenorm form builds a string (i#1689).
+    const char* base = t == TensorType::kQ6_K ? q6k_kernel(ctx) : k.kernel;
+    const std::string pn =
+        fuse.norm_w != nullptr ? std::string(base) + "_pn" : std::string();
+    ctx.dispatch(pn.empty() ? std::string_view(base) : std::string_view(pn),
+                 args, std::as_bytes(std::span(&p, 1)),
                  groups * n_slots * k.group, k.group);
 }
 
