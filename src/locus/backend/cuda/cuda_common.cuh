@@ -37,6 +37,13 @@ void ensure_device();
 bool free_vram_for_kv(int step);
 
 /**
+ * Evicts unpinned weight-pool pages, least recently used first, until
+ * `bytes` fit in free device memory with headroom (i#1659: a large
+ * conv's activations). @returns Whether they fit now.
+ */
+bool cuda_make_room(std::size_t bytes);
+
+/**
  * Turns the prefill GEMM on again when free_vram_for_kv turned it off,
  * once a KV mirror freed its memory (i#1420): a cache that dropped its
  * mirror on a full card would otherwise prefill with the tile kernels

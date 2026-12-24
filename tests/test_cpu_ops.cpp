@@ -3537,6 +3537,70 @@ TEST_CASE("conv2d_cuda is bit-identical to conv2d", "[conv2d][cuda]") {
     }
 }
 
+// i#1659: a conv that does not fit a full card runs in row tiles, each
+// with its input slab (the kh - 1 row halo, stride-aware); a budget too
+// small for one row falls back to the threaded host conv. Both keep
+// conv2d's bits. LOCUS_CUDA_CONV_TILE_BYTES forces the budget.
+TEST_CASE("conv2d_cuda in row tiles is bit-identical to conv2d",
+          "[conv2d][cuda]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    struct EnvGuard {
+        ~EnvGuard() { ::unsetenv("LOCUS_CUDA_CONV_TILE_BYTES"); }
+    } guard;
+    std::mt19937 rng(1659);
+    std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+    auto fill = [&](std::size_t n) {
+        std::vector<float> v(n);
+        for (auto& x : v) x = d(rng);
+        return v;
+    };
+    struct C {
+        std::uint32_t in_ch, in_h, in_w, out_ch, kh, kw, stride, pad, groups;
+    };
+    // Same-padded 3x3; stride 2 with pad 1 and with pad 0 (the VAE's
+    // Downsample pads by hand, then runs pad 0); pad 2; grouped; a 1x1.
+    const C cases[] = {{6, 37, 23, 5, 3, 3, 1, 1, 1},
+                       {6, 37, 23, 5, 3, 3, 2, 1, 1},
+                       {4, 33, 19, 7, 3, 3, 2, 0, 1},
+                       {3, 29, 17, 4, 5, 5, 1, 2, 1},
+                       {6, 31, 21, 6, 3, 3, 1, 1, 3},
+                       {8, 25, 13, 6, 1, 1, 1, 0, 1}};
+    for (const auto& c : cases) {
+        const auto in = fill(std::size_t{c.in_ch} * c.in_h * c.in_w);
+        const auto w = fill(std::size_t{c.out_ch} * (c.in_ch / c.groups) *
+                            c.kh * c.kw);
+        const auto bias = fill(c.out_ch);
+        const std::uint32_t oh =
+            conv1d_out_len(c.in_h, c.kh, c.stride, 1, c.pad);
+        const std::uint32_t ow =
+            conv1d_out_len(c.in_w, c.kw, c.stride, 1, c.pad);
+        std::vector<float> ref(std::size_t{c.out_ch} * oh * ow);
+        conv2d(in, c.in_ch, c.in_h, c.in_w, w, c.out_ch, c.kh, c.kw, bias,
+               c.stride, c.pad, c.groups, ref);
+        // About 3 output rows a tile, so several tiles and their edges;
+        // then 1 byte, which no row fits (the host fallback).
+        const std::size_t three_rows =
+            sizeof(float) *
+            (std::size_t{c.in_ch} * (2 * c.stride + c.kh) * c.in_w +
+             std::size_t{c.out_ch} * 3 * ow);
+        for (const std::size_t budget : {three_rows, std::size_t{1}}) {
+            INFO("in " << c.in_ch << "x" << c.in_h << "x" << c.in_w << " k "
+                       << c.kh << " s " << c.stride << " p " << c.pad
+                       << " g " << c.groups << " budget " << budget);
+            ::setenv("LOCUS_CUDA_CONV_TILE_BYTES",
+                     std::to_string(budget).c_str(), 1);
+            cuda_pool_reset();  // the vectors' addresses recycle
+            std::vector<float> got(ref.size(), -1.0f);
+            conv2d_cuda(in, c.in_ch, c.in_h, c.in_w, w, c.out_ch, c.kh, c.kw,
+                        bias, c.stride, c.pad, c.groups, got);
+            REQUIRE(std::memcmp(ref.data(), got.data(),
+                                ref.size() * sizeof(float)) == 0);
+        }
+    }
+}
+
 // A bad shape must throw, not reach the scalar fallback: conv2d only
 // asserts its contract, so in Release stride 0 divides by zero and a
 // short span reads or writes out of bounds. Runs on every build (the
