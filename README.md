@@ -298,7 +298,7 @@ UD-IQ1_S, 203 GB, streamed on a 32 GB machine) and Moonlight-16B-A3B
 ## Build and test
 
     cmake -B build -DCMAKE_BUILD_TYPE=Release
-    cmake --build build -j
+    cmake --build build -j2
     ./build/tests/locus_tests
 
 The build keeps frame pointers, so a sampling profiler (Linux perf, an

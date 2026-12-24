@@ -37,8 +37,8 @@ fi
 echo ">> configuring (Release)"
 cmake -B "$dir/build" -S "$dir" -DCMAKE_BUILD_TYPE=Release
 
-echo ">> building (-j)"
-cmake --build "$dir/build" -j
+echo ">> building (-j2)"
+cmake --build "$dir/build" -j2
 
 echo ">> done. binaries in $dir/build:"
 ls "$dir/build" | grep locus || true
