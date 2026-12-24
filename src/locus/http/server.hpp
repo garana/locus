@@ -18,7 +18,7 @@
 
 #include "locus/http/http.hpp"
 #include "locus/http/metrics.hpp"
-#include "locus/pipeline/net.hpp"
+#include "locus/sys/net.hpp"
 
 namespace locus::http {
 
@@ -224,13 +224,13 @@ struct ServerConfig {
                                      *   produce-every-N timer (prefill
                                      *   may exceed it legitimately). */
     Limits limits;                  /**< parser caps. */
-    std::vector<locus::pipeline::Cidr> allow;  /**< empty == allow all. */
+    std::vector<locus::sys::Cidr> allow;  /**< empty == allow all. */
     /** Open connections one peer address may hold at once; a new one
      * past it is closed at accept (i#625 F21). 0 (default) = no cap: a
      * router in front reaches an instance from one address. */
     std::size_t max_conns_per_ip = 0;
     /** TCP keepalive on each accepted socket (i#994;
-     * pipeline::set_keepalive): probes after this many idle seconds,
+     * sys::set_keepalive): probes after this many idle seconds,
      * then every keepalive_intvl_s, and the kernel fails the socket
      * after keepalive_count unanswered ones, so a client whose host
      * died is found in about a minute and its generation stops. 0 =
@@ -262,19 +262,18 @@ struct ServerConfig {
 /**
  * Applies cfg's keepalive to an accepted client socket (i#994), and the
  * same bound on unacknowledged data (i#1016: idle + interval x count,
- * pipeline::set_user_timeout), so a client whose host died is found in
+ * sys::set_user_timeout), so a client whose host died is found in
  * about that time whether its connection idles or streams.
  */
 inline void apply_keepalive(int fd, const ServerConfig& cfg) {
-    locus::pipeline::set_keepalive(fd, cfg.keepalive_idle_s,
-                                   cfg.keepalive_intvl_s,
-                                   cfg.keepalive_count);
+    locus::sys::set_keepalive(fd, cfg.keepalive_idle_s,
+                              cfg.keepalive_intvl_s, cfg.keepalive_count);
     const int bound_s =
         cfg.keepalive_idle_s > 0
             ? cfg.keepalive_idle_s +
                   cfg.keepalive_intvl_s * cfg.keepalive_count
             : 0;
-    locus::pipeline::set_user_timeout(fd, bound_s * 1000);
+    locus::sys::set_user_timeout(fd, bound_s * 1000);
 }
 
 /**

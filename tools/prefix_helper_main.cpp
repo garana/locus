@@ -33,16 +33,16 @@
 #include <tuple>
 #include <vector>
 
-#include "locus/auth/helper_message.hpp"
+#include "locus/sys/helper_message.hpp"
 #include "locus/engine/disk_prefix_store.hpp"
 
 namespace {
 
 namespace fs = std::filesystem;
-using locus::auth::decode_text;
-using locus::auth::encode_text;
-using locus::auth::HelperDecode;
-using locus::auth::HelperMessage;
+using locus::sys::decode_text;
+using locus::sys::encode_text;
+using locus::sys::HelperDecode;
+using locus::sys::HelperMessage;
 
 void write_all(const std::string& s) {
     std::size_t off = 0;

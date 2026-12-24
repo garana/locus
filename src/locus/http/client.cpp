@@ -10,7 +10,7 @@
 #include <cstring>
 #include <limits>
 
-#include "locus/pipeline/net.hpp"
+#include "locus/sys/net.hpp"
 
 namespace locus::http {
 
@@ -358,7 +358,7 @@ bool Client::connect(std::string& err) {
     }
     // connect_to takes 0 for no limit.
     const int t = wait_ms(opt_.connect_timeout_ms);
-    fd_ = pipeline::connect_to(host_, port_, t < 0 ? 0 : std::max(t, 1));
+    fd_ = sys::connect_to(host_, port_, t < 0 ? 0 : std::max(t, 1));
     if (fd_ < 0) {
         err = "connect to " + host_ + ":" + std::to_string(port_) +
               " failed";

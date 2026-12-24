@@ -6,7 +6,7 @@
 #include <utility>
 #include <vector>
 
-namespace locus::auth {
+namespace locus::sys {
 
 /**
  * A wire-agnostic message exchanged over the locus <-> helper socket
@@ -68,4 +68,4 @@ bool encode_text(const HelperMessage& msg, std::string& out);
 HelperDecode decode_text(std::string& buf, HelperMessage& out,
                          std::string& err);
 
-}  // namespace locus::auth
+}  // namespace locus::sys

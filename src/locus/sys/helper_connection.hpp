@@ -13,9 +13,9 @@
 #include <thread>
 #include <unordered_map>
 
-#include "locus/auth/helper_message.hpp"
+#include "locus/sys/helper_message.hpp"
 
-namespace locus::auth {
+namespace locus::sys {
 
 /**
  * A framed, pipelined, req_id-correlated message channel to a helper
@@ -90,4 +90,4 @@ class HelperConnection {
     std::thread reader_;
 };
 
-}  // namespace locus::auth
+}  // namespace locus::sys

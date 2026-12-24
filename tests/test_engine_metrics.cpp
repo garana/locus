@@ -3,7 +3,7 @@
 
 #include "catch_amalgamated.hpp"
 #include "locus/engine/metrics.hpp"
-#include "locus/server/metrics_text.hpp"
+#include "locus/http/metrics_text.hpp"
 
 using locus::engine::Histogram;
 
@@ -29,7 +29,7 @@ TEST_CASE("histogram rejects too many bounds", "[metrics]") {
 
 TEST_CASE("metrics text renders labels and histogram series",
           "[metrics]") {
-    using locus::server::MetricsText;
+    using locus::http::MetricsText;
     const double bounds[] = {0.5};
     Histogram h(bounds);
     h.observe(250'000'000);
@@ -56,7 +56,7 @@ TEST_CASE("metrics text renders labels and histogram series",
 
 // i#285: one family header, then labelled series after the fixed labels.
 TEST_CASE("metrics text renders labelled families", "[metrics]") {
-    using locus::server::MetricsText;
+    using locus::http::MetricsText;
     const double bounds[] = {1024};
     Histogram bytes(bounds, 1.0);  // observations in bytes, rendered as is
     bytes.observe(100);

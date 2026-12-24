@@ -1,12 +1,12 @@
 #include <string>
 
 #include "catch_amalgamated.hpp"
-#include "locus/auth/helper_message.hpp"
+#include "locus/sys/helper_message.hpp"
 
-using locus::auth::decode_text;
-using locus::auth::encode_text;
-using locus::auth::HelperDecode;
-using locus::auth::HelperMessage;
+using locus::sys::decode_text;
+using locus::sys::encode_text;
+using locus::sys::HelperDecode;
+using locus::sys::HelperMessage;
 
 namespace {
 HelperMessage make(std::uint64_t id, const std::string& type) {

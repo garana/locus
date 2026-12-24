@@ -24,11 +24,11 @@
 #include "json.hpp"
 #include "locus/audio/snac.hpp"
 #include "locus/audio/wav.hpp"
-#include "locus/auth/helper_spawn.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/http/base64.hpp"
 #include "locus/http/json_body.hpp"
 #include "locus/http/loop_server.hpp"
+#include "locus/http/metrics_text.hpp"
 #include "locus/backend/fallbacks.hpp"
 #include "locus/backend/gpu_metrics.hpp"
 #include "locus/backend/gpu_profile.hpp"
@@ -66,12 +66,12 @@
 #include "locus/model/sampling.hpp"
 #include "locus/server/errors.hpp"
 #include "locus/server/image_engine.hpp"
-#include "locus/server/metrics_text.hpp"
 #include "locus/server/request_checks.hpp"
 #include "locus/server/responses.hpp"
 #include "locus/server/image_lora.hpp"
 #include "locus/server/tools.hpp"
 #include "locus/sys/features.hpp"
+#include "locus/sys/helper_spawn.hpp"
 #include "locus/sys/meminfo.hpp"
 #include "locus/sys/perf_counters.hpp"
 #include "locus/video/jobs.hpp"
@@ -80,6 +80,7 @@ namespace locus::server {
 
 namespace {
 
+using http::MetricsText;
 using nlohmann::json;
 
 /** dump()'s error handler for every response body: invalid UTF-8 (a
@@ -1453,11 +1454,11 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
       loop_(m, tok.eos_id(), resolve_engine_cfg(opt_), engine_slots(opt_)),
       n_vocab_(m.hparams().n_vocab) {
     if (!opt_.auth_helper_argv.empty()) {
-        std::vector<std::unique_ptr<auth::HelperConnection>> conns;
+        std::vector<std::unique_ptr<sys::HelperConnection>> conns;
         for (std::size_t i = 0;
              i < std::max<std::size_t>(1, opt_.auth_helpers); ++i) {
             std::string err;
-            auto c = auth::spawn_helper(opt_.auth_helper_argv, &err);
+            auto c = sys::spawn_helper(opt_.auth_helper_argv, &err);
             if (!c) {
                 throw std::runtime_error("auth helper spawn: " + err);
             }
@@ -2038,7 +2039,7 @@ void OpenAiServer::auth_event(const char* event,
     if (!auth_) {
         return;
     }
-    auth::HelperMessage ev;
+    sys::HelperMessage ev;
     ev.type = "request";
     ev.set("event", event);
     ev.set("kind", kind);

@@ -15,14 +15,14 @@
 #include <utility>
 
 #include "catch_amalgamated.hpp"
-#include "locus/auth/helper_connection.hpp"
-#include "locus/auth/helper_message.hpp"
-#include "locus/auth/helper_spawn.hpp"
 #include "locus/sys/child_fds.hpp"
+#include "locus/sys/helper_connection.hpp"
+#include "locus/sys/helper_message.hpp"
+#include "locus/sys/helper_spawn.hpp"
 
-using locus::auth::HelperMessage;
-using locus::auth::spawn_helper;
-using locus::auth::detail::SpawnedChild;
+using locus::sys::HelperMessage;
+using locus::sys::spawn_helper;
+using locus::sys::detail::SpawnedChild;
 using namespace std::chrono_literals;
 
 TEST_CASE("spawn_helper round-trips through a real process", "[auth]") {

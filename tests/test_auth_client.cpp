@@ -13,19 +13,19 @@
 
 #include "catch_amalgamated.hpp"
 #include "locus/auth/auth_client.hpp"
-#include "locus/auth/helper_connection.hpp"
-#include "locus/auth/helper_message.hpp"
-#include "locus/auth/helper_spawn.hpp"
 #include "locus/auth/token_cache.hpp"
+#include "locus/sys/helper_connection.hpp"
+#include "locus/sys/helper_message.hpp"
+#include "locus/sys/helper_spawn.hpp"
 
 using locus::auth::AuthClient;
 using locus::auth::AuthConfig;
-using locus::auth::decode_text;
-using locus::auth::encode_text;
-using locus::auth::HelperConnection;
-using locus::auth::HelperDecode;
-using locus::auth::HelperMessage;
 using locus::auth::ManualClock;
+using locus::sys::decode_text;
+using locus::sys::encode_text;
+using locus::sys::HelperConnection;
+using locus::sys::HelperDecode;
+using locus::sys::HelperMessage;
 using namespace std::chrono_literals;
 
 namespace {
@@ -181,7 +181,7 @@ TEST_CASE("auth resolves through the reference helper binary",
     ManualClock clock;
     std::string err;
     auto conn =
-        locus::auth::spawn_helper({LOCUS_AUTH_HELPER_BIN, "sk-ok"},
+        locus::sys::spawn_helper({LOCUS_AUTH_HELPER_BIN, "sk-ok"},
                                   &err);
     REQUIRE(conn);
     std::vector<std::unique_ptr<HelperConnection>> conns;

@@ -1,8 +1,8 @@
-#include "locus/auth/helper_message.hpp"
+#include "locus/sys/helper_message.hpp"
 
 #include <cstdint>
 
-namespace locus::auth {
+namespace locus::sys {
 
 namespace {
 
@@ -130,4 +130,4 @@ HelperDecode decode_text(std::string& buf, HelperMessage& out,
     return HelperDecode::kComplete;
 }
 
-}  // namespace locus::auth
+}  // namespace locus::sys

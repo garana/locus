@@ -144,7 +144,7 @@ Message make_expert_call_batch(std::uint64_t request_id,
 Message make_expert_out_batch(std::uint64_t request_id, std::uint32_t layer,
                               std::uint32_t n, std::vector<float> ds);
 
-/** Outcome of a buffer decode attempt (mirrors auth::HelperDecode). */
+/** Outcome of a buffer decode attempt (mirrors sys::HelperDecode). */
 enum class Decode {
     kIncomplete,  /**< Need more bytes; `buf` left untouched. */
     kComplete,    /**< One message decoded and consumed from `buf`. */

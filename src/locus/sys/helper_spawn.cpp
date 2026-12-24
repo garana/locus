@@ -1,4 +1,4 @@
-#include "locus/auth/helper_spawn.hpp"
+#include "locus/sys/helper_spawn.hpp"
 
 #include <fcntl.h>
 #include <sys/wait.h>
@@ -11,7 +11,7 @@
 
 #include "locus/sys/child_fds.hpp"
 
-namespace locus::auth {
+namespace locus::sys {
 
 namespace detail {
 
@@ -168,4 +168,4 @@ std::unique_ptr<HelperConnection> spawn_helper(
     }
 }
 
-}  // namespace locus::auth
+}  // namespace locus::sys

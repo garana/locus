@@ -23,14 +23,14 @@
 #include <map>
 #include <string>
 
-#include "locus/auth/helper_message.hpp"
+#include "locus/sys/helper_message.hpp"
 
 namespace {
 
-using locus::auth::decode_text;
-using locus::auth::encode_text;
-using locus::auth::HelperDecode;
-using locus::auth::HelperMessage;
+using locus::sys::decode_text;
+using locus::sys::encode_text;
+using locus::sys::HelperDecode;
+using locus::sys::HelperMessage;
 
 std::int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(

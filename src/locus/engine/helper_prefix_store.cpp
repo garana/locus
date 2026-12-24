@@ -9,13 +9,13 @@
 #include <cstring>
 #include <stdexcept>
 
-#include "locus/auth/helper_spawn.hpp"
+#include "locus/sys/helper_spawn.hpp"
 
 namespace locus::engine {
 
 namespace {
 
-using auth::HelperMessage;
+using sys::HelperMessage;
 
 /** A POSIX shm object of this process, unlinked on scope exit. */
 class Shm {
@@ -197,8 +197,8 @@ bool HelperPrefixStore::start() {
     }
     ++starts_;
     std::string err;
-    std::shared_ptr<auth::HelperConnection> c =
-        auth::spawn_helper(argv_, &err);
+    std::shared_ptr<sys::HelperConnection> c =
+        sys::spawn_helper(argv_, &err);
     if (!c) {
         std::fprintf(stderr, "locus: prefix cache helper: %s\n", err.c_str());
         return false;
@@ -216,7 +216,7 @@ bool HelperPrefixStore::start() {
 std::optional<HelperMessage> HelperPrefixStore::call(
     HelperMessage req, std::optional<std::chrono::milliseconds> timeout) {
     for (int attempt = 0; attempt < 2 && !off_.load(); ++attempt) {
-        std::shared_ptr<auth::HelperConnection> c;
+        std::shared_ptr<sys::HelperConnection> c;
         {
             std::lock_guard lock(mu_);
             c = conn_;
@@ -305,7 +305,7 @@ bool HelperPrefixStore::read(std::span<const tok::TokenId> prompt,
         HelperMessage ev;
         ev.type = "evict";
         ev.set("name", hex(digest));
-        std::shared_ptr<auth::HelperConnection> c;
+        std::shared_ptr<sys::HelperConnection> c;
         {
             std::lock_guard lock(mu_);
             c = conn_;

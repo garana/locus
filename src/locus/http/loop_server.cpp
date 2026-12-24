@@ -13,7 +13,7 @@
 #include <exception>
 #include <utility>
 
-#include "locus/pipeline/net.hpp"
+#include "locus/sys/net.hpp"
 #include "locus/sys/thread_name.hpp"
 
 namespace locus::http {
@@ -81,12 +81,12 @@ int LoopServer::start() {
     make_nonblocking(wake_r_);
     make_nonblocking(wake_w_);
     wake_list_ = std::make_shared<WakeList>(wake_w_);
-    listen_fd_ = locus::pipeline::listen_on(cfg_.host, cfg_.port, &bound_port_);
+    listen_fd_ = locus::sys::listen_on(cfg_.host, cfg_.port, &bound_port_);
     if (listen_fd_ < 0) {
         return -1;
     }
     make_nonblocking(listen_fd_);
-    if (!locus::pipeline::attach_allow_filter(listen_fd_, cfg_.allow)) {
+    if (!locus::sys::attach_allow_filter(listen_fd_, cfg_.allow)) {
         std::fprintf(stderr,
                      "http server: --allow is not in the kernel (filter "
                      "refused); it applies at accept\n");
@@ -205,11 +205,11 @@ void LoopServer::io_loop() {
 void LoopServer::accept_ready(sys::Poller& poller) {
     for (;;) {
         std::string peer_ip;
-        const int fd = locus::pipeline::accept_one(listen_fd_, &peer_ip, 0);
+        const int fd = locus::sys::accept_one(listen_fd_, &peer_ip, 0);
         if (fd < 0) {
             return;  // none left (EAGAIN), or transient
         }
-        if (!locus::pipeline::ip_allowed(peer_ip, cfg_.allow)) {
+        if (!locus::sys::ip_allowed(peer_ip, cfg_.allow)) {
             ::close(fd);
             continue;
         }
