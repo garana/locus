@@ -978,7 +978,7 @@ TEST_CASE("router: loopback by default; exposed without a helper warns",
         RouterConfig cfg;
         CHECK(parse({"--listen", "[::1]:8082"}, cfg).empty());
         CHECK(cfg.host == "::1");
-        CHECK(locus::router::loopback_host(cfg.host));
+        CHECK(locus::router::exposure_warning(cfg).empty());
         CHECK_FALSE(parse({"--listen", "8080"}, cfg).empty());
     }
     for (const char* host : {"", "0.0.0.0", "10.0.0.5"}) {
@@ -998,7 +998,7 @@ TEST_CASE("router: loopback by default; exposed without a helper warns",
         CHECK(locus::router::exposure_warning(cfg).empty());
         CHECK(locus::router::exposure_error(cfg).empty());
     }
-    for (const char* lo : {"127.0.0.1", "::1", "localhost"}) {
+    for (const char* lo : {"127.0.0.1", "127.0.0.2", "::1", "localhost"}) {
         RouterConfig cfg;
         cfg.host = lo;
         cfg.upstream_auth = UA::kKey;

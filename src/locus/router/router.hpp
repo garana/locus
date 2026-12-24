@@ -244,14 +244,10 @@ struct RouterConfig {
  */
 std::string discovery_auth_warning(const RouterConfig& cfg);
 
-/** @returns Whether `host` is a loopback bind: 127.0.0.1, ::1 or
- *  localhost (locus-server's test). */
-bool loopback_host(std::string_view host);
-
 /**
- * @returns The startup warning for a router that is not on loopback and
- *     has no auth helper (i#1695): anyone who reaches it can use it;
- *     "" otherwise.
+ * @returns The startup warning for a router that is not on loopback
+ *     (pipeline::is_loopback_host) and has no auth helper (i#1695):
+ *     anyone who reaches it can use it; "" otherwise.
  */
 std::string exposure_warning(const RouterConfig& cfg);
 

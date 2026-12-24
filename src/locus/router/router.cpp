@@ -242,19 +242,19 @@ std::string discovery_auth_warning(const RouterConfig& cfg) {
            "--upstream-auth key with --instance-keys, or none";
 }
 
-bool loopback_host(std::string_view host) {
-    return host == "127.0.0.1" || host == "::1" || host == "localhost";
-}
-
 std::string exposure_warning(const RouterConfig& cfg) {
-    if (loopback_host(cfg.host) || !cfg.auth_helper_argv.empty()) return "";
+    if (pipeline::is_loopback_host(cfg.host) ||
+        !cfg.auth_helper_argv.empty()) {
+        return "";
+    }
     return "warning: not loopback and no --auth-helper: anyone who can "
            "reach this router can use it";
 }
 
 std::string exposure_error(const RouterConfig& cfg) {
     if (cfg.upstream_auth != RouterConfig::UpstreamAuth::kKey ||
-        loopback_host(cfg.host) || !cfg.auth_helper_argv.empty()) {
+        pipeline::is_loopback_host(cfg.host) ||
+        !cfg.auth_helper_argv.empty()) {
         return "";
     }
     return "--upstream-auth key off loopback needs --auth-helper: "
