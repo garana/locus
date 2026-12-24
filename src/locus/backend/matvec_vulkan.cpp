@@ -1662,13 +1662,26 @@ std::uint32_t attn_block(std::uint32_t n, std::uint32_t heads,
 }
 
 /** Records the causal softmax over `rows` score rows (attn_softmax). */
+/**
+ * Workgroups for a grid-stride kernel (its shader loops over
+ * gl_NumWorkGroups, so fewer groups only take more steps each): groups,
+ * at most `cap` and the device's x limit (i#1685).
+ */
+std::uint32_t stride_groups(const VulkanContext& ctx, std::uint64_t groups,
+                            std::uint32_t cap = 65535) {
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        {groups, cap, ctx.max_groups()[0]}));
+}
+
 void rec_softmax(State& s, VulkanContext::Buffer scores, std::uint32_t rows,
                  std::uint32_t n_pos, std::uint32_t heads, std::uint32_t base,
                  float scale, std::uint32_t window = 0) {
     const VulkanContext::Buffer bufs[] = {scores};
     const std::uint32_t push[] = {n_pos, heads, base, fbits(scale), rows,
                                   window};
-    const std::uint32_t gx = std::min<std::uint32_t>(rows, 65535);
+    // One workgroup a row, the rows folded over x and y (the shader
+    // reads row = y * nx + x).
+    const std::uint32_t gx = stride_groups(s.ctx, std::max(rows, 1u));
     s.ctx.dispatch(Kernel::kAttnSoftmax, bufs, push, gx,
                    (rows + gx - 1) / gx);
 }
@@ -2184,6 +2197,12 @@ void vulkan_reset_state() {
     state().free_buffers(false);
 }
 
+void vulkan_set_max_groups_for_test(std::uint32_t x, std::uint32_t y,
+                                    std::uint32_t z) {
+    std::lock_guard lk(state_mu());
+    state().ctx.set_max_groups_for_test({x, y, z});
+}
+
 void vulkan_release_weights(const void* p, std::size_t n) {
     if (!vulkan_backend_usable()) {
         return;
@@ -2413,18 +2432,29 @@ void conv2d_vulkan(std::span<const float> in, std::uint32_t in_ch,
     s.ctx.begin_batch();
     State::BatchScope batch_scope{s};
     const VulkanContext::Buffer bufs[] = {s.conv_in, wb, bb, s.conv_out};
-    const std::uint32_t push[] = {in_ch, in_h,   in_w,   out_ch,
-                                  oh,    ow,     kh,     kw,
-                                  stride, pad,   groups, bias.empty() ? 0u : 1u};
-    if (groups == 1) {
-        // Implicit GEMM: x tiles the output plane in 64 pixels, y the
-        // output channels in 128.
-        s.ctx.dispatch(Kernel::kConv2dGemm, bufs, push, (oh * ow + 63) / 64,
-                       (out_ch + 127) / 128);
-    } else {
-        // x tiles one output plane in 64s; y is the output channel.
-        s.ctx.dispatch(Kernel::kConv2d, bufs, push, (oh * ow + 63) / 64,
-                       out_ch);
+    std::uint32_t push[] = {in_ch, in_h, in_w,   out_ch, oh,     ow,
+                            kh,    kw,   stride, pad,    groups,
+                            bias.empty() ? 0u : 1u, 0u};
+    // x tiles the output plane in 64 pixels (both kernels). A plane of
+    // more tiles than the device's x limit (65535 on V3D and llvmpipe: a
+    // 2048 x 2048 plane is 65536) goes as several dispatches, each with
+    // its first tile in push[12] (tile0; i#1685). The pieces write
+    // disjoint tiles; the context's barrier between dispatches is not
+    // needed for them, but costs little.
+    const std::uint64_t tiles = (std::uint64_t{oh} * ow + 63) / 64;
+    const std::uint64_t max_x = s.ctx.max_groups()[0];
+    for (std::uint64_t t0 = 0; t0 < tiles; t0 += max_x) {
+        push[12] = static_cast<std::uint32_t>(t0);
+        const auto nx = static_cast<std::uint32_t>(std::min(max_x, tiles - t0));
+        if (groups == 1) {
+            // Implicit GEMM: y tiles the output channels in 128.
+            s.ctx.dispatch(Kernel::kConv2dGemm, bufs, push, nx,
+                           (out_ch + 127) / 128);
+        } else {
+            // y is the output channel: at most out_ch groups, which the
+            // y check in dispatch() refuses past the device's limit.
+            s.ctx.dispatch(Kernel::kConv2d, bufs, push, nx, out_ch);
+        }
     }
     s.end_batch();
     s.ctx.read_buffer(s.conv_out, std::as_writable_bytes(out));
@@ -3894,8 +3924,7 @@ void rec_moe_routed(State& s, const model::Hparams& hp,
         const VulkanContext::Buffer bufs[] = {bgate, bup, bgate};
         const std::uint32_t push[] = {static_cast<std::uint32_t>(count)};
         s.ctx.dispatch(Kernel::kSiluMul, bufs, push,
-                       static_cast<std::uint32_t>(std::min<std::size_t>(
-                           (count + 63) / 64, 65535)));
+                       stride_groups(s.ctx, (count + 63) / 64));
     }
     rec_matmul_id(s, d, s.upload_experts(lay.down_exps, ne), bgate, bdown,
                   bids, n, k_used, ne, lay.down_exps.expert_bytes, ff, 1, E);
@@ -4160,8 +4189,8 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
                 s.upload(b.data(), b.size() * 4), o};
             const std::uint32_t push[] = {dim, n, off, stride, 0};
             s.ctx.dispatch(Kernel::kBiasRows, bufs, push,
-                           std::min<std::uint32_t>((n * dim + 255) / 256,
-                                                   65535));
+                           stride_groups(s.ctx,
+                                         (std::uint64_t{n} * dim + 255) / 256));
         };
         if (lay.has_qkv_bias()) {
             bias(lay.wq_bias, bq, q_dim, 0, qkv_cat ? R : q_dim);
@@ -4274,8 +4303,11 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
                 proj(wu, bxb, E, bup, 0, f, false);
                 const VulkanContext::Buffer bufs[] = {bgate, bup, bgate};
                 const std::uint32_t push[] = {n * f};
-                s.ctx.dispatch(Kernel::kSiluMul, bufs, push,
-                               (n * f + 63) / 64);
+                // Capped (silu_mul is grid-stride): a 512-token chunk of
+                // an FFN 14336 wide is 114688 groups (i#1685).
+                s.ctx.dispatch(
+                    Kernel::kSiluMul, bufs, push,
+                    stride_groups(s.ctx, (std::uint64_t{n} * f + 63) / 64));
             }
             proj(wd, bgate, f, bx, 0, E, true);
         };
@@ -4541,8 +4573,7 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
         const VulkanContext::Buffer bufs[] = {bgate, bup, bgate};
         const std::uint32_t push[] = {static_cast<std::uint32_t>(count)};
         s.ctx.dispatch(Kernel::kSiluMul, bufs, push,
-                       static_cast<std::uint32_t>(std::min<std::size_t>(
-                           (count + 63) / 64, 65535)));
+                       stride_groups(s.ctx, (count + 63) / 64));
     };
     // Dense SwiGLU over the normed rows in bxb, accumulated into bx.
     // sh_gate: qwen2moe's gated shared expert, its activation rows
@@ -4568,8 +4599,8 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
                                                   blogit};
             const std::uint32_t push[] = {n * ff, ff};
             s.ctx.dispatch(Kernel::kSiluMulSg, bufs, push,
-                           std::min<std::uint32_t>((n * ff + 63) / 64,
-                                                   65535));
+                           stride_groups(s.ctx,
+                                         (std::uint64_t{n} * ff + 63) / 64));
         } else {
             silu_rows(std::size_t{n} * ff);
         }
@@ -4586,8 +4617,8 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
             s.upload(b.data(), b.size() * 4), o};
         const std::uint32_t push[] = {dim, n, 0, dim, 0};
         s.ctx.dispatch(Kernel::kBiasRows, bufs, push,
-                       std::min<std::uint32_t>((n * dim + 255) / 256,
-                                               65535));
+                       stride_groups(s.ctx,
+                                     (std::uint64_t{n} * dim + 255) / 256));
     };
 
     // kolibri1's post norms: rows saved across a branch, zeros to clear
@@ -4620,8 +4651,10 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
         const std::uint32_t count = n * E;
         const VulkanContext::Buffer bufs[] = {src, dst};
         const std::uint32_t push[] = {count, 0, 0};
-        s.ctx.dispatch(Kernel::kCopy, bufs, push,
-                       std::min<std::uint32_t>((count + 255) / 256, 65535));
+        // Not capped: copy.comp does one element an invocation (no grid
+        // stride), so a cap of 65535 groups dropped every element past
+        // 16.7 M; dispatch() refuses such a grid instead (i#1685).
+        s.ctx.dispatch(Kernel::kCopy, bufs, push, (count + 255) / 256);
     };
 
     s.ctx.begin_batch();
@@ -4940,17 +4973,20 @@ void VulkanSeq::linear(const Mat& w, std::span<const float> b, Rows x,
         const auto [cb, at] = im_->put(b);
         const VulkanContext::Buffer bufs[] = {cb, ob};
         const std::uint32_t push[] = {w.rows, n, out.off, out.stride, at};
-        s.ctx.dispatch(Kernel::kBiasRows, bufs, push,
-                       std::min<std::uint32_t>((w.rows * n + 255) / 256,
-                                               4096));
+        s.ctx.dispatch(
+            Kernel::kBiasRows, bufs, push,
+            stride_groups(s.ctx, (std::uint64_t{w.rows} * n + 255) / 256,
+                          4096));
     }
 }
 
 namespace {
 
-/** Grid (x, y) for one workgroup per row. */
-std::pair<std::uint32_t, std::uint32_t> row_grid(std::uint32_t rows) {
-    const std::uint32_t gx = std::clamp<std::uint32_t>(rows, 1, 65535);
+/** Grid (x, y) for one workgroup per row, folded over x and y (the
+ *  shader reads row = y * nx + x); x at most the device's limit. */
+std::pair<std::uint32_t, std::uint32_t> row_grid(const VulkanContext& ctx,
+                                                 std::uint32_t rows) {
+    const std::uint32_t gx = stride_groups(ctx, std::max(rows, 1u));
     return {gx, (rows + gx - 1) / gx};
 }
 
@@ -4964,7 +5000,7 @@ void VulkanSeq::ln_mod(Rows x, Rows out, std::uint32_t n, std::uint32_t d,
     const std::uint32_t push[] = {d,         n,          x.off,
                                   x.stride,  out.off,    out.stride,
                                   shift_off, scale_off,  fbits(eps)};
-    const auto [gx, gy] = row_grid(n);
+    const auto [gx, gy] = row_grid(im_->s.ctx, n);
     im_->s.ctx.dispatch(Kernel::kLnMod, bufs, push, gx, gy);
 }
 
@@ -4976,7 +5012,7 @@ void VulkanSeq::rms_norm(Rows x, Rows out, std::uint32_t n, std::uint32_t d,
     const std::uint32_t push[] = {d,         n,          x.off,
                                   x.stride,  out.off,    out.stride,
                                   shift_off, scale_off,  fbits(eps)};
-    const auto [gx, gy] = row_grid(n);
+    const auto [gx, gy] = row_grid(im_->s.ctx, n);
     im_->s.ctx.dispatch(Kernel::kRmsMod, bufs, push, gx, gy);
 }
 
@@ -4993,7 +5029,7 @@ void VulkanSeq::head_norm_rope(Rows x, std::uint32_t n, std::uint32_t heads,
                                           im_->slot(cos_s), im_->slot(sin_s)};
     const std::uint32_t push[] = {n,  heads,     hd,       x.off,
                                   x.stride, at, rope_row0, fbits(eps)};
-    const auto [gx, gy] = row_grid(n * heads);
+    const auto [gx, gy] = row_grid(im_->s.ctx, n * heads);
     im_->s.ctx.dispatch(
         rotate_half ? Kernel::kHeadNormRopeHalf : Kernel::kHeadNormRope, bufs,
         push, gx, gy);
@@ -5067,8 +5103,8 @@ void VulkanSeq::cross_attention(Rows q, std::uint32_t n_q, Rows k, Rows v,
     reserve(scores, row * mb);
     const auto khb = im_->slot(kh), vtb = im_->slot(vt);
     const auto sb = im_->slot(scores);
-    const std::uint32_t groups = std::min<std::uint32_t>(
-        static_cast<std::uint32_t>((plane + 255) / 256), 4096);
+    const std::uint32_t groups =
+        stride_groups(im_->s.ctx, (std::uint64_t{plane} + 255) / 256, 4096);
     for (const bool t : {false, true}) {
         const Rows src = t ? v : k;
         const VulkanContext::Buffer bufs[] = {im_->slot(src.slot),
@@ -5110,7 +5146,7 @@ void VulkanSeq::gelu_tanh(Rows x, std::uint32_t n, std::uint32_t d) {
     const std::uint32_t push[] = {n, d, x.off, x.stride, 0, 0, 0};
     im_->s.ctx.dispatch(
         Kernel::kGeluTanh, bufs, push,
-        std::min<std::uint32_t>((n * d + 255) / 256, 4096));
+        stride_groups(im_->s.ctx, (std::uint64_t{n} * d + 255) / 256, 4096));
 }
 
 void VulkanSeq::gelu_erf(Rows x, std::uint32_t n, std::uint32_t d) {
@@ -5119,7 +5155,7 @@ void VulkanSeq::gelu_erf(Rows x, std::uint32_t n, std::uint32_t d) {
     const std::uint32_t push[] = {n, d, x.off, x.stride, 0, 0, 0};
     im_->s.ctx.dispatch(
         Kernel::kGeluErf, bufs, push,
-        std::min<std::uint32_t>((n * d + 255) / 256, 4096));
+        stride_groups(im_->s.ctx, (std::uint64_t{n} * d + 255) / 256, 4096));
 }
 
 void VulkanSeq::swiglu(Rows x, Rows y, std::uint32_t n, std::uint32_t d) {
@@ -5128,7 +5164,7 @@ void VulkanSeq::swiglu(Rows x, Rows y, std::uint32_t n, std::uint32_t d) {
     const std::uint32_t push[] = {n, d, x.off, x.stride, y.off, y.stride, 0};
     im_->s.ctx.dispatch(
         Kernel::kSwiglu, bufs, push,
-        std::min<std::uint32_t>((n * d + 255) / 256, 4096));
+        stride_groups(im_->s.ctx, (std::uint64_t{n} * d + 255) / 256, 4096));
 }
 
 void VulkanSeq::layer_norm(Rows x, Rows out, std::uint32_t n,
@@ -5147,7 +5183,7 @@ void VulkanSeq::layer_norm(Rows x, Rows out, std::uint32_t n,
     const std::uint32_t push[] = {d,        n,       x.off,  x.stride,
                                   out.off,  out.stride, at + d, at,
                                   fbits(eps)};
-    const auto [gx, gy] = row_grid(n);
+    const auto [gx, gy] = row_grid(im_->s.ctx, n);
     im_->s.ctx.dispatch(Kernel::kLayerNorm, bufs, push, gx, gy);
 }
 
@@ -5159,7 +5195,7 @@ void VulkanSeq::add(Rows x, Rows y, std::uint32_t n, std::uint32_t d) {
     const std::uint32_t push[] = {n, d, x.off, x.stride, y.off, y.stride, at};
     im_->s.ctx.dispatch(
         Kernel::kGatedAdd, bufs, push,
-        std::min<std::uint32_t>((n * d + 255) / 256, 4096));
+        stride_groups(im_->s.ctx, (std::uint64_t{n} * d + 255) / 256, 4096));
 }
 
 void VulkanSeq::gated_add(Rows x, Rows y, std::uint32_t n, std::uint32_t d,
@@ -5170,7 +5206,7 @@ void VulkanSeq::gated_add(Rows x, Rows y, std::uint32_t n, std::uint32_t d,
                                   y.off, y.stride, gate_off};
     im_->s.ctx.dispatch(
         Kernel::kGatedAdd, bufs, push,
-        std::min<std::uint32_t>((n * d + 255) / 256, 4096));
+        stride_groups(im_->s.ctx, (std::uint64_t{n} * d + 255) / 256, 4096));
 }
 
 }  // namespace locus::backend

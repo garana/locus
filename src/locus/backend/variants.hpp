@@ -565,6 +565,13 @@ void vulkan_reset_state();
  * 0 (or this call) sets it, for every weight type.
  */
 void vulkan_set_batch_invariant(bool on);
+/**
+ * Lowers the workgroup limits the calling thread's Vulkan state checks
+ * (VulkanContext::set_max_groups_for_test), so a test can make a grid
+ * pass them at a small size; 0, 0, 0 restores the device's (i#1685).
+ */
+void vulkan_set_max_groups_for_test(std::uint32_t x, std::uint32_t y,
+                                    std::uint32_t z);
 /** Drops a vulkan_set_batch_invariant setting: back to the
  * LOCUS_VK_BATCH_INVARIANT or per-device default. */
 void vulkan_reset_batch_invariant();

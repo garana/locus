@@ -708,7 +708,7 @@ constexpr KernelDesc kDescs[] = {
     {Kernel::kMatvecQ4_KGluB, "matvec_q4_k_glu_b",
      locus_matvec_q4_k_glu_b_spv, sizeof(locus_matvec_q4_k_glu_b_spv), 5, 52},
     {Kernel::kConv2d, "conv2d", locus_conv2d_spv, sizeof(locus_conv2d_spv),
-     4, 48},
+     4, 52},
     {Kernel::kAttnDecodeGrp8, "attn_decode_grp8",
      locus_attn_decode_grp8_spv, sizeof(locus_attn_decode_grp8_spv), 6, 76},
     {Kernel::kAttnDecodeGrp8F16, "attn_decode_grp8_f16",
@@ -784,7 +784,7 @@ constexpr KernelDesc kDescs[] = {
      locus_head_norm_rope_half_spv, sizeof(locus_head_norm_rope_half_spv),
      4, 32},
     {Kernel::kConv2dGemm, "conv2d_gemm", locus_conv2d_gemm_spv,
-     sizeof(locus_conv2d_gemm_spv), 4, 48},
+     sizeof(locus_conv2d_gemm_spv), 4, 52},
     {Kernel::kMatvecQ8_0NGlu, "matvec_q8_0_n_glu",
      locus_matvec_q8_0_n_glu_spv, sizeof(locus_matvec_q8_0_n_glu_spv), 4,
      52},
@@ -1199,6 +1199,11 @@ struct VulkanContext::Impl {
 
     /** Device maxComputeSharedMemorySize (bytes), read at init. */
     std::uint32_t max_shared_mem = 0;
+    /** Device maxComputeWorkGroupCount (x, y, z), read at init; the
+     *  spec's minimum until then. */
+    std::array<std::uint32_t, 3> dev_groups{65535, 65535, 65535};
+    /** The limits dispatch() checks: dev_groups, or lower in a test. */
+    std::array<std::uint32_t, 3> max_groups{65535, 65535, 65535};
     std::string device_name;  ///< VkPhysicalDeviceProperties::deviceName
     std::uint32_t vendor_id = 0;  ///< VkPhysicalDeviceProperties::vendorID
     /** Whether the matmul smaller-tile step-down has been logged. */
@@ -1650,6 +1655,10 @@ struct VulkanContext::Impl {
             VkPhysicalDeviceProperties pp;
             vkGetPhysicalDeviceProperties(phys, &pp);
             max_shared_mem = pp.limits.maxComputeSharedMemorySize;
+            for (int a = 0; a < 3; ++a) {
+                dev_groups[a] = pp.limits.maxComputeWorkGroupCount[a];
+            }
+            max_groups = dev_groups;
             device_name = pp.deviceName;
             vendor_id = pp.vendorID;
             const char* e = std::getenv("LOCUS_VK_MATMUL_PREFETCH");
@@ -2404,6 +2413,19 @@ void* VulkanContext::mapped(Buffer b) {
 
 bool VulkanContext::batch_open() const { return impl_->batch_is_open; }
 
+std::array<std::uint32_t, 3> VulkanContext::max_groups() const {
+    return impl_->max_groups;
+}
+
+void VulkanContext::set_max_groups_for_test(
+    std::array<std::uint32_t, 3> lim) {
+    for (int a = 0; a < 3; ++a) {
+        impl_->max_groups[a] = lim[a] == 0
+                                   ? impl_->dev_groups[a]
+                                   : std::min(lim[a], impl_->dev_groups[a]);
+    }
+}
+
 void VulkanContext::begin_batch() {
     Impl& im = *impl_;
     VkCommandBufferAllocateInfo cba{};
@@ -2478,6 +2500,22 @@ void VulkanContext::dispatch(Kernel k,
         // Not built here (an f16 kernel without shaderFloat16).
         throw std::runtime_error(std::string("vulkan: kernel ") + kd.name +
                                  " is not built on this device");
+    }
+    // A grid past the device's maxComputeWorkGroupCount is undefined
+    // behaviour, and record_grid's V3D pieces cannot pass it either
+    // (base + count must stay within it): refuse it (i#1685). A caller
+    // whose grid can grow that far splits it (conv2d) or caps it with a
+    // grid-stride shader; the matvec heads of a 262k-token vocabulary
+    // still reach it on a 65535 x limit (i#1770).
+    const std::uint32_t grid[3] = {groups_x, groups_y, groups_z};
+    for (int a = 0; a < 3; ++a) {
+        if (grid[a] > im.max_groups[a]) {
+            throw std::runtime_error(
+                std::string("vulkan: kernel ") + kd.name + " needs " +
+                std::to_string(grid[a]) + " workgroups on " + "xyz"[a] +
+                ", past the device's limit of " +
+                std::to_string(im.max_groups[a]) + " (see i#1685, i#1770)");
+        }
     }
     if (!im.pending_stage.empty()) {
         im.record_staged();
@@ -2951,6 +2989,12 @@ VulkanContext::Buffer VulkanContext::import_host(const void*, std::size_t,
     no_kernels();
 }
 bool VulkanContext::host_import() const { no_kernels(); }
+std::array<std::uint32_t, 3> VulkanContext::max_groups() const {
+    no_kernels();
+}
+void VulkanContext::set_max_groups_for_test(std::array<std::uint32_t, 3>) {
+    no_kernels();
+}
 bool VulkanContext::device_local_weights() const { no_kernels(); }
 bool VulkanContext::device_local(Buffer) const { no_kernels(); }
 bool VulkanContext::moltenvk() const { no_kernels(); }
