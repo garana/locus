@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -146,12 +147,28 @@ TEST_CASE("ideogram46 dit matches the reference on 2 real blocks",
 // 1024 sequence (100 text and 4096 image tokens), on the CPU and each
 // GPU API, best of 2 after a warm-up; a block is the full model's 1 / 34
 // of a step, less the input and output layers.
+// IDEOGRAM_BENCH_DIT names another DiT GGUF (the full model),
+// IDEOGRAM_BENCH_PX the image side (default 1024), and
+// IDEOGRAM_BENCH_LEGS the legs to run ("vulkan,metal"; default all).
 TEST_CASE("bench: ideogram46 dit step at 1024 px", "[.bench][ideogram46]") {
-    const std::string path = kDir + "models/ideogram46-2b-bf16.gguf";
-    if (!std::filesystem::exists(path)) SKIP("ideogram46-2b-bf16.gguf absent");
+    const char* dit = std::getenv("IDEOGRAM_BENCH_DIT");
+    const std::string path =
+        dit != nullptr ? dit : kDir + "models/ideogram46-2b-bf16.gguf";
+    if (!std::filesystem::exists(path)) SKIP(path + " absent");
+    const char* px_env = std::getenv("IDEOGRAM_BENCH_PX");
+    const std::uint32_t px =
+        px_env != nullptr ? static_cast<std::uint32_t>(std::atoi(px_env))
+                          : 1024;
+    REQUIRE(px % 16 == 0);
+    const char* legs_env = std::getenv("IDEOGRAM_BENCH_LEGS");
+    const std::string want = legs_env != nullptr ? legs_env : "";
+    const auto wanted = [&](const char* name) {
+        return want.empty() || want.find(name) != std::string::npos;
+    };
     const auto g = locus::gguf::GgufFile::open(path);
     const auto d = Ideogram46Dit::load(g);
-    constexpr std::uint32_t kTxt = 100, kG = 64, n_img = kG * kG;
+    constexpr std::uint32_t kTxt = 100;
+    const std::uint32_t kG = px / 16, n_img = kG * kG;
     const auto text = lcg(11, std::size_t{kTxt} * d.context_width(), 2.0f);
     const auto x = lcg(33, std::size_t{n_img} * d.channels(), 2.0f);
     std::vector<std::int32_t> pos;
@@ -175,6 +192,7 @@ TEST_CASE("bench: ideogram46 dit step at 1024 px", "[.bench][ideogram46]") {
         legs.emplace_back("cuda", &locus::backend::cuda_image_ops());
     }
     for (const auto& [name, op] : legs) {
+        if (!wanted(name)) continue;
         (void)d.forward(text, kTxt, {}, 0, x, n_img, pos, 0.5f, *op);
         double best = 1e30;
         for (int i = 0; i < 2; ++i) {
@@ -184,6 +202,7 @@ TEST_CASE("bench: ideogram46 dit step at 1024 px", "[.bench][ideogram46]") {
                 std::chrono::steady_clock::now() - t0;
             best = std::min(best, dt.count());
         }
-        std::printf("ideogram46 2-block step, %s: %.0f ms\n", name, best);
+        std::printf("ideogram46 step, %u px, %s: %.0f ms (%s)\n", px, name,
+                    best, path.c_str());
     }
 }

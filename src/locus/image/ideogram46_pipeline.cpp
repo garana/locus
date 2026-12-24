@@ -212,14 +212,16 @@ Ideogram46Pipeline::Reference Ideogram46Pipeline::encode_reference(
 
 std::vector<float> Ideogram46Pipeline::generate_from(
     std::span<const float> noise, const Request& req, const backend::Ops& op,
-    const std::function<bool()>& alive, Timing* timing) const {
-    return edit_from(noise, req, {}, op, alive, timing);
+    const std::function<bool()>& alive, Timing* timing,
+    const backend::Ops* vae_op) const {
+    return edit_from(noise, req, {}, op, alive, timing, vae_op);
 }
 
 std::vector<float> Ideogram46Pipeline::edit_from(
     std::span<const float> noise, const Request& req,
     std::span<const Reference> refs, const backend::Ops& op,
-    const std::function<bool()>& alive, Timing* timing) const {
+    const std::function<bool()>& alive, Timing* timing,
+    const backend::Ops* vae_op) const {
     validate(req);
     std::uint32_t n_ref = 0;
     for (const auto& r : refs) {
@@ -298,7 +300,7 @@ std::vector<float> Ideogram46Pipeline::edit_from(
     if (timing != nullptr) timing->denoise = ms_since(t0);
 
     t0 = std::chrono::steady_clock::now();
-    auto img = vae_->decode_packed(z, gh, gw, op,
+    auto img = vae_->decode_packed(z, gh, gw, vae_op != nullptr ? *vae_op : op,
                                    SdVaeDecoder::PatchOrder::kPatchMajor);
     if (timing != nullptr) timing->decode = ms_since(t0);
     return img;
@@ -314,16 +316,19 @@ std::vector<float> Ideogram46Pipeline::seeded_noise(const Request& req) const {
 
 std::vector<std::uint8_t> Ideogram46Pipeline::generate(
     const Request& req, const backend::Ops& op,
-    const std::function<bool()>& alive, Timing* timing) const {
-    const auto img = generate_from(seeded_noise(req), req, op, alive, timing);
+    const std::function<bool()>& alive, Timing* timing,
+    const backend::Ops* vae_op) const {
+    const auto img =
+        generate_from(seeded_noise(req), req, op, alive, timing, vae_op);
     if (img.empty()) return {};
     return SdVaeDecoder::to_rgb8(img, req.height, req.width);
 }
 
 std::vector<std::uint8_t> Ideogram46Pipeline::edit(
     const Request& req, std::span<const Rgb8> refs, const backend::Ops& op,
-    const std::function<bool()>& alive, Timing* timing) const {
-    if (refs.empty()) return generate(req, op, alive, timing);
+    const std::function<bool()>& alive, Timing* timing,
+    const backend::Ops* vae_op) const {
+    if (refs.empty()) return generate(req, op, alive, timing, vae_op);
     if (!may_edit()) {
         throw std::invalid_argument(
             "ideogram46: edits need the VAE's encoder (convert-ideogram46.py "
@@ -335,10 +340,10 @@ std::vector<std::uint8_t> Ideogram46Pipeline::edit(
     enc.reserve(refs.size());
     for (const auto& r : refs) {
         if (alive && !alive()) return {};
-        enc.push_back(encode_reference(r, op));
+        enc.push_back(encode_reference(r, vae_op != nullptr ? *vae_op : op));
     }
     const double encode_ms = ms_since(t0);
-    const auto img = edit_from(noise, req, enc, op, alive, timing);
+    const auto img = edit_from(noise, req, enc, op, alive, timing, vae_op);
     if (img.empty()) return {};
     if (timing != nullptr) timing->encode += encode_ms;
     return SdVaeDecoder::to_rgb8(img, req.height, req.width);

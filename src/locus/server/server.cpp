@@ -183,8 +183,9 @@ EngineChoice diffusion_engine() {
 /** FLUX.1's engine (schnell, dev, Kontext): the Metal image ops where a
  *  Metal device is usable (i#1057): metal::Seq runs a whole DiT step,
  *  and gives the device lock up between batches, so Metal text decode
- *  waits at most one block. M4 Max, Q8_0 DiT step, Metal against
- *  Vulkan: 512 px 2.8 s against 4.1 s, 1024 px 10.7 s against 14.1 s.
+ *  waits at most one block. M4 Max, Kontext Q8_0 DiT step, Metal
+ *  against Vulkan (docs/HOSTS.md, #1044): 512 px 4.30 s against 4.88 s,
+ *  1024 px 16.4 s against 17.6 s.
  *  LOCUS_FLUX_METAL=0, or no Metal device: diffusion_engine(). */
 EngineChoice flux_engine() {
     static const bool on = [] {
@@ -204,6 +205,25 @@ EngineChoice flux_engine() {
 EngineChoice pixart_engine() {
     static const bool on = [] {
         const char* e = std::getenv("LOCUS_PIXART_METAL");
+        return e == nullptr || std::string_view(e) != "0";
+    }();
+    if (on && backend::metal::Context::usable()) {
+        return {"metal", &backend::metal::image_ops()};
+    }
+    return diffusion_engine();
+}
+
+/** Ideogram 4.6's DiT engine (i#1638): as pixart_engine, the Metal image
+ *  ops where a Metal device is usable; the VAE stays on
+ *  diffusion_engine() and the text encoder on the CPU. M4 Max, one DiT
+ *  step, Metal against Vulkan: Q8_0 512 px 2.54 s against 4.03 s,
+ *  1024 px 15.2 s against 16.3 s; the VAE decode at 1024 px is faster
+ *  on Vulkan (4.27 s against 5.25 s). LOCUS_IDEOGRAM_METAL=0 keeps
+ *  diffusion_engine() for the DiT too. A CUDA branch (i#1617) would go
+ *  between Metal and diffusion_engine(). */
+EngineChoice ideogram_engine() {
+    static const bool on = [] {
+        const char* e = std::getenv("LOCUS_IDEOGRAM_METAL");
         return e == nullptr || std::string_view(e) != "0";
     }();
     if (on && backend::metal::Context::usable()) {
@@ -1934,8 +1954,13 @@ std::vector<std::pair<std::string, std::string>> OpenAiServer::engines()
                          diffusion + "; its language model on the CPU");
     }
     if (ideogram46_) {
-        out.emplace_back("images (Ideogram 4.6)",
-                         diffusion + "; its text encoder on the CPU");
+        out.emplace_back(
+            "images (Ideogram 4.6)",
+            (ideogram_engine().name == diffusion_engine().name
+                 ? diffusion
+                 : engine_label(ideogram_engine().name) + "; the VAE on " +
+                       diffusion) +
+                "; its text encoder on the CPU");
     }
     if (flux2_) {
         out.emplace_back("images (FLUX.2)", diffusion);
@@ -4716,15 +4741,16 @@ void OpenAiServer::install_routes() {
             }
             p.seed = read_seed(body);
             image::Ideogram46Pipeline::validate(p);
-            // The DiT and the VAE run on the diffusion engine's ops; the
-            // text encoder on the CPU.
-            const auto& op = *diffusion_engine().ops;
+            // The DiT on ideogram_engine() (Metal where usable), the VAE
+            // on diffusion_engine(), the text encoder on the CPU.
+            const auto& op = *ideogram_engine().ops;
             image::Ideogram46Pipeline::Timing took;
             std::vector<std::uint8_t> rgb;
             {
                 const auto lk = try_image_lock(image_mu_, res, 60);
                 if (!lk.owns_lock()) return;
-                rgb = ideogram46_->generate(p, op, ctx.client_alive, &took);
+                rgb = ideogram46_->generate(p, op, ctx.client_alive, &took,
+                                            diffusion_engine().ops);
             }
             if (rgb.empty()) {
                 res.status = 499;  // the client went away
@@ -5658,13 +5684,14 @@ void OpenAiServer::install_routes() {
                 snapback = body["snapback"].get<bool>();
             }
             image::Ideogram46Pipeline::validate(p);
-            const auto& op = *diffusion_engine().ops;
+            const auto& op = *ideogram_engine().ops;  // as the t2i route
             image::Ideogram46Pipeline::Timing took;
             std::vector<std::uint8_t> rgb;
             {
                 const auto lk = try_image_lock(image_mu_, res, 60);
                 if (!lk.owns_lock()) return;
-                rgb = ideogram46_->edit(p, refs, op, ctx.client_alive, &took);
+                rgb = ideogram46_->edit(p, refs, op, ctx.client_alive, &took,
+                                        diffusion_engine().ops);
             }
             if (rgb.empty()) {
                 res.status = 499;  // the client went away

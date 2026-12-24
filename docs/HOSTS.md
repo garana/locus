@@ -166,6 +166,12 @@ cost above.
   against 80.7 s. PixArt the same way: a served 512 x 512, 20-step
   image, warm, denoise 7.7 s against 11.3 s, whole image 9.4 s against
   12.8 s.
+- Ideogram 4.6, one DiT step (100 text tokens), Vulkan against Metal,
+  the miner stopped (i#1638): Q8_0 512 x 512 4.03 against 2.54 s,
+  1024 x 1024 16.3 against 15.2 s; BF16 6.55 against 6.09 s and 18.9
+  against 16.9 s. The VAE decode is faster on Vulkan: 512 x 512 1.06
+  against 1.11 s, 1024 x 1024 4.27 against 5.25 s. The server runs the
+  DiT on Metal and the VAE on Vulkan.
 - FLUX.2 dev (#1595, #1601), 512 x 512, 20 steps, guidance 4, the
   miner stopped: the DiT on Vulkan (MoltenVK), the Q8_0 text encoder
   (18 GB) on the CPU, its pages dropped while the DiT runs. A Q5_0 DiT
