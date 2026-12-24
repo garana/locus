@@ -174,6 +174,19 @@ struct TensorInfo {
 };
 
 /**
+ * Caps on metadata arrays at parse time. Each element becomes a Value
+ * (about 100 bytes) whatever its wire size, so these bound the RAM a
+ * file's metadata takes (i#1700). Real files stay far below: vocab
+ * arrays are about 256K, a file's arrays about 1M together.
+ */
+struct ParseLimits {
+    /** Elements in one array. */
+    std::uint64_t array_elems = std::uint64_t{1} << 20;
+    /** Elements in all arrays of the file, nested ones included. */
+    std::uint64_t total_array_elems = std::uint64_t{4} << 20;
+};
+
+/**
  * A parsed GGUF model file (versions 2 and 3, little-endian).
  *
  * Parsing is fully bounds-checked against the input span: every
@@ -201,8 +214,10 @@ class GgufFile {
      * Parses an in-memory image (used by tests and fuzzing).
      *
      * @param buf The full file image; must outlive the GgufFile.
+     * @param lim The metadata array caps (smaller ones in tests).
      */
-    static GgufFile parse(std::span<const std::byte> buf);
+    static GgufFile parse(std::span<const std::byte> buf,
+                          const ParseLimits& lim = {});
 
     /** @returns GGUF format version (2 or 3). */
     std::uint32_t version() const { return version_; }
@@ -278,7 +293,7 @@ class GgufFile {
 
   private:
     GgufFile() = default;
-    void parse_buffer();
+    void parse_buffer(const ParseLimits& lim = {});
     void open_shards(const std::string& path);
     /** @returns true when info belongs to this file's tensors_. */
     bool owns(const TensorInfo& info) const;

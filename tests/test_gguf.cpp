@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <string>
 #include <vector>
 
 #include "catch_amalgamated.hpp"
@@ -73,7 +74,7 @@ TEST_CASE("oversized metadata array is rejected, not amplified",
     // front. The bytes ARE present here (uint8 array with `count`
     // bytes), so this is the amplification path, not a mere EOF --
     // pre-fix it allocated ~1M Values (~100MB+) and parsed fine.
-    const std::uint64_t count = (1u << 20) + 1;  // > kMaxArrayElems
+    const std::uint64_t count = (1u << 20) + 1;  // > ParseLimits default
     GgufBuilder b;
     b.header(0, 1);
     b.str("big.array")   // key
@@ -82,6 +83,40 @@ TEST_CASE("oversized metadata array is rejected, not amplified",
         .u64(count)      // declared element count
         .zeros(count);   // backing bytes (so it is not an EOF)
     REQUIRE_THROWS_AS(GgufFile::parse(b.bytes()), Error);
+}
+
+// i#1700: the per-array cap alone let many capped arrays add up (300
+// arrays of 1M uint8 elements: about 30 GB of Values from 300 MB of
+// metadata). A total over all arrays, nested ones included, is capped
+// too; small limits here keep the test light.
+TEST_CASE("metadata arrays are capped in total and one by one",
+          "[gguf]") {
+    // n uint8 arrays of 10 elements each, plus a 2 x 3 nested array.
+    const auto image = [](int n) {
+        GgufBuilder b;
+        b.header(0, static_cast<std::uint64_t>(n) + 1);
+        for (int a = 0; a < n; ++a) {
+            b.str("a" + std::to_string(a)).u32(9).u32(0).u64(10).zeros(10);
+        }
+        b.str("nested").u32(9).u32(9).u64(2);  // 2 arrays of uint8 x 3
+        for (int a = 0; a < 2; ++a) b.u32(0).u64(3).zeros(3);
+        auto span = b.bytes();
+        return std::vector<std::byte>(span.begin(), span.end());
+    };
+    const locus::gguf::ParseLimits lim{.array_elems = 10,
+                                       .total_array_elems = 48};
+    // 4 x 10 + 2 + 2 x 3 = 48 elements: exactly the cap.
+    const auto at_cap = image(4);
+    const auto g = GgufFile::parse(at_cap, lim);
+    REQUIRE(g.get_array("a3") != nullptr);
+    REQUIRE(g.get_array("nested")->size() == 2);
+    // One more array of 10: past the total, each array still under its
+    // own cap.
+    const auto over = image(5);
+    CHECK_THROWS_WITH(GgufFile::parse(over, lim),
+                      Catch::Matchers::ContainsSubstring("in all"));
+    // The default caps take the same file.
+    CHECK(GgufFile::parse(over).get_array("a4")->size() == 10);
 }
 
 TEST_CASE("hostile images throw instead of crashing", "[gguf]") {
