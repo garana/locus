@@ -97,12 +97,15 @@ class QwenImage21Dit {
      * then norm_out and proj_out. Token (r, c) sits at RoPE position
      * (p.next, r - (gh - gh / 2), c - (gw - gw / 2)).
      *
+     * @param p The prefix. Each layer's k and v grow by the target's
+     *     gh * gw rows, which every step overwrites, so the prefix rows
+     *     are not copied per step; one Prefix takes one step at a time.
      * @param latents gh * gw rows of channels() floats, row-major.
      * @param t The timestep in [0, 1] (the scheduler's t / 1000).
      * @param out gh * gw rows of channels() floats.
      * @throws std::invalid_argument on a bad size.
      */
-    void step(const Prefix& p, std::span<const float> latents,
+    void step(Prefix& p, std::span<const float> latents,
               std::uint32_t gh, std::uint32_t gw, float t,
               const backend::Ops& op, std::span<float> out) const;
 
@@ -124,15 +127,17 @@ class QwenImage21Dit {
     void rope(std::span<const std::int32_t> pos, std::uint32_t n,
               std::vector<float>& c, std::vector<float>& s) const;
     /** One block on n tokens x: the attention reads the given extra keys
-     *  and values (kv_n rows, may be 0) before the tokens' own. horizon,
+     *  and values (kv_n rows, may be 0) before the tokens' own. With
+     *  horizon empty, kv_k and kv_v hold kv_n + n rows and the block
+     *  writes the tokens' keys and values into the last n. horizon,
      *  when set, holds one count per token: token i sees the extra rows
      *  and its tokens 0 .. horizon[i] - 1 (block-causal); empty, every
      *  token sees all. k_out / v_out, when set, get the tokens' keys and
      *  values. */
     void block(const Block& b, std::span<float> x, std::uint32_t n,
                std::span<const float> mod, std::span<const float> c,
-               std::span<const float> s, std::span<const float> kv_k,
-               std::span<const float> kv_v, std::uint32_t kv_n,
+               std::span<const float> s, std::span<float> kv_k,
+               std::span<float> kv_v, std::uint32_t kv_n,
                std::span<const std::uint32_t> horizon,
                const backend::Ops& op, std::vector<float>* k_out,
                std::vector<float>* v_out) const;

@@ -148,13 +148,13 @@ std::vector<float> QwenImage21Pipeline::generate_from(
         static_cast<std::uint32_t>(text.size() / dit_->context_dim());
     // The transformer's text prefix counts as denoise (the DiT's work).
     t0 = std::chrono::steady_clock::now();
-    const auto prefix = dit_->prefill(text, n_text, op);
+    auto prefix = dit_->prefill(text, n_text, op);
     if (timing != nullptr) timing->denoise = ms_since(t0);
     return denoise(prefix, noise, r, op, alive, timing);
 }
 
 std::vector<float> QwenImage21Pipeline::denoise(
-    const QwenImage21Dit::Prefix& prefix, std::span<const float> noise,
+    QwenImage21Dit::Prefix& prefix, std::span<const float> noise,
     const Request& r, const backend::Ops& op,
     const std::function<bool()>& alive, Timing* timing) const {
     const std::uint32_t gh = r.height / 16, gw = r.width / 16, n = gh * gw;
@@ -286,8 +286,8 @@ std::vector<float> QwenImage21Pipeline::edit_from(
     const auto text = enc_->encode_edit(r.prompt, resized, op);
     const auto n_text =
         static_cast<std::uint32_t>(text.rows.size() / dit_->context_dim());
-    const auto prefix = dit_->prefill_edit(text.rows, n_text, text.pads,
-                                           latents, lat_grids, op);
+    auto prefix = dit_->prefill_edit(text.rows, n_text, text.pads, latents,
+                                     lat_grids, op);
     return denoise(prefix, noise, r, op, alive);
 }
 
