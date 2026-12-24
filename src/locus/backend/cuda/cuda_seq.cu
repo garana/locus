@@ -6,7 +6,9 @@
 
 #include "locus/backend/cuda/cuda_common.cuh"
 #include "locus/backend/cuda_seq.hpp"
+#include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
+#include "locus/sys/thread_pool.hpp"
 
 #include <cuda_runtime.h>
 
@@ -327,7 +329,7 @@ struct DevFloats {
     float* get(std::size_t n) {
         if (n > cap) {
             release();
-            p = cuda_dev_alloc(n);
+            p = cuda_dev_alloc(n);  // makes room in the pool (i#1662)
             check(p != nullptr, "device allocation");
             cap = n;
         }
@@ -425,15 +427,24 @@ void CudaSeq::Impl::linear(const Mat& w, std::span<const float> b, Rows x,
     float* dst = direct ? dout : tmp_out.get(std::size_t{n} * w.rows);
     float* scr = scratch.get(std::size_t{w.rows} * std::min(n, 32u));
     if (!cuda_dev_matvec_batch(w, dx, dst, n, scr)) {
-        // No device kernel or room for w: the CPU matvec per row.
+        // No device kernel or room for w: the CPU engine's batched
+        // kernel (best_backend), on slices of the tokens across the
+        // thread pool the CPU convs use (i#1662: the scalar matvec on
+        // one thread ran a 12B DiT step for tens of minutes). The image
+        // forward calls this from its request thread, not a pool task.
         finish();
         std::vector<float> hx(std::size_t{n} * w.cols);
         std::vector<float> ho(std::size_t{n} * w.rows);
         check(cuda_dev_download(hx.data(), dx, hx.size()), "download");
-        for (std::uint32_t t = 0; t < n; ++t) {
-            matvec(w, {hx.data() + std::size_t{t} * w.cols, w.cols},
-                   {ho.data() + std::size_t{t} * w.rows, w.rows});
-        }
+        const auto batch = best_backend().ops.matvec_batch;
+        auto& pool = sys::ThreadPool::instance();
+        const std::size_t parts = std::min<std::size_t>(n, pool.parallelism());
+        pool.parallel_for(parts, [&](std::size_t p) {
+            const std::size_t t0 = n * p / parts, t1 = n * (p + 1) / parts;
+            batch(w, {hx.data() + t0 * w.cols, (t1 - t0) * w.cols},
+                  {ho.data() + t0 * w.rows, (t1 - t0) * w.rows},
+                  static_cast<std::uint32_t>(t1 - t0));
+        });
         check(cuda_dev_upload(dst, ho.data(), ho.size()), "upload");
         if (db != nullptr) {
             db = put(b);  // finish() reset the constants

@@ -5565,6 +5565,9 @@ const void* dev_weight(const Mat& w, std::size_t bytes) {
         return dw;
     }
     void* p = dev_demand().get(bytes);
+    if (p == nullptr && cuda_detail::cuda_make_room(bytes)) {
+        p = dev_demand().get(bytes);  // i#1662: cold pages evicted
+    }
     if (p == nullptr ||
         !cuda_ok(cudaMemcpy(p, w.data, bytes, cudaMemcpyHostToDevice))) {
         return nullptr;
@@ -5723,8 +5726,15 @@ __global__ void dev_kv_scatter_kernel(
 float* cuda_dev_alloc(std::size_t n) {
     ensure_device();
     void* p = nullptr;
-    return cuda_ok(cudaMalloc(&p, n * sizeof(float))) ? static_cast<float*>(p)
-                                                      : nullptr;
+    if (cuda_ok(cudaMalloc(&p, n * sizeof(float)))) {
+        return static_cast<float*>(p);
+    }
+    // A card the weight pool fills (i#1662): evict cold pages, try once
+    // more; an evicted weight uploads again at its next use.
+    return cuda_detail::cuda_make_room(n * sizeof(float)) &&
+                   cuda_ok(cudaMalloc(&p, n * sizeof(float)))
+               ? static_cast<float*>(p)
+               : nullptr;
 }
 
 void cuda_dev_free(float* p) {
