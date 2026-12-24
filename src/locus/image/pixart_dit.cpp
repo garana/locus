@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "locus/backend/cuda_seq.hpp"
 #include "locus/backend/metal/matvec.hpp"
 #include "locus/backend/metal/seq.hpp"
 #include "locus/backend/variants.hpp"
@@ -237,7 +238,9 @@ std::vector<float> PixArtDit::forward(std::span<const float> latent, float t,
                     backend::VulkanSeq::available();
     const bool mt = &op == &backend::metal::image_ops() &&
                     backend::metal::Seq::available();
-    if (vk || mt) {
+    const bool cu = &op == &backend::cuda_image_ops() &&
+                    backend::CudaSeq::available();
+    if (vk || mt || cu) {
         const char* env = std::getenv("LOCUS_PIXART_GPU");
         if (env == nullptr || std::string(env) != "0") {
             // Each block's table plus m, then the final shift and scale.
@@ -252,10 +255,12 @@ std::vector<float> PixArtDit::forward(std::span<const float> latent, float t,
                       mods.end() - 2 * std::ptrdiff_t{w});
             std::copy(scale.begin(), scale.end(),
                       mods.end() - std::ptrdiff_t{w});
-            y = vk ? forward_gpu<backend::VulkanSeq>(patches, text, n_text,
-                                                     mods)
-                   : forward_gpu<backend::metal::Seq>(patches, text, n_text,
-                                                      mods);
+            y = vk   ? forward_gpu<backend::VulkanSeq>(patches, text, n_text,
+                                                       mods)
+                : cu ? forward_gpu<backend::CudaSeq>(patches, text, n_text,
+                                                     mods)  // i#1614
+                     : forward_gpu<backend::metal::Seq>(patches, text,
+                                                        n_text, mods);
         }
     }
     if (y.empty()) {
