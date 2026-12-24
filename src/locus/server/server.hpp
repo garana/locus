@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -292,6 +293,23 @@ class OpenAiServer {
      */
     std::vector<std::pair<std::string, std::string>> engines() const;
 
+    /**
+     * For tests (i#1730): holds the image lock as a running image or
+     * video generation does, so a route can be checked for its 503.
+     * @returns The held lock; the lock is released when it goes away.
+     */
+    std::unique_lock<std::mutex> test_hold_image_lock() {
+        return std::unique_lock<std::mutex>(image_mu_);
+    }
+
+    /**
+     * For tests (i#1730): how many edit requests have started to decode
+     * their images (counted before any base64 work).
+     */
+    std::uint64_t test_image_decodes() const {
+        return image_decodes_.load(std::memory_order_relaxed);
+    }
+
   private:
     /** Engine config with prompt caching resolved from Options:
      * prefix_cache = engine.prefix_cache || prompt_cache. */
@@ -508,6 +526,8 @@ class OpenAiServer {
     // The FLUX LoRAs (--lora-dir; null when not given).
     std::unique_ptr<image::LoraLibrary> loras_;
     std::mutex image_mu_;
+    // Edit requests that reached decode_request_images (for tests).
+    std::atomic<std::uint64_t> image_decodes_{0};
 
     // /v1/videos (--video-model): the LTX-Video pipeline, the ffmpeg
     // that encodes its MP4s (empty when none runs), and the jobs. A job
