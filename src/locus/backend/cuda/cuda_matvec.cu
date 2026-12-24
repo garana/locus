@@ -4136,10 +4136,17 @@ struct CudaTables {
     const std::int8_t* kvalues = nullptr;  // iq4_xs codebook
 };
 
+/** True on a thread inside a CudaF32Activations scope (i#1608). */
+thread_local bool t_f32_act = false;
+
 /** @returns Whether Q8_0 matvecs and prefill tiles run on Q8_0
- *  activations (i#1254): LOCUS_CUDA_Q8_INT8 not "0". A numeric mode:
- *  the disk prefix key holds it. */
+ *  activations (i#1254): LOCUS_CUDA_Q8_INT8 not "0", and the calling
+ *  thread not inside a CudaF32Activations scope (the image models). A
+ *  numeric mode: the disk prefix key holds it. */
 bool q8_int8_on() {
+    if (t_f32_act) {
+        return false;
+    }
     static const bool on = [] {
         const char* e = std::getenv("LOCUS_CUDA_Q8_INT8");
         return e == nullptr || std::string_view(e) != "0";
@@ -4649,6 +4656,12 @@ bool cuda_prefill_gemm_on() {
 }
 
 bool cuda_q8_int8_on() { return q8_int8_on(); }
+
+CudaF32Activations::CudaF32Activations() : prev_(t_f32_act) {
+    t_f32_act = true;
+}
+
+CudaF32Activations::~CudaF32Activations() { t_f32_act = prev_; }
 
 bool cuda_quantize_q8_0_act(std::span<const float> x, float* d,
                             std::int8_t* q) {

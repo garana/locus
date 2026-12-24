@@ -3,6 +3,7 @@
 // Keeps registry.cpp linking on non-CUDA hosts: matvec delegates to
 // the scalar reference and the backend reports itself unusable.
 
+#include "locus/backend/cuda_seq.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
 
@@ -35,6 +36,8 @@ void cuda_set_gemm_tight(bool) {}
 std::uint64_t cuda_gemm_changes() { return 0; }
 bool cuda_prefill_gemm_on() { return false; }
 bool cuda_q8_int8_on() { return false; }
+CudaF32Activations::CudaF32Activations() : prev_(false) {}
+CudaF32Activations::~CudaF32Activations() = default;
 bool cuda_quantize_q8_0_act(std::span<const float>, float*, std::int8_t*) {
     return false;
 }
@@ -159,6 +162,39 @@ void conv2d_cuda(std::span<const float> in, std::uint32_t in_ch,
     conv2d(in, in_ch, in_h, in_w, weight, out_ch, kh, kw, bias, stride, pad,
            groups, out);
 }
+
+// CudaSeq without CUDA: unusable, so the constructor throws and the
+// ops are never reached.
+struct CudaSeq::Impl {};
+
+bool CudaSeq::available() { return false; }
+CudaSeq::CudaSeq() {
+    throw std::runtime_error("CudaSeq: CUDA is not built");
+}
+CudaSeq::~CudaSeq() = default;
+void CudaSeq::reserve(Slot, std::size_t) {}
+void CudaSeq::write(Slot, std::size_t, std::span<const float>) {}
+void CudaSeq::read(Slot, std::size_t, std::span<float>) {}
+void CudaSeq::flush() {}
+void CudaSeq::linear(const Mat&, std::span<const float>, Rows, Rows,
+                     std::uint32_t) {}
+void CudaSeq::linear_add(const Mat&, Rows, Rows, std::uint32_t, float) {}
+void CudaSeq::ln_mod(Rows, Rows, std::uint32_t, std::uint32_t, Slot,
+                     std::uint32_t, std::uint32_t, float) {}
+void CudaSeq::rms_norm(Rows, Rows, std::uint32_t, std::uint32_t, Slot,
+                       std::uint32_t, std::uint32_t, float) {}
+void CudaSeq::head_norm_rope(Rows, std::uint32_t, std::uint32_t,
+                             std::uint32_t, std::span<const float>, Slot,
+                             Slot, std::uint32_t, float, bool) {}
+void CudaSeq::gelu_tanh(Rows, std::uint32_t, std::uint32_t) {}
+void CudaSeq::gelu_erf(Rows, std::uint32_t, std::uint32_t) {}
+void CudaSeq::swiglu(Rows, Rows, std::uint32_t, std::uint32_t) {}
+void CudaSeq::layer_norm(Rows, Rows, std::uint32_t, std::uint32_t,
+                         std::span<const float>, std::span<const float>,
+                         float) {}
+void CudaSeq::add(Rows, Rows, std::uint32_t, std::uint32_t) {}
+void CudaSeq::gated_add(Rows, Rows, std::uint32_t, std::uint32_t, Slot,
+                        std::uint32_t) {}
 
 }  // namespace locus::backend
 

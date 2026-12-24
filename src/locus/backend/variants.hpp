@@ -725,6 +725,26 @@ bool cuda_prefill_gemm_on();
 bool cuda_q8_int8_on();
 
 /**
+ * While alive, the CUDA Q8_0 kernels take f32 activations on the
+ * creating thread, whatever LOCUS_CUDA_Q8_INT8 says (i#1608): the image
+ * models' activations have large outliers that 8-bit activation blocks
+ * lose (the FLUX.1 Kontext Q8_0 DiT missed its golden with them). The
+ * LLM paths, which never create one, keep the 8-bit rule. Nests; on a
+ * non-CUDA build it does nothing.
+ */
+class CudaF32Activations {
+  public:
+    CudaF32Activations();
+    ~CudaF32Activations();
+    CudaF32Activations(const CudaF32Activations&) = delete;
+    CudaF32Activations& operator=(const CudaF32Activations&) = delete;
+
+  private:
+    // Unused by the non-CUDA stub (clang -Wunused-private-field).
+    [[maybe_unused]] bool prev_;
+};
+
+/**
  * The device Q8_0 activation quantizer on host x (a multiple of 32
  * floats), for tests: the scales into d (x.size() / 32), the quants
  * into q (x.size()); quantize_activation_q8_0's rule.
