@@ -782,6 +782,39 @@ std::size_t wrapped_weight_count() {
     return n;
 }
 
+namespace {
+
+/** Frees the scratch over keep bytes; @returns the bytes still held.
+ *  The caller holds device_mutex(). */
+std::size_t trim_locked(Context& ctx, std::size_t keep) {
+    State& s = state();
+    std::size_t held = 0;
+    for (Context::Buffer* b : {&s.x, &s.out}) {
+        if (b->handle != nullptr && b->bytes > keep) ctx.free(*b);
+        held += b->handle != nullptr ? b->bytes : 0;
+    }
+    return held + trim_conv_scratch(ctx, keep) +
+           trim_attention_scratch(ctx, keep);
+}
+
+}  // namespace
+
+void trim_scratch(std::size_t keep) {
+    if (!Context::made()) {
+        return;
+    }
+    std::lock_guard lk(device_mutex());
+    trim_locked(Context::get(), keep);
+}
+
+std::size_t scratch_bytes() {
+    if (!Context::made()) {
+        return 0;
+    }
+    std::lock_guard lk(device_mutex());
+    return trim_locked(Context::get(), SIZE_MAX);
+}
+
 void drop_weights() {
     if (!Context::usable()) {
         return;

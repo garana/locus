@@ -1587,6 +1587,36 @@ TEST_CASE("a heap weight is copied into the Metal weight cache",
     mb::drop_weights();
 }
 
+// i#1705: the conv, attention and matvec scratch only grow; the trim
+// frees each buffer over its threshold, and the ops still give the same
+// result after it (they grow the buffer again).
+TEST_CASE("metal trim_scratch frees the large scratch buffers",
+          "[metal][conv2d]") {
+    if (!Context::usable()) {
+        SKIP("no Metal device");
+    }
+    namespace mb = locus::backend::metal;
+    // 32 channels of 128 x 128: input and output 2 MB each.
+    constexpr std::uint32_t c = 32, h = 128, w = 128, k = 3;
+    std::vector<float> in(std::size_t{c} * h * w), wt(std::size_t{c} * c * k * k);
+    std::mt19937 rng(1705);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (auto* v : {&in, &wt}) {
+        for (auto& x : *v) x = dist(rng);
+    }
+    std::vector<float> first(in.size()), again(in.size());
+    REQUIRE(mb::conv2d(in, c, h, w, wt, c, k, k, {}, 1, 1, 1, first));
+    constexpr std::size_t kKeep = std::size_t{1} << 20;
+    REQUIRE(mb::scratch_bytes() >= 2 * in.size() * 4);
+    mb::trim_scratch(kKeep);
+    // Every buffer left holds at most 1 MB: the conv's 5, the
+    // attention's 4 and the matvec's 2.
+    CHECK(mb::scratch_bytes() <= 11 * kKeep);
+    CHECK(mb::scratch_bytes() < 2 * in.size() * 4);
+    REQUIRE(mb::conv2d(in, c, h, w, wt, c, k, k, {}, 1, 1, 1, again));
+    CHECK(again == first);
+}
+
 // The unmap hook cleans only a cache that exists: in a process that
 // never ran Metal, unmapping a file makes no Metal context (meaningful
 // run alone; in the whole suite an earlier test may have made it).

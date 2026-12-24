@@ -35,7 +35,22 @@ void put(Context::Buffer& b, std::span<const float> v) {
     }
 }
 
+ConvScratch& conv_scratch() {
+    static ConvScratch s;
+    return s;
+}
+
 }  // namespace
+
+std::size_t trim_conv_scratch(Context& ctx, std::size_t keep) {
+    ConvScratch& s = conv_scratch();
+    std::size_t held = 0;
+    for (Context::Buffer* b : {&s.in, &s.w, &s.b, &s.out, &s.tab}) {
+        if (b->handle != nullptr && b->bytes > keep) ctx.free(*b);
+        held += b->handle != nullptr ? b->bytes : 0;
+    }
+    return held;
+}
 
 bool conv2d(std::span<const float> in, std::uint32_t in_ch,
             std::uint32_t in_h, std::uint32_t in_w,
@@ -64,7 +79,7 @@ bool conv2d(std::span<const float> in, std::uint32_t in_ch,
     }
     std::lock_guard lk(device_mutex());
     Context& ctx = Context::get();
-    static ConvScratch s;
+    ConvScratch& s = conv_scratch();
     grow(ctx, s.in, in.size_bytes());
     grow(ctx, s.w, weight.size_bytes());
     grow(ctx, s.b, bias.empty() ? 4 : bias.size_bytes());
