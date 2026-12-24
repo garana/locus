@@ -407,34 +407,42 @@ TEST_CASE("CudaSeq makes room on a card the weight pool fills", "[cuda]") {
     if (!CudaSeq::available()) {
         SKIP("no CUDA device or non-CUDA build");
     }
-    struct PoolGuard {
-        ~PoolGuard() {
+    // Ballast: device buffers that fill the card past the pool, freed
+    // at the end.
+    struct Guard {
+        std::vector<float*> ballast;
+        ~Guard() {
+            for (float* p : ballast) locus::backend::cuda_dev_free(p);
             locus::backend::cuda_pool_reset();
             locus::backend::cuda_pool_set_budget(0);
         }
     } guard;
     locus::backend::cuda_pool_reset();
     locus::backend::cuda_pool_set_budget(std::size_t{1} << 40);
-    // 64 MB F32 weights, one after another, until the pool stops
-    // growing: it then evicts a page to place each new one, so the card
-    // is full. 64 of them fill a card of up to 4 GB.
+    // 8 unpinned pool pages of 64 MB (F32 weights), then ballast in
+    // 16 MB buffers until less than 160 MB is free: each buffer fits,
+    // so nothing is evicted yet, and the pool's own budget cannot stop
+    // the fill short of the card.
     const std::uint32_t wr = 2048, wc = 8192;
     std::vector<std::vector<float>> fill;
     std::vector<float> fx(wc, 0.5f), fo(wr);
-    bool full = false;
-    for (int i = 0; i < 64 && !full; ++i) {
+    for (int i = 0; i < 8; ++i) {
         fill.emplace_back(std::size_t{wr} * wc, 0.001f);
         const Mat fw{TensorType::kF32,
                      reinterpret_cast<const std::byte*>(fill.back().data()),
                      wr, wc};
-        const std::size_t before = locus::backend::cuda_pool_resident().first;
         locus::backend::matvec_cuda(fw, fx, fo);
-        full = locus::backend::cuda_pool_resident().first <= before;
     }
-    if (!full) {
-        SKIP("the card holds more than 64 pages of 64 MB");
+    constexpr std::size_t kMB = std::size_t{1} << 20;
+    while (locus::backend::cuda_free_bytes() > 160 * kMB) {
+        // A plain cudaMalloc while it fits; no eviction on this path.
+        float* p = locus::backend::cuda_dev_alloc(4 * kMB);  // 16 MB
+        if (p == nullptr) break;
+        guard.ballast.push_back(p);
     }
+    REQUIRE(locus::backend::cuda_free_bytes() <= 160 * kMB);
     const std::size_t pages = locus::backend::cuda_pool_resident().first;
+    REQUIRE(pages >= 4);
 
     std::mt19937 rng(1662);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -463,7 +471,8 @@ TEST_CASE("CudaSeq makes room on a card the weight pool fills", "[cuda]") {
     std::vector<float> got3(got.size());
     {
         CudaSeq q;
-        // 256 MB: more than the full card has free.
+        // 256 MB: more than the 160 MB left free, so cuda_dev_alloc's
+        // cudaMalloc fails and it makes room.
         REQUIRE_NOTHROW(q.reserve(2, std::size_t{64} << 20));
         q.reserve(0, x.size());
         q.reserve(1, got.size());
