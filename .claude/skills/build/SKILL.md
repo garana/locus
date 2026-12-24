@@ -50,11 +50,13 @@ that backend, the build still succeeds. Confirmed recipes:
   - GPU targets: `-DLOCUS_CUDA_ARCHITECTURES=<sm>` (default `50`, which
     any card runs as JIT'd PTX; `61` for a Pascal card such as a GT
     1030). `CMAKE_CUDA_ARCHITECTURES` is ignored.
-  - When the distro's default g++ is newer than nvcc supports (Ubuntu
-    26.04: g++ 15, nvcc wants 13), build all C++ with the older one:
-    `CXX=g++-13 CC=gcc-13 -DCMAKE_CUDA_HOST_COMPILER=g++-13`. Mixed
-    g++ 15 objects and nvcc's GCC 13 runtime fail to link
-    (`__cxa_call_terminate`).
+  - When the distro's default g++ is newer than nvcc's host GCC
+    (Ubuntu 26.04: g++ 15, nvcc takes 13), the default g++ still
+    links: with CMake 3.31 or newer, CMakeLists.txt leaves the older
+    GCC's library directory off the link ("host GCC 13 is older than
+    the C++ GCC 15"). With an older CMake the link fails
+    (`__cxa_call_terminate`); then build all C++ with the older GCC:
+    `CXX=g++-13 CC=gcc-13 -DCMAKE_CUDA_HOST_COMPILER=g++-13`.
   - Without the Vulkan dev headers, configure reports "locus Vulkan:
     not found, GPU backend disabled" and skips that backend; expected,
     not an error.
