@@ -3645,8 +3645,11 @@ TEST_CASE("conv2d_cuda makes room on a card the weight pool fills",
         guard.ballast.push_back(p);
     }
     REQUIRE(cuda_free_bytes() <= 160 * kMB);
-    const std::size_t pages = cuda_pool_resident().first;
-    REQUIRE(pages >= 2);
+    // Resident bytes, not pages: the conv's own weight and bias join the
+    // pool as two small pages, so the page count can rise while
+    // make_room evicts a 64 MB page.
+    const std::size_t bytes = cuda_pool_resident().second;
+    REQUIRE(cuda_pool_resident().first >= 2);
     // 3x3 same-padded, 16 -> 16 channels on 1024 x 1024: 64 MB in and
     // 64 MB out, plus make_room's 64 MB headroom, more than the 160 MB
     // left free.
@@ -3661,7 +3664,7 @@ TEST_CASE("conv2d_cuda makes room on a card the weight pool fills",
     std::vector<float> ref(in.size()), got(in.size(), -1.0f);
     conv2d(in, ch, h, w, wt, ch, 3, 3, bias, 1, 1, 1, ref);
     conv2d_cuda(in, ch, h, w, wt, ch, 3, 3, bias, 1, 1, 1, got);
-    CHECK(cuda_pool_resident().first < pages);
+    CHECK(cuda_pool_resident().second < bytes);
     REQUIRE(std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) ==
             0);
 }
