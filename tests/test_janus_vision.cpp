@@ -208,6 +208,9 @@ TEST_CASE("janus vision encoder matches the reference features",
     if (locus::backend::metal::Context::usable()) {
         legs.push_back({"metal", &locus::backend::metal::image_ops()});
     }
+    if (locus::backend::cuda_backend_usable()) {  // CudaSeq, i#1616
+        legs.push_back({"cuda", &locus::backend::cuda_image_ops()});
+    }
     for (const auto& [name, op] : legs) {
         DYNAMIC_SECTION(name) {
             const auto feat = v.features(golden_pixels(v), *op);
@@ -300,6 +303,9 @@ TEST_CASE("bench: janus vision tower", "[.][bench][janus]") {
     }
     if (locus::backend::metal::Context::usable()) {
         legs.push_back({"metal", &locus::backend::metal::image_ops()});
+    }
+    if (locus::backend::cuda_backend_usable()) {  // CudaSeq, i#1616
+        legs.push_back({"cuda", &locus::backend::cuda_image_ops()});
     }
     for (const auto& [name, op] : legs) {
         for (int rep = 0; rep < 3; ++rep) {

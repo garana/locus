@@ -1,6 +1,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "locus/backend/cuda_seq.hpp"
 #include "locus/backend/metal/seq.hpp"
 #include "locus/backend/vulkan_seq.hpp"
 #include "locus/image/janus_vision.hpp"
@@ -87,6 +88,8 @@ std::vector<float> JanusVision::features_gpu(
 template std::vector<float> JanusVision::features_gpu<backend::VulkanSeq>(
     std::span<const float> chw) const;
 template std::vector<float> JanusVision::features_gpu<backend::metal::Seq>(
+    std::span<const float> chw) const;
+template std::vector<float> JanusVision::features_gpu<backend::CudaSeq>(
     std::span<const float> chw) const;
 
 }  // namespace locus::image
