@@ -37,6 +37,45 @@ std::vector<float> read_f32(const std::string& path) {
 
 }  // namespace
 
+// R34: the loader checked heads * head_dim against the width in 32
+// bits, so a head count of 2^31 + 1 with head_dim 2 wrapped to a width
+// of 2, the 2 x 2 weights matched, and the first block wrote ~2^32
+// floats past q. A size past 2^20, or a product that is not the width,
+// is refused before any tensor is read.
+TEST_CASE("qwen image 21 transformer refuses wrapping head sizes",
+          "[qwen_image_21][image]") {
+    const auto header = [](std::uint32_t heads, std::uint32_t width) {
+        GgufBuilder b;
+        b.header(0, 13);
+        b.kv_string("general.architecture", "qwen_image_21");
+        b.kv_u32("qwen_image_21.block_count", 1);
+        b.kv_u32("qwen_image_21.embedding_length", width);
+        b.kv_u32("qwen_image_21.attention.head_count", heads);
+        b.kv_u32("qwen_image_21.attention.key_length", 2);
+        b.kv_u32("qwen_image_21.feed_forward_length", 4);
+        b.kv_u32("qwen_image_21.in_channels", 4);
+        b.kv_u32("qwen_image_21.out_channels", 4);
+        b.kv_u32("qwen_image_21.context_in_dim", 4);
+        b.kv_u32("qwen_image_21.timestep.channels", 2);
+        b.kv_f32("qwen_image_21.norm_epsilon", 1e-6f);
+        b.kv_f32("qwen_image_21.rope.theta", 10000.0f);
+        const std::int32_t axes[] = {2};
+        b.kv_i32_array("qwen_image_21.rope.axes", axes);
+        b.pad();
+        const auto span = b.bytes();
+        return std::vector<std::byte>(span.begin(), span.end());
+    };
+    const auto wraps = header((1u << 31) + 1, 2);
+    CHECK_THROWS_WITH(
+        QwenImage21Dit::load(locus::gguf::GgufFile::parse(wraps)),
+        Catch::Matchers::ContainsSubstring("attention.head_count"));
+    // Within the cap, a product that is not the width.
+    const auto off = header(3, 2);
+    CHECK_THROWS_WITH(
+        QwenImage21Dit::load(locus::gguf::GgufFile::parse(off)),
+        Catch::Matchers::ContainsSubstring("inconsistent sizes"));
+}
+
 // i#1530: a stored schedule (Qwen-Image 2.1 Turbo's sample_sigmas, its
 // scheduler without dynamic shifting or a terminal stretch) against
 // diffusers 0.43.0's FlowMatchEulerDiscreteScheduler.set_timesteps on
