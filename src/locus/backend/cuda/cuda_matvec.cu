@@ -5199,6 +5199,12 @@ void cuda_pool_set_budget(std::size_t bytes) { pool().set_budget(bytes); }
 
 std::uint64_t cuda_pool_uploaded() { return pool().uploaded(); }
 
+std::size_t cuda_free_bytes() {
+    ensure_device();
+    std::size_t free_b = 0, total_b = 0;
+    return cuda_ok(cudaMemGetInfo(&free_b, &total_b)) ? free_b : 0;
+}
+
 void matvec_cuda_q8k(const Mat& w, std::span<const float> x,
                      std::span<float> out) {
     ensure_device();

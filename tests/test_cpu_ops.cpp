@@ -3611,36 +3611,45 @@ TEST_CASE("conv2d_cuda makes room on a card the weight pool fills",
     if (!cuda_backend_usable()) {
         SKIP("no CUDA device or non-CUDA build");
     }
-    struct PoolGuard {
-        ~PoolGuard() {
+    // Ballast: device buffers that fill the card past the pool, freed
+    // at the end.
+    struct Guard {
+        std::vector<float*> ballast;
+        ~Guard() {
+            for (float* p : ballast) cuda_dev_free(p);
             cuda_pool_reset();
             cuda_pool_set_budget(0);
         }
     } guard;
     cuda_pool_reset();
     cuda_pool_set_budget(std::size_t{1} << 40);
-    // 64 MB F32 weights until the pool stops growing: it then evicts a
-    // page to place each new one, so the card is full. 64 of them fill
-    // a card of up to 4 GB.
+    // 8 unpinned pool pages of 64 MB (F32 weights)...
     const std::uint32_t wr = 2048, wc = 8192;
     std::vector<std::vector<float>> fill;
     std::vector<float> fx(wc, 0.5f), fo(wr);
-    bool full = false;
-    for (int i = 0; i < 64 && !full; ++i) {
+    for (int i = 0; i < 8; ++i) {
         fill.emplace_back(std::size_t{wr} * wc, 0.001f);
         const Mat fw{TensorType::kF32,
                      reinterpret_cast<const std::byte*>(fill.back().data()),
                      wr, wc};
-        const std::size_t before = cuda_pool_resident().first;
         matvec_cuda(fw, fx, fo);
-        full = cuda_pool_resident().first <= before;
     }
-    if (!full) {
-        SKIP("the card holds more than 64 pages of 64 MB");
+    // ...then ballast in 16 MB buffers until less than 160 MB is free.
+    // Each buffer fits, so nothing is evicted yet; the pool's own
+    // budget cannot stop this fill short of the card (it did on a card
+    // where the pool hit its cap first).
+    constexpr std::size_t kMB = std::size_t{1} << 20;
+    while (cuda_free_bytes() > 160 * kMB) {
+        float* p = cuda_dev_alloc(4 * kMB);  // floats: 16 MB
+        if (p == nullptr) break;
+        guard.ballast.push_back(p);
     }
+    REQUIRE(cuda_free_bytes() <= 160 * kMB);
     const std::size_t pages = cuda_pool_resident().first;
+    REQUIRE(pages >= 2);
     // 3x3 same-padded, 16 -> 16 channels on 1024 x 1024: 64 MB in and
-    // 64 MB out, more than the full card has free.
+    // 64 MB out, plus make_room's 64 MB headroom, more than the 160 MB
+    // left free.
     const std::uint32_t ch = 16, h = 1024, w = 1024;
     std::mt19937 rng(16590);
     std::uniform_real_distribution<float> d(-1.0f, 1.0f);

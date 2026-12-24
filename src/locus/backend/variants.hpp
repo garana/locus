@@ -668,6 +668,10 @@ void cuda_pool_set_budget(std::size_t bytes);
  *  (0 on non-CUDA builds); for tests. */
 std::uint64_t cuda_pool_uploaded();
 
+/** @returns Free device memory in bytes (cudaMemGetInfo); 0 on
+ *  non-CUDA builds or on an error. For tests that fill the card. */
+std::size_t cuda_free_bytes();
+
 /**
  * Async weight prefetch (Ops.prefetch): begins a cudaMemcpyAsync of
  * w onto a dedicated stream into the CUDA weight pool, so a later
