@@ -1046,4 +1046,33 @@ inline std::string apply_device(const BackendArgs& a) {
     return "--device requires --backend vulkan or --backend cuda";
 }
 
+/**
+ * locus-server's startup warnings about its listen address (i#1780).
+ * Loopback is pipeline::is_loopback_host (localhost, ::1, 127.0.0.0/8),
+ * as locus-stage, the driver and locus-router decide it.
+ * @param host The --host value ("" is every interface; "*" is "" here).
+ * @param has_auth_helper Whether --auth-helper is set.
+ * @param registers Whether --register names a router.
+ * @returns The lines to print, each without a newline; none when the
+ *     address needs no warning.
+ */
+inline std::vector<std::string> listen_warnings(const std::string& host,
+                                                bool has_auth_helper,
+                                                bool registers) {
+    std::vector<std::string> out;
+    const bool loopback = locus::pipeline::is_loopback_host(host);
+    if (!loopback && !has_auth_helper) {
+        out.push_back(
+            "warning: not loopback and no --auth-helper: anyone who can "
+            "reach this server can use it");
+    }
+    if (loopback && registers) {
+        out.push_back("warning: listening on " + host +
+                      ", loopback only (the default); a router on "
+                      "another machine cannot reach this server: pass "
+                      "--host with its address, or --host '*'");
+    }
+    return out;
+}
+
 }  // namespace locus_tools

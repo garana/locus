@@ -409,21 +409,10 @@ OpenAI + Anthropic compatible inference server (default port 8080):
                          v6 ? "[" : "", args.host.c_str(), v6 ? "]" : "",
                          port);
         }
-        const bool loopback = args.host == "127.0.0.1" ||
-                              args.host == "::1" ||
-                              args.host == "localhost";
-        if (!loopback && opt.auth_helper_argv.empty()) {
-            std::fprintf(stderr,
-                         "warning: not loopback and no --auth-helper: "
-                         "anyone who can reach this server can use it\n");
-        }
-        if (loopback && !reg.router_host.empty()) {
-            std::fprintf(stderr,
-                         "warning: listening on %s, loopback only (the "
-                         "default); a router on another machine cannot "
-                         "reach this server: pass --host with its "
-                         "address, or --host '*'\n",
-                         args.host.c_str());
+        for (const auto& w : locus_tools::listen_warnings(
+                 args.host, !opt.auth_helper_argv.empty(),
+                 !reg.router_host.empty())) {
+            std::fprintf(stderr, "%s\n", w.c_str());
         }
         // Registers a moment after this, once listen has bound, and
         // deregisters when the server stops (a kill leaves it to run
