@@ -1,6 +1,7 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -41,7 +42,13 @@ const std::uint64_t kSizes[] = {5, 7, 11, 13, 17, 19};
 const std::uint64_t kOffs[] = {0, 5, 12, 23, 36, 53};
 constexpr std::uint32_t kTableRows = 72;
 
-std::vector<std::byte> build_image() {
+/**
+ * The tiny model's GGUF image.
+ * @param over Values that replace a u32 key's, or an array key's first
+ *     element (tests of bad values).
+ */
+std::vector<std::byte> build_image(
+    const std::map<std::string, std::uint64_t>& over = {}) {
     struct T {
         std::string name;
         std::vector<std::uint64_t> dims;
@@ -112,6 +119,9 @@ std::vector<std::byte> build_image() {
     const std::string p = "deepseek41.";
     std::vector<std::function<void(GgufBuilder&)>> kv;
     auto u32 = [&](std::string k, std::uint32_t v) {
+        if (const auto it = over.find(k); it != over.end()) {
+            v = static_cast<std::uint32_t>(it->second);
+        }
         kv.push_back([k, v](GgufBuilder& g) { g.kv_u32(k, v); });
     };
     auto f32 = [&](std::string k, float v) {
@@ -120,6 +130,9 @@ std::vector<std::byte> build_image() {
     // GGUF arrays: type 9, then the element type and count.
     auto arr = [&](std::string k, std::uint32_t type,
                    std::vector<std::uint64_t> vals) {
+        if (const auto it = over.find(k); it != over.end()) {
+            vals.at(0) = it->second;
+        }
         kv.push_back([k, type, vals](GgufBuilder& g) {
             g.str(k).u32(9).u32(type).u64(vals.size());
             for (auto v : vals) {
@@ -323,4 +336,29 @@ TEST_CASE("deepseek41 tiny model decodes through every layer class",
     auto toks2 = toks;
     toks2[0] = (toks[0] + 1) % static_cast<int>(kV);
     REQUIRE(run(model, toks2).back() != a.back());
+}
+
+// R03: values the loader took on their own and the forward then used as
+// a span start, a divisor or a table row. Each is refused at load.
+TEST_CASE("deepseek41 refuses rope, block, group and engram values that "
+          "break the forward",
+          "[ds41][model]") {
+    const std::string p = "deepseek41.";
+    const auto fails = [](std::map<std::string, std::uint64_t> over,
+                          const char* what) {
+        auto img = build_image(over);
+        auto g = locus::gguf::GgufFile::parse(img);
+        CHECK_THROWS_WITH(TransformerModel::load(g),
+                          Catch::Matchers::ContainsSubstring(what));
+    };
+    // rope past the indexer key length (4), or odd.
+    fails({{p + "rope.dimension_count", 6}}, "rope.dimension_count");
+    fails({{p + "rope.dimension_count", 3}}, "rope.dimension_count");
+    fails({{p + "attention.indexer.candidate_block_size", 0}},
+          "candidate_block_size");
+    fails({{p + "attention.output_group_count", 0}}, "output_group_count");
+    // 2 * 8 = 16 heads' width over 3 groups.
+    fails({{p + "attention.output_group_count", 3}}, "output_group_count");
+    // An offset of 2^64 - 1: off + size wrapped and passed.
+    fails({{p + "ple.head_offsets", ~std::uint64_t{0}}}, "engram bucket");
 }

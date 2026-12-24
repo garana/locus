@@ -700,6 +700,23 @@ void load_hparams(const gguf::GgufFile& g, const std::string& p,
         g.get_uint(p + "attention.indexer.candidate_block_size").value_or(1));
     d.out_groups = need_uint(g, p + "attention.output_group_count");
     d.out_rank = need_uint(g, p + "attention.output_lora_rank");
+    // Values checked against each other (R03): rope_tail takes the last
+    // rope_dims of a head (head_dim wide) and of an indexer key (idx_dim
+    // wide), so a larger value wrapped the start; the block size and
+    // the group count divide.
+    if (d.rope_dims == 0 || d.rope_dims % 2 != 0 ||
+        d.rope_dims > hp.head_dim || d.rope_dims > d.idx_dim) {
+        throw gguf::Error("deepseek41: rope.dimension_count must be even "
+                          "and at most the head and indexer key lengths");
+    }
+    if (d.cand_src >= 0 && d.cand_block_size == 0) {
+        throw gguf::Error("deepseek41: candidate_block_size is 0");
+    }
+    if (d.out_groups == 0 ||
+        std::uint64_t{hp.n_heads} * hp.head_dim % d.out_groups != 0) {
+        throw gguf::Error("deepseek41: output_group_count does not divide "
+                          "the heads' width");
+    }
     d.hc = need_uint(g, p + "hyper_connection.count");
     if (d.hc != 4) {
         throw gguf::Error("deepseek41: expects 4 hyper-connection streams");
@@ -796,8 +813,10 @@ void load_layer(const gguf::GgufFile& g, const std::string& bp,
         const auto ei = static_cast<std::size_t>(e - d.engram_layers.begin());
         for (std::size_t c = 0; c < ncols; ++c) {
             const std::size_t k = ei * ncols + c;
-            if (d.engram_size[k] < 2 ||
-                d.engram_off[k] + d.engram_size[k] > lay.engram_table.rows) {
+            // No add: off + size from the file can wrap (R03).
+            const std::uint64_t off = d.engram_off[k], size = d.engram_size[k];
+            const std::uint64_t rows = lay.engram_table.rows;
+            if (size < 2 || off > rows || size > rows - off) {
                 throw gguf::Error("deepseek41: engram bucket out of range");
             }
         }
