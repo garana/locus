@@ -8,8 +8,11 @@ description: Build and run the locus Catch2 unit tests. Use after
 # Test locus
 
     cmake -B build -DCMAKE_BUILD_TYPE=Release
-    cmake --build build -j --target locus_tests
+    cmake --build build -j2 --target locus_tests
     ./build/tests/locus_tests
+
+- Build jobs as the build skill says: `-j2`, `-j1` on a 4 GB
+  Raspberry Pi, never a bare `-j`.
 
 - Run a subset with a tag filter: `./build/tests/locus_tests
   "[kv]"` (tags: [sanity], [kv], [sys], [gguf], [tok], [ops],

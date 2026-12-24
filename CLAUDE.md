@@ -20,7 +20,9 @@ docs/DESIGN.md. Current state: README.md.
 Use the `build` and `test` skills (.claude/skills/). Quick form:
 
     cmake -B build -DCMAKE_BUILD_TYPE=Release
-    cmake --build build -j && ./build/tests/locus_tests
+    cmake --build build -j2 && ./build/tests/locus_tests
+
+Build with `-j2` (`-j1` on a 4 GB Raspberry Pi); never a bare `-j`.
 
 ## Review gate
 
