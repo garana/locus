@@ -309,4 +309,42 @@ std::string gpu_idle_warning(bool defaulted, const Backend& picked,
     return {};
 }
 
+namespace {
+
+// The image models' CUDA matmuls run Q8_0 on f32 activations (their
+// outliers; the 8-bit rule is the LLMs', i#1254). The scope opens inside
+// the call, on the thread that runs it: a caller may hand the call to a
+// pool worker (dense.cpp's parallel()).
+void image_matvec_cuda(const Mat& w, std::span<const float> x,
+                       std::span<float> out) {
+    const CudaF32Activations f32_act;
+    matvec_cuda(w, x, out);
+}
+
+void image_matvec_batch_cuda(const Mat& w, std::span<const float> x,
+                             std::span<float> out, std::uint32_t n) {
+    const CudaF32Activations f32_act;
+    matvec_batch_cuda(w, x, out, n);
+}
+
+}  // namespace
+
+const Ops& cuda_image_ops() {
+    // Not the cuda backend entry's Ops: the image models test for this
+    // object to run their convs and token-major linears on CUDA too
+    // (i#1610), as for vulkan_image_ops. No Q8_K, KV or pool hooks: the
+    // image models use none.
+    static const Ops ops{.matvec = &image_matvec_cuda,
+                         .dequant_row = &dequant_row,
+                         .matvec_batch = &image_matvec_batch_cuda,
+                         .self_parallel = true,
+                         .alloc_kv = nullptr,
+                         .free_kv = nullptr,
+                         .prefetch = nullptr,
+                         .evict = nullptr,
+                         .pool_budget = nullptr,
+                         .pool_expect = nullptr};
+    return ops;
+}
+
 }  // namespace locus::backend

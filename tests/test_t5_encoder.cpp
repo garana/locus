@@ -257,6 +257,9 @@ TEST_CASE("t5 xxl encoder matches the reference", "[t5][image][e2e]") {
     if (locus::backend::vulkan_backend_usable()) {
         legs.push_back({"vulkan", &locus::backend::vulkan_image_ops()});
     }
+    if (locus::backend::cuda_backend_usable()) {  // i#1610: the linears
+        legs.push_back({"cuda", &locus::backend::cuda_image_ops()});
+    }
     for (const auto& [leg, op] : legs) {
         std::size_t at = 0;
         for (const auto& c : index["cases"]) {

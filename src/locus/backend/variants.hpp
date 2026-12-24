@@ -364,6 +364,26 @@ struct Ops;
 const Ops& vulkan_image_ops();
 
 /**
+ * @returns The CUDA image ops (i#1610): matvec and matvec_batch on the
+ *     GPU (weights pooled by host pointer), and, where an image model
+ *     tests for this object, its convs on conv2d_cuda and its
+ *     token-major linears on cuda_linear_tokens. On a build or host
+ *     without CUDA these run the scalar paths.
+ */
+const Ops& cuda_image_ops();
+
+/**
+ * matvec_batch_cuda's GPU work with the output token-major
+ * (out[t * rows + r]), as the image models hold activations: x
+ * uploaded once, the batch kernels (or the prefill GEMM) on the
+ * device, out read back. Weights are pooled by host pointer, so pass
+ * stable (mmapped) ones. Without a device path for w, n matvec_cuda
+ * calls.
+ */
+void cuda_linear_tokens(const Mat& w, std::span<const float> x,
+                        std::uint32_t n, std::span<float> out);
+
+/**
  * Multi-head attention without a mask on the GPU, in one batch:
  * S_h = Q_h K_h^T / sqrt(hd), a softmax per row, O_h = P_h V_h. The
  * operands go to scratch buffers rewritten every call (never the weight
@@ -935,7 +955,9 @@ void snake1d_cuda(std::span<float> x, std::uint32_t ch,
  * VQ decoder, i#223). Same arguments and channels-major layout as
  * conv2d. One thread per output element, summed in conv2d's order
  * without fused multiply-add, so it is bit-identical to conv2d when the
- * host compiler does not contract either. A bad shape throws
+ * host compiler does not contract either. The weight and bias are
+ * cached in the weight pool by host pointer (i#1610), like the matvec
+ * weights, so pass only stable (mmapped) ones. A bad shape throws
  * std::invalid_argument (conv2d_check_args); a CUDA error falls back to
  * the scalar conv2d; the non-CUDA stub checks, then runs conv2d.
  */
