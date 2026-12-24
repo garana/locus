@@ -29,6 +29,15 @@
  */
 int main(int argc, char** argv) {
     auto args = locus_tools::parse_backend_args(argc, argv);
+    // A refused flag or an extra argument stops the run (i#1694).
+    if (std::string e = !args.error.empty()
+                            ? args.error
+                            : locus_tools::positional_error(args, 3);
+        !e.empty()) {
+        std::fprintf(stderr, "%s: %s\nsee %s --help\n", argv[0], e.c_str(),
+                     argv[0]);
+        return 2;
+    }
     if (args.list) {
         locus_tools::print_backends();
         return 0;

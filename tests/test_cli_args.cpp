@@ -604,6 +604,144 @@ TEST_CASE("bad positional numbers exit 2", "[cli]") {
     REQUIRE(status(LOCUS_SERVER_BIN, "missing.gguf 8080") == 1);
 }
 
+namespace {
+
+/** parse_backend_args over `args` (argv[0] is added). */
+locus_tools::BackendArgs parse_args(std::vector<std::string> args) {
+    args.insert(args.begin(), "prog");
+    std::vector<char*> argv;
+    for (std::string& s : args) argv.push_back(s.data());
+    return locus_tools::parse_backend_args(static_cast<int>(argv.size()),
+                                           argv.data());
+}
+
+}  // namespace
+
+// i#1694: an unknown flag, a value flag with no value and the "=" form
+// of some flags went to the positional list, and the tools read only
+// the first two or three, so "--auth-helper=/opt/auth" after the port
+// served with no key check.
+TEST_CASE("the shared flag parser refuses what it does not know",
+          "[cli]") {
+    SECTION("every value flag takes the = form like the space form") {
+        for (const char* f :
+             {"--auth-helper", "--prefix-cache-key-file", "--register",
+              "--register-as", "--register-key-file", "--remote-experts",
+              "--remote-experts-key-file", "--prefix-cache-helper",
+              "--max-conns-per-ip", "--tcp-keepalive", "--host"}) {
+            INFO(f);
+            const std::string v =
+                std::string(f) == "--max-conns-per-ip" ? "7"
+                : std::string(f) == "--tcp-keepalive"  ? "5,6,7"
+                                                       : "x=1";
+            const auto sp = parse_args({f, v, "m.gguf"});
+            const auto eq = parse_args({std::string(f) + "=" + v, "m.gguf"});
+            CHECK(sp.error.empty());
+            CHECK(eq.error.empty());
+            CHECK(sp.bad_number_flag.empty());
+            CHECK(eq.positional == std::vector<std::string>{"m.gguf"});
+            CHECK(sp.positional == eq.positional);
+            CHECK(sp.auth_helper == eq.auth_helper);
+            CHECK(sp.prefix_cache_key_file == eq.prefix_cache_key_file);
+            CHECK(sp.register_url == eq.register_url);
+            CHECK(sp.register_as == eq.register_as);
+            CHECK(sp.register_key_file == eq.register_key_file);
+            CHECK(sp.remote_experts == eq.remote_experts);
+            CHECK(sp.remote_experts_key_file == eq.remote_experts_key_file);
+            CHECK(sp.prefix_cache_helper == eq.prefix_cache_helper);
+            CHECK(sp.max_conns_per_ip == eq.max_conns_per_ip);
+            CHECK(sp.tcp_keepalive_count == eq.tcp_keepalive_count);
+            CHECK(sp.host == eq.host);
+        }
+        const auto a = parse_args({"m.gguf", "8080", "--auth-helper=/x"});
+        CHECK(a.error.empty());
+        CHECK(a.auth_helper == std::vector<std::string>{"/x"});
+        CHECK(a.positional == std::vector<std::string>{"m.gguf", "8080"});
+    }
+    SECTION("an unknown flag is an error, in either form") {
+        CHECK(parse_args({"--auth-helpr", "/x", "m.gguf"}).error ==
+              "unknown flag --auth-helpr");
+        CHECK(parse_args({"m.gguf", "--auth-helpr=/x"}).error ==
+              "unknown flag --auth-helpr");
+    }
+    SECTION("a value flag with no value is an error") {
+        CHECK(parse_args({"m.gguf", "8080", "--auth-helper"}).error ==
+              "--auth-helper needs a value");
+        // A missing value does not eat the next flag.
+        const auto a = parse_args({"--auth-helper", "--timing", "m.gguf"});
+        CHECK(a.error == "--auth-helper needs a value");
+        CHECK(a.timing);
+        CHECK(a.auth_helper.empty());
+        // The = form can still pass such a value on purpose.
+        CHECK(parse_args({"--chat-template=--x"}).chat_template == "--x");
+    }
+    SECTION("the helper -arg flags pass a value that starts with --") {
+        const auto a = parse_args({"--auth-helper", "/h", "--auth-helper-arg",
+                                   "--verbose", "m.gguf"});
+        CHECK(a.error.empty());
+        CHECK(a.auth_helper ==
+              std::vector<std::string>{"/h", "--verbose"});
+    }
+    SECTION("a switch takes no value") {
+        CHECK(parse_args({"--timing=1"}).error == "--timing takes no value");
+    }
+    SECTION("the first error is kept") {
+        CHECK(parse_args({"--nope", "--timing=1"}).error ==
+              "unknown flag --nope");
+    }
+    SECTION("-- ends the options; single-dash arguments are positional") {
+        const auto a = parse_args({"m.gguf", "--", "--x", "-h", "4"});
+        CHECK(a.error.empty());
+        CHECK_FALSE(a.help);
+        CHECK(a.positional ==
+              std::vector<std::string>{"m.gguf", "--x", "-h", "4"});
+        const auto b = parse_args({"m.gguf", "- item", "-1", "-"});
+        CHECK(b.error.empty());
+        CHECK(b.positional ==
+              std::vector<std::string>{"m.gguf", "- item", "-1", "-"});
+        CHECK(parse_args({"-h"}).help);
+    }
+    SECTION("positional_error names the first extra argument") {
+        const auto a = parse_args({"m.gguf", "8080", "extra", "more"});
+        CHECK(locus_tools::positional_error(a, 3) ==
+              "unexpected argument 'more' (at most 3 arguments besides "
+              "the flags)");
+        CHECK(locus_tools::positional_error(a, 4).empty());
+    }
+}
+
+TEST_CASE("locus-server and locus-run exit 2 on a refused argument",
+          "[cli]") {
+    const auto status = [](const std::string& bin,
+                           const std::string& args) {
+        const std::string cmd =
+            "'" + bin + "' " + args + " >/dev/null 2>&1";
+        INFO(cmd);
+        const int rc = std::system(cmd.c_str());
+        REQUIRE(WIFEXITED(rc));
+        return WEXITSTATUS(rc);
+    };
+    // Each is refused before the model loads; the same line without the
+    // bad part reaches the load and exits 1 (no model), so these do not
+    // pass emptily.
+    CHECK(status(LOCUS_SERVER_BIN, "missing.gguf 8080") == 1);
+    CHECK(status(LOCUS_SERVER_BIN, "missing.gguf 8080 --auth-helpr /x") ==
+          2);
+    CHECK(status(LOCUS_SERVER_BIN, "missing.gguf 8080 --auth-helper") == 2);
+    CHECK(status(LOCUS_SERVER_BIN, "missing.gguf 8080 extra") == 2);
+    CHECK(status(LOCUS_SERVER_BIN, "--timing=1 missing.gguf") == 2);
+    CHECK(status(LOCUS_RUN_BIN, "missing.gguf x 4") == 1);
+    CHECK(status(LOCUS_RUN_BIN, "missing.gguf x 4 extra") == 2);
+    CHECK(status(LOCUS_RUN_BIN, "--bogus missing.gguf x 4") == 2);
+    // A prompt that starts with "-" is still a prompt.
+    CHECK(status(LOCUS_RUN_BIN, "missing.gguf '- item' 4") == 1);
+    CHECK(status(LOCUS_RUN_BIN, "missing.gguf -- '--x' 4") == 1);
+    // --router as the first argument still runs the router, which has its
+    // own parser (its --help exits 0; the shared parser would refuse
+    // --router).
+    CHECK(status(LOCUS_SERVER_BIN, "--router --help") == 0);
+}
+
 // i#625 F7: locus-server listens on loopback unless asked, and takes an
 // auth helper as the router does.
 TEST_CASE("the server host defaults to loopback and takes an auth helper",
