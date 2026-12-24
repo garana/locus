@@ -24,7 +24,7 @@ namespace {
 
 constexpr const char* kName = "flux2";
 
-float silu(float x) { return x / (1.0f + std::exp(-x)); }
+using dense::silu;
 
 /** silu(a) * b over n rows of [a (f), b (f)], into n rows of f. */
 void swiglu(std::span<const float> in, std::uint32_t n, std::uint32_t f,

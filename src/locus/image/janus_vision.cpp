@@ -5,7 +5,6 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
-#include <thread>
 
 #include "locus/backend/cuda_seq.hpp"
 #include "locus/backend/metal/matvec.hpp"
@@ -23,51 +22,9 @@ using dense::gelu;
 
 using dense::parallel;
 
-/**
- * out[t][r] = w[r] . x[t] + bias[r] for n tokens, token-major in and
- * out. The rows are split across threads; each thread runs its slice
- * over every token, so the slice stays in cache while the tokens
- * stream past it. A backend that does not split rows (see
- * backend::splits_rows) runs as one slice. With a batched kernel
- * (Ops::matvec_batch, byte-identical to per-token matvec) a slice runs
- * all tokens in one call.
- */
-void linear(const backend::Ops& op, const backend::Mat& w,
-            std::span<const float> bias, std::span<const float> x,
-            std::uint32_t n, std::span<float> out) {
-    const std::uint32_t rows = w.rows, cols = w.cols;
-    const std::uint32_t threads =
-        std::max(1u, std::thread::hardware_concurrency());
-    const std::uint32_t slices =
-        backend::splits_rows(op)
-            ? std::max(1u, std::min(rows / 64, 2 * threads))
-            : 1;
-    const std::uint32_t per = (rows + slices - 1) / slices;
-    parallel(slices, [&](std::size_t s) {
-        const std::uint32_t r0 = static_cast<std::uint32_t>(s) * per;
-        if (r0 >= rows) return;
-        const std::uint32_t nr = std::min(per, rows - r0);
-        const backend::Mat ws = backend::mat_rows(w, r0, nr);
-        if (op.matvec_batch != nullptr) {
-            // Row-major [nr][n] out of the kernel, token-major here.
-            thread_local std::vector<float> rm;
-            rm.resize(std::size_t{nr} * n);
-            op.matvec_batch(ws, x.subspan(0, std::size_t{n} * cols), rm, n);
-            for (std::uint32_t t = 0; t < n; ++t) {
-                float* o = &out[std::size_t{t} * rows + r0];
-                for (std::uint32_t r = 0; r < nr; ++r) {
-                    o[r] = rm[std::size_t{r} * n + t] + bias[r0 + r];
-                }
-            }
-            return;
-        }
-        for (std::uint32_t t = 0; t < n; ++t) {
-            const auto o = out.subspan(std::size_t{t} * rows + r0, nr);
-            op.matvec(ws, x.subspan(std::size_t{t} * cols, cols), o);
-            for (std::uint32_t r = 0; r < nr; ++r) o[r] += bias[r0 + r];
-        }
-    });
-}
+// The shared token-batched linear (R61): its GPU token-major path and
+// its slicing reach the tower's CPU fallback too.
+using dense::linear;
 
 /** LayerNorm with weight and bias over each of n rows of width d. */
 void layer_norm(std::span<const float> x, std::span<const float> w,

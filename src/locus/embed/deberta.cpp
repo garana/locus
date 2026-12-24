@@ -21,24 +21,7 @@ using image::dense::layer_norm;
 /** Queries per block of the attention: keeps a block's rows in cache. */
 constexpr std::uint32_t kQueryBlock = 64;
 
-/** out[r * n + t] = w[r] . x[t] for n token-major inputs (the
- *  matvec_batch layout), or n matvec calls when op has none. */
-void mat_batch(const backend::Ops& op, const backend::Mat& w,
-               std::span<const float> x, std::uint32_t n,
-               std::span<float> out) {
-    if (op.matvec_batch != nullptr) {
-        op.matvec_batch(w, x.first(std::size_t{n} * w.cols),
-                        out.first(std::size_t{n} * w.rows), n);
-        return;
-    }
-    std::vector<float> o(w.rows);
-    for (std::uint32_t t = 0; t < n; ++t) {
-        op.matvec(w, x.subspan(std::size_t{t} * w.cols, w.cols), o);
-        for (std::uint32_t r = 0; r < w.rows; ++r) {
-            out[std::size_t{r} * n + t] = o[r];
-        }
-    }
-}
+using image::dense::mat_batch;  // R61: the shared copy
 
 /** An F32 host matrix of rows x cols at p, for mat_batch. */
 backend::Mat f32_mat(const float* p, std::uint32_t rows, std::uint32_t cols) {

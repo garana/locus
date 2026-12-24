@@ -22,6 +22,15 @@ void linear(const backend::Ops& op, const backend::Mat& w,
             std::uint32_t n, std::span<float> out);
 
 /**
+ * out[r * n + t] = w[r] . x[t] for n token-major inputs: the backend's
+ * matvec_batch layout (row-major output), or n matvec calls when the
+ * backend has none.
+ */
+void mat_batch(const backend::Ops& op, const backend::Mat& w,
+               std::span<const float> x, std::uint32_t n,
+               std::span<float> out);
+
+/**
  * Multi-head attention without a mask: nq queries (q, token-major,
  * heads * hd wide) over nk keys and values (k, v, same layout),
  * softmax(q k^T / sqrt(hd)) v, into out (nq rows, token-major).

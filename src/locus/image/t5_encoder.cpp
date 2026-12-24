@@ -6,7 +6,6 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
-#include <thread>
 
 #include "locus/image/dense.hpp"
 #include "locus/image/tensor_read.hpp"
@@ -20,39 +19,12 @@ using dense::gelu_tanh;
 
 using dense::parallel;
 
-/**
- * out[t][r] = w[r] . x[t] for n tokens, token-major in and out. The
- * rows are split across threads; each thread runs its slice over every
- * token, so the slice stays in cache while the tokens stream past it.
- * A backend that does not split rows (see backend::splits_rows) runs
- * as one slice.
- */
+/** out[t][r] = w[r] . x[t] for n tokens, token-major in and out: the
+ *  shared dense::linear with no bias (R61). */
 void linear(const backend::Ops& op, const backend::Mat& w,
             std::span<const float> x, std::uint32_t n,
             std::span<float> out) {
-    if (op.self_parallel && op.matvec_batch != nullptr) {
-        // A GPU: the whole matrix over every token in one call.
-        dense::linear(op, w, {}, x, n, out);
-        return;
-    }
-    const std::uint32_t rows = w.rows, cols = w.cols;
-    const std::uint32_t threads =
-        std::max(1u, std::thread::hardware_concurrency());
-    const std::uint32_t slices =
-        backend::splits_rows(op)
-            ? std::max(1u, std::min(rows / 64, 2 * threads))
-            : 1;
-    const std::uint32_t per = (rows + slices - 1) / slices;
-    parallel(slices, [&](std::size_t s) {
-        const std::uint32_t r0 = static_cast<std::uint32_t>(s) * per;
-        if (r0 >= rows) return;
-        const std::uint32_t nr = std::min(per, rows - r0);
-        const backend::Mat ws = backend::mat_rows(w, r0, nr);
-        for (std::uint32_t t = 0; t < n; ++t) {
-            op.matvec(ws, x.subspan(std::size_t{t} * cols, cols),
-                      out.subspan(std::size_t{t} * rows + r0, nr));
-        }
-    });
+    dense::linear(op, w, {}, x, n, out);
 }
 
 /** T5's rms norm (no mean, no bias): dense::rms_norm. */
