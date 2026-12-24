@@ -445,6 +445,10 @@ void Context::begin_batch() {
     if (impl_->batch != nil) {
         throw std::logic_error("metal: a batch is already open");
     }
+    // The command buffer and encoder come autoreleased: drain them here,
+    // not in a caller's pool that may never come (a server thread has
+    // none). The strong ivars keep both alive (R32).
+    @autoreleasepool {
     impl_->batch = [impl_->queue commandBuffer];
     impl_->n_rec = 0;
     impl_->overlap_next = false;
@@ -479,6 +483,7 @@ void Context::begin_batch() {
     }
     impl_->enc = [impl_->batch
         computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    }  // @autoreleasepool
 }
 
 bool Context::batch_open() const { return impl_->batch != nil; }
