@@ -441,8 +441,10 @@ TEST_CASE("CudaSeq makes room on a card the weight pool fills", "[cuda]") {
         guard.ballast.push_back(p);
     }
     REQUIRE(locus::backend::cuda_free_bytes() <= 160 * kMB);
-    const std::size_t pages = locus::backend::cuda_pool_resident().first;
-    REQUIRE(pages >= 4);
+    // Resident bytes, not pages: the Q8_0 weight joins the pool as a
+    // small page while make_room evicts 64 MB ones.
+    const std::size_t bytes = locus::backend::cuda_pool_resident().second;
+    REQUIRE(locus::backend::cuda_pool_resident().first >= 4);
 
     std::mt19937 rng(1662);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -483,7 +485,7 @@ TEST_CASE("CudaSeq makes room on a card the weight pool fills", "[cuda]") {
                  n);
         q.read(1, 0, got3);
     }
-    CHECK(locus::backend::cuda_pool_resident().first < pages);
+    CHECK(locus::backend::cuda_pool_resident().second < bytes);
     // References: the scalar matvec for the device's Q8_0 (f32
     // activations); for the Q3_K fallback, the CPU engine's per-token
     // matvec, which its batched kernel equals bit for bit (a SIMD Q3_K
