@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // TCP and address helpers shared by http/, router/, server/ and
@@ -71,6 +72,19 @@ bool attach_allow_filter(int fd, const std::vector<Cidr>& allow);
  * @returns false on a malformed string (host and port left unspecified).
  */
 bool parse_hostport(const std::string& s, std::string& host, int& port);
+
+/**
+ * Checks a host as parse_hostport returns it (an IPv6 literal without
+ * its brackets) before it goes into a table, a log or a metrics label
+ * (i#1698: an mDNS SRV target may hold any bytes).
+ *
+ * @param host A DNS name of [A-Za-z0-9_-] labels of 1 to 63 bytes
+ *     joined by dots, 253 bytes at most, with one trailing dot allowed
+ *     ("_" since mDNS names carry it); or an IPv4 literal; or an IPv6
+ *     literal, optionally with a "%zone" of [A-Za-z0-9._-].
+ * @returns Whether `host` is one of those.
+ */
+bool valid_host(std::string_view host);
 
 /**
  * TCP connection setup for pipeline-parallel inference across hosts
