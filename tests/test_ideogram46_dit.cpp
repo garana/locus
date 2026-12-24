@@ -119,6 +119,9 @@ TEST_CASE("ideogram46 dit matches the reference on 2 real blocks",
     if (locus::backend::metal::Context::usable()) {
         legs.emplace_back("metal", &locus::backend::metal::image_ops());
     }
+    if (locus::backend::cuda_backend_usable()) {  // CudaSeq, i#1615
+        legs.emplace_back("cuda", &locus::backend::cuda_image_ops());
+    }
     for (const auto& [name, op] : legs) {
         DYNAMIC_SECTION(name) {
             Ideogram46Dit::Trace trace;
@@ -167,6 +170,9 @@ TEST_CASE("bench: ideogram46 dit step at 1024 px", "[.bench][ideogram46]") {
     }
     if (locus::backend::metal::Context::usable()) {
         legs.emplace_back("metal", &locus::backend::metal::image_ops());
+    }
+    if (locus::backend::cuda_backend_usable()) {  // CudaSeq, i#1615
+        legs.emplace_back("cuda", &locus::backend::cuda_image_ops());
     }
     for (const auto& [name, op] : legs) {
         (void)d.forward(text, kTxt, {}, 0, x, n_img, pos, 0.5f, *op);

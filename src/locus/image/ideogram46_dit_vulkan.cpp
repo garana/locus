@@ -1,11 +1,12 @@
 // Ideogram 4.6's DiT on a GPU sequence (i#1556): Ideogram46Dit::forward's
-// blocks with the activations resident, on Vulkan or Metal.
+// blocks with the activations resident, on Vulkan, Metal or CUDA.
 
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
+#include "locus/backend/cuda_seq.hpp"
 #include "locus/backend/metal/seq.hpp"
 #include "locus/backend/vulkan_seq.hpp"
 #include "locus/image/dense.hpp"
@@ -186,6 +187,11 @@ template std::vector<float> Ideogram46Dit::forward_gpu<backend::VulkanSeq>(
     std::span<const float>, const std::vector<float>&,
     const std::vector<float>&, const backend::Ops&, Trace*) const;
 template std::vector<float> Ideogram46Dit::forward_gpu<backend::metal::Seq>(
+    std::span<const float>, std::uint32_t, std::span<const float>,
+    std::uint32_t, std::span<const float>, std::uint32_t,
+    std::span<const float>, const std::vector<float>&,
+    const std::vector<float>&, const backend::Ops&, Trace*) const;
+template std::vector<float> Ideogram46Dit::forward_gpu<backend::CudaSeq>(
     std::span<const float>, std::uint32_t, std::span<const float>,
     std::uint32_t, std::span<const float>, std::uint32_t,
     std::span<const float>, const std::vector<float>&,
