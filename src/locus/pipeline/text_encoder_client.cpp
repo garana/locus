@@ -97,6 +97,11 @@ std::uint32_t chunk_rows(std::uint64_t row_floats) {
         (std::uint64_t{max_frame_bytes()} - 64) / (row_floats * sizeof(float)));
 }
 
+// The local Qwen-Image 2.1 encoder caps a prompt as this link does
+// (i#1674).
+static_assert(image::kQwenImage21MaxPromptBytes == kMaxPromptBytes);
+static_assert(image::kQwenImage21MaxTextRows == kMaxTextLength);
+
 std::uint32_t edit_rows_cap(std::uint32_t n_embd) {
     // 64 bytes cover the frame's header fields (24); a row takes n_embd
     // floats and at most one pad id.
