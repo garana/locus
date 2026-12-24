@@ -40,6 +40,23 @@ void timed_step(EngineMetrics& m, EngineMetrics::Phase p,
 constexpr auto kPrefillStep = EngineMetrics::Phase::kPrefill;
 constexpr auto kDecodeStep = EngineMetrics::Phase::kDecode;
 
+/**
+ * Whether speculative decode gives this request the same tokens and
+ * output as the per-token sampler (i#1749). Its verify step picks each
+ * token with a raw argmax and records no logprobs, so anything that can
+ * change the argmax or needs per-token output turns it off: sampling
+ * (temperature), a grammar, the repetition, frequency and presence
+ * penalties, and logprobs. top_k, top_p and min_p keep the top token,
+ * so a greedy pick does not change with them.
+ * @returns true when the request may take spec_decode_step.
+ */
+bool spec_eligible(const Request& r) {
+    const model::SamplingParams& p = r.sampling;
+    return model::is_greedy(p) && !r.constraint &&
+           p.repeat_penalty == 1.0f && p.frequency_penalty == 0.0f &&
+           p.presence_penalty == 0.0f && !r.logprobs_opt.enabled;
+}
+
 }  // namespace
 
 Engine::Engine(const model::TransformerModel& m, tok::TokenId eos,
@@ -433,8 +450,8 @@ void Engine::advance(Request& r, std::uint32_t& budget) {
         // Verify needs only forward_batch with every position's
         // logits, which the Vulkan backend has too.
         if (cfg_.speculative && !prefilling && r.n_fed < n_total &&
-            r.n_fed >= n_prompt && model::is_greedy(r.sampling) &&
-            !r.constraint && model_.supports_batch_prefill() &&
+            r.n_fed >= n_prompt && spec_eligible(r) &&
+            model_.supports_batch_prefill() &&
             r.seq.n_tokens == r.n_fed) {
             if (spec_decode_step(r)) {
                 return;  // one spec step per iteration
