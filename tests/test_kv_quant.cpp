@@ -1,4 +1,6 @@
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -104,6 +106,91 @@ TEST_CASE("kv quant preserves the constant-zero row", "[kv]") {
         const auto y = round_trip(z, t);
         for (float v : y) {
             REQUIRE(v == 0.0f);
+        }
+    }
+}
+
+// i#1756: a NaN, an inf, a max near FLT_MAX and a block of subnormals
+// must not reach the float-to-int cast out of range (UB). Each block
+// dequantizes to finite values: an inf max or an all-subnormal block to
+// zeros, a NaN element to 0 while the block's finite elements keep
+// their usual accuracy.
+TEST_CASE("kv quant keeps non-finite and extreme blocks finite",
+          "[kv][kv-quant]") {
+    constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    // A large subnormal: its block scale is subnormal too, and 1 / d
+    // overflows to inf.
+    constexpr float kSub = std::numeric_limits<float>::min() * 0.5f;
+    const auto ramp = [] {
+        std::vector<float> x(32);
+        for (std::size_t i = 0; i < x.size(); ++i) {
+            x[i] = 0.1f * static_cast<float>(i) - 1.5f;
+        }
+        return x;
+    };
+    for (KvType t : {KvType::kQ8, KvType::kQ4}) {
+        INFO((t == KvType::kQ8 ? "Q8" : "Q4"));
+        // The tolerance a plain ramp block keeps.
+        const double tol = t == KvType::kQ8 ? 0.01 : 0.12;
+        SECTION("a NaN element") {
+            auto x = ramp();
+            x[7] = kNan;
+            const auto y = round_trip(x, t);
+            for (std::size_t i = 0; i < y.size(); ++i) {
+                REQUIRE(std::isfinite(y[i]));
+                if (i != 7) {
+                    REQUIRE(std::fabs(y[i] - x[i]) <= tol);
+                }
+            }
+            REQUIRE(std::fabs(y[7]) <= tol);  // 0, up to Q4's offset
+        }
+        SECTION("an inf max gives zeros") {
+            for (float inf : {kInf, -kInf}) {
+                auto x = ramp();
+                x[3] = inf;
+                for (float v : round_trip(x, t)) {
+                    REQUIRE(v == 0.0f);
+                }
+            }
+        }
+        SECTION("only subnormal values give zeros") {
+            std::vector<float> x(32, 0.25f * kSub);
+            x[0] = -kSub;
+            for (float v : round_trip(x, t)) {
+                REQUIRE(v == 0.0f);
+            }
+        }
+        SECTION("a max near FLT_MAX stays in range") {
+            // x * inv reaches +-8 by rounding at these magnitudes; the
+            // clamp keeps the nibble (or int8) in range before the cast.
+            // The f16 scale overflows to inf at this size, so only the
+            // packed codes are checked, not the dequantized values.
+            constexpr float kBig = 3.0e38f;
+            std::vector<float> x(32);
+            for (std::size_t i = 0; i < x.size(); ++i) {
+                x[i] = (i % 2 == 0 ? kBig : -kBig) *
+                       (1.0f - 0.01f * static_cast<float>(i));
+            }
+            x[0] = kBig;
+            x[1] = -kBig;
+            std::vector<std::uint8_t> packed(kv_row_bytes(32, t));
+            kv_quantize_row(x.data(), x.size(), packed.data(), t);
+            if (t == KvType::kQ8) {
+                for (std::size_t i = 0; i < 32; ++i) {
+                    const auto q = static_cast<std::int8_t>(packed[2 + i]);
+                    REQUIRE(q >= -127);
+                    REQUIRE(q <= 127);
+                }
+                REQUIRE(static_cast<std::int8_t>(packed[2]) == 127);
+                REQUIRE(static_cast<std::int8_t>(packed[3]) == -127);
+            } else {
+                // max = x[0] (the first of the largest), d = max / -8:
+                // x[0] maps to 0.5, nibble 0, and x[1] = -x[0] to 16.5,
+                // clamped to 15. Element j < 16 is q[j]'s low nibble.
+                REQUIRE((packed[2] & 0x0F) == 0);
+                REQUIRE((packed[3] & 0x0F) == 15);
+            }
         }
     }
 }
