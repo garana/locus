@@ -103,10 +103,9 @@ scripts/tests/fetch-test-model.sh || \
 if [ "$HAS_GPU" = 1 ] && [ -n "$NVCC" ]; then
   section "CUDA tok/s benchmark"
   # Public Q4_K_M ~0.8GB; fits any modern GPU fully -> pager ~100% hit.
-  mkdir -p tests/models
+  # Pinned and sha256-checked; a truncated or changed file is replaced.
   M=tests/models/llama-3.2-1b-q4_k_m.gguf
-  URL="https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
-  [ -f "$M" ] || curl -fSL -o "$M" "$URL"
+  scripts/tests/fetch-test-model.sh llama-1b
 
   N=64
   echo "--- CUDA: $N-token decode (wall incl. load; tok/s approx) ---"
