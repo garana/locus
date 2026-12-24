@@ -43,10 +43,13 @@ QwenImage21Dit QwenImage21Dit::load(const gguf::GgufFile& g) {
     }
     QwenImage21Dit d;
     const auto key = [](const char* k) { return std::string(kName) + "." + k; };
+    // Every size is at most 2^20, as Qwen-Image's loader caps them, so
+    // the products below fit 32 bits (R34: a head count past 2^31 made
+    // heads * head_dim wrap to the width).
     const auto u = [&](const char* k) -> std::uint32_t {
         const auto v = g.get_uint(key(k));
-        if (!v || *v == 0) {
-            throw gguf::Error("qwen image 21: missing " + key(k));
+        if (!v || *v == 0 || *v > (1u << 20)) {
+            throw gguf::Error("qwen image 21: missing or bad " + key(k));
         }
         return static_cast<std::uint32_t>(*v);
     };
@@ -84,18 +87,24 @@ QwenImage21Dit QwenImage21Dit::load(const gguf::GgufFile& g) {
         d.axes_.push_back(static_cast<std::uint32_t>(a));
         sum += d.axes_.back();
     }
-    if (sum != d.head_dim_ || d.heads_ * d.head_dim_ != d.width_ ||
+    if (sum != d.head_dim_ ||
+        std::uint64_t{d.heads_} * d.head_dim_ != d.width_ ||
         d.t_ch_ % 2 != 0 || d.out_ch_ != d.in_ch_) {
         throw gguf::Error("qwen image 21: inconsistent sizes");
     }
 
+    // A linear is BF16, Q8_0 (--dit-type q8_0) or F32: a type with no
+    // kernel would reach a null dot function in the CPU matvec.
     const auto mat = [&](const std::string& name, std::uint32_t rows,
                          std::uint32_t cols) {
         const gguf::TensorInfo* ti = require_tensor(g, "qwen image 21", name);
-        if (ti->n_dims != 2 || ti->ne[0] != cols || ti->ne[1] != rows) {
-            throw gguf::Error("qwen image 21: " + name + " is not " +
-                              std::to_string(rows) + " x " +
-                              std::to_string(cols));
+        if ((ti->type != gguf::TensorType::kBF16 &&
+             ti->type != gguf::TensorType::kQ8_0 &&
+             ti->type != gguf::TensorType::kF32) ||
+            ti->n_dims != 2 || ti->ne[0] != cols || ti->ne[1] != rows) {
+            throw gguf::Error("qwen image 21: " + name + " is not a BF16, "
+                              "Q8_0 or F32 " + std::to_string(rows) + " x " +
+                              std::to_string(cols) + " matrix");
         }
         return Linear{backend::Mat{ti->type, g.tensor_data(*ti).data(), rows,
                                    cols}};
