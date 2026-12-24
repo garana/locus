@@ -423,6 +423,8 @@ inline constexpr const char* kCommonHelp =
     "                          op instead of a resident GPU step\n"
     "  LOCUS_PIXART_GPU=0      PixArt on Vulkan: the same for its\n"
     "                          DiT\n"
+    "  LOCUS_IDEOGRAM_METAL=0  Ideogram 4.6 on Apple: its DiT on\n"
+    "                          the VAE's engine, not Metal\n"
     "  LOCUS_VK_BATCH_INVARIANT=1|0 Vulkan decode: a lone request\n"
     "                          takes the multi-sequence kernels (1:\n"
     "                          text bit-identical alone or batched)\n"

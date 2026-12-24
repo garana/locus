@@ -104,16 +104,17 @@ class Ideogram46Pipeline {
     /**
      * The image, as RGB bytes.
      *
-     * @param op The backend ops for the DiT and the VAE (the text
-     *     encoder runs on the CPU).
+     * @param op The backend ops for the DiT (the text encoder runs on
+     *     the CPU).
      * @param alive Polled before each step; false cancels.
+     * @param vae_op The VAE's ops; null: op (i#1638).
      * @returns height x width x 3 bytes, row-major; empty when cancelled.
      * @throws std::invalid_argument on a bad request.
      */
-    std::vector<std::uint8_t> generate(const Request& req,
-                                       const backend::Ops& op,
-                                       const std::function<bool()>& alive,
-                                       Timing* timing = nullptr) const;
+    std::vector<std::uint8_t> generate(
+        const Request& req, const backend::Ops& op,
+        const std::function<bool()>& alive, Timing* timing = nullptr,
+        const backend::Ops* vae_op = nullptr) const;
 
     /**
      * The image from given start noise (tests: the reference's).
@@ -123,11 +124,11 @@ class Ideogram46Pipeline {
      * @returns [3][height][width] floats, the VAE's output before the
      *     postprocess; empty when cancelled.
      */
-    std::vector<float> generate_from(std::span<const float> noise,
-                                     const Request& req,
-                                     const backend::Ops& op,
-                                     const std::function<bool()>& alive,
-                                     Timing* timing = nullptr) const;
+    std::vector<float> generate_from(
+        std::span<const float> noise, const Request& req,
+        const backend::Ops& op, const std::function<bool()>& alive,
+        Timing* timing = nullptr,
+        const backend::Ops* vae_op = nullptr) const;
 
     /** A reference image as the DiT reads it (i#1547). */
     struct Reference {
@@ -179,20 +180,20 @@ class Ideogram46Pipeline {
      * @throws std::invalid_argument on a bad request, or references over
      *     kMaxReferenceTokens tokens.
      */
-    std::vector<float> edit_from(std::span<const float> noise,
-                                 const Request& req,
-                                 std::span<const Reference> refs,
-                                 const backend::Ops& op,
-                                 const std::function<bool()>& alive,
-                                 Timing* timing = nullptr) const;
+    std::vector<float> edit_from(
+        std::span<const float> noise, const Request& req,
+        std::span<const Reference> refs, const backend::Ops& op,
+        const std::function<bool()>& alive, Timing* timing = nullptr,
+        const backend::Ops* vae_op = nullptr) const;
 
     /** edit_from on encode_reference(refs) with generate's seeded noise,
-     *  as RGB bytes at req's size; empty when cancelled. */
-    std::vector<std::uint8_t> edit(const Request& req,
-                                   std::span<const Rgb8> refs,
-                                   const backend::Ops& op,
-                                   const std::function<bool()>& alive,
-                                   Timing* timing = nullptr) const;
+     *  as RGB bytes at req's size; empty when cancelled. The VAE (encode
+     *  and decode) runs on vae_op when given, else on op. */
+    std::vector<std::uint8_t> edit(
+        const Request& req, std::span<const Rgb8> refs,
+        const backend::Ops& op, const std::function<bool()>& alive,
+        Timing* timing = nullptr,
+        const backend::Ops* vae_op = nullptr) const;
 
     /** @returns Whether the VAE GGUF holds the encoder (edits). */
     bool may_edit() const { return vae_->has_encoder(); }

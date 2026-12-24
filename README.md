@@ -105,9 +105,10 @@ small, vendored dependency set.
   unified memory, whatever backend the language model uses, the
   PixArt and FLUX DiTs run each whole step on the GPU with their
   activations resident, and the VAE convolutions run on the GPU
-  (T5's attention stays on the CPU). On Apple the FLUX and PixArt
-  DiTs run on Metal instead, their text encoders and VAEs on Vulkan
-  (LOCUS_FLUX_METAL=0 or LOCUS_PIXART_METAL=0 keeps a DiT on Vulkan):
+  (T5's attention stays on the CPU). On Apple the FLUX, PixArt and
+  Ideogram 4.6 DiTs run on Metal instead, their text encoders and VAEs
+  on Vulkan or the CPU (LOCUS_FLUX_METAL=0, LOCUS_PIXART_METAL=0 or
+  LOCUS_IDEOGRAM_METAL=0 keeps a DiT on Vulkan):
   on an M4 Max a 256 x 256 FLUX image with 4 steps takes about 11 s,
   1024 x 1024 about 65 s, and a 20-step PixArt image about 9 s;
   elsewhere FLUX runs on the CPU, minutes per image. Request fields:

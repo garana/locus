@@ -1,18 +1,27 @@
 // Ideogram 4.6 dev text to image (i#1546).
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "locus/backend/metal/context.hpp"
+#include "locus/backend/metal/matvec.hpp"
 #include "locus/backend/registry.hpp"
+#include "locus/backend/variants.hpp"
+#include "locus/backend/vulkan/context.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/image/ideogram46_pipeline.hpp"
+#include "locus/image/sd_vae.hpp"
 
 using locus::image::Ideogram46Pipeline;
 
@@ -72,19 +81,43 @@ TEST_CASE("ideogram46 pipeline matches the reference on small real parts",
         s = s * 1664525u + 1013904223u;
         x = (static_cast<float>(s >> 8) / 16777216.0f - 0.5f) * 0.5f * 4.0f;
     }
-    const auto img = p->generate_from(noise, req,
-                                      locus::backend::best_backend().ops, {});
-    REQUIRE(img.size() == 3 * plane);
-    double err = 0.0, norm = 0.0;
-    for (std::size_t i = 0; i < img.size(); ++i) {
-        const double got = std::clamp(img[i], -1.0f, 1.0f);
-        const double want = ref[2 + i];
-        err += (got - want) * (got - want);
-        norm += want * want;
+    // The CPU, then the server's GPU paths (i#1638): the DiT on Metal
+    // with the VAE on Vulkan, and both on Vulkan.
+    using Ops = locus::backend::Ops;
+    struct Leg {
+        const char* name;
+        const Ops* dit;
+        const Ops* vae;
+    };
+    std::vector<Leg> legs = {{"cpu", &locus::backend::best_backend().ops,
+                              nullptr}};
+    const bool vk = locus::backend::vk::VulkanContext::available();
+    if (vk) {
+        legs.push_back({"vulkan", &locus::backend::vulkan_image_ops(),
+                        nullptr});
     }
-    const double rel = std::sqrt(err / norm);
-    WARN("image error " << rel << " relative rms");
-    CHECK(rel <= 1e-4);
+    if (vk && locus::backend::metal::Context::usable()) {
+        legs.push_back({"metal dit, vulkan vae",
+                        &locus::backend::metal::image_ops(),
+                        &locus::backend::vulkan_image_ops()});
+    }
+    for (const auto& leg : legs) {
+        DYNAMIC_SECTION(leg.name) {
+            const auto img =
+                p->generate_from(noise, req, *leg.dit, {}, nullptr, leg.vae);
+            REQUIRE(img.size() == 3 * plane);
+            double err = 0.0, norm = 0.0;
+            for (std::size_t i = 0; i < img.size(); ++i) {
+                const double got = std::clamp(img[i], -1.0f, 1.0f);
+                const double want = ref[2 + i];
+                err += (got - want) * (got - want);
+                norm += want * want;
+            }
+            const double rel = std::sqrt(err / norm);
+            WARN(leg.name << ": image error " << rel << " relative rms");
+            CHECK(rel <= 1e-4);
+        }
+    }
 
     // A cancelled run returns nothing.
     CHECK(p->generate_from(noise, req, locus::backend::best_backend().ops,
@@ -217,4 +250,50 @@ TEST_CASE("ideogram46 reference sizes snap as the reference",
     CHECK(P::snap_reference_size(8192, 4096) ==
           std::pair<std::uint32_t, std::uint32_t>{5792, 2880});
     CHECK_THROWS_AS(P::snap_reference_size(0, 10), std::invalid_argument);
+}
+
+// The VAE decode of one image on each GPU leg (i#1638: which engine the
+// server gives the VAE). IDEOGRAM_BENCH_PX sets the side (default 1024),
+// IDEOGRAM_BENCH_LEGS the legs ("vulkan,metal"; default all).
+TEST_CASE("bench: ideogram46 vae decode at 1024 px", "[.bench][ideogram46]") {
+    const std::string path = kDir + "models/ideogram46-vae.gguf";
+    if (!std::filesystem::exists(path)) SKIP(path + " absent");
+    const char* px_env = std::getenv("IDEOGRAM_BENCH_PX");
+    const std::uint32_t px =
+        px_env != nullptr ? static_cast<std::uint32_t>(std::atoi(px_env))
+                          : 1024;
+    REQUIRE(px % 16 == 0);
+    const char* legs_env = std::getenv("IDEOGRAM_BENCH_LEGS");
+    const std::string want = legs_env != nullptr ? legs_env : "";
+    const auto g = locus::gguf::GgufFile::open(path);
+    const auto vae = locus::image::SdVaeDecoder::load(g);
+    const std::uint32_t hp = px / 16;
+    std::vector<float> z(std::size_t{hp} * hp * 4 * vae.latent_channels());
+    std::uint32_t s = 7;
+    for (auto& v : z) {
+        s = s * 1664525u + 1013904223u;
+        v = static_cast<float>(s >> 8) / 16777216.0f * 2.0f - 1.0f;
+    }
+    std::vector<std::pair<const char*, const locus::backend::Ops*>> legs;
+    if (locus::backend::vk::VulkanContext::available()) {
+        legs.emplace_back("vulkan", &locus::backend::vulkan_image_ops());
+    }
+    if (locus::backend::metal::Context::usable()) {
+        legs.emplace_back("metal", &locus::backend::metal::image_ops());
+    }
+    using Order = locus::image::SdVaeDecoder::PatchOrder;
+    for (const auto& [name, op] : legs) {
+        if (!want.empty() && want.find(name) == std::string::npos) continue;
+        (void)vae.decode_packed(z, hp, hp, *op, Order::kPatchMajor);
+        double best = 1e30;
+        for (int i = 0; i < 2; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            (void)vae.decode_packed(z, hp, hp, *op, Order::kPatchMajor);
+            const std::chrono::duration<double, std::milli> dt =
+                std::chrono::steady_clock::now() - t0;
+            best = std::min(best, dt.count());
+        }
+        std::printf("ideogram46 vae decode, %u px, %s: %.0f ms\n", px, name,
+                    best);
+    }
 }
