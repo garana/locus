@@ -41,12 +41,7 @@ SnacDecoder SnacDecoder::load(const gguf::GgufFile& g) {
         throw gguf::Error("snac: not a snac GGUF");
     }
     SnacDecoder d;
-    auto u = [&](std::string_view k) -> std::uint32_t {
-        auto v = g.get_uint(k);
-        if (!v) throw gguf::Error(std::string("snac: missing ") +
-                                  std::string(k));
-        return static_cast<std::uint32_t>(*v);
-    };
+    auto u = [&](std::string_view k) { return g.need_u32(k); };
     d.latent_dim_ = u("snac.latent_dim");
     d.decoder_dim_ = u("snac.decoder_dim");
     d.codebook_dim_ = u("snac.codebook_dim");

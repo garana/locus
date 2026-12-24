@@ -44,13 +44,7 @@ Vq16Decoder Vq16Decoder::load(const gguf::GgufFile& g) {
         throw gguf::Error("vq16: not a vq16 GGUF");
     }
     Vq16Decoder d;
-    auto u = [&](std::string_view k) -> std::uint32_t {
-        auto v = g.get_uint(k);
-        if (!v) {
-            throw gguf::Error("vq16: missing " + std::string(k));
-        }
-        return static_cast<std::uint32_t>(*v);
-    };
+    auto u = [&](std::string_view k) { return g.need_u32(k); };
     auto u32_array = [&](std::string_view k) {
         const auto* a = g.get_array(k);
         if (!a) throw gguf::Error("vq16: missing " + std::string(k));
