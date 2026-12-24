@@ -22,20 +22,28 @@ below name hardware, not hosts.
   the times in docs/HOSTS.md are measured that way.
 - A test leg and a resident 18 GB text encoder do not share one host's
   RAM.
+- Every request is authenticated. The router runs with
+  `--auth-helper` (docs/CLIENTS.md), so a request without an allowed
+  key gets 401; the reference `locus-auth-helper` reads its keys from
+  `LOCUS_AUTH_TOKENS`, not from arguments that `ps` shows. The image
+  servers take the same `--auth-helper` (the router passes the
+  client's key on by default), or listen only on the private network
+  (`--host` set to that address, not `'*'`), never on a public
+  interface.
 
 ## Router (Raspberry Pi 5, 4 GB)
 
 The router only; it holds no model. The Pi's other services stay up,
 and its test legs run beside it.
 
-    locus-router --listen :8080 --register-keys /etc/locus/register.keys \
-        HOST:PORT ...
+    locus-router --listen :8080 --auth-helper locus-auth-helper \
+        --register-keys /etc/locus/register.keys HOST:PORT ...
 
 Fixed servers are listed as `HOST:PORT`. A server that comes and goes
-registers itself instead:
+registers itself instead (LAN_IP: its private address):
 
-    locus-server --image-model DIR stories260K.gguf PORT --host '*' \
-        --register http://ROUTER:8080 --register-as HOST:PORT \
+    locus-server --image-model DIR stories260K.gguf PORT --host LAN_IP \
+        --register http://ROUTER:8080 --register-as LAN_IP:PORT \
         --register-key-file KEYFILE
 
 A registration lasts 30 s unless renewed (every 10 s), so the router
@@ -67,8 +75,9 @@ Together, as measured:
 
 Start (one process each):
 
-    locus-server --image-model pixart/ stories260K.gguf 8081 --host '*'
-    locus-server --image-model flux2-klein/ stories260K.gguf 8082 --host '*'
+    locus-server --image-model pixart/ stories260K.gguf 8081 --host LAN_IP
+    locus-server --image-model flux2-klein/ stories260K.gguf 8082 \
+        --host LAN_IP
 
 The PixArt, FLUX.1 and Ideogram DiTs run on Metal by default
 (Ideogram's from #1664, which the times above include), their text
