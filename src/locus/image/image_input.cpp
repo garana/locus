@@ -217,6 +217,24 @@ Rgb8 decode_image(std::span<const std::byte> data, const DecodeLimits& lim) {
     throw std::invalid_argument("image: not a PNG or JPEG");
 }
 
+std::vector<Rgb8> decode_images(
+    std::span<const std::vector<std::byte>> files, const DecodeLimits& lim,
+    std::uint64_t total_pixels) {
+    std::vector<Rgb8> out;
+    std::uint64_t left = total_pixels;
+    for (const auto& f : files) {
+        if (left == 0) {
+            throw std::invalid_argument(
+                "image: the request's images are over the pixel budget");
+        }
+        DecodeLimits one = lim;
+        one.max_pixels = std::min(lim.max_pixels, left);
+        out.push_back(decode_image(f, one));
+        left -= std::uint64_t{out.back().w} * out.back().h;
+    }
+    return out;
+}
+
 Rgb8 resize_bicubic(const Rgb8& in, std::uint32_t w, std::uint32_t h,
                     Pillow pillow) {
     return resample(in, w, h, kBicubic, pillow);

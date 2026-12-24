@@ -313,3 +313,29 @@ TEST_CASE("decode_image refuses bad and oversized input",
     small.max_bytes = 100;
     REQUIRE_THROWS_AS(decode_image(png, small), std::invalid_argument);
 }
+
+// i#1691: a request's images share one pixel budget; each header is
+// checked against what is left, before its pixel buffer.
+TEST_CASE("decode_images keeps a request under its pixel budget",
+          "[image]") {
+    const std::vector<std::uint8_t> rgb(std::size_t{64} * 64 * 3, 128);
+    const auto png = locus::image::encode_png(rgb, {.w = 64, .h = 64});
+    const std::vector<std::vector<std::byte>> three(3, png);
+    const locus::image::DecodeLimits lim;
+    // 3 x 4096 pixels fit 12288 exactly.
+    const auto ok = locus::image::decode_images(three, lim, 3 * 4096);
+    REQUIRE(ok.size() == 3);
+    CHECK(ok[2].w == 64);
+    // The third header is refused with 4096 - 1 pixels left.
+    CHECK_THROWS_AS(locus::image::decode_images(three, lim, 3 * 4096 - 1),
+                    std::invalid_argument);
+    // A fourth image past an exactly spent budget.
+    const std::vector<std::vector<std::byte>> four(4, png);
+    CHECK_THROWS_WITH(locus::image::decode_images(four, lim, 3 * 4096),
+                      Catch::Matchers::ContainsSubstring("pixel budget"));
+    // The per-image cap still holds under a larger budget.
+    locus::image::DecodeLimits one_small;
+    one_small.max_pixels = 4095;
+    CHECK_THROWS_AS(locus::image::decode_images(three, one_small, 1u << 20),
+                    std::invalid_argument);
+}

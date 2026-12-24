@@ -242,6 +242,9 @@ std::vector<std::uint8_t> zlib_inflate(std::span<const std::uint8_t> in,
     if (flg & 0x20u) bad("preset dictionary");
     Bits b(in.subspan(2));
     std::vector<std::uint8_t> out;
+    // The caller's max_out is the exact raw size (png_decode): one
+    // allocation, not push_back doubling to 2 x max_out (i#1691).
+    out.reserve(max_out);
     bool last = false;
     while (!last) {
         last = b.get(1) != 0;

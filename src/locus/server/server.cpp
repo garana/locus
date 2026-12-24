@@ -1161,6 +1161,22 @@ std::vector<std::byte> image_input_bytes(const json& v,
 }
 
 /**
+ * Decodes an edit's "image" list (each item as image_input_bytes takes
+ * it) under one request budget of pixels (image::decode_images, i#1691).
+ * The caller holds image_mu_, so one request decodes at a time.
+ */
+std::vector<image::Rgb8> decode_request_images(const json& list,
+                                               std::size_t max_bytes) {
+    std::vector<std::vector<std::byte>> files;
+    for (const auto& im : list) {
+        files.push_back(image_input_bytes(im, max_bytes));
+    }
+    image::DecodeLimits lim;
+    lim.max_bytes = max_bytes;
+    return image::decode_images(files, lim);
+}
+
+/**
  * @param s "WxH": two decimal sides of 1 to 4 digits, no signs or spaces.
  * @returns {width, height}.
  * @throws std::invalid_argument otherwise.
@@ -4856,16 +4872,15 @@ void OpenAiServer::install_routes() {
                     "image must be a base64 PNG or JPEG, a data: URL of one, "
                     "or an array of 1 to 8 of them");
             }
-            image::DecodeLimits lim;
-            lim.max_bytes = opt_.max_body_bytes;
-            std::vector<image::Rgb8> refs;
+            // The lock before the decode (i#1691): a busy server answers
+            // 503 without decoding, and one request decodes at a time.
+            auto lk = try_image_lock(image_mu_, res, 60);
+            if (!lk.owns_lock()) return;
             const json list = body["image"].is_array()
                                   ? body["image"]
                                   : json::array({body["image"]});
-            for (const auto& im : list) {
-                refs.push_back(image::decode_image(
-                    image_input_bytes(im, opt_.max_body_bytes), lim));
-            }
+            const std::vector<image::Rgb8> refs =
+                decode_request_images(list, opt_.max_body_bytes);
             image::HiDreamEditParams p;
             hidream_params(body, p.base);
             p.keep_aspect = !body.contains("size") && refs.size() == 1;
@@ -4876,13 +4891,12 @@ void OpenAiServer::install_routes() {
             std::uint32_t w = 0, h = 0;
             Clock::time_point t0, t1;
             {
-                const auto lk = try_image_lock(image_mu_, res, 60);
-                if (!lk.owns_lock()) return;
                 t0 = Clock::now();
                 rgb = image::hidream_edit(*hidream_, model_, *hidream_vision_,
                                           tok_, prompt, refs, p, w, h, {},
                                           ctx.client_alive);
                 t1 = Clock::now();
+                lk.unlock();
             }
             if (rgb.empty()) {
                 res.status = 499;  // the client went away
@@ -5461,16 +5475,14 @@ void OpenAiServer::install_routes() {
                     "image must be a base64 PNG or JPEG, a data: URL of one, "
                     "or an array of 1 to 10 of them");
             }
-            image::DecodeLimits lim;
-            lim.max_bytes = opt_.max_body_bytes;
-            std::vector<image::Rgb8> refs;
+            // The lock before the decode (i#1691), as handle_hidream_edit.
+            auto lk = try_image_lock(image_mu_, res, 60);
+            if (!lk.owns_lock()) return;
             const json list = body["image"].is_array()
                                   ? body["image"]
                                   : json::array({body["image"]});
-            for (const auto& im : list) {
-                refs.push_back(image::decode_image(
-                    image_input_bytes(im, opt_.max_body_bytes), lim));
-            }
+            const std::vector<image::Rgb8> refs =
+                decode_request_images(list, opt_.max_body_bytes);
             // The pipeline's output_resolution (1024 by default).
             std::uint32_t resolution = 1024;
             if (body.contains("resolution")) {
@@ -5508,12 +5520,11 @@ void OpenAiServer::install_routes() {
             std::vector<std::uint8_t> rgb;
             Clock::time_point t0, t1;
             {
-                const auto lk = try_image_lock(image_mu_, res, 60);
-                if (!lk.owns_lock()) return;
                 t0 = Clock::now();
                 rgb = qwen21_->edit(p, refs, resolution, op,
                                     ctx.client_alive);
                 t1 = Clock::now();
+                lk.unlock();
             }
             if (rgb.empty()) {
                 res.status = 499;  // the client went away
@@ -5556,16 +5567,16 @@ void OpenAiServer::install_routes() {
                     "image must be a base64 PNG or JPEG, a data: URL of one, "
                     "or an array of 1 to 10 of them");
             }
-            image::DecodeLimits lim;
-            lim.max_bytes = opt_.max_body_bytes;
+            // The lock before the decode (i#1691), as handle_hidream_edit.
+            auto lk = try_image_lock(image_mu_, res, 60);
+            if (!lk.owns_lock()) return;
             std::vector<image::Flux2Pipeline::Reference> refs;
             const json list = body["image"].is_array()
                                   ? body["image"]
                                   : json::array({body["image"]});
-            for (const auto& im : list) {
-                refs.push_back(image::Flux2Pipeline::prepare_reference(
-                    image::decode_image(
-                        image_input_bytes(im, opt_.max_body_bytes), lim)));
+            for (const auto& img :
+                 decode_request_images(list, opt_.max_body_bytes)) {
+                refs.push_back(image::Flux2Pipeline::prepare_reference(img));
             }
             // The reference's default; a wide reference can pass the
             // 2048 cap of size (up to 2896 x 352) at about 2^20 pixels
@@ -5598,9 +5609,8 @@ void OpenAiServer::install_routes() {
             image::Flux2Pipeline::Timing took;
             std::vector<std::uint8_t> rgb;
             {
-                const auto lk = try_image_lock(image_mu_, res, 60);
-                if (!lk.owns_lock()) return;
                 rgb = flux2_->edit(p, refs, op, ctx.client_alive, &took);
+                lk.unlock();
             }
             if (rgb.empty()) {
                 res.status = 499;  // the client went away
@@ -5645,16 +5655,14 @@ void OpenAiServer::install_routes() {
                     "image must be a base64 PNG or JPEG, a data: URL of one, "
                     "or an array of 1 to 10 of them");
             }
-            image::DecodeLimits lim;
-            lim.max_bytes = opt_.max_body_bytes;
-            std::vector<image::Rgb8> refs;
+            // The lock before the decode (i#1691), as handle_hidream_edit.
+            auto lk = try_image_lock(image_mu_, res, 60);
+            if (!lk.owns_lock()) return;
             const json list = body["image"].is_array()
                                   ? body["image"]
                                   : json::array({body["image"]});
-            for (const auto& im : list) {
-                refs.push_back(image::decode_image(
-                    image_input_bytes(im, opt_.max_body_bytes), lim));
-            }
+            const std::vector<image::Rgb8> refs =
+                decode_request_images(list, opt_.max_body_bytes);
             std::uint32_t out_w = 0, out_h = 0;  // 0: req's size
             if (body.contains("size")) {
                 std::tie(p.width, p.height) =
@@ -5688,10 +5696,9 @@ void OpenAiServer::install_routes() {
             image::Ideogram46Pipeline::Timing took;
             std::vector<std::uint8_t> rgb;
             {
-                const auto lk = try_image_lock(image_mu_, res, 60);
-                if (!lk.owns_lock()) return;
                 rgb = ideogram46_->edit(p, refs, op, ctx.client_alive, &took,
                                         diffusion_engine().ops);
+                lk.unlock();
             }
             if (rgb.empty()) {
                 res.status = 499;  // the client went away
