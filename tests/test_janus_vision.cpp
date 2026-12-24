@@ -338,9 +338,11 @@ struct SynthTensor {
 /**
  * A seeded Janus vision GGUF image: a 64 x 64 image in 8 x 8 patches
  * (64 tokens), width 64 in 4 heads, FFN 128, 2 blocks, an aligner to
- * n_embd 48. Matrices are BF16, everything else F32.
+ * n_embd 48. Matrices are BF16, everything else F32; with q4_1, block
+ * 0's attn_qkv is stored as Q4_1 (a type with no matvec kernel).
  */
-std::vector<std::byte> synth_tower_gguf(std::uint32_t n_embd) {
+std::vector<std::byte> synth_tower_gguf(std::uint32_t n_embd,
+                                        bool q4_1 = false) {
     constexpr std::uint32_t kImage = 64, kPatch = 8, kW = 64, kHeads = 4,
                             kFfn = 128, kBlocks = 2;
     constexpr std::uint32_t kTokens = (kImage / kPatch) * (kImage / kPatch);
@@ -397,6 +399,14 @@ std::vector<std::byte> synth_tower_gguf(std::uint32_t n_embd) {
     f32("vit.aligner.0.bias", {n_embd}, -0.1f, 0.1f);
     bf16("vit.aligner.2.weight", n_embd, n_embd);
     f32("vit.aligner.2.bias", {n_embd}, -0.1f, 0.1f);
+    if (q4_1) {
+        for (auto& t : ts) {
+            if (t.name == "vit.blk.0.attn_qkv.weight") {
+                t.type = 3;  // Q4_1: 20 bytes a block of 32
+                t.data.assign(t.dims[0] * t.dims[1] / 32 * 20, std::byte{0});
+            }
+        }
+    }
 
     GgufBuilder g;
     g.header(ts.size(), 12)
@@ -477,4 +487,15 @@ TEST_CASE("janus vision tower on vulkan matches the cpu on a tiny model",
                      << rel(a_gpu, a_cpu));
     REQUIRE(rel(f_gpu, f_cpu) < 1e-5);
     REQUIRE(rel(a_gpu, a_cpu) < 1e-5);
+}
+
+// R54: a Q4_1 linear parsed fine and reached a null dot function on the
+// first image; the load now refuses it and names the matrix.
+TEST_CASE("janus vision refuses a weight type with no kernel",
+          "[janus][image][vision]") {
+    const auto buf = synth_tower_gguf(48, true);
+    const auto g = locus::gguf::GgufFile::parse(buf);
+    CHECK_THROWS_WITH(
+        locus::image::JanusVision::load(g, 48),
+        Catch::Matchers::ContainsSubstring("vit.blk.0.attn_qkv.weight"));
 }
