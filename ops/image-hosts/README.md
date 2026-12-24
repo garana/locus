@@ -33,8 +33,10 @@ below name hardware, not hosts.
 
 ## Router (Raspberry Pi 5, 4 GB)
 
-The router only; it holds no model. The Pi's other services stay up,
-and its test legs run beside it.
+The router is the only locus process here; the Pi never serves a
+model. The Pi's other services stay up, and its test legs run beside
+the router under the Pi's memory rules: a leg starts with about 1.3 GB
+available, and the full V3D suite runs only with 2.5 GB available.
 
     locus-router --listen :8080 --auth-helper locus-auth-helper \
         --register-keys /etc/locus/register.keys HOST:PORT ...
