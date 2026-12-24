@@ -108,8 +108,9 @@ class Converter {
         }
         if (n.empty()) n = "r";
         std::string name = n;
-        for (int i = 2; rules_.count(name) || prims().count(name); ++i) {
-            name = n + "-" + std::to_string(i);
+        int& next = next_suffix_.try_emplace(n, 2).first->second;
+        while (rules_.count(name) || prims().count(name)) {
+            name = n + "-" + std::to_string(next++);
         }
         return name;
     }
@@ -121,8 +122,24 @@ class Converter {
         return n;
     }
 
-    /** A GBNF element (a rule name or a group) for schema `s`. */
+    /**
+     * A GBNF element (a rule name or a group) for schema `s`. At most
+     * 64 deep (nested schemas and $ref links, as the JSON nesting cap
+     * of i#824) and 65536 schemas a request: a $defs chain recursed
+     * once per link (R02).
+     */
     std::string expr(const ojson& s, const std::string& hint) {
+        struct Depth {
+            int& d;
+            explicit Depth(int& x) : d(x) { ++d; }
+            ~Depth() { --d; }
+        } depth{depth_};
+        if (depth_ > 64) fail("schemas nest past 64 levels");
+        if (++nodes_ > 65536) fail("over 65536 schemas");
+        return expr_at(s, hint);
+    }
+
+    std::string expr_at(const ojson& s, const std::string& hint) {
         if (s.is_boolean()) {
             if (!s.get<bool>()) fail("schema false accepts nothing");
             use_prim("value");
@@ -328,40 +345,66 @@ class Converter {
         }
         const std::string base = fresh_name(hint);
         rules_[base] = "";
-        memo_.clear();
-        const std::string body = members(props, extra, 0, true, base);
+        const std::string body = members(props, extra, base);
         rules_[base] = "\"{\" space " + body + " \"}\" space";
         return base;
     }
 
     /**
-     * The members from index i on; `first` when no member came before
-     * (so no comma). Each (i, first) gets one rule, so optional
-     * members do not multiply the grammar.
+     * The members, as rules for (i, first): the members from index i
+     * on, `first` when no member came before (so no comma). Each
+     * reachable (i, first) gets one rule, so optional members do not
+     * multiply the grammar. Built from the last index back, in a loop:
+     * one stack frame per property overflowed the stack (R02).
+     * @returns The element for (0, true).
      */
     std::string members(const std::vector<Prop>& props,
-                        const std::string& extra, std::size_t i, bool first,
-                        const std::string& base) {
-        const std::string comma = first ? "" : "\",\" space ";
-        if (i == props.size()) {
+                        const std::string& extra, const std::string& base) {
+        const std::size_t n = props.size();
+        // (i, true) is reachable while every member before i is
+        // optional; (i, false) for every i past 0.
+        std::vector<bool> lead(n + 1, false);
+        lead[0] = true;
+        for (std::size_t i = 1; i <= n; ++i) {
+            lead[i] = lead[i - 1] && !props[i - 1].required;
+        }
+        // Names first (each hint is distinct, so the order does not
+        // change them), then the bodies from the end.
+        std::vector<std::string> nf(n), nn(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            if (lead[i]) {
+                nf[i] = fresh_name(base + "-m" + std::to_string(i) + "f");
+                rules_[nf[i]] = "";
+            }
+            if (i > 0) {
+                nn[i] = fresh_name(base + "-m" + std::to_string(i) + "n");
+                rules_[nn[i]] = "";
+            }
+        }
+        const auto tail = [&](bool first) -> std::string {
             if (extra.empty()) return "";
+            const std::string comma = first ? "" : "\",\" space ";
             return "(" + comma + extra + " (\",\" space " + extra + ")*)?";
+        };
+        const auto at = [&](std::size_t i, bool first) -> std::string {
+            if (i == n) return tail(first);
+            return first ? nf[i] : nn[i];
+        };
+        for (std::size_t k = n; k-- > 0;) {
+            for (const bool first : {true, false}) {
+                if (first ? !lead[k] : k == 0) continue;
+                const std::string comma = first ? "" : "\",\" space ";
+                const std::string rest = at(k + 1, false);
+                std::string body =
+                    comma + props[k].kv + (rest.empty() ? "" : " " + rest);
+                if (!props[k].required) {
+                    const std::string skip = at(k + 1, first);
+                    body = "(" + body + ") | " + (skip.empty() ? "\"\"" : skip);
+                }
+                rules_[first ? nf[k] : nn[k]] = body;
+            }
         }
-        const auto key = std::make_pair(i, first);
-        const auto it = memo_.find(key);
-        if (it != memo_.end()) return it->second;
-        const std::string name =
-            fresh_name(base + "-m" + std::to_string(i) + (first ? "f" : "n"));
-        memo_[key] = name;
-        rules_[name] = "";
-        const std::string rest = members(props, extra, i + 1, false, base);
-        std::string body = comma + props[i].kv + (rest.empty() ? "" : " " + rest);
-        if (!props[i].required) {
-            const std::string skip = members(props, extra, i + 1, first, base);
-            body = "(" + body + ") | " + (skip.empty() ? "\"\"" : skip);
-        }
-        rules_[name] = body;
-        return name;
+        return at(0, true);
     }
 
     std::string array_expr(const ojson& s, const std::string& hint) {
@@ -400,15 +443,38 @@ class Converter {
     const ojson& root_;
     std::map<std::string, std::string> rules_;
     std::map<std::string, std::string> refs_;
-    std::map<std::pair<std::size_t, bool>, std::string> memo_;
+    /** fresh_name's next suffix per folded hint, so n names that fold
+     *  to one hint cost O(n), not O(n^2) (R02). */
+    std::map<std::string, int> next_suffix_;
+    /** expr()'s nesting (schemas and $ref links) and its calls. */
+    int depth_ = 0;
+    std::size_t nodes_ = 0;
 };
 
 }  // namespace
 
 std::string json_schema_to_gbnf(std::string_view schema_json) {
     ojson s;
+    // ordered_json finds a key by a linear scan, so an object of n keys
+    // parses in O(n^2): at most 4096 keys an object and 65536 in all,
+    // checked as the keys arrive (R02).
+    std::vector<std::size_t> keys;
+    std::size_t total = 0;
+    const auto cap = [&](int, ojson::parse_event_t ev, ojson&) {
+        if (ev == ojson::parse_event_t::object_start) {
+            keys.push_back(0);
+        } else if (ev == ojson::parse_event_t::object_end) {
+            if (!keys.empty()) keys.pop_back();
+        } else if (ev == ojson::parse_event_t::key) {
+            if (keys.empty() || ++keys.back() > 4096 || ++total > 65536) {
+                throw std::invalid_argument(
+                    "over 4096 keys in an object or 65536 in all");
+            }
+        }
+        return true;
+    };
     try {
-        s = ojson::parse(schema_json);
+        s = ojson::parse(schema_json, cap);
     } catch (const std::exception& e) {
         throw std::invalid_argument(std::string("json schema: ") + e.what());
     }

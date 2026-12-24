@@ -1,3 +1,4 @@
+#include <chrono>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -507,4 +508,55 @@ TEST_CASE("the json value grammar parses with an object root", "[gbnf]") {
     CHECK_FALSE(full("1.1"));
     CHECK_FALSE(full(R"("text")"));
     CHECK_FALSE(full("[1]"));
+}
+
+// R02: members() recursed once per property and ref() once per $defs
+// link, so a flat request schema overflowed the worker's stack; names
+// that fold to one hint cost O(n^2) lookups.
+TEST_CASE("json schema converter bounds wide and deep schemas",
+          "[gbnf][json-schema]") {
+    using locus::model::json_schema_to_gbnf;
+    const auto t0 = std::chrono::steady_clock::now();
+    // 100000 properties: past 4096 keys an object, refused as the keys
+    // arrive (ordered_json parses n keys in O(n^2)), no crash.
+    std::string wide = R"({"type":"object","properties":{)";
+    for (int i = 0; i < 100000; ++i) {
+        wide += (i ? "," : "") + std::string("\"p") + std::to_string(i) +
+                "\":{}";
+    }
+    wide += "}}";
+    CHECK_THROWS_WITH(json_schema_to_gbnf(wide),
+                      Catch::Matchers::ContainsSubstring("4096 keys"));
+    // 4000 required properties convert (no recursion per property).
+    std::string many = R"({"type":"object","properties":{)";
+    std::string req;
+    for (int i = 0; i < 4000; ++i) {
+        const std::string k = "\"q" + std::to_string(i) + "\"";
+        many += (i ? "," : "") + k + R"(:{"type":"integer"})";
+        req += (i ? "," : "") + k;
+    }
+    many += "},\"required\":[" + req + "]}";
+    CHECK_NOTHROW(json_schema_to_gbnf(many));
+    // A $defs chain of 4000 links: past 64 levels, refused.
+    std::string chain = R"({"$ref":"#/$defs/d0","$defs":{)";
+    for (int i = 0; i < 4000; ++i) {
+        chain += (i ? "," : "") + std::string("\"d") + std::to_string(i) +
+                 "\":{\"$ref\":\"#/$defs/d" + std::to_string(i + 1) + "\"}";
+    }
+    chain += R"(,"d4000":{"type":"integer"}}})";
+    CHECK_THROWS_WITH(json_schema_to_gbnf(chain),
+                      Catch::Matchers::ContainsSubstring("64 levels"));
+    // 4000 optional names that all fold to one hint ("x-").
+    std::string fold = R"({"type":"object","properties":{)";
+    for (int i = 0; i < 4000; ++i) {
+        std::string k = "x";
+        for (int b = 0; b < 13; ++b) k += (i >> b & 1) ? '!' : '?';
+        fold += (i ? "," : "") + std::string("\"") + k +
+                R"(":{"type":"array"})";
+    }
+    fold += "}}";
+    CHECK_NOTHROW(json_schema_to_gbnf(fold));
+    const std::chrono::duration<double> took =
+        std::chrono::steady_clock::now() - t0;
+    CHECK(took.count() < 30.0);
 }
