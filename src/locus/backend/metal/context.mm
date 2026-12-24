@@ -567,12 +567,22 @@ void Context::end_batch() {
         if (tail) {
             [cb commit];
         }
-        // The parts committed earlier ran first; each is counted as a
-        // submit of its own. A failed one throws here, and the rest,
-        // already committed, finish on their own.
+        // Wait for every part before any check can throw: a caller that
+        // goes on after an error must not write a buffer a part still
+        // reads. Then each part counts as a submit of its own, the first
+        // failed one throws, and the host wait (t0 to the last one done)
+        // is counted once, on the last.
         for (id<MTLCommandBuffer> p : parts) {
-            settle(p, "batch", impl_->name, true,
-                   std::chrono::steady_clock::now());
+            [p waitUntilCompleted];
+        }
+        if (tail) {
+            [cb waitUntilCompleted];
+        }
+        const auto done = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const bool last = !tail && i + 1 == parts.size();
+            settle(parts[i], "batch", impl_->name, true,
+                   last ? t0 : done);
         }
         if (tail) {
             settle(cb, "batch", impl_->name, !timed, t0);

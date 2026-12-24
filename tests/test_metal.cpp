@@ -174,7 +174,13 @@ TEST_CASE("metal early commit keeps a batch's order", "[metal]") {
         SKIP("no Metal device");
     }
     Context& ctx = Context::get();
-    const std::size_t saved = ctx.early_commit();
+    // Puts the shared Context's setting back even when a REQUIRE fails,
+    // so later [metal] cases run with the default.
+    struct Restore {
+        Context& ctx;
+        std::size_t saved;
+        ~Restore() { ctx.set_early_commit(saved); }
+    } restore{ctx, ctx.early_commit()};
     constexpr std::uint32_t n = 4096, k = 50;
     std::vector<float> b(n);
     for (std::uint32_t i = 0; i < n; ++i) {
@@ -216,7 +222,6 @@ TEST_CASE("metal early commit keeps a batch's order", "[metal]") {
     for (std::uint32_t i = 0; i < n; ++i) {
         REQUIRE(got[i] == 3.0f * b[i]);
     }
-    ctx.set_early_commit(saved);
     ctx.free(bb);
     ctx.free(out);
 }
