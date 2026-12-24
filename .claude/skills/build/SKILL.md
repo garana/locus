@@ -1,11 +1,11 @@
 ---
 name: build
-description: Configure and build cpp-llm (CMake, Release by default).
+description: Configure and build locus (CMake, Release by default).
   Use whenever the user asks to build, compile, or after source or
   CMake changes need verification.
 ---
 
-# Build cpp-llm
+# Build locus
 
 The same two commands build on every platform:
 

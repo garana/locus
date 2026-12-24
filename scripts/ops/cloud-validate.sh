@@ -73,7 +73,7 @@ if [ -n "$NVCC" ]; then
   echo "Building WITH CUDA ($($NVCC --version | grep -oE 'release [0-9.]+'))"
 fi
 cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j"$(nproc)"
+cmake --build build -j2
 ./build/locus-run --backends
 
 # --------------------------------------------------------------------
