@@ -404,8 +404,9 @@ Router::Router(RouterConfig cfg)
             }
             conns.push_back(std::move(c));
         }
-        auth_ = std::make_unique<auth::AuthClient>(std::move(conns), clock_,
-                                                   cfg_.auth_cache);
+        auth_ = std::make_unique<auth::AuthClient>(
+            std::move(conns), clock_, cfg_.auth_cache,
+            auth::spawn_hooks(cfg_.auth_helper_argv));
     }
 }
 
@@ -457,7 +458,19 @@ bool Router::reject(const http::Request& head, http::ServerResponse& res) {
     } else if (head.has_header("x-api-key")) {
         cred = head.get_header_value("x-api-key");
     }
-    if (!cred.empty() && auth_->resolve(cred).ok) return false;
+    const auto r = cred.empty() ? auth::AuthClient::Result{}
+                                : auth_->resolve(cred);
+    if (r.ok) return false;
+    if (r.unavailable) {
+        // No helper answered: the key may be good (i#1678).
+        res.status = 503;
+        res.set_header("Retry-After", "1");
+        res.set_content(error_body("the auth helper is not answering; retry "
+                                   "later",
+                                   "server_error"),
+                        "application/json");
+        return true;
+    }
     res.status = 401;
     res.set_content(error_body("invalid or missing credential",
                                "authentication_error"),

@@ -1592,7 +1592,8 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
             conns.push_back(std::move(c));
         }
         auth_ = std::make_unique<auth::AuthClient>(
-            std::move(conns), auth_clock_, opt_.auth_cache);
+            std::move(conns), auth_clock_, opt_.auth_cache,
+            auth::spawn_hooks(opt_.auth_helper_argv));
     }
     if (!opt_.embedding_model_path.empty()) {
         bert_ = embed::EmbeddingModel::load(opt_.embedding_model_path);
@@ -2152,6 +2153,12 @@ bool OpenAiServer::authorize(const http::Request& req,
     auth::AuthClient::Result r =
         cred.empty() ? auth::AuthClient::Result{}
                      : auth_->resolve(cred);
+    if (r.unavailable) {
+        // No helper answered: the key may be good (i#1678).
+        set_unavailable(res, "the auth helper is not answering; retry later",
+                        1);
+        return false;
+    }
     if (!r.ok) {
         res.status = 401;
         res.set_content(
