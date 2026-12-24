@@ -1,7 +1,6 @@
 #include "locus/image/qwen_image_21_text_encoder.hpp"
 
 #include <cstddef>
-#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -14,6 +13,14 @@ namespace {
 std::string too_long(std::size_t rows, std::uint32_t max_rows) {
     return "qwen image 21: a prompt of " + std::to_string(rows) +
            " rows, past the limit of " + std::to_string(max_rows);
+}
+
+/** Refuses a prompt over kQwenImage21MaxPromptBytes, before the
+ *  tokenizer runs. */
+void check_prompt_bytes(std::string_view prompt) {
+    if (prompt.size() > kQwenImage21MaxPromptBytes) {
+        throw std::invalid_argument("qwen image 21: a prompt over 1 MiB");
+    }
 }
 
 /** One row per id after the system part (embed's rows). */
@@ -67,13 +74,13 @@ std::uint32_t LocalQwenImage21Encoder::n_layers() const {
 
 std::vector<float> LocalQwenImage21Encoder::encode(
     std::string_view prompt) const {
-    namespace qt = qwen_image_21_text;
-    return qt::embed(*lm_, qt::prompt_ids(*tok_, prompt));
+    return encode(prompt, kQwenImage21MaxTextRows);
 }
 
 std::vector<float> LocalQwenImage21Encoder::encode(
     std::string_view prompt, std::uint32_t max_rows) const {
     namespace qt = qwen_image_21_text;
+    check_prompt_bytes(prompt);
     const auto ids = qt::prompt_ids(*tok_, prompt);
     if (rows_of(ids) > max_rows) {
         throw std::invalid_argument(too_long(rows_of(ids), max_rows));
@@ -84,8 +91,7 @@ std::vector<float> LocalQwenImage21Encoder::encode(
 QwenImage21EditRows LocalQwenImage21Encoder::encode_edit(
     std::string_view prompt, std::span<const Rgb8> images,
     const backend::Ops& op) const {
-    return encode_edit(prompt, images, op,
-                       std::numeric_limits<std::uint32_t>::max());
+    return encode_edit(prompt, images, op, kQwenImage21MaxEditRows);
 }
 
 QwenImage21EditRows LocalQwenImage21Encoder::encode_edit(
@@ -112,6 +118,7 @@ QwenImage21EditRows LocalQwenImage21Encoder::encode_edit(
     }
     // The row count is known from the grids and the ids: refuse before
     // the tower runs.
+    check_prompt_bytes(prompt);
     const auto prompt_ids = qt::prompt_ids_edit(*tok_, prompt, merged);
     if (rows_of(prompt_ids) > max_rows) {
         throw std::invalid_argument(too_long(rows_of(prompt_ids), max_rows));

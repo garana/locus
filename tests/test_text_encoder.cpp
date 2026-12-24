@@ -764,6 +764,19 @@ TEST_CASE("qwen image 21 with a remote text encoder",
         CHECK(remote.encode(prompt) == want);
     }
 
+    SECTION("the local encode caps a prompt as the remote link does") {
+        // i#1674: the uncapped overload (the pipeline's) refuses over
+        // 1 MiB before the tokenizer, and over 4096 rows before a layer.
+        const std::string huge((1u << 20) + 1, 'a');
+        CHECK_THROWS_WITH(enc.encode(huge),
+                          Catch::Matchers::ContainsSubstring("over 1 MiB"));
+        std::string many;
+        for (int i = 0; i < 5000; ++i) many += " fox";
+        CHECK_THROWS_WITH(
+            enc.encode(many),
+            Catch::Matchers::ContainsSubstring("past the limit of 4096"));
+    }
+
     SECTION("a prompt past max_length is refused before the encode") {
         const std::string prompt = "A red fox in fresh snow, morning light";
         const std::size_t rows = enc.encode(prompt).size() / enc.n_embd();

@@ -22,6 +22,14 @@ inline constexpr std::string_view kQwenImage21TextName =
 
 /** Most reference images in one edit. */
 inline constexpr std::uint32_t kQwenImage21MaxRefs = 10;
+/** The local encoder's caps (i#1674), as the remote link's: the longest
+ *  prompt in bytes (pipeline::kMaxPromptBytes), the most rows of a
+ *  prompt (pipeline::kMaxTextLength) and of an edit with its image
+ *  tokens (the remote link carries about 16k rows of 4096 floats). The
+ *  KV cache takes about 288 KiB a row with Qwen3-VL-8B. */
+inline constexpr std::uint32_t kQwenImage21MaxPromptBytes = 1u << 20;
+inline constexpr std::uint32_t kQwenImage21MaxTextRows = 4096;
+inline constexpr std::uint32_t kQwenImage21MaxEditRows = 16384;
 /** An edit image's sides are multiples of this (the vision tower's 16
  *  pixel patches, merged 2 x 2). */
 inline constexpr std::uint32_t kQwenImage21EditUnit = 32;
