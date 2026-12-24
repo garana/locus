@@ -227,6 +227,11 @@ void deepseek2_hparams(const gguf::GgufFile& g,
     const std::uint32_t qk = static_cast<std::uint32_t>(
         g.get_uint(p + "attention.key_length_mla")
             .value_or(need_uint(g, p + "attention.key_length")));
+    // A rope part past the key length underflowed qk_nope_dim (R01).
+    if (hp.qk_rope_dim > qk || hp.qk_rope_dim % 2 != 0) {
+        throw gguf::Error("deepseek2: rope.dimension_count is odd or past "
+                          "the key length");
+    }
     hp.qk_nope_dim = qk - hp.qk_rope_dim;
     hp.v_head_dim = static_cast<std::uint32_t>(
         g.get_uint(p + "attention.value_length_mla")

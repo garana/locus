@@ -59,3 +59,44 @@ TEST_CASE("arch hooks take the model's ops, never the raw backend's",
         REQUIRE(text.find("active_backend().ops") == std::string::npos);
     }
 }
+
+// R01: 65537 heads of 65536 wrap 32 bits to a q width of 65536, which
+// 64 x 65536 tensors matched; the forward then wrote GBs past ws.q.
+// The load refuses the hparams before it reads a tensor.
+TEST_CASE("a model whose attention widths wrap 32 bits is refused",
+          "[arch]") {
+    const auto fails = [](GgufBuilder& b, const char* what) {
+        auto g = locus::gguf::GgufFile::parse(b.bytes());
+        CHECK_THROWS_WITH(TransformerModel::load(g),
+                          Catch::Matchers::ContainsSubstring(what));
+    };
+    {
+        GgufBuilder b;
+        b.header(0, 7)
+            .kv_string("general.architecture", "llama")
+            .kv_u32("llama.embedding_length", 64)
+            .kv_u32("llama.block_count", 1)
+            .kv_u32("llama.attention.head_count", 65537)
+            .kv_u32("llama.attention.head_count_kv", 65537)
+            .kv_u32("llama.attention.key_length", 65536)
+            .kv_u32("llama.context_length", 16);
+        fails(b, "head_count x head_dim");
+    }
+    {
+        // deepseek2: a rope part past the key length underflowed
+        // qk_nope_dim to about 2^32.
+        GgufBuilder b;
+        b.header(0, 10)
+            .kv_string("general.architecture", "deepseek2")
+            .kv_u32("deepseek2.embedding_length", 64)
+            .kv_u32("deepseek2.block_count", 1)
+            .kv_u32("deepseek2.attention.head_count", 4)
+            .kv_u32("deepseek2.context_length", 16)
+            .kv_u32("deepseek2.attention.kv_lora_rank", 32)
+            .kv_u32("deepseek2.rope.dimension_count", 128)
+            .kv_u32("deepseek2.attention.key_length", 64)
+            .kv_u32("deepseek2.attention.value_length", 64)
+            .kv_u32("deepseek2.expert_count", 0);
+        fails(b, "past the key length");
+    }
+}

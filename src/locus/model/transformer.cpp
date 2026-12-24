@@ -40,6 +40,48 @@ using gguf::TensorInfo;
 namespace {
 
 /**
+ * Refuses hparams whose attention widths wrap 32 bits (R01): the shape
+ * checks and the workspace use the uint32 products, the forward the
+ * size_t ones, so a wrapped width (65537 heads of 65536 passed as
+ * 65536) wrote GBs past the q buffer. Each size and each derived width
+ * is at most 2^24, computed in 64 bits.
+ *
+ * @throws Error naming the width.
+ */
+void check_widths(const Hparams& hp) {
+    constexpr std::uint64_t kMax = std::uint64_t{1} << 24;
+    const auto need = [](std::uint64_t v, const char* what) {
+        if (v > kMax) {
+            throw Error(std::string("model: ") + what + " " +
+                        std::to_string(v) + " is past 2^24");
+        }
+    };
+    const std::uint64_t heads = hp.n_heads, kv = hp.n_kv_heads;
+    need(hp.n_embd, "embedding_length");
+    need(heads, "head_count");
+    need(kv, "head_count_kv");
+    need(hp.head_dim, "head_dim");
+    need(hp.v_head_dim, "value head_dim");
+    need(hp.qk_nope_dim, "qk_nope_dim");
+    need(hp.qk_rope_dim, "qk_rope_dim");
+    need(hp.kv_lora_rank, "kv_lora_rank");
+    need(hp.q_lora_rank, "q_lora_rank");
+    need(hp.idx_heads, "indexer head_count");
+    need(hp.idx_dim, "indexer head_dim");
+    need(heads * hp.head_dim, "head_count x head_dim");
+    need(kv * hp.head_dim, "head_count_kv x head_dim");
+    need(heads * hp.v_head_dim, "head_count x value head_dim");
+    need(heads * (std::uint64_t{hp.qk_nope_dim} + hp.v_head_dim),
+         "head_count x (qk_nope_dim + value head_dim)");
+    need(heads * (std::uint64_t{hp.qk_nope_dim} + hp.qk_rope_dim),
+         "head_count x (qk_nope_dim + qk_rope_dim)");
+    need(std::uint64_t{hp.kv_lora_rank} + hp.qk_rope_dim,
+         "kv_lora_rank + qk_rope_dim");
+    need(std::uint64_t{hp.idx_heads} * hp.idx_dim,
+         "indexer head_count x head_dim");
+}
+
+/**
  * R8 readahead (expert + layer) is on by default: it measured
  * 33% faster cold streaming on GLM-5.2 with bit-identical
  * output. The madvise half runs only for models that stream
@@ -679,6 +721,7 @@ TransformerModel TransformerModel::load(const GgufFile& g,
     hp.rope_freq_base =
         get_float(g, p + "rope.freq_base", 10000.0f);
     spec->load_hparams(g, p, hp);
+    check_widths(hp);
 
     const TensorInfo* embd = g.find_tensor("token_embd.weight");
     if (embd == nullptr) {
