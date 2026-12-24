@@ -13,6 +13,7 @@
 #include "locus/backend/variants.hpp"
 #include "locus/backend/vulkan_seq.hpp"
 #include "locus/image/dense.hpp"
+#include "locus/image/seq_dispatch.hpp"
 #include "locus/image/tensor_read.hpp"
 
 namespace locus::image {
@@ -196,18 +197,11 @@ std::vector<float> JanusVision::features(std::span<const float> chw,
     if (chw.size() != std::size_t{3} * image_ * image_) {
         throw std::invalid_argument("janus vision: need 3 x size x size");
     }
-    const bool vk = &op == &backend::vulkan_image_ops() &&
-                    backend::VulkanSeq::available();
-    const bool mt = &op == &backend::metal::image_ops() &&
-                    backend::metal::Seq::available();
-    if (vk) {
-        return features_gpu<backend::VulkanSeq>(chw);
-    }
-    if (mt) {
-        return features_gpu<backend::metal::Seq>(chw);
-    }
-    if (&op == &backend::cuda_image_ops() && backend::CudaSeq::available()) {
-        return features_gpu<backend::CudaSeq>(chw);  // i#1616
+    // No switch: the tower always runs whole on a present GPU.
+    if (auto y = with_gpu_seq(op, nullptr, [&]<class Seq>() {
+            return features_gpu<Seq>(chw);
+        })) {
+        return std::move(*y);
     }
     // Patch embed: [w][grid][grid] -> token-major [n][w], plus positions.
     std::vector<float> conv(std::size_t{w} * n);

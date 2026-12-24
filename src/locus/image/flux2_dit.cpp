@@ -16,6 +16,7 @@
 #include "locus/backend/vulkan_seq.hpp"
 #include "locus/image/dense.hpp"
 #include "locus/image/pixart_dit.hpp"
+#include "locus/image/seq_dispatch.hpp"
 #include "locus/image/tensor_read.hpp"
 
 namespace locus::image {
@@ -256,31 +257,19 @@ std::vector<float> Flux2Dit::forward(std::span<const float> x,
     // On the Vulkan, Metal or CUDA image ops, every block runs on the GPU
     // (i#1517, i#1612); LOCUS_FLUX_GPU=0 keeps it on the CPU, as for
     // FLUX.1.
-    const bool vk = &op == &backend::vulkan_image_ops() &&
-                    backend::VulkanSeq::available();
-    const bool mt = &op == &backend::metal::image_ops() &&
-                    backend::metal::Seq::available();
-    const bool cu = &op == &backend::cuda_image_ops() &&
-                    backend::CudaSeq::available();
-    const char* env = std::getenv("LOCUS_FLUX_GPU");
-    if ((vk || mt || cu) && (env == nullptr || std::string(env) != "0")) {
-        std::vector<float> mods(std::size_t{17} * w);
-        std::copy(m_img.begin(), m_img.end(), mods.begin());
-        std::copy(m_txt.begin(), m_txt.end(), mods.begin() + 6 * w);
-        std::copy(m_single.begin(), m_single.end(), mods.begin() + 12 * w);
-        std::vector<float> ss(std::size_t{2} * w);
-        linear1(op, norm_out_, {}, st, ss);
-        std::copy(ss.begin(), ss.end(), mods.begin() + 15 * w);
-        if (vk) {
-            return forward_gpu<backend::VulkanSeq>(x, n_img, text, n_txt,
-                                                   mods, cosv, sinv, trace);
-        }
-        if (cu) {
-            return forward_gpu<backend::CudaSeq>(x, n_img, text, n_txt, mods,
-                                                 cosv, sinv, trace);
-        }
-        return forward_gpu<backend::metal::Seq>(x, n_img, text, n_txt, mods,
-                                                cosv, sinv, trace);
+    if (auto y = with_gpu_seq(op, "LOCUS_FLUX_GPU", [&]<class Seq>() {
+            std::vector<float> mods(std::size_t{17} * w);
+            std::copy(m_img.begin(), m_img.end(), mods.begin());
+            std::copy(m_txt.begin(), m_txt.end(), mods.begin() + 6 * w);
+            std::copy(m_single.begin(), m_single.end(),
+                      mods.begin() + 12 * w);
+            std::vector<float> ss(std::size_t{2} * w);
+            linear1(op, norm_out_, {}, st, ss);
+            std::copy(ss.begin(), ss.end(), mods.begin() + 15 * w);
+            return forward_gpu<Seq>(x, n_img, text, n_txt, mods, cosv, sinv,
+                                    trace);
+        })) {
+        return std::move(*y);
     }
 
     // The joined hidden rows: text first, then image.

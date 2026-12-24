@@ -133,6 +133,7 @@ add_executable(locus_tests
     test_guard.cpp
     test_classifier_guard.cpp
     test_pixart_dit.cpp
+    test_seq_dispatch.cpp
     test_pixart_sampler.cpp
     test_pixart_vae.cpp
     test_pixart_pipeline.cpp
