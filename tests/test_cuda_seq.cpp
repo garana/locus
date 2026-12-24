@@ -15,6 +15,7 @@
 #include "catch_amalgamated.hpp"
 #include "locus/backend/cpu_ops.hpp"
 #include "locus/backend/cuda_seq.hpp"
+#include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
 
 namespace {
@@ -474,20 +475,32 @@ TEST_CASE("CudaSeq makes room on a card the weight pool fills", "[cuda]") {
         q.read(1, 0, got3);
     }
     CHECK(locus::backend::cuda_pool_resident().first < pages);
-    std::vector<float> want(rows);
-    for (const auto& [m, out] : {std::pair{&w, &got}, std::pair{&wq3, &got3}}) {
-        INFO("type " << static_cast<int>(m->type));
+    // References: the scalar matvec for the device's Q8_0 (f32
+    // activations); for the Q3_K fallback, the CPU engine's per-token
+    // matvec, which its batched kernel equals bit for bit (a SIMD Q3_K
+    // kernel may quantize the activations to Q8_K, so the scalar float
+    // matvec differs by more than the tolerance).
+    std::vector<float> want(got.size()), want3(got.size());
+    const auto cpu_matvec = locus::backend::best_backend().ops.matvec;
+    for (std::uint32_t t = 0; t < n; ++t) {
+        locus::backend::matvec(w, {x.data() + std::size_t{t} * d, d},
+                               {want.data() + std::size_t{t} * rows, rows});
+        cpu_matvec(wq3, {x.data() + std::size_t{t} * d, d},
+                   {want3.data() + std::size_t{t} * rows, rows});
+    }
+    for (const auto& [ref, out] :
+         {std::pair{&want, &got}, std::pair{&want3, &got3}}) {
+        INFO((ref == &want ? "Q8_0 on the device" : "Q3_K on the host"));
         for (std::uint32_t t = 0; t < n; ++t) {
-            locus::backend::matvec(*m, {x.data() + std::size_t{t} * d, d},
-                                   want);
+            const float* wt = ref->data() + std::size_t{t} * rows;
             double ss = 0.0;
-            for (const float v : want) {
-                ss += double(v) * v;
+            for (std::uint32_t r = 0; r < rows; ++r) {
+                ss += double(wt[r]) * wt[r];
             }
             const double tol = 1e-4 * std::sqrt(ss / rows) + 1e-5;
             for (std::uint32_t r = 0; r < rows; ++r) {
                 REQUIRE(std::abs(double((*out)[std::size_t{t} * rows + r]) -
-                                 want[r]) <= tol);
+                                 wt[r]) <= tol);
             }
         }
     }

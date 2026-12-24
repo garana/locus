@@ -441,9 +441,17 @@ void CudaSeq::Impl::linear(const Mat& w, std::span<const float> b, Rows x,
         const std::size_t parts = std::min<std::size_t>(n, pool.parallelism());
         pool.parallel_for(parts, [&](std::size_t p) {
             const std::size_t t0 = n * p / parts, t1 = n * (p + 1) / parts;
-            batch(w, {hx.data() + t0 * w.cols, (t1 - t0) * w.cols},
-                  {ho.data() + t0 * w.rows, (t1 - t0) * w.rows},
-                  static_cast<std::uint32_t>(t1 - t0));
+            const std::size_t m = t1 - t0;
+            // matvec_batch writes row-major (row r, token j at r * m +
+            // j); ho is token-major, as the device rows are.
+            std::vector<float> rm(m * w.rows);
+            batch(w, {hx.data() + t0 * w.cols, m * w.cols}, rm,
+                  static_cast<std::uint32_t>(m));
+            for (std::size_t r = 0; r < w.rows; ++r) {
+                for (std::size_t j = 0; j < m; ++j) {
+                    ho[(t0 + j) * w.rows + r] = rm[r * m + j];
+                }
+            }
         });
         check(cuda_dev_upload(dst, ho.data(), ho.size()), "upload");
         if (db != nullptr) {
