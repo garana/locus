@@ -558,8 +558,10 @@ calling. Reliable agent use therefore needs a capable instruct model.
   otherwise, and checks no API keys unless `--auth-helper PATH` is
   given (`locus-auth-helper` is a reference helper with an
   allow-list); then every request but `/health` needs a key the helper
-  allows. `locus-router` takes the same flag. Without a helper, anything
-  exposed on a network is unauthenticated. Give the reference helper
+  allows. `locus-router` takes the same flag, and listens on
+  127.0.0.1 unless `--listen` says otherwise. Without a helper,
+  anything exposed on a network is unauthenticated; `locus-router`
+  then refuses `--upstream-auth key` off loopback. Give the reference helper
   its keys in `LOCUS_AUTH_TOKENS` (comma-separated), not as arguments
   (`--auth-helper-arg`), which every local user can read in `ps`; it
   names each key's caller `user:N`, N the key's place among the
