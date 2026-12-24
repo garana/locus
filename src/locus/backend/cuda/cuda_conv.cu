@@ -356,11 +356,14 @@ bool run_conv2d_dev(std::span<const float> in, std::uint32_t in_ch,
                               (dw == nullptr ? weight.size_bytes() : 0))) {
         room = tile_bytes(out_h);
     } else {
+        // Less the per-call copies of a weight or bias the pool refused;
+        // a sum past free_b leaves room 0 (the host conv), no wrap.
+        const std::size_t copies =
+            kConvHeadroom + (dw == nullptr ? weight.size_bytes() : 0) +
+            (db == nullptr ? bias.size_bytes() : 0);
         std::size_t free_b = 0, total_b = 0;
-        if (cuda_ok(cudaMemGetInfo(&free_b, &total_b)) &&
-            free_b > kConvHeadroom) {
-            room = free_b - kConvHeadroom -
-                   (dw == nullptr ? weight.size_bytes() : 0);
+        if (cuda_ok(cudaMemGetInfo(&free_b, &total_b)) && free_b > copies) {
+            room = free_b - copies;
         }
     }
     std::uint32_t rows = out_h;
