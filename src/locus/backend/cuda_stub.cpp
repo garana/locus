@@ -186,6 +186,11 @@ void CudaSeq::rms_norm(Rows, Rows, std::uint32_t, std::uint32_t, Slot,
 void CudaSeq::head_norm_rope(Rows, std::uint32_t, std::uint32_t,
                              std::uint32_t, std::span<const float>, Slot,
                              Slot, std::uint32_t, float, bool) {}
+void CudaSeq::attention(Rows, Rows, Rows, Rows, std::uint32_t,
+                        std::uint32_t, std::uint32_t, Slot, Slot, Slot) {}
+void CudaSeq::cross_attention(Rows, std::uint32_t, Rows, Rows,
+                              std::uint32_t, Rows, std::uint32_t,
+                              std::uint32_t, Slot, Slot, Slot) {}
 void CudaSeq::gelu_tanh(Rows, std::uint32_t, std::uint32_t) {}
 void CudaSeq::gelu_erf(Rows, std::uint32_t, std::uint32_t) {}
 void CudaSeq::swiglu(Rows, Rows, std::uint32_t, std::uint32_t) {}

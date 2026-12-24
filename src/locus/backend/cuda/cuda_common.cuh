@@ -56,6 +56,21 @@ void kv_room_back();
  */
 bool sync_counted();
 
+/**
+ * cuBLAS's strided batched sgemm on the default stream, column-major:
+ * C_b = alpha * op(A_b) * op(B_b) + beta * C_b for b below batch, with
+ * X_b = X + b * stride_x (i#1609: attention over token-major rows, one
+ * head per b). ta / tb transpose A / B. Runs under the lock that keeps
+ * the cuBLAS handle alive.
+ * @returns false, launching nothing, without cuBLAS in the build or
+ *     when the handle cannot be made; false when the call fails.
+ */
+bool sgemm_strided_batched(bool ta, bool tb, int m, int n, int k,
+                           float alpha, const float* a, int lda,
+                           long long stride_a, const float* b, int ldb,
+                           long long stride_b, float beta, float* c, int ldc,
+                           long long stride_c, int batch);
+
 /** RAII-ish scoped device buffer; frees on scope exit. Not copyable:
  *  a copy would free the pointer twice. */
 struct DevBuf {

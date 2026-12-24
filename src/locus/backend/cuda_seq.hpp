@@ -104,6 +104,29 @@ class CudaSeq {
                         Slot cos_s, Slot sin_s, std::uint32_t rope_row0,
                         float eps, bool rotate_half = false);
 
+    /**
+     * Unmasked multi-head attention: n queries over n keys and values,
+     * all rows heads x hd, softmax(q k^T / sqrt(hd)) v into out. With
+     * cuBLAS, two strided batched GEMMs (one head a batch entry) around
+     * a softmax, over blocks of queries whose scores fit slot scores;
+     * without it, or with LOCUS_CUDA_ATTN_GEMM=0, one warp per query
+     * and head with an online softmax. kh and vt are unused (VulkanSeq
+     * builds head planes there).
+     * @throws std::invalid_argument when hd is 0 or over 256, or a
+     *     count is 0.
+     */
+    void attention(Rows q, Rows k, Rows v, Rows out, std::uint32_t n,
+                   std::uint32_t heads, std::uint32_t hd, Slot kh, Slot vt,
+                   Slot scores);
+
+    /**
+     * attention() with n_q queries over n_kv keys and values (for
+     * example image rows onto text rows); out has n_q rows.
+     */
+    void cross_attention(Rows q, std::uint32_t n_q, Rows k, Rows v,
+                         std::uint32_t n_kv, Rows out, std::uint32_t heads,
+                         std::uint32_t hd, Slot kh, Slot vt, Slot scores);
+
     /** torch's tanh GELU in place on n rows of width d. */
     void gelu_tanh(Rows x, std::uint32_t n, std::uint32_t d);
 
