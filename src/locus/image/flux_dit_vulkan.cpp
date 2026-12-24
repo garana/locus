@@ -1,6 +1,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "locus/backend/cuda_seq.hpp"
 #include "locus/backend/metal/seq.hpp"
 #include "locus/backend/vulkan_seq.hpp"
 #include "locus/image/flux_dit.hpp"
@@ -92,6 +93,11 @@ template std::vector<float> FluxDit::forward_gpu<backend::VulkanSeq>(
     const std::vector<float>& cosv, const std::vector<float>& sinv,
     Trace* trace) const;
 template std::vector<float> FluxDit::forward_gpu<backend::metal::Seq>(
+    std::span<const float> x, std::uint32_t n_img, std::span<const float> text,
+    std::uint32_t n_txt, const std::vector<float>& st,
+    const std::vector<float>& cosv, const std::vector<float>& sinv,
+    Trace* trace) const;
+template std::vector<float> FluxDit::forward_gpu<backend::CudaSeq>(
     std::span<const float> x, std::uint32_t n_img, std::span<const float> text,
     std::uint32_t n_txt, const std::vector<float>& st,
     const std::vector<float>& cosv, const std::vector<float>& sinv,
