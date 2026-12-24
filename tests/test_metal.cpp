@@ -2,6 +2,9 @@
 // kernel library compiled from source, and the registry entry.
 
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -3069,3 +3072,37 @@ TEST_CASE("metal prefill matmul throughput", "[.metal-mm-bench]") {
                     static_cast<int>(ty), flop / sec * 1e-12);
     }
 }
+
+#ifdef __APPLE__
+// R32: begin_batch made its command buffer and encoder autoreleased,
+// outside any pool, so on a thread with no pool (the test runner's, a
+// server worker's) every batch kept them for good.
+TEST_CASE("metal batches do not pile up autoreleased buffers", "[metal]") {
+    if (!Context::usable()) {
+        SKIP("no Metal device");
+    }
+    const auto footprint = [] {
+        task_vm_info_data_t vm{};
+        mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+        task_info(mach_task_self(), TASK_VM_INFO,
+                  reinterpret_cast<task_info_t>(&vm), &n);
+        return static_cast<double>(vm.phys_footprint) / (1 << 20);
+    };
+    Context& ctx = Context::get();
+    const auto run = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            std::lock_guard lk(locus::backend::metal::device_mutex());
+            ctx.begin_batch();
+            ctx.end_batch();
+        }
+    };
+    run(1000);  // warm: the queue's own pools settle
+    const double before = footprint();
+    // M4 Max: without the pool, 20000 batches grew it 3.3 MB (170 B a
+    // batch); with it, under 0.3 MB for 40000.
+    run(40000);
+    const double grew = footprint() - before;
+    WARN("40000 empty batches: footprint +" << grew << " MB");
+    CHECK(grew < 3.0);
+}
+#endif
