@@ -6,6 +6,7 @@
 
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
+#include "locus/backend/vulkan/context.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/model/transformer.hpp"
 
@@ -67,6 +68,68 @@ TEST_CASE("vulkan KV pools are freed with their cache", "[vulkan]") {
     {
         auto c = model.make_cache(8);
         locus::backend::vulkan_reset_state();
+        REQUIRE(locus::backend::vulkan_kv_pool_count() == base + 1);
+    }
+    REQUIRE(locus::backend::vulkan_kv_pool_count() == base);
+}
+
+// i#1673: a KV pool past the device's maxStorageBufferRange (the forwards
+// bind it whole and index it with 32-bit offsets) is refused, and the
+// model's cache then lives in host memory: vulkan_alloc_kv returns
+// nullptr, no device pool is kept, and the cache still works.
+TEST_CASE("vulkan_alloc_kv refuses a pool past the storage-buffer limit",
+          "[vulkan][kv]") {
+    if (!locus::backend::vulkan_backend_usable()) {
+        SKIP("no usable Vulkan device");
+    }
+    const std::string path =
+        std::string(LOCUS_SOURCE_DIR) + "/tests/models/stories260K.gguf";
+    if (!std::filesystem::exists(path)) {
+        SKIP("stories260K.gguf absent");
+    }
+    struct Restore {
+        ~Restore() { locus::backend::vulkan_set_max_storage_range_for_test(0); }
+    } restore;
+    constexpr std::uint64_t kLimit = std::uint64_t{1} << 20;  // 1 MiB
+    locus::backend::vulkan_set_max_storage_range_for_test(kLimit);
+    const std::size_t base = locus::backend::vulkan_kv_pool_count();
+
+    // The edge: the largest pool whose bound range (its bytes plus the
+    // buffer slack, i#1814) is the limit is kept, one float more is
+    // refused, with nothing left behind.
+    constexpr std::size_t kEdge =
+        (kLimit - locus::backend::vk::VulkanContext::kBufferSlack) / 4;
+    static_assert(locus::backend::vk::VulkanContext::bound_bytes(kEdge * 4) ==
+                  kLimit);
+    float* at = locus::backend::vulkan_alloc_kv(kEdge);
+    REQUIRE(at != nullptr);
+    REQUIRE(locus::backend::vulkan_kv_pool_count() == base + 1);
+    locus::backend::vulkan_free_kv(at);
+    REQUIRE(locus::backend::vulkan_kv_pool_count() == base);
+    REQUIRE(locus::backend::vulkan_alloc_kv(kEdge + 1) == nullptr);
+    REQUIRE(locus::backend::vulkan_kv_pool_count() == base);
+
+    // A model whose pool is over the limit gets a host pool (F32 and
+    // Q8), and a small one still gets a device pool.
+    auto g = locus::gguf::GgufFile::open(path);
+    auto model = locus::model::TransformerModel::load(g);
+    model.use_backend(locus::backend::resolve_backend("vulkan"));
+    std::uint32_t big = 8;
+    while (model.kv_pool_bytes(big) <= kLimit) {
+        big *= 2;
+    }
+    {
+        auto host = model.make_cache(big);
+        REQUIRE(locus::backend::vulkan_kv_pool_count() == base);
+        REQUIRE(host.pool_data() != nullptr);
+        std::uint32_t bigq = big;
+        while (model.kv_pool_bytes(bigq, locus::kv::KvType::kQ8) <= kLimit) {
+            bigq *= 2;
+        }
+        auto hostq = model.make_cache(bigq, locus::kv::KvType::kQ8);
+        REQUIRE(locus::backend::vulkan_kv_pool_count() == base);
+        auto small = model.make_cache(1);
+        REQUIRE(model.kv_pool_bytes(1) <= kLimit);
         REQUIRE(locus::backend::vulkan_kv_pool_count() == base + 1);
     }
     REQUIRE(locus::backend::vulkan_kv_pool_count() == base);

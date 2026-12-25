@@ -572,6 +572,13 @@ void vulkan_set_batch_invariant(bool on);
  */
 void vulkan_set_max_groups_for_test(std::uint32_t x, std::uint32_t y,
                                     std::uint32_t z);
+/**
+ * Lowers the storage-buffer limit the calling thread's Vulkan state
+ * checks (VulkanContext::set_max_storage_range_for_test), so a test can
+ * make vulkan_alloc_kv refuse a small pool; 0 restores the device's
+ * (i#1673).
+ */
+void vulkan_set_max_storage_range_for_test(std::uint64_t bytes);
 /** Drops a vulkan_set_batch_invariant setting: back to the
  * LOCUS_VK_BATCH_INVARIANT or per-device default. */
 void vulkan_reset_batch_invariant();

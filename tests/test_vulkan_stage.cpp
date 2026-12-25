@@ -291,8 +291,12 @@ TEST_CASE("a qwen2 multi pass matches its sequences' single passes",
     const std::uint32_t E = model.hparams().n_embd;
     const std::uint32_t V = model.hparams().n_vocab;
     constexpr std::uint32_t n = 3;
-    PagedKvCache cm = model.make_cache(1024);
-    PagedKvCache cs = model.make_cache(1024);
+    // 3 x 12 tokens need 3 blocks; 64 blocks (24 MiB) keeps the pool
+    // under llvmpipe's 128 MiB storage-buffer limit, which
+    // vulkan_alloc_kv enforces (i#1673), so the forwards stay on the
+    // GPU.
+    PagedKvCache cm = model.make_cache(64);
+    PagedKvCache cs = model.make_cache(64);
     std::vector<PagedKvCache::Seq> sm(n), ss(n);
     std::vector<float> got(std::size_t{n} * V), want(V);
     std::vector<float> normed(std::size_t{n} * E);

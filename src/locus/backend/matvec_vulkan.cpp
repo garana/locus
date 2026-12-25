@@ -2019,6 +2019,31 @@ bool vulkan_kernels_build() {
 float* vulkan_alloc_kv(std::size_t n_floats) {
     std::lock_guard lk(state_mu());
     State& s = state();
+    // The forwards bind the pool whole and index it with 32-bit
+    // offsets. A pool past maxStorageBufferRange (a uint32_t, so also
+    // past any 2^32 offset) gets nullptr: make_cache then keeps the KV
+    // in host memory and the forwards decline to the per-op path
+    // (i#1673). Binding the pool per layer (offset + range) would make
+    // the limit per binding, so a larger pool could stay on the GPU.
+    // Compared as bound: a VK_WHOLE_SIZE binding also covers the
+    // buffer's slack (VulkanContext::bound_bytes, i#1814).
+    const std::uint64_t bytes = std::uint64_t{n_floats} * 4;
+    const std::uint64_t limit = s.ctx.max_storage_range();
+    if (VulkanContext::bound_bytes(bytes) > limit) {
+        std::fprintf(stderr,
+                     "locus: vulkan: the KV pool needs %llu MiB, over "
+                     "this device's %llu MiB storage-buffer limit "
+                     "(maxStorageBufferRange); the KV cache stays in host "
+                     "memory and attention runs on the CPU. A smaller "
+                     "--ctx (the pool's tokens), or --kv-type q8 / q4, "
+                     "makes it fit on the GPU.\n",
+                     // Rounded up, so a pool just past the limit does
+                     // not read as equal to it.
+                     static_cast<unsigned long long>(
+                         (bytes + (std::uint64_t{1} << 20) - 1) >> 20),
+                     static_cast<unsigned long long>(limit >> 20));
+        return nullptr;
+    }
     auto buf = s.ctx.create_buffer(n_floats * 4, MemKind::kKv);
     void* map = s.ctx.mapped(buf);
     std::memset(map, 0, n_floats * 4);
@@ -2206,6 +2231,11 @@ void vulkan_set_max_groups_for_test(std::uint32_t x, std::uint32_t y,
                                     std::uint32_t z) {
     std::lock_guard lk(state_mu());
     state().ctx.set_max_groups_for_test({x, y, z});
+}
+
+void vulkan_set_max_storage_range_for_test(std::uint64_t bytes) {
+    std::lock_guard lk(state_mu());
+    state().ctx.set_max_storage_range_for_test(bytes);
 }
 
 void vulkan_release_weights(const void* p, std::size_t n) {

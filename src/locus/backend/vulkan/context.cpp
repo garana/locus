@@ -1205,6 +1205,12 @@ struct VulkanContext::Impl {
     std::array<std::uint32_t, 3> dev_groups{65535, 65535, 65535};
     /** The limits dispatch() checks: dev_groups, or lower in a test. */
     std::array<std::uint32_t, 3> max_groups{65535, 65535, 65535};
+    /** Device maxStorageBufferRange (bytes), read at init; the spec's
+     *  minimum (2^27) until then. */
+    std::uint64_t dev_storage_range = std::uint64_t{1} << 27;
+    /** The limit vulkan_alloc_kv checks: dev_storage_range, or lower
+     *  in a test (i#1673). */
+    std::uint64_t max_storage_range = std::uint64_t{1} << 27;
     std::string device_name;  ///< VkPhysicalDeviceProperties::deviceName
     std::uint32_t vendor_id = 0;  ///< VkPhysicalDeviceProperties::vendorID
     /** Whether the matmul smaller-tile step-down has been logged. */
@@ -1689,6 +1695,8 @@ struct VulkanContext::Impl {
                 dev_groups[a] = pp.limits.maxComputeWorkGroupCount[a];
             }
             max_groups = dev_groups;
+            dev_storage_range = pp.limits.maxStorageBufferRange;
+            max_storage_range = dev_storage_range;
             device_name = pp.deviceName;
             vendor_id = pp.vendorID;
             const char* e = std::getenv("LOCUS_VK_MATMUL_PREFETCH");
@@ -2642,6 +2650,16 @@ void VulkanContext::set_max_groups_for_test(
     }
 }
 
+std::uint64_t VulkanContext::max_storage_range() const {
+    return impl_->max_storage_range;
+}
+
+void VulkanContext::set_max_storage_range_for_test(std::uint64_t bytes) {
+    impl_->max_storage_range =
+        bytes == 0 ? impl_->dev_storage_range
+                   : std::min(bytes, impl_->dev_storage_range);
+}
+
 void VulkanContext::begin_batch() {
     Impl& im = *impl_;
     VkCommandBufferAllocateInfo cba{};
@@ -3209,6 +3227,10 @@ std::array<std::uint32_t, 3> VulkanContext::max_groups() const {
     no_kernels();
 }
 void VulkanContext::set_max_groups_for_test(std::array<std::uint32_t, 3>) {
+    no_kernels();
+}
+std::uint64_t VulkanContext::max_storage_range() const { no_kernels(); }
+void VulkanContext::set_max_storage_range_for_test(std::uint64_t) {
     no_kernels();
 }
 bool VulkanContext::device_local_weights() const { no_kernels(); }
