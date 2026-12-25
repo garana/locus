@@ -166,6 +166,12 @@ class PagedKvCache {
     /** Decrements a block's ref count; @returns true if freed. */
     bool release_block(BlockId id) { return alloc_.release(id); }
 
+    /** @returns a block's reference count: one per sequence and one
+     *  per prefix-cache entry that holds it (0 when free). */
+    std::uint32_t block_refs(BlockId id) const {
+        return alloc_.ref_count(id);
+    }
+
     /** Writable K row for a position < capacity of seq. F32 only. */
     float* k(const Seq& seq, std::uint32_t layer, std::uint32_t pos);
 

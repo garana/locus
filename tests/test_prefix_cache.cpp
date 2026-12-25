@@ -72,6 +72,49 @@ TEST_CASE("PrefixCache evicts LRU beyond its slot budget",
     REQUIRE(pc.match(b).size() == 2);
 }
 
+// i#1747: reclaimable() counts the blocks only cache entries hold, once
+// each (nested prefixes share their leading blocks), and
+// evict_until_free keeps every entry when even emptying the cache could
+// not reach the need.
+TEST_CASE("PrefixCache keeps its entries when eviction cannot cover the need",
+          "[prefix]") {
+    PagedKvCache cache(geom());  // 8 blocks of 4 tokens
+    PrefixCache pc(cache, /*slots=*/4);
+    // Nested entries from one sequence: 2 blocks, then 3 (sharing the
+    // first 2). Once the sequence goes, only the entries hold them.
+    PagedKvCache::Seq s;
+    REQUIRE(cache.ensure_capacity(s, 12));
+    const std::vector<TokenId> p2{1, 2, 3, 4, 5, 6, 7, 8};
+    const std::vector<TokenId> p3{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    pc.insert(p2, s.blocks);
+    pc.insert(p3, s.blocks);
+    CHECK(pc.reclaimable() == 0);  // the sequence still holds them
+    const std::vector<locus::kv::BlockId> sb = s.blocks;
+    cache.release(s);
+    CHECK(cache.block_refs(sb[0]) == 2);  // two entries
+    CHECK(cache.block_refs(sb[2]) == 1);  // the 3-block entry only
+    CHECK(pc.reclaimable() == 3);  // blocks 0 and 1 counted once
+    CHECK(cache.free_blocks() == 5);
+    // A live sequence's blocks stay out: 2 more blocks held by t and
+    // by an entry.
+    PagedKvCache::Seq t;
+    REQUIRE(cache.ensure_capacity(t, 8));
+    const std::vector<TokenId> q{20, 21, 22, 23, 24, 25, 26, 27};
+    pc.insert(q, t.blocks);
+    CHECK(pc.reclaimable() == 3);
+    CHECK(cache.free_blocks() == 3);
+    // free 3 + reclaimable 3 = 6 < 7: nothing is evicted.
+    CHECK(pc.evict_until_free(7) == 0);
+    CHECK(pc.match(p3).size() == 3);
+    CHECK(pc.match(q).size() == 2);
+    // 6 is reachable: the LRU entries go until it is (p2, then p3),
+    // t's entry stays (it frees nothing, but is not reached).
+    CHECK(pc.evict_until_free(6) == 3);
+    CHECK(cache.free_blocks() == 6);
+    CHECK(pc.match(p3).empty());
+    cache.release(t);
+}
+
 // ---- issue 65: the digest index must not change behaviour ----
 
 namespace {
@@ -217,7 +260,9 @@ TEST_CASE("PrefixCache index survives evict and re-insert",
           "[prefix]") {
     PagedKvCache cache(geom());
     PrefixCache pc(cache, /*slots=*/1);
-    auto ba = alloc_blocks(cache, 1);
+    PagedKvCache::Seq sa;  // kept, so its reference can be dropped below
+    REQUIRE(cache.ensure_capacity(sa, 4));
+    const auto ba = sa.blocks;
     auto bb = alloc_blocks(cache, 1);
     std::vector<TokenId> a{7, 7, 7, 7};
     std::vector<TokenId> b{8, 8, 8, 8};
@@ -229,7 +274,11 @@ TEST_CASE("PrefixCache index survives evict and re-insert",
     pc.insert(a, ba);          // evicts b, re-indexes a
     REQUIRE(pc.match(a) == ba);
     REQUIRE(pc.match(b).empty());
-    // And evict_until_free must also keep the index consistent.
-    pc.evict_until_free(cache.geometry().n_blocks);
+    // And evict_until_free must also keep the index consistent. With
+    // the caller's own reference dropped, a's block is reclaimable, so
+    // a need one past the free count is covered and a goes (i#1747: a
+    // need eviction cannot cover evicts nothing).
+    cache.release(sa);
+    CHECK(pc.evict_until_free(cache.free_blocks() + 1) == 1);
     REQUIRE(pc.match(a).empty());
 }

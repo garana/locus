@@ -616,19 +616,9 @@ bool Engine::reclaim_and_grow(Request& r, std::uint32_t n_more) {
     // Pool is physically full but evictable prefix-cache entries pin
     // reusable blocks. Drop LRU entries until the growth fits, then
     // retry. evict_until_free targets a free-block count, so size it
-    // by the blocks this growth still needs.
-    //
-    // Caveat (pre-existing in evict_until_free, shared with the
-    // admission path try_admit_front): an entry whose blocks are still
-    // shared with a RUNNING sequence frees nothing when dropped.
-    // evict_until_free drops LRU-first, and the oldest entries are the
-    // least likely to be pinned by a running seq, so the no-gain case
-    // needs essentially EVERY entry pinned -- a corner, not the common
-    // case. When it does hit, the pool is cleared for no gain and we
-    // fall through to preempt below. Correct and byte-neutral (a
-    // dropped prefix just recomputes; finish() re-inserts it); a
-    // follow-up could teach evict_until_free to skip fully-pinned
-    // entries.
+    // by the blocks this growth still needs; it keeps the cache when
+    // eviction alone cannot cover the need (i#1747), and the caller
+    // then preempts, which frees the victim's blocks for the retry.
     prefix_cache_->evict_until_free(cache_.blocks_needed(r.seq, n_more));
     return cache_.ensure_capacity(r.seq, n_more);
 }

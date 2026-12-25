@@ -1162,6 +1162,109 @@ TEST_CASE("decode growth reclaims prefix-cache blocks before failing",
     REQUIRE(r->generated == want);        // reclaim is byte-neutral
 }
 
+// i#1747: a waiting request that cannot fit even after emptying the
+// prefix cache (running sequences hold the rest of the pool) leaves the
+// cache alone. Before, each failed admission evicted every entry for no
+// gain. A probe that starts with the cached prefix shows it survived.
+TEST_CASE("a waiting request that cannot fit keeps the prefix cache",
+          "[engine][e2e]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    using Tokens = std::vector<locus::tok::TokenId>;
+    Engine::Config cfg;
+    cfg.prefix_cache = true;
+    cfg.decode_headroom = 0;
+    cfg.n_blocks = 8;  // 16 tokens a block
+    Engine engine(model, tok.eos_id(), cfg);
+    // P: two blocks, cached by a finished request (only the cache holds
+    // them now).
+    const Tokens p(32, 5);
+    const auto a = engine.submit(p, 1);
+    engine.run_to_completion();
+    REQUIRE(engine.get(a)->status == Status::kDone);
+    // R runs and holds 4 blocks after its first step (admission checks
+    // room but reserves none; the prefill takes the blocks). Then W
+    // needs 6 blocks, more than the 2 free plus the cache's 2, so W
+    // waits. A few steps give W several failed admissions; then W is
+    // cancelled, so nothing after it needs room (W's admission after R
+    // ends would rightly evict P, the oldest entry).
+    const auto r = engine.submit(Tokens(48, 6), 8);
+    engine.step();
+    REQUIRE(engine.get(r)->seq.blocks.size() == 4);
+    REQUIRE(engine.free_blocks() == 2);  // P's 2 still cached
+    const auto w = engine.submit(Tokens(96, 7), 1);
+    for (int i = 0; i < 3; ++i) {
+        engine.step();
+    }
+    CAPTURE(engine.get(r)->generated.size(), engine.free_blocks());
+    REQUIRE(engine.get(r)->status == Status::kRunning);
+    REQUIRE(engine.get(w)->status == Status::kWaiting);
+    CHECK(engine.free_blocks() == 2);  // before the fix: 4 (P evicted)
+    engine.cancel(w);
+    engine.run_to_completion();
+    REQUIRE(engine.get(r)->status == Status::kDone);
+    // The probe shares P: it reuses P's 32 tokens (0 before the fix,
+    // when W's first failed admission had evicted P).
+    Tokens probe = p;
+    probe.insert(probe.end(), 8, 8);
+    const auto b = engine.submit(probe, 1);
+    engine.run_to_completion();
+    REQUIRE(engine.get(b)->status == Status::kDone);
+    CHECK(engine.get(b)->reused_prefix_tokens == 32);
+}
+
+// i#1747: a running sequence that grows when the pool is full and the
+// cache's blocks are all shared with running sequences (nothing to
+// reclaim) preempts a victim instead of emptying the cache; the growth
+// then succeeds and the cached prefix stays. Outputs stay byte-exact.
+TEST_CASE("growth with nothing to reclaim preempts and keeps the prefix",
+          "[engine][e2e]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    using Tokens = std::vector<locus::tok::TokenId>;
+    const Tokens p(16, 5);  // one block
+    Tokens r1p = p;         // R1 adopts P, so P's block is shared
+    r1p.insert(r1p.end(), 32, 6);
+    const Tokens r2p(48, 7);
+    const std::uint32_t max_new = 24;
+    // References on a roomy, cache-free pool.
+    Engine base(model, tok.eos_id(), Engine::Config{});
+    const auto b1 = base.submit(r1p, max_new);
+    const auto b2 = base.submit(r2p, max_new);
+    base.run_to_completion();
+    Engine::Config cfg;
+    cfg.prefix_cache = true;
+    cfg.decode_headroom = 0;
+    cfg.n_blocks = 8;
+    Engine engine(model, tok.eos_id(), cfg);
+    const auto a = engine.submit(p, 1);
+    engine.run_to_completion();
+    REQUIRE(engine.get(a)->status == Status::kDone);
+    // R1 (3 blocks, P's adopted) and R2 (3 blocks) fill 6 of 7 free
+    // blocks; both grow past the pool, R2 (the newest) is preempted.
+    const auto id1 = engine.submit(r1p, max_new);
+    const auto id2 = engine.submit(r2p, max_new);
+    engine.run_to_completion();
+    REQUIRE(engine.get(id1)->status == Status::kDone);
+    REQUIRE(engine.get(id2)->status == Status::kDone);
+    CHECK(engine.get(id1)->generated == base.get(b1)->generated);
+    CHECK(engine.get(id2)->generated == base.get(b2)->generated);
+    // P's entry survived: a probe sharing only P reuses its 16 tokens.
+    Tokens probe = p;
+    probe.insert(probe.end(), 8, 8);
+    const auto pb = engine.submit(probe, 1);
+    engine.run_to_completion();
+    CHECK(engine.get(pb)->reused_prefix_tokens == 16);
+}
+
 // i#589: after a step() that throws (a lost GPU), fail_running() fails
 // the running requests with the reason and frees their blocks; a
 // waiting one stays queued and then runs normally.

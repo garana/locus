@@ -56,8 +56,21 @@ class PrefixCache {
                          const std::vector<kv::BlockId>& seq_blocks);
 
     /** Evicts LRU entries until the pool has `need` free blocks or
-     * the cache is empty. @returns blocks freed. */
+     * the cache is empty. Evicts nothing when even emptying the cache
+     * could not reach `need` (free + reclaimable() < need), so a
+     * request that cannot fit does not throw the cache away
+     * (i#1747). @returns blocks freed. */
     std::uint32_t evict_until_free(std::uint32_t need);
+
+    /**
+     * The blocks that evicting every entry would free: those whose
+     * references all come from cache entries. A block held by anything
+     * else (a sequence, or any other ref) stays out. A block held by
+     * several entries (nested prefixes share their leading blocks)
+     * counts once. One pass over the entries' block lists: at most
+     * slots x (blocks per entry) map updates.
+     */
+    std::uint32_t reclaimable() const;
 
     /** Calls `fn(key, blocks)` for every entry, least recently used
      *  first. */
