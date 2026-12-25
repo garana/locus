@@ -157,6 +157,7 @@ const ImageEngineHost& image_engine_host() {
         h.unified_vulkan = backend::vulkan_imports_host_memory();
         const backend::Backend* cuda = backend::find_backend("cuda");
         h.cuda_usable = cuda != nullptr && cuda->available;
+        h.gemm_takes = &backend::cuda_gemm_takes;
         // Probed only when asked for: a discrete device is never the
         // automatic pick, and the probe builds its kernels.
         const auto wants_vulkan = [](const char* var) {
