@@ -251,8 +251,9 @@ void GenPump::run() {
 
 void GenPump::drop(Entry& e, int status) {
     loop_.unfollow(e.id);
-    loop_.cancel(e.id);
-    loop_.release(e.id);
+    // Posted, not done here (i#1752): cancel and release wait for the
+    // engine's step, and this one thread serves every engine's replies.
+    loop_.post(e.id, true, true);
     e.d.done(status, e.bytes);
 }
 
@@ -260,9 +261,10 @@ bool GenPump::pump(Entry& e) {
     http::LoopReply& r = *e.d.reply;
     if (!e.cancelled &&
         (r.cancelled() || (!e.gr.stream && r.client_gone()))) {
-        // The client left: stop decoding. cancel() queues kCancelled for
-        // the take below.
-        loop_.cancel(e.id);
+        // The client left: stop decoding. The posted cancel queues
+        // kCancelled when the worker applies it, and its progress hook
+        // brings this entry back for the take.
+        loop_.post(e.id, true, false);
         e.cancelled = true;
     }
     if (!e.gr.stream) {
@@ -270,7 +272,7 @@ bool GenPump::pump(Entry& e) {
         if (!engine::is_terminal(e.acc.status)) {
             return false;
         }
-        loop_.release(e.id);
+        loop_.post(e.id, false, true);
         http::ServerResponse res;
         res.status = e.head.status;
         res.headers = std::move(e.head.headers);
@@ -304,7 +306,7 @@ bool GenPump::pump(Entry& e) {
     // stream) ends the stream too, rather than leave it open.
     const bool last = e.gr.step(e.acc, payload) || end;
     if (last) {
-        loop_.release(e.id);
+        loop_.post(e.id, false, true);
     }
     e.ka.pad(payload);
     if (!payload.empty()) {

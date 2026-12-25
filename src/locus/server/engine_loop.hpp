@@ -175,6 +175,39 @@ class EngineLoop {
     bool release(std::uint64_t id);
 
     /**
+     * cancel(), release() or both (cancel first), posted for the worker
+     * to apply before its next step, in post order (i#1752). Never waits
+     * for a step, so one thread that serves the replies of every engine
+     * (GenPump) does not stall them all behind one engine's long step.
+     * A posted cancel publishes kCancelled to waiters and followers as
+     * cancel() does; a posted release that drops the request is
+     * reported to the release hook.
+     * @param id Request id.
+     * @param cancel Cancel the request.
+     * @param release Release it (after the cancel, when both).
+     */
+    void post(std::uint64_t id, bool cancel, bool release);
+
+    /** Ids whose posted release dropped the request (gone, as
+     *  release() returns). */
+    using ReleaseHook =
+        std::function<void(std::span<const std::uint64_t> ids)>;
+
+    /**
+     * Sets the hook the worker runs after it applied posted releases
+     * that dropped requests, with their ids. It runs with the engine
+     * mutex held: it must not block or call into this EngineLoop. Set it
+     * before the first post().
+     */
+    void set_release_hook(ReleaseHook hook);
+
+    /** Test seam: the worker sleeps this long, holding the engine
+     *  mutex, before each step that has work (a slow step). */
+    void set_step_delay_for_test(std::chrono::milliseconds d) {
+        step_delay_ms_.store(d.count());
+    }
+
+    /**
      * Runs `fn` on the worker thread between two steps and waits for
      * it, so work on this engine's backend (the guard model, i#1106)
      * never runs beside a step from another thread. It sees the
@@ -247,11 +280,43 @@ class EngineLoop {
      */
     void wait_watch(std::uint64_t id, std::size_t n_seen,
                     std::chrono::steady_clock::time_point until);
+    /** release() with mu_ held. @returns Whether the request is gone. */
+    bool release_locked(std::uint64_t id);
+    /** Applies the posted ops (call with mu_ held). */
+    void apply_posts_locked();
+    /** Wakes the worker if it is parked, or makes its next park return
+     *  at once: call after any change that may give it work. */
+    void wake();
+
+    /** A posted cancel and/or release (post()). */
+    struct Post {
+        std::uint64_t id;
+        bool cancel;
+        bool release;
+    };
 
     std::mutex mu_;
-    std::condition_variable work_cv_;
     /** run_on_worker's queue, under mu_. */
     std::deque<std::packaged_task<void()>> tasks_;
+    /** post()'s queue, under its own mutex so a post never waits for a
+     *  step. Lock order: mu_ before posts_mu_. */
+    std::mutex posts_mu_;
+    std::vector<Post> posts_;
+    /**
+     * Where the idle worker parks (i#1752): no step holds park_mu_, so a
+     * waker takes it at once. wake_ is set by every waker and cleared by
+     * the worker when it parks, so a wake that comes before the park is
+     * not lost. Lock order: nothing takes mu_ while holding park_mu_.
+     */
+    std::mutex park_mu_;
+    std::condition_variable park_cv_;
+    bool wake_ = false;
+    /** Runs after posted releases dropped requests (under mu_). */
+    ReleaseHook release_hook_;
+    /** The ids one apply_posts_locked dropped, for the hook (under mu_). */
+    std::vector<std::uint64_t> released_ids_;
+    /** set_step_delay_for_test, in ms (0: none). */
+    std::atomic<long long> step_delay_ms_{0};
     /**
      * Progress publication, apart from mu_ so a waiter never sleeps on
      * the engine mutex (whose relock races the worker's). Lock order:

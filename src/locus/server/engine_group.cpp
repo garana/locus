@@ -59,6 +59,18 @@ EngineGroup::EngineGroup(const model::TransformerModel& m,
         backend::vulkan_bind_thread(main_device);
     }
     load_.assign(loops_.size(), 0);
+    // A posted release (i#1752) drops a request on its engine's worker;
+    // the load count follows there, with engine e's local ids back to
+    // group ids (local * n + e).
+    const std::uint64_t n = loops_.size();
+    for (std::uint64_t e = 0; e < n; ++e) {
+        loops_[e]->set_release_hook(
+            [this, e, n](std::span<const std::uint64_t> local) {
+                for (const std::uint64_t l : local) {
+                    drop_live(l * n + e);
+                }
+            });
+    }
 }
 
 std::vector<std::uint64_t> EngineGroup::prefix_keys(
@@ -201,10 +213,18 @@ void EngineGroup::release(std::uint64_t id) {
     // EngineLoop::release keeps a request that is not terminal, so the
     // group keeps counting it then (a later release drops it).
     if (!loop_of(id).release(local_id(id))) return;
+    drop_live(id);
+}
+
+void EngineGroup::drop_live(std::uint64_t id) {
     std::lock_guard<std::mutex> lk(live_mu_);
     if (live_.erase(id) > 0) {
         --load_[engine_of(id)];
     }
+}
+
+void EngineGroup::post(std::uint64_t id, bool cancel, bool release) {
+    loop_of(id).post(local_id(id), cancel, release);
 }
 
 EngineLoop::Stats EngineGroup::stats() {
