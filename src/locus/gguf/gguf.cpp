@@ -215,6 +215,8 @@ GgufFile GgufFile::parse(std::span<const std::byte> buf,
     GgufFile g;
     g.buf_ = buf;
     g.parse_buffer(lim);
+    // After the parse: a hostile image that throws registers nothing.
+    g.claim_ = backend::PoolClaim(buf.data(), buf.size());
     return g;
 }
 

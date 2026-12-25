@@ -3529,6 +3529,21 @@ struct CudaDev {
     }
     void on_destroy() { g_pool_alive.store(false); }
     bool stats_on() { return sys::env_flag("LOCUS_MOE_STATS", false); }
+
+    bool mapped(const void* p, std::size_t n) {
+        return sys::in_file_mapping(p, n);
+    }
+    std::uint64_t map_gen() { return sys::mapping_generation(); }
+
+    /** Once a process: the first weight the pool may not keep, so a
+     *  weight that is copied each call shows (i#1837). */
+    void log_unpooled(std::size_t bytes) {
+        std::fprintf(stderr,
+                     "[cuda-pool] a weight of %zu bytes is not in a model "
+                     "file or a registered range (cuda_pool_register): "
+                     "it is copied to the device for each call\n",
+                     bytes);
+    }
 };
 
 /** Device weight pool (R8-GPU pager): see PagePool. */
@@ -3834,7 +3849,8 @@ void launch_kernel(Kind kind, const void* dw,
 /**
  * A weight's device copy for one call: the resident pool's, pinned
  * until the lease ends, or an uncached per-call upload when the pool
- * cannot hold it (too big for the budget, or every page pinned).
+ * cannot hold it (too big for the budget, every page pinned, or bytes
+ * not in a model file or a registered range, i#1837).
  */
 class WeightLease {
   public:
@@ -4740,6 +4756,20 @@ std::pair<std::size_t, std::size_t> cuda_pool_resident() {
 void cuda_pool_set_budget(std::size_t bytes) { pool().set_budget(bytes); }
 
 std::uint64_t cuda_pool_uploaded() { return pool().uploaded(); }
+
+bool cuda_pool_register(const void* p, std::size_t n) {
+    return pool().register_range(p, n);
+}
+
+void cuda_pool_unregister(const void* p, std::size_t n) {
+    // After the pool's destructor (process exit) there is nothing left
+    // to drop, as in on_unmap.
+    if (g_pool_alive.load()) {
+        pool().unregister_range(p, n);
+    }
+}
+
+std::uint64_t cuda_pool_unpooled() { return pool().unpooled(); }
 
 std::size_t cuda_free_bytes() {
     ensure_device();

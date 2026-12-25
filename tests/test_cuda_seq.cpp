@@ -426,9 +426,13 @@ TEST_CASE("CudaSeq makes room on a card the weight pool fills", "[cuda]") {
     // the fill short of the card.
     const std::uint32_t wr = 2048, wc = 8192;
     std::vector<std::vector<float>> fill;
+    // Heap weights get pages only when registered (i#1837).
+    std::vector<locus::backend::PoolClaim> claims;
     std::vector<float> fx(wc, 0.5f), fo(wr);
     for (int i = 0; i < 8; ++i) {
         fill.emplace_back(std::size_t{wr} * wc, 0.001f);
+        claims.emplace_back(fill.back().data(),
+                            fill.back().size() * sizeof(float));
         const Mat fw{TensorType::kF32,
                      reinterpret_cast<const std::byte*>(fill.back().data()),
                      wr, wc};
@@ -459,6 +463,7 @@ TEST_CASE("CudaSeq makes room on a card the weight pool fills", "[cuda]") {
     // pool); both must match the scalar CPU matvec.
     const auto wv = seq_weights(TensorType::kQ8_0, rows, d, 12);
     const Mat w{TensorType::kQ8_0, wv.data(), rows, d};
+    const locus::backend::PoolClaim w_claim(wv.data(), wv.size());
     // Q3_K: 256 per 110-byte block, the f16 scale d at byte 108.
     std::vector<std::byte> w3(std::size_t{rows} * (d / 256) * 110);
     std::uniform_int_distribution<int> byte(0, 255);

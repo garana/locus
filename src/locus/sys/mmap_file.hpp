@@ -49,6 +49,15 @@ class MappedFile {
  */
 bool in_file_mapping(const void* p, std::size_t n);
 
+/**
+ * @returns A count that moves on every map and unmap of a MappedFile
+ *     (before the unmap hooks and after the range leaves the live
+ *     list), so a cached in_file_mapping answer is valid while the
+ *     count it was read under is unchanged (the CUDA pool, i#1837).
+ *     Lock-free.
+ */
+std::uint64_t mapping_generation();
+
 /** A function MappedFile calls with its range before unmapping it. */
 using UnmapHook = void (*)(const void* p, std::size_t n);
 

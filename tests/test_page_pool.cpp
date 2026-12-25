@@ -2,12 +2,14 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "catch_amalgamated.hpp"
 #include "locus/backend/page_pool.hpp"
@@ -101,6 +103,41 @@ struct FakeDev {
     void on_destroy() {}
     bool stats_on() { return false; }
 
+    /** The pool's policy seam (i#1837): with map_all every pointer
+     *  counts as in a live file mapping (the cases before i#1837);
+     *  else only the ranges map() added. */
+    bool mapped(const void* p, std::size_t n) {
+        mapped_calls++;
+        if (map_all.load()) {
+            return true;
+        }
+        const auto* lo = static_cast<const char*>(p);
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& [b, e] : maps_) {
+            if (lo >= b && lo <= e &&
+                n <= static_cast<std::size_t>(e - lo)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    std::uint64_t map_gen() { return gen.load(); }
+    void log_unpooled(std::size_t) { unpooled_logs++; }
+
+    /** Adds [p, p + n) as a mapped range and moves the count. */
+    void map(const void* p, std::size_t n) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const auto* b = static_cast<const char*>(p);
+            maps_.emplace_back(b, b + n);
+        }
+        gen++;
+    }
+
+    std::atomic<bool> map_all{true};
+    std::atomic<std::uint64_t> gen{0};
+    std::atomic<int> mapped_calls{0}, unpooled_logs{0};
+
     /** Holds every copy that starts from now on, until open_gate. */
     void close_gate() {
         std::lock_guard<std::mutex> lk(gate_mu_);
@@ -121,6 +158,7 @@ struct FakeDev {
   private:
     std::mutex mu_;
     std::map<void*, std::size_t> sizes_;
+    std::vector<std::pair<const char*, const char*>> maps_;
     std::size_t live_ = 0;
     std::mutex gate_mu_;
     std::condition_variable gate_cv_;
@@ -312,4 +350,110 @@ TEST_CASE("page pool drop and release_range free every size",
     REQUIRE(pool.dev().frees == 5);
     REQUIRE(touch(pool, other, 16) != nullptr);
     REQUIRE(pool.stats().hits >= 1);
+}
+
+// i#1837: bytes not in a mapping nor a registered range get no page;
+// the caller copies them for its call. The mapping answer is cached
+// until a map or unmap moves the count.
+TEST_CASE("page pool refuses bytes it may not keep", "[pool]") {
+    Pool pool;
+    pool.set_budget(1000);
+    pool.dev().map_all = false;
+    char a[10] = {};
+    REQUIRE(touch(pool, a, 10) == nullptr);
+    REQUIRE(pool.resident() == Resident{0, 0});
+    REQUIRE(pool.dev().allocs == 0);
+    REQUIRE(pool.unpooled() == 1);
+    REQUIRE(pool.stats().unpooled == 1);
+    REQUIRE(pool.dev().unpooled_logs == 1);
+    REQUIRE(pool.dev().mapped_calls == 1);
+    REQUIRE(touch(pool, a, 10) == nullptr);
+    REQUIRE(pool.unpooled() == 2);
+    REQUIRE(pool.dev().unpooled_logs == 1);  // logged once
+    REQUIRE(pool.dev().mapped_calls == 1);   // the cached answer
+    pool.prefetch(a, 10);                     // no page, not counted
+    REQUIRE(pool.resident() == Resident{0, 0});
+    REQUIRE(pool.unpooled() == 2);
+    REQUIRE(pool.dev().mapped_calls == 1);
+    // A map moves the count: the pool asks again, and keeps a page.
+    pool.dev().map(a, sizeof a);
+    REQUIRE(touch(pool, a, 10) != nullptr);
+    REQUIRE(pool.dev().mapped_calls == 2);
+    REQUIRE(pool.resident() == Resident{1, 10});
+    REQUIRE(pool.unpooled() == 2);
+}
+
+TEST_CASE("page pool keeps pages of a registered range until it ends",
+          "[pool]") {
+    Pool pool;
+    pool.set_budget(1000);
+    pool.dev().map_all = false;
+    char buf[100] = {};
+    REQUIRE(pool.register_range(buf, 100));
+    REQUIRE(touch(pool, buf + 20, 30) != nullptr);  // inside the range
+    REQUIRE(touch(pool, buf + 90, 20) == nullptr);  // past its end
+    REQUIRE(pool.unpooled() == 1);
+    REQUIRE(pool.resident() == Resident{1, 30});
+    REQUIRE(pool.unregister_range(buf, 100));
+    REQUIRE(pool.resident() == Resident{0, 0});
+    REQUIRE(pool.dev().frees == 1);
+    REQUIRE(touch(pool, buf + 20, 30) == nullptr);  // refused now
+    REQUIRE(pool.unpooled() == 2);
+    REQUIRE_FALSE(pool.unregister_range(buf, 100));  // not recorded now
+}
+
+TEST_CASE("page pool unregister frees only the pages wholly in its range",
+          "[pool]") {
+    Pool pool;
+    pool.set_budget(1000);
+    pool.dev().map_all = false;
+    char buf[64] = {};
+    // Two registered neighbours: ending one keeps the other's page.
+    REQUIRE(pool.register_range(buf, 32));
+    REQUIRE(pool.register_range(buf + 32, 32));
+    REQUIRE(touch(pool, buf, 32) != nullptr);
+    REQUIRE(touch(pool, buf + 32, 32) != nullptr);
+    REQUIRE(pool.resident() == Resident{2, 64});
+    REQUIRE(pool.unregister_range(buf, 32));
+    REQUIRE(pool.resident() == Resident{1, 32});
+    const auto hits = pool.stats().hits;
+    REQUIRE(touch(pool, buf + 32, 32) != nullptr);
+    REQUIRE(pool.stats().hits == hits + 1);
+    REQUIRE(pool.unregister_range(buf + 32, 32));
+    REQUIRE(pool.resident() == Resident{0, 0});
+    // A page that starts in the range but ends past it (kept by a
+    // mapping there) stays when the range ends.
+    char two[64] = {};
+    pool.dev().map(two + 16, 48);
+    REQUIRE(pool.register_range(two, 32));
+    REQUIRE(touch(pool, two, 16) != nullptr);       // registered
+    REQUIRE(touch(pool, two + 16, 40) != nullptr);  // mapped
+    REQUIRE(pool.resident() == Resident{2, 56});
+    REQUIRE(pool.unregister_range(two, 32));
+    REQUIRE(pool.resident() == Resident{1, 40});
+}
+
+TEST_CASE("page pool counts a repeated range and refuses an overlap",
+          "[pool]") {
+    Pool pool;
+    pool.set_budget(1000);
+    pool.dev().map_all = false;
+    char buf[64] = {};
+    REQUIRE(pool.register_range(buf, 32));
+    REQUIRE(pool.register_range(buf, 32));  // the same range: counted
+    REQUIRE_FALSE(pool.register_range(buf + 16, 32));  // overlaps
+    REQUIRE_FALSE(pool.register_range(buf, 16));       // overlaps
+    REQUIRE(touch(pool, buf, 32) != nullptr);
+    REQUIRE(touch(pool, buf + 32, 16) == nullptr);  // the refused range
+    REQUIRE(pool.unregister_range(buf, 32));
+    REQUIRE(pool.resident() == Resident{1, 32});  // one count left
+    REQUIRE(pool.unregister_range(buf, 32));
+    REQUIRE(pool.resident() == Resident{0, 0});
+    // A range in a live mapping needs no registration: none is recorded
+    // and its pages come from the mapping.
+    pool.dev().map(buf, sizeof buf);
+    REQUIRE_FALSE(pool.register_range(buf, sizeof buf));
+    REQUIRE(touch(pool, buf, sizeof buf) != nullptr);
+    REQUIRE_FALSE(pool.unregister_range(buf, sizeof buf));
+    REQUIRE(pool.resident() == Resident{1, sizeof buf});
 }

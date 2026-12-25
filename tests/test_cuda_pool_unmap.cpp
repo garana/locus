@@ -82,3 +82,34 @@ TEST_CASE("cuda drops a model file's pages when it is unmapped",
     CHECK(std::sqrt(err) <= 0.05 * std::sqrt(norm));
     CHECK(locus::model::argmax(gpu) == locus::model::argmax(cpu));
 }
+
+// i#1837: the pool keeps pages only of bytes in a model file or a
+// registered range. A text model's weights all lie in its GGUF mapping,
+// so its forward on CUDA copies none for each call.
+TEST_CASE("cuda text forward pools every weight", "[cuda][e2e]") {
+    const auto* cuda = locus::backend::find_backend("cuda");
+    if (cuda == nullptr || !cuda->available) {
+        SKIP("no usable CUDA device");
+    }
+    int ran = 0;
+    for (const char* name :
+         {"stories260K.gguf", "llama-3.2-1b-q8_0.gguf"}) {
+        const std::string path = kDir + name;
+        if (!std::filesystem::exists(path)) {
+            continue;
+        }
+        INFO(name);
+        locus::backend::cuda_pool_reset();
+        auto g = locus::gguf::GgufFile::open(path);
+        auto model = TransformerModel::load(g);
+        model.use_backend(*cuda);
+        const std::uint64_t before = locus::backend::cuda_pool_unpooled();
+        run(model, 3);
+        CHECK(locus::backend::cuda_pool_unpooled() == before);
+        CHECK(locus::backend::cuda_pool_resident().first > 0);
+        ++ran;
+    }
+    if (ran == 0) {
+        SKIP("stories260K and llama-3.2-1b q8_0 absent");
+    }
+}

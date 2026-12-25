@@ -36,6 +36,9 @@ Registry& registry() {
 
 std::atomic<UnmapHook> unmap_hook{nullptr};
 
+/** mapping_generation's count. */
+std::atomic<std::uint64_t> map_gen{0};
+
 /** add_unmap_hook's hooks: written under extra_mu, read lock-free (a
  *  slot is set before the count that covers it). */
 constexpr std::size_t kExtraHooks = 4;
@@ -53,6 +56,8 @@ bool in_file_mapping(const void* p, std::size_t n) {
         return b >= m.first && b <= m.second && n <= m.second - b;
     });
 }
+
+std::uint64_t mapping_generation() { return map_gen.load(); }
 
 UnmapHook set_unmap_hook(UnmapHook hook) {
     return unmap_hook.exchange(hook);
@@ -95,6 +100,7 @@ MappedFile::MappedFile(const std::string& path) {
         Registry& r = registry();
         std::lock_guard lk(r.mu);
         r.live.emplace_back(b, b + size_);
+        map_gen.fetch_add(1);
     }
     ::close(fd);
 }
@@ -114,6 +120,9 @@ MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
 
 MappedFile::~MappedFile() {
     if (data_ != nullptr) {
+        // Moved before the hooks and again after the range leaves the
+        // live list: an answer read between the two is not kept.
+        map_gen.fetch_add(1);
         if (auto hook = unmap_hook.load()) {
             hook(data_, size_);
         }
@@ -127,6 +136,7 @@ MappedFile::~MappedFile() {
             std::lock_guard lk(r.mu);
             std::erase(r.live, std::pair{b, b + size_});
         }
+        map_gen.fetch_add(1);
         ::munmap(data_, size_);
     }
 }

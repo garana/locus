@@ -53,14 +53,22 @@ struct PageKeyHash {
  *
  * Lifetime: a page is keyed by (host address, size) and never compared
  * with the host bytes again, so it trusts that an address keeps its
- * bytes. A GGUF mapping's pages are dropped when it is unmapped (the
- * unmap hook, release_range(), i#1164), so a model unload and reload
- * needs nothing more. Weights in buffers of their own (not a mapped
- * file) must still drop their pages before the buffer is freed and
- * its address reused, with cuda_evict() per weight or
- * cuda_pool_reset(); else a matvec reads the old weights' device copy.
- * A smaller request at a resident address is served from that bigger
- * page (a row view, i#1769), so this rule covers it too.
+ * bytes. So the pool makes a page only for bytes whose end it is told
+ * of (i#1837): bytes inside one live file mapping (Dev::mapped), whose
+ * pages the unmap hook drops (release_range(), i#1164), or inside a
+ * range its owner registered (register_range(), a PoolClaim), whose
+ * pages unregister_range() drops. Other bytes (a heap buffer that may
+ * be freed and its address reused) are refused: acquire() returns
+ * nullptr and the caller copies them for that call, slow but right
+ * (counted in unpooled()). The check runs only on a miss, before a
+ * page is made; a hit needs none, as a page was allowed when it was
+ * made and both ends of its range drop it. A smaller request at a
+ * resident address is served from that bigger page (a row view,
+ * i#1769), so this rule covers it too.
+ *
+ * Lock order: mu_ is the innermost lock. Dev::mapped (the sys mapping
+ * list's lock) is called with mu_ released, and the unmap hook calls
+ * release_range with no sys lock held, so no cycle is possible.
  *
  * The device calls go through `Dev` (i#1714), so the logic is tested
  * without a GPU (tests/test_page_pool.cpp); the CUDA backend's Dev is
@@ -95,6 +103,13 @@ struct PageKeyHash {
  *       GEMM switches expect() and the resets move.
  *     - `void on_destroy()`, `bool stats_on()`: run by the destructor,
  *       which prints the stats line when stats_on() is true.
+ *     - `bool mapped(const void* p, std::size_t n)`: whether [p, p+n)
+ *       lies in one live file mapping (sys::in_file_mapping); called
+ *       with mu_ released. `std::uint64_t map_gen()`: a count that
+ *       moves on each map and unmap (sys::mapping_generation), so a
+ *       mapped() answer is cached while it holds.
+ *     - `void log_unpooled(std::size_t bytes)`: the first refused
+ *       weight of the pool's life (once), with mu_ released.
  */
 template <class Dev>
 class PagePool {
@@ -104,7 +119,9 @@ class PagePool {
 
     /**
      * @returns The device copy of `bytes` from `host`, its page pinned,
-     *     or nullptr if it cannot be cached. The page is the exact one
+     *     or nullptr if it cannot be cached (too big, every page
+     *     pinned, or bytes the pool may not keep: see Lifetime above,
+     *     counted in unpooled()). The page is the exact one
      *     ({host, bytes}) when resident; else a pinned page of the
      *     same pointer with more bytes, whose first `bytes` are the
      *     same data (a row view of a weight is a prefix of it: pages
@@ -123,6 +140,7 @@ class PagePool {
         }
         const std::uint64_t now = ++clock_;
         const PageKey want{host, bytes};
+        int mapped = -1;  // Dev::mapped for this call: -1 not asked yet
         for (;;) {
             // The exact page first (the hot path: no ordered-map walk),
             // then a bigger page of the same pointer (i#1769).
@@ -133,11 +151,30 @@ class PagePool {
                 // reused), so it goes, as before i#1769; then upload.
                 Retire stale;
                 drop_others_locked(want, stale);
-                if (stale.empty()) {
+                if (!stale.empty()) {
+                    retire_unlocked(lk, stale);
+                    continue;  // mu_ was released: look again
+                }
+                // May these bytes have a page (i#1837)? Only on a miss,
+                // and the cheap checks first: a weight too big for any
+                // budget streams anyway (alloc), then the registered
+                // ranges, then the mapping answer (cached per key).
+                if (bytes > std::max(budget_, cap_) ||
+                    registered_locked(host, bytes)) {
                     break;
                 }
-                retire_unlocked(lk, stale);
-                continue;  // mu_ was released: look again
+                if (mapped < 0) {
+                    mapped = cached_mapped_locked(want);
+                }
+                if (mapped < 0) {
+                    ask_mapped(lk, want, mapped);
+                    continue;  // mu_ was released: look again
+                }
+                if (mapped == 0) {
+                    refuse_unlocked(lk, bytes);
+                    return nullptr;  // the caller's per-call copy
+                }
+                break;
             }
             Page& pg = table_.at(k);
             if (pg.loading) {
@@ -246,6 +283,17 @@ class PagePool {
         Retire stale;
         drop_others_locked(want, stale);
         retire_unlocked(lk, stale);
+        // Bytes the pool may not keep get no page (i#1837); the matvec
+        // copies them for its call (not counted here: it counts them).
+        if (!registered_locked(host, bytes)) {
+            int mapped = cached_mapped_locked(want);
+            if (mapped < 0) {
+                ask_mapped(lk, want, mapped);  // the checks below look
+            }                                  // at the table again
+            if (mapped == 0 && !registered_locked(host, bytes)) {
+                return;
+            }
+        }
         ensure_stream();
         void* dptr = alloc(lk, bytes);  // may release mu_ for a while
         PageKey other = want;
@@ -361,11 +409,84 @@ class PagePool {
      */
     void release_range(const void* p, std::size_t n) {
         std::unique_lock<std::mutex> lk(mu_);
-        if (table_.empty()) {
-            return;
+        const auto* lo = static_cast<const char*>(p);
+        release_range_locked(lk, lo, lo + n, false);
+    }
+
+    /**
+     * Lets the pool keep pages of the bytes in [p, p + n), which the
+     * caller owns and keeps unchanged until unregister_range(p, n)
+     * (i#1837; PoolClaim does both). A range inside one live file
+     * mapping needs none: nothing is recorded and false is returned.
+     * The same range again counts once more (unregister it as often);
+     * a range that overlaps another registered one but is not the
+     * same is refused (false), so its bytes outside the other stay
+     * unpooled. Dev::mapped runs before mu_ is taken (lock order).
+     * @returns Whether the range was recorded.
+     */
+    bool register_range(const void* p, std::size_t n) {
+        if (p == nullptr || n == 0 || dev_.mapped(p, n)) {
+            return false;
         }
         const auto* lo = static_cast<const char*>(p);
         const char* hi = lo + n;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto next = regs_.lower_bound(lo);
+        if (next != regs_.end() && next->first == lo &&
+            next->second.end == hi) {
+            next->second.refs++;
+            return true;
+        }
+        if ((next != regs_.end() && next->first < hi) ||
+            (next != regs_.begin() && std::prev(next)->second.end > lo)) {
+            return false;  // overlaps another range
+        }
+        regs_.emplace(lo, Reg{hi, 1});
+        return true;
+    }
+
+    /**
+     * Ends one register_range(p, n) of this exact range; at the last
+     * one, frees every page that lies wholly in it, as an unmap does
+     * (a pinned page waits for the device first). Call it before the
+     * bytes are freed or changed, and not while a matvec uses them.
+     * A range never recorded is a no-op.
+     * @returns Whether a recorded range was found.
+     */
+    bool unregister_range(const void* p, std::size_t n) {
+        const auto* lo = static_cast<const char*>(p);
+        const char* hi = lo + n;
+        std::unique_lock<std::mutex> lk(mu_);
+        const auto it = regs_.find(lo);
+        if (it == regs_.end() || it->second.end != hi) {
+            return false;
+        }
+        if (--it->second.refs > 0) {
+            return true;
+        }
+        regs_.erase(it);
+        release_range_locked(lk, lo, hi, true);
+        return true;
+    }
+
+    /** @returns The acquires refused because their bytes may not have
+     *  a page (i#1837), since the pool was made. */
+    std::uint64_t unpooled() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return unpooled_;
+    }
+
+  private:
+    /**
+     * release_range's work, with mu_ held by `lk` (released while the
+     * freed pages are freed). Frees the pages whose pointer lies in
+     * [lo, hi); with `whole`, only those whose bytes end by hi too.
+     */
+    void release_range_locked(std::unique_lock<std::mutex>& lk,
+                              const char* lo, const char* hi, bool whole) {
+        if (table_.empty()) {
+            return;
+        }
         // The pages whose pointer lies in [lo, hi), through the ordered
         // index: O(log n + pages in range) per unmap (i#1769).
         const auto range_keys = [&] {
@@ -374,8 +495,11 @@ class PagePool {
                  h != by_host_.end() &&
                  static_cast<const char*>(h->first) < hi;
                  ++h) {
+                const auto* at = static_cast<const char*>(h->first);
                 for (const std::size_t b : h->second) {
-                    keys.push_back(PageKey{h->first, b});
+                    if (!whole || b <= static_cast<std::size_t>(hi - at)) {
+                        keys.push_back(PageKey{h->first, b});
+                    }
                 }
             }
             return keys;
@@ -406,6 +530,7 @@ class PagePool {
         freed.run(dev_);
     }
 
+  public:
     /** @returns The pages resident and their bytes (tests). */
     std::pair<std::size_t, std::size_t> resident() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -438,13 +563,15 @@ class PagePool {
         std::uint64_t prefetches = 0;
         /** Allocs declined to keep a cycle's set (the cold rule). */
         std::uint64_t streams = 0;
+        /** Acquires refused: bytes the pool may not keep (i#1837). */
+        std::uint64_t unpooled = 0;
     };
 
     /** @returns The counters now (tests). */
     Stats stats() {
         std::lock_guard<std::mutex> lk(mu_);
-        return Stats{hits_, misses_, evictions_, drops_, prefetches_,
-                     streams_};
+        return Stats{hits_,       misses_,  evictions_, drops_,
+                     prefetches_, streams_, unpooled_};
     }
 
     /** @returns The device calls (tests reach a fake device's counts). */
@@ -608,6 +735,8 @@ class PagePool {
         }
         table_.clear();
         by_host_.clear();
+        // The registered ranges stay: their owners (PoolClaim) end them.
+        verdicts_.clear();
         cv_.notify_all();  // waiters see their page gone and miss
         freed.run(dev_);  // under mu_: reset is a test call, not a hot path
         used_ = 0;
@@ -631,7 +760,8 @@ class PagePool {
             stderr,
             "[%s] budget=%zuMB resident=%zuMB hits=%llu "
             "misses=%llu hit_rate=%.1f%% prefetches=%llu "
-            "evictions=%llu drops=%llu streams=%llu uploaded=%lluMB\n",
+            "evictions=%llu drops=%llu streams=%llu unpooled=%llu "
+            "uploaded=%lluMB\n",
             Dev::kName, budget_ >> 20, used_ >> 20,
             static_cast<unsigned long long>(hits_),
             static_cast<unsigned long long>(misses_),
@@ -642,6 +772,7 @@ class PagePool {
             static_cast<unsigned long long>(evictions_),
             static_cast<unsigned long long>(drops_),
             static_cast<unsigned long long>(streams_),
+            static_cast<unsigned long long>(unpooled_),
             static_cast<unsigned long long>(upload_bytes_ >> 20));
         // Process exit frees the device; skip cudaFree to avoid
         // ordering issues with CUDA context teardown.
@@ -951,6 +1082,85 @@ class PagePool {
         }
         note_used();
     }
+
+    /** A registered range's end and its count (register_range). */
+    struct Reg {
+        const char* end;
+        int refs;
+    };
+
+    /** @returns Whether [host, host + bytes) lies in one registered
+     *  range: O(log ranges). Caller holds mu_. */
+    bool registered_locked(const void* host, std::size_t bytes) const {
+        const auto* lo = static_cast<const char*>(host);
+        auto it = regs_.upper_bound(lo);  // the first range after lo
+        if (it == regs_.begin()) {
+            return false;
+        }
+        --it;  // the last range that starts at or before lo
+        return bytes <= static_cast<std::size_t>(
+                            std::max(it->second.end, lo) - lo);
+    }
+
+    /** @returns The cached Dev::mapped answer for `k` (1 or 0), or -1
+     *  when there is none under the current map_gen(). Caller holds
+     *  mu_. */
+    int cached_mapped_locked(const PageKey& k) {
+        const std::uint64_t g = dev_.map_gen();
+        if (g != verdicts_gen_) {
+            verdicts_.clear();
+            verdicts_gen_ = g;
+        }
+        const auto it = verdicts_.find(k);
+        return it == verdicts_.end() ? -1 : (it->second ? 1 : 0);
+    }
+
+    /**
+     * Asks Dev::mapped about `k` with mu_ released (lock order: the
+     * sys mapping list's lock is never taken under mu_), then caches
+     * the answer when no map or unmap ran meanwhile. Sets `mapped` to
+     * 1 or 0 for this call either way.
+     */
+    void ask_mapped(std::unique_lock<std::mutex>& lk, const PageKey& k,
+                    int& mapped) {
+        const std::uint64_t g = dev_.map_gen();
+        lk.unlock();
+        const bool m = dev_.mapped(k.host, k.bytes);
+        lk.lock();
+        mapped = m ? 1 : 0;
+        if (dev_.map_gen() != g) {
+            return;  // the answer may be stale: use it for this call only
+        }
+        if (g != verdicts_gen_ || verdicts_.size() >= kMaxVerdicts) {
+            verdicts_.clear();
+            verdicts_gen_ = g;
+        }
+        verdicts_[k] = m;
+    }
+
+    /** Counts a refused acquire and releases mu_; the first refusal of
+     *  the pool's life is logged (Dev::log_unpooled), unlocked. */
+    void refuse_unlocked(std::unique_lock<std::mutex>& lk,
+                         std::size_t bytes) {
+        unpooled_++;
+        const bool first = !unpooled_logged_;
+        unpooled_logged_ = true;
+        lk.unlock();
+        if (first) {
+            dev_.log_unpooled(bytes);
+        }
+    }
+
+    /** Registered ranges by their first byte; they never overlap. */
+    std::map<const char*, Reg> regs_;
+    /** Dev::mapped answers by key, valid while map_gen() is
+     *  verdicts_gen_; emptied past kMaxVerdicts keys. */
+    std::unordered_map<PageKey, bool, PageKeyHash> verdicts_;
+    std::uint64_t verdicts_gen_ = 0;
+    static constexpr std::size_t kMaxVerdicts = 4096;
+    std::uint64_t unpooled_ = 0;
+    bool unpooled_logged_ = false;
+
     Dev dev_;
     Stream stream_{};
     int device_ = -1;  // device the pool bound to (i#24, bind_check_locked)
