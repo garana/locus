@@ -6,7 +6,8 @@ namespace locus::server {
 
 /** The model a /v1/images/generations request runs on (i#1759). */
 enum class ImageModel {
-    kNone,  ///< no image model loaded: a 503
+    kNone,       ///< no image model loaded, or none takes it: a 503
+    kNotLoaded,  ///< the request names a model that is not loaded: a 400
     kIdeogram46,
     kQwen21,
     kFlux2,
@@ -30,20 +31,25 @@ struct ImageLoaded {
 };
 
 /**
- * Picks the generation model: the first loaded one in priority order
- * that the request names (its `model` starts with the model's prefix)
- * or that takes unnamed requests (most do when Janus is not loaded;
- * HiDream-O1 only when no other image model is).
+ * Picks the generation model. A `model` that starts with a model's
+ * prefix names it (the first match in priority order, so
+ * "qwen-image-2.1" names Qwen-Image 2.1, not Qwen-Image): that model,
+ * or kNotLoaded when it is not loaded (i#1793). Any other name, or
+ * none, goes to the first loaded model that takes unnamed requests
+ * (most do when Janus is not loaded; HiDream-O1 only when no other
+ * image model is).
  *
  * @param model The request's `model`, or "" when it has none or the
  *     body is not JSON.
- * @returns The model, or kNone (a 503) when none is loaded.
+ * @returns The model; kNone (a 503) when none is loaded or none takes
+ *     it; kNotLoaded (a 400).
  */
 ImageModel pick_image_model(std::string_view model, const ImageLoaded& on);
 
 /** The model a /v1/images/edits request runs on (i#1759). */
 enum class EditModel {
-    kNone,  ///< no edit model loaded: a 503
+    kNone,       ///< no edit model loaded, or none takes it: a 503
+    kNotLoaded,  ///< the request names a model that is not loaded: a 400
     kIdeogram46,
     kFlux2,
     kQwen21,
@@ -68,8 +74,12 @@ struct EditLoaded {
  * three when HiDream-O1's tower is not loaded; HiDream-O1 when no
  * other edit model is; then Qwen-Image-Edit, then FLUX.1 Kontext).
  *
+ * Qwen-Image-Edit and FLUX.1 Kontext have no prefix: no name picks
+ * them, and they take what is left.
+ *
  * @param model The request's `model`, or "" (none, or not JSON).
- * @returns The model, or kNone (a 503) when none is loaded.
+ * @returns The model; kNone (a 503) when none is loaded or none takes
+ *     it; kNotLoaded (a 400) for a named model that cannot edit here.
  */
 EditModel pick_edit_model(std::string_view model, const EditLoaded& on);
 

@@ -92,17 +92,65 @@ EditModel reference_edit(const std::string& model, const EditLoaded& on) {
     return EditModel::kFluxKontext;
 }
 
+// i#1793 changes main's rule for named requests only: with any model
+// loaded, a name that starts with a known prefix (the first in main's
+// order) picks that model, or kNotLoaded when it is not loaded, never
+// another one. Other names and "" go where main sent an unnamed request
+// (main's blocks with model "", above).
+
+ImageModel expected_image(const std::string& model, const ImageLoaded& on) {
+    using M = ImageModel;
+    const bool any = on.ideogram46 || on.qwen21 || on.flux2 || on.hidream ||
+                     on.qwen_image || on.flux || on.pixart || on.janus;
+    if (!any) return M::kNone;
+    const struct {
+        const char* prefix;
+        bool loaded;
+        M model;
+    } named[] = {{"ideogram", on.ideogram46, M::kIdeogram46},
+                 {"qwen-image-2.1", on.qwen21, M::kQwen21},
+                 {"flux2", on.flux2, M::kFlux2},
+                 {"hidream", on.hidream, M::kHidream},
+                 {"qwen", on.qwen_image, M::kQwenImage},
+                 {"flux", on.flux, M::kFlux},
+                 {"pixart", on.pixart, M::kPixart}};
+    for (const auto& n : named) {
+        if (starts(model, n.prefix)) return n.loaded ? n.model : M::kNotLoaded;
+    }
+    return reference_image("", on);
+}
+
+EditModel expected_edit(const std::string& model, const EditLoaded& on) {
+    using M = EditModel;
+    const bool any = on.ideogram46 || on.flux2 || on.qwen21 || on.hidream ||
+                     on.qwen_edit || on.flux_kontext;
+    if (!any) return M::kNone;
+    const struct {
+        const char* prefix;
+        bool loaded;
+        M model;
+    } named[] = {{"ideogram", on.ideogram46, M::kIdeogram46},
+                 {"flux2", on.flux2, M::kFlux2},
+                 {"qwen-image-2.1", on.qwen21, M::kQwen21},
+                 {"hidream", on.hidream, M::kHidream}};
+    for (const auto& n : named) {
+        if (starts(model, n.prefix)) return n.loaded ? n.model : M::kNotLoaded;
+    }
+    return reference_edit("", on);
+}
+
 // Every prefix a route reads, names that hold one prefix inside another
 // ("qwen-image-2.1" starts with "qwen", "flux2" with "flux"), an
 // unknown name and none ("": no model, or a body that is not JSON).
 const std::vector<std::string> kNames = {
     "",           "ideogram-4.6", "qwen-image-2.1", "qwen-image",
     "qwen",       "flux2-klein",  "flux1-dev",      "flux",
-    "hidream-o1", "pixart-sigma", "janus-pro",      "other"};
+    "hidream-o1", "pixart-sigma", "janus-pro",      "other",
+    "flux2-dev",  "qwen-image-edit"};
 
 }  // namespace
 
-TEST_CASE("image routes: the generation table equals main's blocks",
+TEST_CASE("image routes: the generation table follows main and i#1793",
           "[server][image_routes]") {
     for (unsigned bits = 0; bits < (1u << 8); ++bits) {
         ImageLoaded on;
@@ -117,12 +165,12 @@ TEST_CASE("image routes: the generation table equals main's blocks",
         for (const auto& name : kNames) {
             CAPTURE(bits, name);
             CHECK(locus::server::pick_image_model(name, on) ==
-                  reference_image(name, on));
+                  expected_image(name, on));
         }
     }
 }
 
-TEST_CASE("image routes: the edit table equals main's blocks",
+TEST_CASE("image routes: the edit table follows main and i#1793",
           "[server][image_routes]") {
     for (unsigned bits = 0; bits < (1u << 6); ++bits) {
         EditLoaded on;
@@ -135,7 +183,7 @@ TEST_CASE("image routes: the edit table equals main's blocks",
         for (const auto& name : kNames) {
             CAPTURE(bits, name);
             CHECK(locus::server::pick_edit_model(name, on) ==
-                  reference_edit(name, on));
+                  expected_edit(name, on));
         }
     }
 }
@@ -157,4 +205,42 @@ TEST_CASE("image routes: a few picks by hand", "[server][image_routes]") {
           ImageModel::kNone);
     CHECK(locus::server::pick_edit_model("", EditLoaded{}) ==
           EditModel::kNone);
+}
+
+TEST_CASE("image routes: a named model runs only on itself (i#1793)",
+          "[server][image_routes]") {
+    using locus::server::pick_edit_model;
+    using locus::server::pick_image_model;
+    // FLUX.2 and Ideogram 4.6, no Janus: both take unnamed requests, so
+    // on main "flux2-klein" ran on Ideogram (the earlier row).
+    ImageLoaded two;
+    two.flux2 = true;
+    two.ideogram46 = true;
+    CHECK(pick_image_model("flux2-klein", two) == ImageModel::kFlux2);
+    CHECK(pick_image_model("", two) == ImageModel::kIdeogram46);
+    CHECK(pick_image_model("dall-e-3", two) == ImageModel::kIdeogram46);
+    // A name whose model is not loaded is a 400, not a shorter prefix's
+    // model: "qwen-image-2.1" with only Qwen-Image (main ran it on
+    // Qwen-Image), "flux2-klein" with only FLUX.1, "hidream-o1".
+    ImageLoaded qwen;
+    qwen.qwen_image = true;
+    CHECK(pick_image_model("qwen-image-2.1", qwen) == ImageModel::kNotLoaded);
+    CHECK(pick_image_model("qwen-image", qwen) == ImageModel::kQwenImage);
+    ImageLoaded flux;
+    flux.flux = true;
+    CHECK(pick_image_model("flux2-klein", flux) == ImageModel::kNotLoaded);
+    CHECK(pick_image_model("flux1-dev", flux) == ImageModel::kFlux);
+    CHECK(pick_image_model("hidream-o1", flux) == ImageModel::kNotLoaded);
+    // Nothing loaded stays the 503, named or not.
+    CHECK(pick_image_model("flux2-klein", ImageLoaded{}) == ImageModel::kNone);
+    // Edits: FLUX.2 and Qwen-Image 2.1, no HiDream-O1 tower.
+    EditLoaded edits;
+    edits.flux2 = true;
+    edits.qwen21 = true;
+    CHECK(pick_edit_model("qwen-image-2.1", edits) == EditModel::kQwen21);
+    CHECK(pick_edit_model("", edits) == EditModel::kFlux2);
+    CHECK(pick_edit_model("ideogram-4.6", edits) == EditModel::kNotLoaded);
+    // Qwen-Image-Edit has no prefix: its name is unnamed, and goes to
+    // the first model that takes unnamed edits.
+    CHECK(pick_edit_model("qwen-image-edit", edits) == EditModel::kFlux2);
 }

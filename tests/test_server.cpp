@@ -3780,6 +3780,15 @@ TEST_CASE("images endpoint routes to flux2 klein", "[server][image][flux2]") {
         CHECK(res->status == 400);
         CHECK(json::parse(res->body) == not_json_error());
     }
+    // i#1793: a request that names a model not loaded here is a 400; it
+    // never runs on FLUX.2 klein.
+    {
+        auto res = post({{"prompt", prompt}, {"model", "ideogram-4.6"}});
+        REQUIRE_RES(res);
+        CHECK(res->status == 400);
+        CHECK(json::parse(res->body)["error"]["message"] ==
+              "model \"ideogram-4.6\" is not loaded for image generation");
+    }
     // A bad guidance_scale (dev's; klein ignores a valid one) is refused
     // before the pipeline runs: the error names it, not the taps.
     for (const json& g : {json("4"), json(-1), json(101)}) {
@@ -4968,6 +4977,14 @@ TEST_CASE("images edits endpoint routes to flux2 klein",
         REQUIRE_RES(res);
         CHECK(res->status == 400);
         CHECK(json::parse(res->body) == not_json_error());
+    }
+    {
+        // i#1793: a named model that cannot edit here is a 400.
+        auto res = post({{"prompt", "x"}, {"model", "hidream-o1"}});
+        REQUIRE_RES(res);
+        CHECK(res->status == 400);
+        CHECK(json::parse(res->body)["error"]["message"] ==
+              "model \"hidream-o1\" is not loaded for image edits");
     }
     const std::string prompt = "Make the apple blue";
     const std::string img = golden_png_b64();

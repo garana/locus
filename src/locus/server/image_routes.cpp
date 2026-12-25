@@ -18,11 +18,30 @@ struct Route {
     bool takes_unnamed;
 };
 
+/**
+ * Nothing loaded: none (a 503). Else a name that starts with a row's
+ * prefix picks the first such row, loaded or not (i#1793): a row that
+ * is not loaded gives not_loaded (a 400), never another model. Else
+ * the first loaded row that takes unnamed requests, or none.
+ */
 template <typename Model, std::size_t N>
 Model pick(std::string_view name, const std::array<Route<Model>, N>& table,
-           Model none) {
+           Model none, Model not_loaded) {
+    bool any = false;
     for (const auto& r : table) {
-        if (r.loaded && (name.starts_with(r.prefix) || r.takes_unnamed)) {
+        any = any || r.loaded;
+    }
+    if (!any) {
+        return none;
+    }
+    for (const auto& r : table) {
+        // An empty prefix (Janus, Qwen-Image-Edit, Kontext) names no one.
+        if (!r.prefix.empty() && name.starts_with(r.prefix)) {
+            return r.loaded ? r.model : not_loaded;
+        }
+    }
+    for (const auto& r : table) {
+        if (r.loaded && r.takes_unnamed) {
             return r.model;
         }
     }
@@ -49,7 +68,7 @@ ImageModel pick_image_model(std::string_view model, const ImageLoaded& on) {
         {M::kPixart, on.pixart, "pixart", !on.janus},
         {M::kJanus, on.janus, "", true},
     }};
-    return pick(model, table, M::kNone);
+    return pick(model, table, M::kNone, M::kNotLoaded);
 }
 
 EditModel pick_edit_model(std::string_view model, const EditLoaded& on) {
@@ -67,7 +86,7 @@ EditModel pick_edit_model(std::string_view model, const EditLoaded& on) {
         {M::kQwenEdit, on.qwen_edit, "", true},
         {M::kFluxKontext, on.flux_kontext, "", true},
     }};
-    return pick(model, table, M::kNone);
+    return pick(model, table, M::kNone, M::kNotLoaded);
 }
 
 }  // namespace locus::server

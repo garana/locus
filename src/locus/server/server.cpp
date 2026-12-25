@@ -336,6 +336,19 @@ void set_parse_error(http::ServerResponse& res, const std::exception_ptr& e) {
     }
 }
 
+/**
+ * Fills res with the 400 for an image request that names a model this
+ * server has not loaded (i#1793): it never runs on another model.
+ *
+ * @param model The request's `model`.
+ * @param what "image generation" or "image edits".
+ */
+void set_not_loaded(http::ServerResponse& res, const std::string& model,
+                    const char* what) {
+    set_error(res, std::invalid_argument("model \"" + model +
+                                         "\" is not loaded for " + what));
+}
+
 /** @returns The body's `model` when it is a string, else "". */
 std::string body_model(const json& body) {
     if (!body.is_object()) return "";
@@ -5193,6 +5206,9 @@ void OpenAiServer::install_routes() {
             case ImageModel::kPixart:
                 handle_pixart(body, res, ctx);
                 return;
+            case ImageModel::kNotLoaded:
+                set_not_loaded(res, body_model(body), "image generation");
+                return;
             case ImageModel::kJanus:
             case ImageModel::kNone:
                 break;
@@ -5790,6 +5806,9 @@ void OpenAiServer::install_routes() {
             return;
         case EditModel::kFluxKontext:
             handle_flux(body, res, ctx, true);
+            return;
+        case EditModel::kNotLoaded:
+            set_not_loaded(res, body_model(body), "image edits");
             return;
         case EditModel::kNone:
             return;

@@ -129,7 +129,11 @@ output yet (each is a 400).
 ### Image output
 
 `/v1/images/generations` returns one PNG as `b64_json`, from either
-model the server loaded:
+model the server loaded. A request whose `model` names a model (the
+prefixes below) runs on it, or gets a 400 when that model is not
+loaded; it never runs on another one. "Every request" below means
+every request that names no model (or an unknown one, such as
+`dall-e-3`); the same holds for `/v1/images/edits`.
 
 | Model        | Server flag                   | Image               | Extra fields (defaults)                                                                                                   |
 |--------------|-------------------------------|---------------------|---------------------------------------------------------------------------------------------------------------------------|
