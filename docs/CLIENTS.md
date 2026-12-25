@@ -151,7 +151,10 @@ first, so `flux` names FLUX.1 and `qwen-image` names Qwen-Image: with
 only FLUX.2 or only Qwen-Image 2.1 loaded they get a 400; send
 `flux2-...` or `qwen-image-2.1`. "Every request" below means
 every request that names no model (or an unknown one, such as
-`dall-e-3`); the same holds for `/v1/images/edits`.
+`dall-e-3`); the same holds for `/v1/images/edits`. With HiDream-O1's
+edits and FLUX.2, Qwen-Image 2.1 or Ideogram 4.6 loaded (and no
+Qwen-Image-Edit or Kontext), an edit that names no model gets a 400
+that lists the names to send.
 
 | Model        | Server flag                   | Image               | Extra fields (defaults)                                                                                                   |
 |--------------|-------------------------------|---------------------|---------------------------------------------------------------------------------------------------------------------------|

@@ -117,7 +117,9 @@ ImageModel expected_image(const std::string& model, const ImageLoaded& on) {
     for (const auto& n : named) {
         if (starts(model, n.prefix)) return n.loaded ? n.model : M::kNotLoaded;
     }
-    return reference_image("", on);
+    // i#1816: with a model loaded, main's 503 becomes kNeedsName.
+    const M r = reference_image("", on);
+    return r == M::kNone ? M::kNeedsName : r;
 }
 
 EditModel expected_edit(const std::string& model, const EditLoaded& on) {
@@ -136,7 +138,9 @@ EditModel expected_edit(const std::string& model, const EditLoaded& on) {
     for (const auto& n : named) {
         if (starts(model, n.prefix)) return n.loaded ? n.model : M::kNotLoaded;
     }
-    return reference_edit("", on);
+    // i#1816: with a model loaded, main's 503 becomes kNeedsName.
+    const M r = reference_edit("", on);
+    return r == M::kNone ? M::kNeedsName : r;
 }
 
 // Every prefix a route reads, names that hold one prefix inside another
@@ -164,8 +168,14 @@ TEST_CASE("image routes: the generation table follows main and i#1793",
         on.janus = bits & 128u;
         for (const auto& name : kNames) {
             CAPTURE(bits, name);
-            CHECK(locus::server::pick_image_model(name, on) ==
-                  expected_image(name, on));
+            const ImageModel got = locus::server::pick_image_model(name, on);
+            CHECK(got == expected_image(name, on));
+            // Janus or a named row always takes an unnamed request.
+            CHECK(got != ImageModel::kNeedsName);
+        }
+        for (const auto& n : locus::server::image_model_names(on)) {
+            CAPTURE(bits);
+            CHECK(!n.empty());
         }
     }
 }
@@ -180,12 +190,55 @@ TEST_CASE("image routes: the edit table follows main and i#1793",
         on.hidream = bits & 8u;
         on.qwen_edit = bits & 16u;
         on.flux_kontext = bits & 32u;
+        // kNeedsName exactly when HiDream-O1 and one of the first three
+        // are loaded and neither Qwen-Image-Edit nor Kontext is.
+        const bool needs = on.hidream &&
+                           (on.ideogram46 || on.flux2 || on.qwen21) &&
+                           !on.qwen_edit && !on.flux_kontext;
         for (const auto& name : kNames) {
             CAPTURE(bits, name);
             CHECK(locus::server::pick_edit_model(name, on) ==
                   expected_edit(name, on));
         }
+        CAPTURE(bits);
+        CHECK((locus::server::pick_edit_model("", on) ==
+               EditModel::kNeedsName) == needs);
+        const auto names = locus::server::edit_model_names(on);
+        for (const auto& n : names) {
+            CHECK(!n.empty());
+        }
+        if (needs) {
+            CHECK(names.size() >= 2);
+        }
     }
+}
+
+TEST_CASE("image routes: the needs-a-name 400 lists the loaded names",
+          "[server][image_routes]") {
+    using locus::server::edit_model_names;
+    using locus::server::name_one_of;
+    using locus::server::pick_edit_model;
+    // i#1816: HiDream-O1 and FLUX.2 klein, no Qwen-Image-Edit or
+    // Kontext: an unnamed edit is a 400 that lists both, a named one
+    // runs.
+    EditLoaded on;
+    on.hidream = true;
+    on.flux2 = true;
+    CHECK(pick_edit_model("", on) == EditModel::kNeedsName);
+    CHECK(pick_edit_model("dall-e-2", on) == EditModel::kNeedsName);
+    CHECK(pick_edit_model("flux2-klein", on) == EditModel::kFlux2);
+    CHECK(pick_edit_model("hidream-o1", on) == EditModel::kHidream);
+    CHECK(name_one_of(edit_model_names(on)) ==
+          R"(send a name that starts with "flux2" or "hidream")");
+    // Three loaded: commas, then "or"; Qwen-Image-Edit, which has no
+    // name, never shows.
+    on.ideogram46 = true;
+    CHECK(name_one_of(edit_model_names(on)) ==
+          R"(send a name that starts with "ideogram", "flux2" or "hidream")");
+    on.qwen_edit = true;
+    CHECK(pick_edit_model("", on) == EditModel::kQwenEdit);
+    CHECK(edit_model_names(on).size() == 3);
+    CHECK(name_one_of({"flux"}) == R"(send a name that starts with "flux")");
 }
 
 TEST_CASE("image routes: a few picks by hand", "[server][image_routes]") {

@@ -1,13 +1,16 @@
 #pragma once
 
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace locus::server {
 
 /** The model a /v1/images/generations request runs on (i#1759). */
 enum class ImageModel {
-    kNone,       ///< no image model loaded, or none takes it: a 503
+    kNone,       ///< no image model loaded: a 503
     kNotLoaded,  ///< the request names a model that is not loaded: a 400
+    kNeedsName,  ///< models loaded, none takes unnamed requests: a 400
     kIdeogram46,
     kQwen21,
     kFlux2,
@@ -41,15 +44,23 @@ struct ImageLoaded {
  *
  * @param model The request's `model`, or "" when it has none or the
  *     body is not JSON.
- * @returns The model; kNone (a 503) when none is loaded or none takes
- *     it; kNotLoaded (a 400).
+ * @returns The model; kNone (a 503) when none is loaded; kNotLoaded
+ *     (a 400); kNeedsName (a 400) when none takes an unnamed request,
+ *     which this table never gives today (Janus takes every one).
  */
 ImageModel pick_image_model(std::string_view model, const ImageLoaded& on);
 
+/**
+ * @returns The prefixes of the loaded generation models, in priority
+ *     order; Janus has none and is left out.
+ */
+std::vector<std::string_view> image_model_names(const ImageLoaded& on);
+
 /** The model a /v1/images/edits request runs on (i#1759). */
 enum class EditModel {
-    kNone,       ///< no edit model loaded, or none takes it: a 503
+    kNone,       ///< no edit model loaded: a 503
     kNotLoaded,  ///< the request names a model that is not loaded: a 400
+    kNeedsName,  ///< models loaded, none takes unnamed edits: a 400
     kIdeogram46,
     kFlux2,
     kQwen21,
@@ -78,9 +89,26 @@ struct EditLoaded {
  * them, and they take what is left.
  *
  * @param model The request's `model`, or "" (none, or not JSON).
- * @returns The model; kNone (a 503) when none is loaded or none takes
- *     it; kNotLoaded (a 400) for a named model that cannot edit here.
+ * @returns The model; kNone (a 503) when none is loaded; kNotLoaded
+ *     (a 400) for a named model that cannot edit here; kNeedsName (a
+ *     400) when HiDream-O1 and another of the first three are loaded,
+ *     so no model takes an unnamed edit (i#1816).
  */
 EditModel pick_edit_model(std::string_view model, const EditLoaded& on);
+
+/**
+ * @returns The prefixes of the loaded edit models, in priority order;
+ *     Qwen-Image-Edit and FLUX.1 Kontext have none and are left out.
+ */
+std::vector<std::string_view> edit_model_names(const EditLoaded& on);
+
+/**
+ * The end of a kNeedsName 400: `send a name that starts with "flux2"
+ * or "hidream"` (one name alone, two joined by "or", more as "a", "b"
+ * or "c").
+ * @param names Prefixes from image_model_names or edit_model_names.
+ * @returns The text.
+ */
+std::string name_one_of(const std::vector<std::string_view>& names);
 
 }  // namespace locus::server

@@ -5122,6 +5122,68 @@ TEST_CASE("images edits endpoint routes to flux2 klein",
     std::filesystem::remove_all(dir);
 }
 
+// i#1816: HiDream-O1 (with its vision tower) and FLUX.2 klein both
+// edit, and neither takes an unnamed edit: a 400 that names both, not
+// the 503 "not configured". A named edit still reaches its model.
+TEST_CASE("images edits: two edit models and no name is a 400",
+          "[server][image][hidream][flux2][e2e]") {
+    const std::string m = std::string(LOCUS_SOURCE_DIR) + "/tests/models/";
+    const std::string path = m + "hidream-o1-2block-bf16.gguf";
+    const std::vector<std::string> parts = {"flux2-klein-text-10l-bf16.gguf",
+                                            "flux2-klein-1x1-bf16.gguf",
+                                            "flux2-klein-vae.gguf"};
+    if (!std::filesystem::exists(path)) {
+        SKIP("hidream-o1-2block-bf16.gguf absent");
+    }
+    for (const auto& f : parts) {
+        if (!std::filesystem::exists(m + f)) SKIP(f + " absent");
+    }
+    auto g = locus::gguf::GgufFile::open(path);
+    if (!locus::image::Qwen3Vision::present(g)) {
+        SKIP("hidream-o1-2block-bf16.gguf has no vision tower");
+    }
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("locus-edit-name-dir-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    for (const auto& f : parts) {
+        std::filesystem::create_symlink(m + f, dir / f);
+    }
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::tokenizer_from_gguf(g);
+    locus::server::OpenAiServer::Options o;
+    o.model_path = path;
+    o.image_model_dir = dir.string();
+    TestServer ts(model, *tok, o);
+    httplib::Client c("127.0.0.1", ts.port);
+    c.set_read_timeout(600, 0);
+    c.set_write_timeout(600, 0);
+    const std::string img = golden_png_b64();
+    json body = {{"prompt", "Make the apple blue"},
+                 {"image", json::array({img, img})},
+                 {"size", "64x64"},
+                 {"steps", 1}};
+    {
+        auto res = c.Post("/v1/images/edits", body.dump(), "application/json");
+        REQUIRE_RES(res);
+        CHECK(res->status == 400);
+        CHECK(json::parse(res->body)["error"]["message"] ==
+              R"(image edits need a model here: send a name that starts )"
+              R"(with "flux2" or "hidream")");
+    }
+    {
+        // Named: FLUX.2's own answer (the 400 on its 1x1 test weights,
+        // as in the FLUX.2 edit test above).
+        body["model"] = "flux2-klein";
+        auto res = c.Post("/v1/images/edits", body.dump(), "application/json");
+        REQUIRE_RES(res);
+        INFO(res->body.substr(0, 300));
+        CHECK(res->status == 400);
+        CHECK(res->body.find("taps") != std::string::npos);
+    }
+    std::filesystem::remove_all(dir);
+}
+
 // i#1546: an --image-model folder with an ideogram46 GGUF serves
 // Ideogram 4.6 dev (links to the small test parts) and lists "image":
 // bad requests are 400s (no prompt, n 2, a size the reference refuses,

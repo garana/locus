@@ -5275,6 +5275,11 @@ void OpenAiServer::install_routes() {
             case ImageModel::kNotLoaded:
                 set_not_loaded(res, body_model(body), "image generation");
                 return;
+            case ImageModel::kNeedsName:
+                set_error(res, std::invalid_argument(
+                                   "image generation needs a model here: " +
+                                   name_one_of(image_model_names(on))));
+                return;
             case ImageModel::kJanus:
             case ImageModel::kNone:
                 break;
@@ -5877,6 +5882,13 @@ void OpenAiServer::install_routes() {
             return;
         case EditModel::kNotLoaded:
             set_not_loaded(res, body_model(body), "image edits");
+            return;
+        case EditModel::kNeedsName:
+            // HiDream-O1 and another edit model: neither takes an
+            // unnamed edit (i#1816).
+            set_error(res, std::invalid_argument(
+                               "image edits need a model here: " +
+                               name_one_of(edit_model_names(on))));
             return;
         case EditModel::kNone:
             return;
