@@ -226,6 +226,11 @@ void make_state();
  *     decline the model. Before that device's State exists (the first
  *     matvec on a thread, a check at load), the State is made here: the
  *     caller is about to use it anyway, and the limit must be known.
+ *     That only happens from a caller that holds no lock: the forwards
+ *     and the MoE route call state() before they check, so their slot
+ *     is set. If the device cannot start, state() throws here, as the
+ *     caller's own state() would; callers run only with the Vulkan
+ *     backend picked.
  */
 bool gpu_bytes_fit(std::uint64_t bytes) {
     const int d = current_device();
