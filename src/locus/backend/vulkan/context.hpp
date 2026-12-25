@@ -334,7 +334,9 @@ class VulkanContext {
 
     /**
      * Lowers the group limits for tests, each to at most the device's;
-     * {0, 0, 0} restores the device's.
+     * {0, 0, 0} restores the device's. row_groups_z() is fixed when the
+     * pipelines are built: an x limit below it makes matvec_grid's
+     * slices too wide, so set set_row_groups_z_for_test first.
      * @param lim The limits on x, y and z.
      */
     void set_max_groups_for_test(std::array<std::uint32_t, 3> lim);
