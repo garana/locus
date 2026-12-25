@@ -85,6 +85,28 @@ std::size_t cached_weight_bytes();
 std::size_t wrapped_weight_count();
 
 /**
+ * Frees each scratch buffer of the per-op paths (conv2d's, attention's,
+ * the matvec's x and out) that holds more than keep bytes; the next call
+ * that needs it grows it again. Those buffers only grow, so one 1024 px
+ * VAE decode kept about 1 GB for the life of the process (i#1705). The
+ * server calls it after each image, edit or video request. Takes
+ * device_mutex(); a no-op before any Metal context exists.
+ * @param keep The largest buffer left in place, in bytes.
+ */
+void trim_scratch(std::size_t keep = std::size_t{64} << 20);
+
+/** @returns The bytes of those scratch buffers (tests). */
+std::size_t scratch_bytes();
+
+/**
+ * One module's part of trim_scratch: frees its scratch buffers over
+ * keep bytes. The caller holds device_mutex().
+ * @returns The bytes its scratch buffers still hold.
+ */
+std::size_t trim_conv_scratch(Context& ctx, std::size_t keep);
+std::size_t trim_attention_scratch(Context& ctx, std::size_t keep);
+
+/**
  * Records out[out_off + r] (+)= dot(row r of the matrix, x[x_off ..])
  * for r < rows into ctx's open batch (or runs it alone): the forward's
  * building block. The caller holds device_mutex().

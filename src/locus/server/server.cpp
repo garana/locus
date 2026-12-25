@@ -6291,9 +6291,20 @@ void OpenAiServer::install_routes() {
             case Route::kRerank:      handle_rerank(req, res, ctx); break;
             case Route::kClassify:    handle_classify(req, res, ctx); break;
             case Route::kAudioSpeech: handle_audio(req, res, ctx); break;
-            case Route::kImages:      handle_images(req, res, ctx); break;
-            case Route::kImageEdits:  handle_edits(req, res, ctx); break;
-            case Route::kVideos:      handle_videos(req, res, ctx); break;
+            // After an image, edit or video request, the per-op Metal
+            // scratch over 64 MB is freed (i#1705).
+            case Route::kImages:
+                handle_images(req, res, ctx);
+                backend::metal::trim_scratch();
+                break;
+            case Route::kImageEdits:
+                handle_edits(req, res, ctx);
+                backend::metal::trim_scratch();
+                break;
+            case Route::kVideos:
+                handle_videos(req, res, ctx);
+                backend::metal::trim_scratch();
+                break;
             case Route::kVideoById:   handle_video_by_id(req, res); break;
             case Route::kVideoContent:
                 handle_video_content(req, res);

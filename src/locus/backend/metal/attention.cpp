@@ -32,7 +32,22 @@ void grow(Context& ctx, Context::Buffer& b, std::size_t bytes) {
     }
 }
 
+AttnScratch& attn_scratch() {
+    static AttnScratch s;
+    return s;
+}
+
 }  // namespace
+
+std::size_t trim_attention_scratch(Context& ctx, std::size_t keep) {
+    AttnScratch& s = attn_scratch();
+    std::size_t held = 0;
+    for (Context::Buffer* b : {&s.q, &s.k, &s.v, &s.out}) {
+        if (b->handle != nullptr && b->bytes > keep) ctx.free(*b);
+        held += b->handle != nullptr ? b->bytes : 0;
+    }
+    return held;
+}
 
 bool attention(std::span<const float> q, std::uint32_t nq,
                std::span<const float> k, std::span<const float> v,
@@ -54,7 +69,7 @@ bool attention(std::span<const float> q, std::uint32_t nq,
     }
     std::lock_guard lk(device_mutex());
     Context& ctx = Context::get();
-    static AttnScratch s;
+    AttnScratch& s = attn_scratch();
     grow(ctx, s.q, q.size_bytes());
     grow(ctx, s.k, k.size_bytes());
     grow(ctx, s.v, v.size_bytes());
