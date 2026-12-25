@@ -104,6 +104,11 @@ int LoopServer::start() {
     } else {
         max_conns_ = static_cast<std::size_t>(cfg_.max_connections);
     }
+    // i#1811: head checks may use at most half the workers.
+    // Both are set before any worker starts (the thread start orders
+    // them), and never change after.
+    n_workers_ = static_cast<std::size_t>(n);
+    head_bound_ = std::max<std::size_t>(1, n_workers_ / 2);
     workers_.reserve(static_cast<std::size_t>(n));
     for (int i = 0; i < n; ++i) {
         workers_.emplace_back([this] { worker_loop(); });
@@ -138,6 +143,7 @@ void LoopServer::stop() {
     {
         std::lock_guard<std::mutex> lk(jobs_mu_);
         jobs_.clear();  // their clients are gone
+        head_jobs_.clear();
     }
     jobs_cv_.notify_all();
     for (auto& t : workers_) {
@@ -473,11 +479,11 @@ void LoopServer::queue_head_stage(Request&& head,
                                   std::shared_ptr<LoopReply> reply) {
     {
         std::lock_guard<std::mutex> lk(jobs_mu_);
-        // At the front: one helper call, and its client waits on it
-        // before it can send the body (i#1677).
+        // Its own FIFO queue, taken before the handlers: its client waits
+        // on it before it can send the body (i#1677, i#1811).
         Job job{std::move(head), std::move(reply), nullptr};
         job.head_stage = true;
-        jobs_.push_front(std::move(job));
+        head_jobs_.push_back(std::move(job));
     }
     jobs_cv_.notify_one();
 }
@@ -509,27 +515,59 @@ void LoopServer::run_head_stage(const Request& head,
 
 void LoopServer::worker_loop() {
     sys::set_thread_name("locus-http");
+    // A head check may run when one waits and fewer than head_bound_ run
+    // (i#1811: slow checks cannot take every worker). Call with jobs_mu_.
+    const auto head_ready = [this] {
+        return !head_jobs_.empty() && head_running_ < head_bound_;
+    };
     for (;;) {
         Job job;
         {
             std::unique_lock<std::mutex> lk(jobs_mu_);
-            jobs_cv_.wait(lk, [this] {
-                return stopping_.load() || !jobs_.empty();
+            jobs_cv_.wait(lk, [&] {
+                return stopping_.load() || !jobs_.empty() || head_ready();
             });
-            if (jobs_.empty()) {
+            bool take_head = head_ready();
+            // One worker: a check and a handler take turns when both
+            // wait, so neither queue starves the other.
+            if (take_head && !jobs_.empty() && n_workers_ == 1 &&
+                last_was_head_) {
+                take_head = false;
+            }
+            if (take_head) {
+                job = std::move(head_jobs_.front());
+                head_jobs_.pop_front();
+                ++head_running_;
+            } else if (!jobs_.empty()) {
+                job = std::move(jobs_.front());
+                jobs_.pop_front();
+            } else {
                 return;  // stopping
             }
-            job = std::move(jobs_.front());
-            jobs_.pop_front();
+            last_was_head_ = take_head;
+        }
+        if (job.head_stage) {
+            // The slot frees on every exit (answer, throw, cancelled),
+            // and a waiting check may then start.
+            struct Slot {
+                LoopServer* s;
+                ~Slot() {
+                    {
+                        std::lock_guard<std::mutex> lk(s->jobs_mu_);
+                        --s->head_running_;
+                    }
+                    s->jobs_cv_.notify_one();
+                }
+            } slot{this};
+            if (!job.reply->cancelled()) {
+                run_head_stage(job.req, job.reply);
+            }
+            continue;
         }
         if (job.reply->cancelled()) {
             continue;
         }
-        if (job.head_stage) {
-            run_head_stage(job.req, job.reply);
-        } else {
-            serve(job.req, job.reply, std::move(job.head_ctx));
-        }
+        serve(job.req, job.reply, std::move(job.head_ctx));
     }
 }
 

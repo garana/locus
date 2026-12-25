@@ -36,7 +36,12 @@ namespace locus::http {
  *   once and never stream, as a wait there stalls every connection
  *   (locus-server keeps only /health on it);
  * - a request whose body is still to come runs its head stage first,
- *   as a job at the front of the pool, before its body is read (i#1677):
+ *   as a job in a FIFO queue that workers take before the handlers,
+ *   before its body is read (i#1677). At most max(1, workers / 2)
+ *   checks run at once, so slow (uncached) checks leave workers for
+ *   handlers; with one worker, checks and handlers take turns
+ *   (i#1811). Waiting checks have paused deadlines, so their count is
+ *   bounded by max_connections, not by time. On its answer,
  *   a reject is written, then a lingering close (our side shut down,
  *   up to 64 KiB or 1 s of its body read and dropped); an accept sends
  *   100-continue if asked and reads the body, the handler then getting
@@ -172,6 +177,13 @@ class LoopServer : public Service {
     std::mutex jobs_mu_;
     std::condition_variable jobs_cv_;
     std::deque<Job> jobs_;
+    /** Head checks (i#1811), FIFO, taken before jobs_; under jobs_mu_. */
+    std::deque<Job> head_jobs_;
+    std::size_t head_running_ = 0;  ///< head checks running now
+    /** Most head checks at once: max(1, workers / 2), set at start. */
+    std::size_t head_bound_ = 1;
+    std::size_t n_workers_ = 0;  ///< the pool size, set at start
+    bool last_was_head_ = false;  ///< one worker: checks and jobs alternate
 
     std::mutex wait_mu_;
     std::condition_variable wait_cv_;
