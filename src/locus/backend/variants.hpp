@@ -390,6 +390,26 @@ void cuda_linear_tokens(const Mat& w, std::span<const float> x,
                         std::uint32_t n, std::span<float> out);
 
 /**
+ * Multi-head attention without a mask on CUDA (i#1643), for the dense
+ * image encoders: q, k and v go to CudaSeq scratch slots (never the
+ * weight pool, so temporary host buffers are fine), then the strided
+ * batched GEMM, softmax and GEMM of CudaSeq::cross_attention, then out
+ * comes back.
+ *
+ * @param q nq token rows of heads * hd floats (head h at h * hd).
+ * @param k nk token rows, the same layout.
+ * @param v nk token rows, the same layout.
+ * @param out nq token rows of heads * hd floats.
+ * @returns false (out untouched) on a non-CUDA build, no usable device
+ *     or a head width over 256: the caller attends on the CPU.
+ * @throws std::invalid_argument on short spans.
+ */
+bool cuda_attention(std::span<const float> q, std::uint32_t nq,
+                    std::span<const float> k, std::span<const float> v,
+                    std::uint32_t nk, std::uint32_t heads, std::uint32_t hd,
+                    std::span<float> out);
+
+/**
  * Multi-head attention without a mask on the GPU, in one batch:
  * S_h = Q_h K_h^T / sqrt(hd), a softmax per row, O_h = P_h V_h. The
  * operands go to scratch buffers rewritten every call (never the weight

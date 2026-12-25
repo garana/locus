@@ -103,6 +103,13 @@ void matvec_batch_cuda(const Mat& w, std::span<const float> x_batch,
     matvec_batch_scalar(w, x_batch, out_batch, n);
 }
 
+bool cuda_attention(std::span<const float>, std::uint32_t,
+                    std::span<const float>, std::span<const float>,
+                    std::uint32_t, std::uint32_t, std::uint32_t,
+                    std::span<float>) {
+    return false;
+}
+
 void cuda_linear_tokens(const Mat& w, std::span<const float> x,
                         std::uint32_t n, std::span<float> out) {
     for (std::uint32_t t = 0; t < n; ++t) {

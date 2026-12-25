@@ -698,4 +698,34 @@ void CudaSeq::gated_add(Rows x, Rows y, std::uint32_t n, std::uint32_t d,
     check(cuda_ok(cudaGetLastError()), "gated_add");
 }
 
+bool cuda_attention(std::span<const float> q, std::uint32_t nq,
+                    std::span<const float> k, std::span<const float> v,
+                    std::uint32_t nk, std::uint32_t heads, std::uint32_t hd,
+                    std::span<float> out) {
+    const std::size_t w = std::size_t{heads} * hd;
+    if (q.size() < nq * w || k.size() < nk * w || v.size() < nk * w ||
+        out.size() < nq * w) {
+        throw std::invalid_argument("cuda_attention: short span");
+    }
+    if (nq == 0 || nk == 0 || heads == 0 || hd == 0 || hd > kAttnHdMax ||
+        !CudaSeq::available()) {
+        return false;
+    }
+    // Slots 0 to 3: q, k, v, out; slot 4 the score rows, which
+    // cross_attention sizes and fills a block of queries at a time.
+    CudaSeq seq;
+    const auto width = static_cast<std::uint32_t>(w);
+    seq.reserve(0, nq * w);
+    seq.reserve(1, nk * w);
+    seq.reserve(2, nk * w);
+    seq.reserve(3, nq * w);
+    seq.write(0, 0, q.first(nq * w));
+    seq.write(1, 0, k.first(nk * w));
+    seq.write(2, 0, v.first(nk * w));
+    seq.cross_attention({0, 0, width}, nq, {1, 0, width}, {2, 0, width}, nk,
+                        {3, 0, width}, heads, hd, 5, 6, 4);
+    seq.read(3, 0, out.first(nq * w));
+    return true;
+}
+
 }  // namespace locus::backend

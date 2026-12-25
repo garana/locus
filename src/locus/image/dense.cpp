@@ -101,6 +101,12 @@ void attention(const backend::Ops& given, std::span<const float> q,
         backend::metal::attention(q, nq, k, v, nk, heads, hd, out)) {
         return;
     }
+    // The CUDA image ops too, from scratch slots (i#1643); before the
+    // host head planes, which it does not need.
+    if (&given == &backend::cuda_image_ops() &&
+        backend::cuda_attention(q, nq, k, v, nk, heads, hd, out)) {
+        return;
+    }
     const std::uint32_t w = heads * hd;
     std::vector<float> kh(std::size_t{heads} * nk * hd),
         vt(std::size_t{heads} * hd * nk);
