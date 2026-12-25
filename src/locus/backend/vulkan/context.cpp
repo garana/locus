@@ -1272,6 +1272,9 @@ struct VulkanContext::Impl {
         VkBuffer stage_buf = VK_NULL_HANDLE;
         VkDeviceMemory stage_mem = VK_NULL_HANDLE;
         VkDeviceSize stage_bytes = 0;
+        /** In mappable memory because its staging buffer could not be
+         *  allocated, not because the device is full (i#1686). */
+        bool staging_failed = false;
     };
 
     /**
@@ -1322,6 +1325,29 @@ struct VulkanContext::Impl {
     /** fail_begins_for_test: begin_batch command buffers left to fail
      *  to begin. */
     int fail_begins = 0;
+    /** fail_staging_for_test: staging allocations left to fail. */
+    int fail_staging = 0;
+    /**
+     * The staging bytes a batch may hold in flight (i#1686): past it,
+     * pending copies go in a one-shot submit and their staging is freed
+     * at once. LOCUS_VK_STAGE_CAP_MB, default 256 MB; set_stage_cap_for
+     * _test overrides.
+     */
+    VkDeviceSize stage_cap = [] {
+        const char* mb = std::getenv("LOCUS_VK_STAGE_CAP_MB");
+        const unsigned long long v =
+            mb != nullptr ? std::strtoull(mb, nullptr, 10) : 0;
+        return static_cast<VkDeviceSize>(v != 0 ? v : 256) << 20;
+    }();
+    /** Staging bytes held now (pending and in flight), and their high
+     *  water mark (stage_peak_bytes). */
+    VkDeviceSize staged_bytes = 0;
+    VkDeviceSize stage_peak = 0;
+    /** Staging bytes of the copies recorded in the open batch. */
+    VkDeviceSize inflight_bytes = 0;
+    /** A weight fell back to mappable memory after a staging failure
+     *  (logged once). */
+    bool staging_fallback_logged = false;
     /** The heap of the memory type make_buffer last allocated from;
      *  ~0u before the first buffer (i#364). */
     std::uint32_t buffer_heap = ~0u;
@@ -1835,10 +1861,14 @@ struct VulkanContext::Impl {
      *
      * @param size The bytes.
      * @param kind What it holds (weights or a table).
+     * @param staging_failed Set when the device buffer fit but its
+     *     staging buffer did not (i#1686): the device is not full.
      * @returns The buffer, or one with no `buf` when either allocation
      *     fails (out of device memory), with nothing left behind.
      */
-    HostBuffer make_local(VkDeviceSize size, MemKind kind) {
+    HostBuffer make_local(VkDeviceSize size, MemKind kind,
+                          bool& staging_failed) {
+        staging_failed = false;
         HostBuffer b;
         b.kind = kind;
         b.local = true;
@@ -1897,21 +1927,50 @@ struct VulkanContext::Impl {
                   b.bytes)) {
             return HostBuffer{};
         }
-        if (!make(VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                  b.stage_buf, b.stage_mem, stage_alloc) ||
-            vkMapMemory(device, b.stage_mem, 0, VK_WHOLE_SIZE, 0, &b.map) !=
-                VK_SUCCESS) {
-            if (b.stage_mem != VK_NULL_HANDLE) {
+        // The staging buffer, mapped; false (nothing kept) on failure.
+        const auto make_stage = [&] {
+            if (fail_staging > 0) {
+                --fail_staging;  // fail_staging_for_test
+                return false;
+            }
+            if (!make(VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      b.stage_buf, b.stage_mem, stage_alloc)) {
+                return false;
+            }
+            if (vkMapMemory(device, b.stage_mem, 0, VK_WHOLE_SIZE, 0,
+                            &b.map) != VK_SUCCESS) {
                 vkFreeMemory(device, b.stage_mem, nullptr);
                 vkDestroyBuffer(device, b.stage_buf, nullptr);
+                b.stage_buf = VK_NULL_HANDLE;
+                b.stage_mem = VK_NULL_HANDLE;
+                b.map = nullptr;
+                return false;
             }
+            return true;
+        };
+        // Bound the staging held (i#1686): past the cap, the copies not
+        // yet recorded go now and free their staging.
+        if (staged_bytes + size > stage_cap) {
+            flush_pending_now();
+        }
+        // A failed staging allocation may be host memory that pending
+        // staging holds: flush that and try once more.
+        bool staged = make_stage();
+        if (!staged && !pending_stage.empty()) {
+            flush_pending_now();
+            staged = make_stage();
+        }
+        if (!staged) {
             vkFreeMemory(device, b.mem, nullptr);
             vkDestroyBuffer(device, b.buf, nullptr);
+            staging_failed = true;
             return HostBuffer{};
         }
         b.stage_bytes = size;
+        staged_bytes += size;
+        stage_peak = std::max(stage_peak, staged_bytes);
         local_allocated += b.bytes;
         gpu_metrics(GpuApi::kVulkan)
             .add_bytes(kind, static_cast<std::int64_t>(b.bytes));
@@ -1929,6 +1988,7 @@ struct VulkanContext::Impl {
     void drop_stage(HostBuffer& hb) {
         if (hb.stage_buf != VK_NULL_HANDLE) {
             free_stage(hb.stage_buf, hb.stage_mem);
+            staged_bytes -= hb.stage_bytes;
         }
         hb.stage_buf = VK_NULL_HANDLE;
         hb.stage_mem = VK_NULL_HANDLE;
@@ -1942,6 +2002,87 @@ struct VulkanContext::Impl {
             drop_stage(*hb);
         }
         stage_in_flight.clear();
+        inflight_bytes = 0;
+    }
+
+    /**
+     * Copies every pending staged buffer into its local one in a
+     * one-shot command buffer, submitted and waited for now, then frees
+     * their staging (i#1686). It runs ahead of the open batch, which is
+     * submitted later on the same queue: queue submission order plus
+     * the transfer-to-compute barrier here make the copies visible to
+     * that batch's dispatches. That holds only because both go to the
+     * one queue; a separate transfer queue would need a semaphore.
+     * A pending buffer is always filled already: create_buffer's
+     * callers fill a weight or table buffer before the next context
+     * call.
+     * @throws std::runtime_error when the submit fails; the buffers then
+     *     stay pending, their staging kept, for the next record.
+     */
+    void flush_pending_now() {
+        if (pending_stage.empty()) {
+            return;
+        }
+        VkCommandBufferAllocateInfo cba{};
+        cba.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cba.commandPool = pool;
+        cba.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cba.commandBufferCount = 1;
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        check(vkAllocateCommandBuffers(device, &cba, &cb),
+              "allocate command buffer");
+        ++live_cmds;
+        VkFence fence = VK_NULL_HANDLE;
+        // Frees the command buffer and fence however this ends; after a
+        // submit, only once the queue no longer reads the buffer.
+        struct Cleanup {
+            Impl& im;
+            VkCommandBuffer& cb;
+            VkFence& fence;
+            bool submitted = false;
+            ~Cleanup() {
+                if (submitted && fence != VK_NULL_HANDLE) {
+                    vkWaitForFences(im.device, 1, &fence, VK_TRUE,
+                                    UINT64_MAX);
+                }
+                if (fence != VK_NULL_HANDLE) {
+                    vkDestroyFence(im.device, fence, nullptr);
+                }
+                vkFreeCommandBuffers(im.device, im.pool, 1, &cb);
+                --im.live_cmds;
+            }
+        } cleanup{*this, cb, fence};
+        VkCommandBufferBeginInfo cbb{};
+        cbb.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbb.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(vkBeginCommandBuffer(cb, &cbb), "begin cmd");
+        for (HostBuffer* hb : pending_stage) {
+            const VkBufferCopy region{0, 0, hb->stage_bytes};
+            vkCmdCopyBuffer(cb, hb->stage_buf, hb->buf, 1, &region);
+        }
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb,
+                             0, nullptr, 0, nullptr);
+        check(vkEndCommandBuffer(cb), "end cmd");
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        check(vkCreateFence(device, &fci, nullptr, &fence), "create fence");
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb;
+        check(vkQueueSubmit(queue, 1, &si, fence), "submit");
+        cleanup.submitted = true;
+        check(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX),
+              "wait fence");
+        for (HostBuffer* hb : pending_stage) {
+            drop_stage(*hb);
+        }
+        pending_stage.clear();
     }
 
     /** Command buffers allocated and not yet freed (batch_cmd), for
@@ -1962,6 +2103,7 @@ struct VulkanContext::Impl {
         pending_stage.insert(pending_stage.end(), stage_in_flight.begin(),
                              stage_in_flight.end());
         stage_in_flight.clear();
+        inflight_bytes = 0;
     }
 
     /**
@@ -1971,13 +2113,25 @@ struct VulkanContext::Impl {
      * batch completes (finish_staged frees it and clears `map`: a local
      * buffer is written once), or go back to pending_stage if it is
      * abandoned, so an abandoned batch never leaves a buffer unfilled.
+     * When the batch would then hold more staging than stage_cap, the
+     * copies go in a one-shot submit instead (flush_pending_now), so a
+     * first forward never holds staging for the whole model (i#1686).
      */
     void record_staged() {
+        VkDeviceSize pending_bytes = 0;
+        for (const HostBuffer* hb : pending_stage) {
+            pending_bytes += hb->stage_bytes;
+        }
+        if (inflight_bytes + pending_bytes > stage_cap) {
+            flush_pending_now();
+            return;
+        }
         for (HostBuffer* hb : pending_stage) {
             const VkBufferCopy region{0, 0, hb->stage_bytes};
             vkCmdCopyBuffer(batch_cmd, hb->stage_buf, hb->buf, 1, &region);
             stage_in_flight.push_back(hb);
         }
+        inflight_bytes += pending_bytes;
         pending_stage.clear();
         VkMemoryBarrier mb{};
         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -1994,16 +2148,29 @@ struct VulkanContext::Impl {
             --fail_allocations;
             throw std::runtime_error("vulkan: allocate memory");
         }
+        bool staging_failed = false;
         if (split_memory &&
             (kind == MemKind::kWeights || kind == MemKind::kTable)) {
-            HostBuffer lb = make_local(size, kind);
+            HostBuffer lb = make_local(size, kind, staging_failed);
             if (lb.buf != VK_NULL_HANDLE) {
                 return lb;
             }
-            // The device's memory is full: mappable memory, as before.
+            // The device's memory is full, or the host refused the
+            // staging buffer: mappable memory, as before.
         }
         HostBuffer b;
         b.kind = kind;
+        b.staging_failed = staging_failed;
+        if (staging_failed && !staging_fallback_logged) {
+            // It stays in mappable memory until it is evicted and
+            // loaded again; the next weights still try the device.
+            staging_fallback_logged = true;
+            std::fprintf(stderr,
+                         "locus: vulkan: no host memory for a %llu-byte "
+                         "staging buffer; that weight stays in system "
+                         "memory (later weights still go to the GPU)\n",
+                         static_cast<unsigned long long>(size));
+        }
         VkBufferCreateInfo bci{};
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bci.size = size;
@@ -2223,7 +2390,10 @@ struct VulkanContext::Impl {
         if (b.local) {
             // Still staged: off its list, with its staging buffer.
             std::erase(pending_stage, &b);
-            std::erase(stage_in_flight, &b);
+            if (std::erase(stage_in_flight, &b) > 0 &&
+                b.stage_buf != VK_NULL_HANDLE) {
+                inflight_bytes -= b.stage_bytes;
+            }
             drop_stage(b);
             if (b.mem != VK_NULL_HANDLE) {
                 local_allocated -= b.bytes;
@@ -2379,6 +2549,30 @@ bool VulkanContext::device_local_weights() const {
 
 bool VulkanContext::device_local(Buffer b) const {
     return static_cast<const Impl::HostBuffer*>(b.impl)->local;
+}
+
+bool VulkanContext::staging_failed(Buffer b) const {
+    return static_cast<const Impl::HostBuffer*>(b.impl)->staging_failed;
+}
+
+void VulkanContext::fail_staging_for_test(int n) {
+    impl_->fail_staging = n;
+}
+
+void VulkanContext::set_stage_cap_for_test(std::size_t bytes) {
+    impl_->stage_cap = bytes;
+}
+
+std::size_t VulkanContext::stage_cap() const {
+    return static_cast<std::size_t>(impl_->stage_cap);
+}
+
+std::size_t VulkanContext::stage_peak_bytes() const {
+    return static_cast<std::size_t>(impl_->stage_peak);
+}
+
+void VulkanContext::reset_stage_peak_for_test() {
+    impl_->stage_peak = impl_->staged_bytes;
 }
 
 bool VulkanContext::timestamps() const {
@@ -2997,6 +3191,12 @@ void VulkanContext::set_max_groups_for_test(std::array<std::uint32_t, 3>) {
 }
 bool VulkanContext::device_local_weights() const { no_kernels(); }
 bool VulkanContext::device_local(Buffer) const { no_kernels(); }
+bool VulkanContext::staging_failed(Buffer) const { no_kernels(); }
+void VulkanContext::fail_staging_for_test(int) { no_kernels(); }
+void VulkanContext::set_stage_cap_for_test(std::size_t) { no_kernels(); }
+std::size_t VulkanContext::stage_cap() const { no_kernels(); }
+std::size_t VulkanContext::stage_peak_bytes() const { no_kernels(); }
+void VulkanContext::reset_stage_peak_for_test() { no_kernels(); }
 bool VulkanContext::moltenvk() const { no_kernels(); }
 bool VulkanContext::timestamps() const { no_kernels(); }
 void VulkanContext::destroy_buffer(Buffer) { no_kernels(); }
