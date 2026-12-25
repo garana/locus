@@ -2034,7 +2034,10 @@ float* vulkan_alloc_kv(std::size_t n_floats) {
                      "memory and attention runs on the CPU. A smaller "
                      "--ctx (the pool's tokens), or --kv-type q8 / q4, "
                      "makes it fit on the GPU.\n",
-                     static_cast<unsigned long long>(bytes >> 20),
+                     // Rounded up, so a pool just past the limit does
+                     // not read as equal to it.
+                     static_cast<unsigned long long>(
+                         (bytes + (std::uint64_t{1} << 20) - 1) >> 20),
                      static_cast<unsigned long long>(limit >> 20));
         return nullptr;
     }
