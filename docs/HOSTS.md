@@ -332,7 +332,7 @@ the CPU. The text encoders of FLUX.2, Qwen-Image 2.1 and Ideogram 4.6
 stay on the CPU. Times of one step, the CPU engine against the CUDA
 engine, the miner stopped; server rows at 512 x 512, warm:
 
-| model file                            | stage                   | on CUDA           | CPU | CUDA |
+| model file                            | stage                   | what runs on CUDA | CPU | CUDA |
 |---------------------------------------|-------------------------|-------------------|-----|------|
 | flux2-klein-1x1-bf16.gguf (1.1 GB)    | DiT step                | whole step        | TBD | TBD  |
 | flux2-klein-vae.gguf                  | VAE decode              | convolutions      | TBD | TBD  |
@@ -354,9 +354,9 @@ full model's step runs each of its blocks the same way.
 Limits on this card:
 
 - The weight pool holds about 80% of the free VRAM. A weight it cannot
-  hold is copied to the card for each call, on every step. No full
-  image DiT fits: PixArt-XL (2.3 GB in F32) and T5-XXL (8.9 GB) do
-  not, and the cut FLUX.2 dev file (2.3 GB) does not.
+  hold is copied to the card for each call, on every step. None of
+  these fits: the PixArt-XL DiT (2.3 GB in F32), the T5-XXL encoder
+  (8.9 GB) and the cut FLUX.2 dev file (2.3 GB).
 - Maxwell has no tensor cores and no fast FP16. From 32 token rows a
   BF16, F16, Q8_0, Q4_K, Q5_K, Q6_K or IQ4_XS linear runs as a
   dequantize to F32 plus a cuBLAS SGEMM (a weight up to 64 M values),
