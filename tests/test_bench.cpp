@@ -1021,6 +1021,61 @@ TEST_CASE("bench: metal decode matvecs at the orpheus shapes",
 // (fully resident). The wall time includes the per-call copies and
 // sync; run it under nsys for kernel-only times. Random bytes with a
 // small f16 at offset 0: values are meaningless, only the time counts.
+// i#1642: BF16 and F16 image-DiT linears (FLUX.2's width 3072) at DiT
+// token counts through cuda_linear_tokens, best of 5. Run once as is
+// (the GEMM from 32 tokens) and once with LOCUS_CUDA_GEMM=0 (the batch
+// kernel, the path before i#1642): the switch is read once a process.
+TEST_CASE("bench: cuda bf16 / f16 linear tokens at DiT shapes",
+          "[.][bench][cuda]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    using TT = locus::gguf::TensorType;
+    std::mt19937 rng(1642);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    WARN("LOCUS_CUDA_GEMM " << (cuda_prefill_gemm_on() ? "on" : "off"));
+    for (const auto& [rows, cols] :
+         {std::pair<std::uint32_t, std::uint32_t>{3072, 3072},
+          {9216, 3072}, {3072, 9216}}) {
+        for (const TT t : {TT::kBF16, TT::kF16}) {
+            std::vector<std::byte> w(std::size_t{rows} * cols * 2);
+            for (std::size_t i = 0; i < w.size(); i += 2) {
+                const float f = 0.05f * dist(rng);
+                std::uint16_t h;
+                if (t == TT::kF16) {
+                    h = f32_to_f16(f);
+                } else {
+                    std::uint32_t u;
+                    std::memcpy(&u, &f, 4);
+                    h = static_cast<std::uint16_t>(u >> 16);
+                }
+                std::memcpy(w.data() + i, &h, 2);
+            }
+            const Mat m{t, w.data(), rows, cols};
+            cuda_pool_reset();
+            for (const std::uint32_t n : {256u, 1024u, 4096u}) {
+                std::vector<float> x(std::size_t{n} * cols),
+                    out(std::size_t{n} * rows);
+                for (auto& v : x) v = dist(rng);
+                cuda_linear_tokens(m, x, n, out);  // upload, warm up
+                double best = 1e300;
+                for (int it = 0; it < 5; ++it) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    cuda_linear_tokens(m, x, n, out);
+                    const std::chrono::duration<double, std::milli> dt =
+                        std::chrono::steady_clock::now() - t0;
+                    best = std::min(best, dt.count());
+                }
+                WARN((t == TT::kBF16 ? "BF16 " : "F16 ")
+                     << rows << "x" << cols << " n " << n << ": " << best
+                     << " ms");
+            }
+        }
+    }
+    cuda_pool_reset();
+    SUCCEED();
+}
+
 TEST_CASE("bench: cuda iq matvec", "[.][bench][cuda]") {
     if (!cuda_backend_usable()) {
         SKIP("no CUDA device or non-CUDA build");
