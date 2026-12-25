@@ -5390,7 +5390,12 @@ bool run_batch_sliced(const Mat& w, std::span<const float> x_batch,
     // (i#1642). A weight the GEMM does not take (past kGemmMaxBytes,
     // LOCUS_CUDA_GEMM=0, no cuBLAS) makes run_tile return false, and
     // the batch kernel below writes all of out_batch.
-    if (is_w16(w.type) && n >= kGemmMinTokens &&
+    // The cheap launch_gemm conditions first, so a weight it refuses
+    // does not stage x twice.
+    if (is_w16(w.type) && n >= kGemmMinTokens && w.cols % 2 == 0 &&
+        std::size_t{w.rows} * w.cols * sizeof(float) <= kGemmMaxBytes &&
+        cuda_prefill_gemm_on() &&
+        !g_gemm_tight.load(std::memory_order_relaxed) &&
         run_tile(w, x_batch, out_batch, w_bytes, n)) {
         return true;
     }
