@@ -2801,6 +2801,9 @@ int OpenAiServer::build_and_start(const std::string& host, int port) {
     // auth cache answers (a scraper's token after its first scrape). A
     // miss goes to the worker pool, so a stream of new tokens cannot
     // hold the acceptor in helper calls; it then needs a free worker.
+    // An entry that expires between this check and the head stage's
+    // resolve (microseconds apart) costs that one request a helper call
+    // on the acceptor; the window is that short, so it stays open.
     cfg.serve_inline = [this](const http::Request& req) {
         if (!auth_ || route_of(req.method, req.path) == Route::kHealth) {
             return true;
