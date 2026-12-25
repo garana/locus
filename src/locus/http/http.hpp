@@ -105,7 +105,8 @@ struct ParseContext {
     std::size_t head_scan = 0;
     std::size_t header_start = 0;
     /** The head once it parsed, so the body phase does not parse it
-     *  again on each feed (head_done; head_req and head_info hold it). */
+     *  again on each feed (head_done; head_req and the body fields
+     *  below hold it). */
     bool head_done = false;
     Request head_req;
     std::size_t body_pos = 0;
