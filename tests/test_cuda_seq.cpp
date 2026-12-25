@@ -15,6 +15,7 @@
 #include "catch_amalgamated.hpp"
 #include "locus/backend/cpu_ops.hpp"
 #include "locus/backend/cuda_seq.hpp"
+#include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
 
 namespace {
@@ -395,6 +396,123 @@ TEST_CASE("CudaSeq runs Q8_0 on f32 activations", "[cuda]") {
         for (std::uint32_t r = 0; r < rows; ++r) {
             REQUIRE(std::abs(double(got[std::size_t{t} * rows + r]) -
                              want[r]) <= tol);
+        }
+    }
+}
+
+// i#1662: on a card the weight pool fills, a CudaSeq buffer that grows
+// evicts cold pool pages (cuda_dev_alloc tries again after making
+// room), and a linear still runs and matches the CPU.
+TEST_CASE("CudaSeq makes room on a card the weight pool fills", "[cuda]") {
+    if (!CudaSeq::available()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    // Ballast: device buffers that fill the card past the pool, freed
+    // at the end.
+    struct Guard {
+        std::vector<float*> ballast;
+        ~Guard() {
+            for (float* p : ballast) locus::backend::cuda_dev_free(p);
+            locus::backend::cuda_pool_reset();
+            locus::backend::cuda_pool_set_budget(0);
+        }
+    } guard;
+    locus::backend::cuda_pool_reset();
+    locus::backend::cuda_pool_set_budget(std::size_t{1} << 40);
+    // 8 unpinned pool pages of 64 MB (F32 weights), then ballast in
+    // 16 MB buffers until less than 160 MB is free: each buffer fits,
+    // so nothing is evicted yet, and the pool's own budget cannot stop
+    // the fill short of the card.
+    const std::uint32_t wr = 2048, wc = 8192;
+    std::vector<std::vector<float>> fill;
+    std::vector<float> fx(wc, 0.5f), fo(wr);
+    for (int i = 0; i < 8; ++i) {
+        fill.emplace_back(std::size_t{wr} * wc, 0.001f);
+        const Mat fw{TensorType::kF32,
+                     reinterpret_cast<const std::byte*>(fill.back().data()),
+                     wr, wc};
+        locus::backend::matvec_cuda(fw, fx, fo);
+    }
+    constexpr std::size_t kMB = std::size_t{1} << 20;
+    while (locus::backend::cuda_free_bytes() > 160 * kMB) {
+        // A plain cudaMalloc while it fits; no eviction on this path.
+        float* p = locus::backend::cuda_dev_alloc(4 * kMB);  // 16 MB
+        if (p == nullptr) break;
+        guard.ballast.push_back(p);
+    }
+    REQUIRE(locus::backend::cuda_free_bytes() <= 160 * kMB);
+    // Resident bytes, not pages: the Q8_0 weight joins the pool as a
+    // small page while make_room evicts 64 MB ones.
+    const std::size_t bytes = locus::backend::cuda_pool_resident().second;
+    REQUIRE(locus::backend::cuda_pool_resident().first >= 4);
+
+    std::mt19937 rng(1662);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const std::uint32_t n = 5, d = 256, rows = 96;
+    std::vector<float> x(std::size_t{n} * d);
+    for (auto& v : x) {
+        v = dist(rng);
+    }
+    // Q8_0 runs on the device. Q3_K has no CUDA kernel, so it takes the
+    // host fallback (the CPU engine's batched kernel on the thread
+    // pool); both must match the scalar CPU matvec.
+    const auto wv = seq_weights(TensorType::kQ8_0, rows, d, 12);
+    const Mat w{TensorType::kQ8_0, wv.data(), rows, d};
+    // Q3_K: 256 per 110-byte block, the f16 scale d at byte 108.
+    std::vector<std::byte> w3(std::size_t{rows} * (d / 256) * 110);
+    std::uniform_int_distribution<int> byte(0, 255);
+    for (auto& b : w3) {
+        b = static_cast<std::byte>(byte(rng));
+    }
+    const std::uint16_t d3 = locus::backend::f32_to_f16(0.01f);
+    for (std::size_t at = 0; at < w3.size(); at += 110) {
+        std::memcpy(w3.data() + at + 108, &d3, 2);
+    }
+    const Mat wq3{TensorType::kQ3_K, w3.data(), rows, d};
+    std::vector<float> got(std::size_t{n} * rows);
+    std::vector<float> got3(got.size());
+    {
+        CudaSeq q;
+        // 256 MB: more than the 160 MB left free, so cuda_dev_alloc's
+        // cudaMalloc fails and it makes room.
+        REQUIRE_NOTHROW(q.reserve(2, std::size_t{64} << 20));
+        q.reserve(0, x.size());
+        q.reserve(1, got.size());
+        q.write(0, 0, x);
+        q.linear(w, {}, CudaSeq::Rows{0, 0, d}, CudaSeq::Rows{1, 0, rows}, n);
+        q.read(1, 0, got);
+        q.linear(wq3, {}, CudaSeq::Rows{0, 0, d}, CudaSeq::Rows{1, 0, rows},
+                 n);
+        q.read(1, 0, got3);
+    }
+    CHECK(locus::backend::cuda_pool_resident().second < bytes);
+    // References: the scalar matvec for the device's Q8_0 (f32
+    // activations); for the Q3_K fallback, the CPU engine's per-token
+    // matvec, which its batched kernel equals bit for bit (a SIMD Q3_K
+    // kernel may quantize the activations to Q8_K, so the scalar float
+    // matvec differs by more than the tolerance).
+    std::vector<float> want(got.size()), want3(got.size());
+    const auto cpu_matvec = locus::backend::best_backend().ops.matvec;
+    for (std::uint32_t t = 0; t < n; ++t) {
+        locus::backend::matvec(w, {x.data() + std::size_t{t} * d, d},
+                               {want.data() + std::size_t{t} * rows, rows});
+        cpu_matvec(wq3, {x.data() + std::size_t{t} * d, d},
+                   {want3.data() + std::size_t{t} * rows, rows});
+    }
+    for (const auto& [ref, out] :
+         {std::pair{&want, &got}, std::pair{&want3, &got3}}) {
+        INFO((ref == &want ? "Q8_0 on the device" : "Q3_K on the host"));
+        for (std::uint32_t t = 0; t < n; ++t) {
+            const float* wt = ref->data() + std::size_t{t} * rows;
+            double ss = 0.0;
+            for (std::uint32_t r = 0; r < rows; ++r) {
+                ss += double(wt[r]) * wt[r];
+            }
+            const double tol = 1e-4 * std::sqrt(ss / rows) + 1e-5;
+            for (std::uint32_t r = 0; r < rows; ++r) {
+                REQUIRE(std::abs(double((*out)[std::size_t{t} * rows + r]) -
+                                 wt[r]) <= tol);
+            }
         }
     }
 }
