@@ -24,6 +24,7 @@
 #include "locus/gguf/gguf.hpp"
 #include "locus/http/base64.hpp"
 #include "locus/http/http.hpp"
+#include "locus/http/json_body.hpp"
 #include "locus/image/png.hpp"
 #include "locus/image/qwen3_vision.hpp"
 #include "locus/model/gbnf.hpp"
@@ -2953,6 +2954,20 @@ struct AudioServer {
         REQUIRE(r);                                                   \
     } while (0)
 
+/** The 400 body for a request body that is not JSON ("{"): the parse
+ *  error's text, as every image handler's set_error gave it. */
+json not_json_error() {
+    std::string msg;
+    try {
+        (void)locus::http::parse_json("{");
+    } catch (const std::exception& e) {
+        msg = e.what();
+    }
+    REQUIRE_FALSE(msg.empty());
+    return json{{"error", {{"message", msg},
+                           {"type", "invalid_request_error"}}}};
+}
+
 /** RMS of a 16-bit mono WAV body (after the 44-byte header). */
 double wav_rms(const std::string& body) {
     double sum = 0.0;
@@ -3462,6 +3477,14 @@ TEST_CASE("images endpoint routes to flux2 klein", "[server][image][flux2]") {
         REQUIRE_RES(res);
         REQUIRE(res->status == 400);
     }
+    // i#1759: a body that is not JSON gets the 400 the handler's own
+    // parse gave before the dispatcher parsed once.
+    {
+        auto res = c.Post("/v1/images/generations", "{", "application/json");
+        REQUIRE_RES(res);
+        CHECK(res->status == 400);
+        CHECK(json::parse(res->body) == not_json_error());
+    }
     // A bad guidance_scale (dev's; klein ignores a valid one) is refused
     // before the pipeline runs: the error names it, not the taps.
     for (const json& g : {json("4"), json(-1), json(101)}) {
@@ -3593,6 +3616,29 @@ json anthropic_image_chat(const std::string& b64, const std::string& text) {
 }
 
 }  // namespace
+
+// i#1759: with no image model loaded, the image routes answer 503
+// first, whatever the body (as before the dispatchers parsed once).
+TEST_CASE("the image routes answer 503 with no image model",
+          "[server][image]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    TestServer ts(model, tok);
+    httplib::Client client("127.0.0.1", ts.port);
+    for (const char* path : {"/v1/images/generations", "/v1/images/edits"}) {
+        for (const char* body : {"{", R"({"prompt":"a fox"})"}) {
+            CAPTURE(path, body);
+            auto r = client.Post(path, body, "application/json");
+            REQUIRE(r);
+            CHECK(r->status == 503);
+            CHECK(r->body.find("not configured") != std::string::npos);
+        }
+    }
+}
 
 // i#241: a text-only model refuses image input with a clear 400 on
 // both chat APIs (it never silently drops the image, as it once did).
@@ -4440,6 +4486,13 @@ TEST_CASE("images edits endpoint routes to flux2 klein",
     auto post = [&](const json& j) {
         return c.Post("/v1/images/edits", j.dump(), "application/json");
     };
+    {
+        // i#1759: not JSON: the handler's 400, as before.
+        auto res = c.Post("/v1/images/edits", "{", "application/json");
+        REQUIRE_RES(res);
+        CHECK(res->status == 400);
+        CHECK(json::parse(res->body) == not_json_error());
+    }
     const std::string prompt = "Make the apple blue";
     const std::string img = golden_png_b64();
     json eleven = json::array();

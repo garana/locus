@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <fstream>
 #include <filesystem>
 #include <functional>
@@ -66,6 +67,7 @@
 #include "locus/model/sampling.hpp"
 #include "locus/server/errors.hpp"
 #include "locus/server/image_engine.hpp"
+#include "locus/server/image_routes.hpp"
 #include "locus/server/request_checks.hpp"
 #include "locus/server/responses.hpp"
 #include "locus/server/image_lora.hpp"
@@ -323,6 +325,22 @@ void set_error(http::ServerResponse& res, const std::exception& e) {
     res.set_content(json{{"error", {{"message", e.what()}, {"type", type}}}}
                         .dump(-1, ' ', false, kLossy),
                     "application/json");
+}
+
+/** set_error for an exception caught earlier (a body that is not JSON). */
+void set_parse_error(http::ServerResponse& res, const std::exception_ptr& e) {
+    try {
+        std::rethrow_exception(e);
+    } catch (const std::exception& ex) {
+        set_error(res, ex);
+    }
+}
+
+/** @returns The body's `model` when it is a string, else "". */
+std::string body_model(const json& body) {
+    if (!body.is_object()) return "";
+    const auto it = body.find("model");
+    return it != body.end() && it->is_string() ? it->get<std::string>() : "";
 }
 
 /**
@@ -4362,11 +4380,10 @@ void OpenAiServer::install_routes() {
     // VAE -> PNG, as b64_json. Extensions to the OpenAI shape:
     // negative_prompt, steps (default 20), guidance_scale (default the
     // GGUF's, 4.5) and seed. One image at a time, under image_mu_.
-    auto handle_pixart = [this](const http::Request& req,
+    auto handle_pixart = [this](const json& body,
                                 http::ServerResponse& res,
                                 const http::RequestContext& ctx) {
             try {
-                const json body = http::parse_json(req.body);
                 const auto str = [&](const char* k) {
                     return body_string(body, k);
                 };
@@ -4458,11 +4475,10 @@ void OpenAiServer::install_routes() {
     // of size, or 1024 x 1024 pixels without one (and at most that);
     // auto_resize (default true) resizes the reference to Kontext's
     // nearest training resolution.
-    auto handle_flux = [this](const http::Request& req,
+    auto handle_flux = [this](const json& body,
                               http::ServerResponse& res,
                               const http::RequestContext& ctx, bool edit) {
             try {
-                const json body = http::parse_json(req.body);
                 const auto str = [&](const char* k) {
                     return body_string(body, k);
                 };
@@ -4608,11 +4624,10 @@ void OpenAiServer::install_routes() {
     // default 512) and seed. size "WxH" (default 1024x1024), each side
     // from 16 to 2048, floored to a multiple of 16. One image at a time,
     // under image_mu_.
-    auto handle_qwen_image = [this](const http::Request& req,
+    auto handle_qwen_image = [this](const json& body,
                                     http::ServerResponse& res,
                                     const http::RequestContext& ctx) {
         try {
-            const json body = http::parse_json(req.body);
             image::QwenImagePipeline::Request p;
             p.prompt = require_prompt(body);
             // An optional: set, it runs true CFG (true_cfg_scale over 1),
@@ -4721,11 +4736,10 @@ void OpenAiServer::install_routes() {
     };
 
     auto handle_hidream = [this, hidream_params](
-                              const http::Request& req,
+                              const json& body,
                               http::ServerResponse& res,
                               const http::RequestContext& ctx) {
         try {
-            const json body = http::parse_json(req.body);
             const std::string prompt = require_prompt(body);
             require_one_image(body);
             require_b64_json(body);
@@ -4771,11 +4785,10 @@ void OpenAiServer::install_routes() {
     // Ideogram 4.6 dev text to image (i#1546): size any "WxH" the
     // reference accepts (Ideogram46Pipeline::validate), steps the
     // sampler preset's 12 unless given.
-    auto handle_ideogram46 = [this](const http::Request& req,
+    auto handle_ideogram46 = [this](const json& body,
                                     http::ServerResponse& res,
                                     const http::RequestContext& ctx) {
         try {
-            const json body = http::parse_json(req.body);
             image::Ideogram46Pipeline::Request p;
             p.prompt = require_prompt(body);
             require_one_image(body);
@@ -4825,11 +4838,10 @@ void OpenAiServer::install_routes() {
         }
     };
 
-    auto handle_flux2 = [this](const http::Request& req,
+    auto handle_flux2 = [this](const json& body,
                                http::ServerResponse& res,
                                const http::RequestContext& ctx) {
         try {
-            const json body = http::parse_json(req.body);
             image::Flux2Pipeline::Request p;
             p.steps = flux2_->default_steps();
             p.prompt = require_prompt(body);
@@ -4894,11 +4906,10 @@ void OpenAiServer::install_routes() {
     // keep_original_aspect, at 1024 rather than 2048); several give
     // 1024 x 1024.
     auto handle_hidream_edit = [this, hidream_params](
-                                   const http::Request& req,
+                                   const json& body,
                                    http::ServerResponse& res,
                                    const http::RequestContext& ctx) {
         try {
-            const json body = http::parse_json(req.body);
             const std::string prompt = require_prompt(body);
             require_one_image(body);
             require_b64_json(body);
@@ -4958,11 +4969,10 @@ void OpenAiServer::install_routes() {
     // Qwen-Image 2.1 (i#1526): size (multiples of 32, 64 to 2048 a
     // side), steps (40, 2 to 100) and seed; no guidance, as the
     // pipeline's default.
-    auto handle_qwen21 = [this](const http::Request& req,
+    auto handle_qwen21 = [this](const json& body,
                                 http::ServerResponse& res,
                                 const http::RequestContext& ctx) {
         try {
-            const json body = http::parse_json(req.body);
             image::QwenImage21Pipeline::Request p;
             p.prompt = require_prompt(body);
             require_one_image(body);
@@ -5028,132 +5038,64 @@ void OpenAiServer::install_routes() {
                              http::ServerResponse& res,
                              const http::RequestContext& ctx) {
             auth_event("create", "images.generations", ctx.identity);
-            // Ideogram 4.6, as FLUX.2: a model that starts with
-            // "ideogram", or every request when Janus is not loaded.
-            if (ideogram46_) {
-                bool named = false;
-                try {
-                    const json b = http::parse_json(req.body);
-                    named = b.contains("model") && b["model"].is_string() &&
-                            b["model"].get<std::string>().rfind("ideogram",
-                                                                0) == 0;
-                } catch (const std::exception&) {
-                    // handle_ideogram46 reports the parse error
-                }
-                if (named || !vq16_ || !janus_) {
-                    handle_ideogram46(req, res, ctx);
-                    return;
-                }
+            // The body is parsed once (i#1759) and the model picked from
+            // one table (image_routes.cpp).
+            json body;
+            std::exception_ptr bad;
+            try {
+                body = http::parse_json(req.body);
+            } catch (const std::exception&) {
+                bad = std::current_exception();
             }
-            // Qwen-Image 2.1, as FLUX.2: a model that starts with
-            // "qwen-image-2.1", or every request when Janus is not loaded.
-            if (qwen21_) {
-                bool named = false;
-                try {
-                    const json b = http::parse_json(req.body);
-                    named = b.contains("model") && b["model"].is_string() &&
-                            b["model"].get<std::string>().rfind(
-                                "qwen-image-2.1", 0) == 0;
-                } catch (const std::exception&) {
-                    // handle_qwen21 reports the parse error
-                }
-                if (named || !vq16_ || !janus_) {
-                    handle_qwen21(req, res, ctx);
-                    return;
-                }
-            }
-            // FLUX.2 klein, as Qwen-Image: a model that starts with
-            // "flux2", or every request when Janus is not loaded.
-            if (flux2_) {
-                bool named = false;
-                try {
-                    const json b = http::parse_json(req.body);
-                    named = b.contains("model") && b["model"].is_string() &&
-                            b["model"].get<std::string>().rfind("flux2",
-                                                                0) == 0;
-                } catch (const std::exception&) {
-                    // handle_flux2 reports the parse error
-                }
-                if (named || !vq16_ || !janus_) {
-                    handle_flux2(req, res, ctx);
-                    return;
-                }
-            }
-            // HiDream-O1: a model that starts with "hidream", or every
-            // request when no other image model is loaded.
-            if (hidream_) {
-                bool named = false;
-                try {
-                    const json b = http::parse_json(req.body);
-                    named = b.contains("model") && b["model"].is_string() &&
-                            b["model"].get<std::string>().rfind("hidream",
-                                                                0) == 0;
-                } catch (const std::exception&) {
-                    // handle_hidream reports the parse error
-                }
-                if (named || (!qwen_image_ && !flux_ && !flux2_ &&
-                              !qwen21_ && !ideogram46_ && !pixart_ &&
-                              !(vq16_ && janus_))) {
-                    handle_hidream(req, res, ctx);
-                    return;
-                }
-            }
-            // Qwen-Image, as FLUX.1: a model that starts with "qwen", or
-            // every request when Janus is not loaded.
-            if (qwen_image_) {
-                bool named = false;
-                try {
-                    const json b = http::parse_json(req.body);
-                    named = b.contains("model") && b["model"].is_string() &&
-                            b["model"].get<std::string>().rfind("qwen", 0) ==
-                                0;
-                } catch (const std::exception&) {
-                    // handle_qwen_image reports the parse error
-                }
-                if (named || !vq16_ || !janus_) {
-                    handle_qwen_image(req, res, ctx);
-                    return;
-                }
-            }
-            if (flux_) {
-                bool named = false;
-                try {
-                    const json b = http::parse_json(req.body);
-                    named = b.contains("model") && b["model"].is_string() &&
-                            b["model"].get<std::string>().rfind("flux", 0) ==
-                                0;
-                } catch (const std::exception&) {
-                    // handle_flux reports the parse error
-                }
-                if (named || !vq16_ || !janus_) {
-                    handle_flux(req, res, ctx, false);
-                    return;
-                }
-            }
-            if (pixart_) {
-                bool named = false;
-                try {
-                    const json b = http::parse_json(req.body);
-                    named = b.contains("model") && b["model"].is_string() &&
-                            b["model"].get<std::string>().rfind("pixart",
-                                                                0) == 0;
-                } catch (const std::exception&) {
-                    // handle_pixart reports the parse error
-                }
-                if (named || !vq16_ || !janus_) {
-                    handle_pixart(req, res, ctx);
-                    return;
-                }
-            }
-            if (!vq16_ || !janus_) {
+            ImageLoaded on;
+            on.ideogram46 = ideogram46_ != nullptr;
+            on.qwen21 = qwen21_ != nullptr;
+            on.flux2 = flux2_ != nullptr;
+            on.hidream = hidream_ != nullptr;
+            on.qwen_image = qwen_image_ != nullptr;
+            on.flux = flux_ != nullptr;
+            on.pixart = pixart_ != nullptr;
+            on.janus = vq16_ && janus_;
+            const ImageModel pick = pick_image_model(body_model(body), on);
+            if (pick == ImageModel::kNone) {
                 set_unavailable(res,
                                 "image generation is not configured (needs "
                                 "--image-decoder and a Janus-Pro model, or "
                                 "--image-model)");
                 return;
             }
+            if (bad) {
+                // The 400 the picked handler gave when it parsed again.
+                set_parse_error(res, bad);
+                return;
+            }
+            switch (pick) {
+            case ImageModel::kIdeogram46:
+                handle_ideogram46(body, res, ctx);
+                return;
+            case ImageModel::kQwen21:
+                handle_qwen21(body, res, ctx);
+                return;
+            case ImageModel::kFlux2:
+                handle_flux2(body, res, ctx);
+                return;
+            case ImageModel::kHidream:
+                handle_hidream(body, res, ctx);
+                return;
+            case ImageModel::kQwenImage:
+                handle_qwen_image(body, res, ctx);
+                return;
+            case ImageModel::kFlux:
+                handle_flux(body, res, ctx, false);
+                return;
+            case ImageModel::kPixart:
+                handle_pixart(body, res, ctx);
+                return;
+            case ImageModel::kJanus:
+            case ImageModel::kNone:
+                break;
+            }
             try {
-                const json body = http::parse_json(req.body);
                 const auto prompt = require_prompt(body);
                 require_one_image(body);
                 // The model makes one fixed size: grid codes per side,
@@ -5399,11 +5341,10 @@ void OpenAiServer::install_routes() {
     // up to 2048. auto_resize false (default true) encodes the reference
     // at the output's area when below about 1024 x 1024 (i#670). One
     // image at a time, under image_mu_.
-    auto handle_qwen_edit = [this](const http::Request& req,
+    auto handle_qwen_edit = [this](const json& body,
                                    http::ServerResponse& res,
                                    const http::RequestContext& ctx) {
         try {
-            const json body = http::parse_json(req.body);
             const auto str = [&](const char* k) {
                 return body_string(body, k);
             };
@@ -5496,11 +5437,10 @@ void OpenAiServer::install_routes() {
     // resolution x resolution pixels (the pipeline's output_resolution,
     // 1024 by default). Without size, the output takes the last image's
     // aspect at that area.
-    auto handle_qwen21_edit = [this](const http::Request& req,
+    auto handle_qwen21_edit = [this](const json& body,
                                      http::ServerResponse& res,
                                      const http::RequestContext& ctx) {
         try {
-            const json body = http::parse_json(req.body);
             image::QwenImage21Pipeline::Request p;
             p.prompt = require_prompt(body);
             require_one_image(body);
@@ -5587,11 +5527,10 @@ void OpenAiServer::install_routes() {
     // FLUX.2 klein edits (i#1516): image is one base64 PNG or JPEG (or a
     // data: URL), or an array of up to 10. Without size, the output takes
     // the first reference's prepared size (the pipeline's default).
-    auto handle_flux2_edit = [this](const http::Request& req,
+    auto handle_flux2_edit = [this](const json& body,
                                     http::ServerResponse& res,
                                     const http::RequestContext& ctx) {
         try {
-            const json body = http::parse_json(req.body);
             image::Flux2Pipeline::Request p;
             p.steps = flux2_->default_steps();
             p.prompt = require_prompt(body);
@@ -5676,11 +5615,10 @@ void OpenAiServer::install_routes() {
     // as the reference's __call__ does. Then, unless snapback is false,
     // an output of the first reference's size gets the reference's
     // snapback post-process (image::diff_snapback, i#1552).
-    auto handle_ideogram46_edit = [this](const http::Request& req,
+    auto handle_ideogram46_edit = [this](const json& body,
                                          http::ServerResponse& res,
                                          const http::RequestContext& ctx) {
         try {
-            const json body = http::parse_json(req.body);
             image::Ideogram46Pipeline::Request p;
             p.prompt = require_prompt(body);
             require_one_image(body);
@@ -5777,96 +5715,58 @@ void OpenAiServer::install_routes() {
                             http::ServerResponse& res,
                             const http::RequestContext& ctx) {
         auth_event("create", "images.edits", ctx.identity);
-        // Ideogram 4.6 (its VAE GGUF with the encoder): a model that
-        // starts with "ideogram", or every edit when HiDream-O1's tower is
-        // not loaded.
-        const bool ideogram46_edits = ideogram46_ && ideogram46_->may_edit();
-        if (ideogram46_edits) {
-            bool named = false;
-            try {
-                const json b = http::parse_json(req.body);
-                named = b.contains("model") && b["model"].is_string() &&
-                        b["model"].get<std::string>().rfind("ideogram", 0) ==
-                            0;
-            } catch (const std::exception&) {
-                // handle_ideogram46_edit reports the parse error
-            }
-            if (named || !hidream_vision_) {
-                handle_ideogram46_edit(req, res, ctx);
-                return;
-            }
+        // Parsed once and picked from one table (i#1759), as the
+        // generations. A pipeline edits only with its encoder or tower
+        // loaded; a FLUX.1 dev or schnell checkpoint (flux.kontext
+        // false) does not edit (i#648).
+        json body;
+        std::exception_ptr bad;
+        try {
+            body = http::parse_json(req.body);
+        } catch (const std::exception&) {
+            bad = std::current_exception();
         }
-        // FLUX.2 klein (its VAE GGUF with the encoder): a model that
-        // starts with "flux2", or every edit when HiDream-O1's tower is
-        // not loaded.
-        const bool flux2_edits = flux2_ && flux2_->may_edit();
-        if (flux2_edits) {
-            bool named = false;
-            try {
-                const json b = http::parse_json(req.body);
-                named = b.contains("model") && b["model"].is_string() &&
-                        b["model"].get<std::string>().rfind("flux2", 0) == 0;
-            } catch (const std::exception&) {
-                // handle_flux2_edit reports the parse error
-            }
-            if (named || !hidream_vision_) {
-                handle_flux2_edit(req, res, ctx);
-                return;
-            }
-        }
-        // Qwen-Image 2.1 (its text GGUF with the vision tower): a model
-        // that starts with "qwen-image-2.1", or every edit when
-        // HiDream-O1's tower is not loaded.
-        const bool qwen21_edits = qwen21_ && qwen21_->may_edit();
-        if (qwen21_edits) {
-            bool named = false;
-            try {
-                const json b = http::parse_json(req.body);
-                named = b.contains("model") && b["model"].is_string() &&
-                        b["model"].get<std::string>().rfind(
-                            "qwen-image-2.1", 0) == 0;
-            } catch (const std::exception&) {
-                // handle_qwen21_edit reports the parse error
-            }
-            if (named || !hidream_vision_) {
-                handle_qwen21_edit(req, res, ctx);
-                return;
-            }
-        }
-        // HiDream-O1 (its GGUF with the vision tower): a model that
-        // starts with "hidream", or every request when no other edit
-        // model is loaded.
-        if (hidream_vision_) {
-            bool named = false;
-            try {
-                const json b = http::parse_json(req.body);
-                named = b.contains("model") && b["model"].is_string() &&
-                        b["model"].get<std::string>().rfind("hidream", 0) ==
-                            0;
-            } catch (const std::exception&) {
-                // handle_hidream_edit reports the parse error
-            }
-            if (named || (!qwen_edit_ && !(flux_ && flux_->may_edit()) &&
-                          !qwen21_edits && !flux2_edits &&
-                          !ideogram46_edits)) {
-                handle_hidream_edit(req, res, ctx);
-                return;
-            }
-        }
-        if (qwen_edit_) {
-            handle_qwen_edit(req, res, ctx);
-            return;
-        }
-        // A FLUX.1 dev or schnell checkpoint (flux.kontext false) does
-        // not edit (i#648).
-        if (!flux_ || !flux_->may_edit()) {
+        EditLoaded on;
+        on.ideogram46 = ideogram46_ && ideogram46_->may_edit();
+        on.flux2 = flux2_ && flux2_->may_edit();
+        on.qwen21 = qwen21_ && qwen21_->may_edit();
+        on.hidream = hidream_vision_ != nullptr;
+        on.qwen_edit = qwen_edit_ != nullptr;
+        on.flux_kontext = flux_ && flux_->may_edit();
+        const EditModel pick = pick_edit_model(body_model(body), on);
+        if (pick == EditModel::kNone) {
             set_unavailable(res,
                             "image edits are not configured (needs "
                             "--image-model with a Qwen-Image-Edit or "
                             "FLUX.1 Kontext pipeline)");
             return;
         }
-        handle_flux(req, res, ctx, true);
+        if (bad) {
+            set_parse_error(res, bad);
+            return;
+        }
+        switch (pick) {
+        case EditModel::kIdeogram46:
+            handle_ideogram46_edit(body, res, ctx);
+            return;
+        case EditModel::kFlux2:
+            handle_flux2_edit(body, res, ctx);
+            return;
+        case EditModel::kQwen21:
+            handle_qwen21_edit(body, res, ctx);
+            return;
+        case EditModel::kHidream:
+            handle_hidream_edit(body, res, ctx);
+            return;
+        case EditModel::kQwenEdit:
+            handle_qwen_edit(body, res, ctx);
+            return;
+        case EditModel::kFluxKontext:
+            handle_flux(body, res, ctx, true);
+            return;
+        case EditModel::kNone:
+            return;
+        }
     };
 
     // /v1/videos (i#384), as OpenAI's Videos API shapes it: POST starts
