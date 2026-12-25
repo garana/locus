@@ -1663,6 +1663,74 @@ TEST_CASE("cuda device matvec of a weight the pool cannot hold keeps "
     }
 }
 
+// i#1742: a row view of a weight (the same host pointer, fewer bytes,
+// as Janus's one-logit-row forward over the chat head) must not free
+// the full weight's page while a pin holds it: the view takes the
+// demand copy, and the full page stays, uploaded once.
+TEST_CASE("cuda pool keeps a pinned page when a row view of it comes",
+          "[backend]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    std::mt19937 rng(1742);
+    std::uniform_int_distribution<int> qd(-127, 127);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const std::uint32_t rows = 256, cols = 2048;
+    const std::size_t bytes = std::size_t{rows} * (cols / 32) * 34;
+    std::vector<std::byte> w(bytes);
+    for (std::size_t bl = 0; bl < bytes / 34; ++bl) {
+        std::byte* blk = w.data() + bl * 34;
+        const std::uint16_t d = f32_to_f16(0.02f);
+        std::memcpy(blk, &d, 2);
+        for (int i = 0; i < 32; ++i) {
+            blk[2 + i] =
+                static_cast<std::byte>(static_cast<std::int8_t>(qd(rng)));
+        }
+    }
+    std::vector<float> x(cols);
+    for (auto& v : x) {
+        v = dist(rng);
+    }
+    const Mat full{locus::gguf::TensorType::kQ8_0, w.data(), rows, cols};
+    const Mat view{locus::gguf::TensorType::kQ8_0, w.data(), 1, cols};
+    float* dx = cuda_dev_alloc(x.size());
+    float* dfull = cuda_dev_alloc(rows);
+    float* dview = cuda_dev_alloc(1);
+    REQUIRE(dx != nullptr);
+    REQUIRE(dfull != nullptr);
+    REQUIRE(dview != nullptr);
+    struct Restore {
+        float* p[3];
+        ~Restore() {
+            cuda_pool_reset();
+            for (float* q : p) {
+                cuda_dev_free(q);
+            }
+        }
+    } restore{{dx, dfull, dview}};
+    REQUIRE(cuda_dev_upload(dx, x.data(), x.size()));
+    cuda_pool_reset();
+    // The full weight alone: the reference output.
+    std::vector<float> want(rows), got(rows), one(1);
+    REQUIRE(cuda_dev_matvec(full, dx, dfull));
+    REQUIRE(cuda_dev_finish());
+    REQUIRE(cuda_dev_download(want.data(), dfull, rows));
+    const std::uint64_t uploaded = cuda_pool_uploaded();
+    // The full weight pinned (no finish yet), then its row-0 view.
+    REQUIRE(cuda_dev_matvec(full, dx, dfull));
+    REQUIRE(cuda_dev_matvec(view, dx, dview));
+    REQUIRE(cuda_dev_finish());
+    REQUIRE(cuda_dev_download(got.data(), dfull, rows));
+    REQUIRE(cuda_dev_download(one.data(), dview, 1));
+    CHECK(got == want);
+    CHECK(one[0] == want[0]);  // row 0 of the same weight, same kernel
+    // The full page stayed, and nothing was uploaded into the pool.
+    const auto [pages, resident] = cuda_pool_resident();
+    CHECK(pages == 1);
+    CHECK(resident == bytes);
+    CHECK(cuda_pool_uploaded() == uploaded);
+}
+
 // i#1407: a model a little over the 80% budget, on a card that holds it
 // and the scratch floor, gets a budget that covers it; one the card
 // cannot hold keeps the 80% budget. A fit too tight for the prefill GEMM

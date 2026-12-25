@@ -3466,11 +3466,16 @@ class WeightPool {
                 hits_++;
                 return it->second.dptr;
             }
-            // Same host pointer, different size: the address was
-            // recycled for another weight (weights are keyed by host
-            // pointer, valid only while that buffer is live). Drop the
-            // stale page and re-upload. A live pin would mean the same
-            // weight is in use, which cannot have a different size.
+            // Same host pointer, different size: a recycled address, or
+            // a row view of a live weight (mat_rows(w, 0, n): Janus runs
+            // the backbone with one logit row, janus.cpp, while the
+            // engine thread may hold the full head). With a live pin a
+            // kernel may still read the page: keep it and send this
+            // call to the caller's demand copy, as prefetch() does
+            // (i#1742). With no pin, drop the stale page and re-upload.
+            if (it->second.pins != 0) {
+                return nullptr;
+            }
             wait_ready(it->second);
             cudaFree(it->second.dptr);
             used_ -= it->second.bytes;
