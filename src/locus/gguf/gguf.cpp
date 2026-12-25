@@ -11,14 +11,11 @@ namespace {
 
 constexpr std::uint32_t kMagic = 0x46554747;  // "GGUF" little-endian
 constexpr int kMaxArrayDepth = 8;
-// Every metadata-array element is materialized as a heavyweight Value
-// (~sizeof(Value) bytes resident) regardless of its wire size, so a
-// large primitive array (e.g. a multi-MB uint8/bool array) amplifies
-// a modest file into gigabytes of RAM at parse time -- an OOM DoS
-// from an otherwise unremarkable .gguf. Cap the element count well
-// above any real metadata array (vocabs are ~256K) so a crafted
-// array is rejected instead of exhausting memory.
-constexpr std::uint64_t kMaxArrayElems = 1u << 20;  // 1,048,576
+// Every metadata-array element is materialized as a Value (about 100
+// bytes resident) whatever its wire size, so a 1-byte uint8 or bool
+// element costs about 100x its file bytes. ParseLimits caps each array
+// and, since many capped arrays still added up (i#1700), all arrays of
+// the file together: the default 4M elements is about 400 MB.
 
 /** Per-tensor-type block geometry; {0, 0} marks unsupported ids. */
 struct TypeTraits {
@@ -121,7 +118,10 @@ class Reader {
     std::size_t off_ = 0;
 };
 
-Value parse_value(Reader& r, ValueType type, int depth) {
+/** Parses one metadata value; `total` counts the file's array elements
+ *  so far, against lim.total_array_elems. */
+Value parse_value(Reader& r, ValueType type, int depth,
+                  const ParseLimits& lim, std::uint64_t& total) {
     Value v;
     v.type = type;
     switch (type) {
@@ -147,12 +147,18 @@ Value parse_value(Reader& r, ValueType type, int depth) {
             // element is >=1 byte on the wire (so count can't exceed
             // the bytes left), and each becomes a heavyweight Value
             // (so a large primitive array would amplify file bytes
-            // into GBs of RAM -- cap it, see kMaxArrayElems).
-            if (count > r.remaining() || count > kMaxArrayElems) {
+            // into GBs of RAM -- cap it, see ParseLimits).
+            if (count > r.remaining() || count > lim.array_elems) {
                 throw Error("array element count too large");
             }
+            if (total > lim.total_array_elems ||
+                count > lim.total_array_elems - total) {
+                throw Error("metadata arrays hold too many elements in all");
+            }
+            total += count;
             for (std::uint64_t k = 0; k < count; ++k) {
-                v.arr.push_back(parse_value(r, v.elem, depth + 1));
+                v.arr.push_back(
+                    parse_value(r, v.elem, depth + 1, lim, total));
             }
             break;
         }
@@ -204,14 +210,15 @@ void GgufFile::open_shards(const std::string& path) {
     }
 }
 
-GgufFile GgufFile::parse(std::span<const std::byte> buf) {
+GgufFile GgufFile::parse(std::span<const std::byte> buf,
+                         const ParseLimits& lim) {
     GgufFile g;
     g.buf_ = buf;
-    g.parse_buffer();
+    g.parse_buffer(lim);
     return g;
 }
 
-void GgufFile::parse_buffer() {
+void GgufFile::parse_buffer(const ParseLimits& lim) {
     Reader r(buf_);
     if (r.scalar<std::uint32_t>() != kMagic) {
         throw Error("not a GGUF file (bad magic)");
@@ -223,10 +230,11 @@ void GgufFile::parse_buffer() {
     std::uint64_t n_tensors = r.scalar<std::uint64_t>();
     std::uint64_t n_kv = r.scalar<std::uint64_t>();
 
+    std::uint64_t array_elems = 0;
     for (std::uint64_t k = 0; k < n_kv; ++k) {
         std::string key = r.str();
         auto type = static_cast<ValueType>(r.scalar<std::uint32_t>());
-        Value v = parse_value(r, type, 0);
+        Value v = parse_value(r, type, 0, lim, array_elems);
         if (!metadata_.emplace(std::move(key), std::move(v)).second) {
             throw Error("duplicate metadata key");
         }
