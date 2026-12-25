@@ -43,9 +43,8 @@ namespace locus::http {
  *   same backpressure as Server's blocking writes); a provider that
  *   throws ends the transfer truncated, as on Server;
  * - every answered request is recorded in `metrics`;
- * - head and body share one flat deadline (head_deadline_ms plus the
- *   largest body at min_ingest_bytes_per_sec), where Server credits the
- *   rate as the body arrives.
+ * - deadlines as Server's: head_deadline_ms for the head, then the body
+ *   earns time at min_ingest_bytes_per_sec as it arrives (i#1677).
  *
  * Shutdown (stop): the I/O thread stops, every connection closes (which
  * cancels its pending reply, so producers stop), the pool drains, and
