@@ -11,8 +11,10 @@ Some choices are automatic:
   (`--backend` or `LOCUS_BACKEND` overrides it).
 - The image, image-edit and video models pick their own engine,
   whatever `--backend` says: the GPU through Vulkan where the Vulkan
-  device maps host memory (Apple's unified memory), else the CPU.
-  `locus-server` prints one `engine:` line per kind of request.
+  device maps host memory (Apple's unified memory), else the CPU, also
+  on a host with CUDA. `LOCUS_IMAGE_ENGINE=cuda`, `vulkan` or `cpu`
+  forces the diffusion models' engine. `locus-server` prints one
+  `engine:` line per kind of request.
 - On Apple GPUs, the Metal kernels pick their layout by GPU family
   (the Q6_K matvec, #1060; the decode norm fold, #1082).
 
@@ -312,6 +314,56 @@ shares, not the tok/s, across dates.
   Q4_K_M, 48 tokens, page cache warm: decode 3.9 tok/s, against 2.6
   on the CPU backend and 0.1 when the picks were uploaded each token
   (`LOCUS_VK_HOST_EXPERTS=0` still does that).
+
+Image models run on the CPU by default; `LOCUS_IMAGE_ENGINE=cuda` puts
+them on the CUDA image ops. There, the FLUX.1, FLUX.2, Qwen-Image (and
+its edits), PixArt and Ideogram 4.6 DiTs run each whole step on the
+GPU with the activations resident (`LOCUS_FLUX_GPU=0`,
+`LOCUS_PIXART_GPU=0` or `LOCUS_QWEN_IMAGE_GPU=0` runs them per op).
+Qwen-Image 2.1's DiT runs per op: each linear and attention on the
+GPU, the rest on the CPU. The VAEs run their convolutions on the GPU.
+T5-XXL and CLIP-L run their linears on the GPU and their attention on
+the CPU. The text encoders of FLUX.2, Qwen-Image 2.1 and Ideogram 4.6
+stay on the CPU. Times of one step, the CPU engine against the CUDA
+engine, the miner stopped; server rows at 512 x 512, warm:
+
+| model file                            | stage                   | on CUDA           | CPU | CUDA |
+|---------------------------------------|-------------------------|-------------------|-----|------|
+| flux2-klein-1x1-bf16.gguf (1.1 GB)    | DiT step                | whole step        | TBD | TBD  |
+| flux2-klein-vae.gguf                  | VAE decode              | convolutions      | TBD | TBD  |
+| ideogram46-2b-bf16.gguf (1.6 GB)      | DiT step                | whole step        | TBD | TBD  |
+| ideogram46-vae.gguf                   | VAE decode              | convolutions      | TBD | TBD  |
+| qwen-image-21-2b-bf16.gguf (1.1 GB)   | DiT step                | per op            | TBD | TBD  |
+| qwen-image-21-vae.gguf                | VAE decode              | convolutions      | TBD | TBD  |
+| qwen-image-edit-2511-1block-bf16.gguf | DiT, the golden's block | whole step        | TBD | TBD  |
+| qwen-image-vae.gguf                   | VAE, the golden's sizes | convolutions      | TBD | TBD  |
+| t5-xxl-enc-f16.gguf (8.9 GB)          | T5 encode, two prompts  | linears, streamed | TBD | TBD  |
+| pixart-xl-2-512-f32.gguf (2.3 GB)     | DiT step                | whole step        | TBD | TBD  |
+| sd-vae-f32.gguf                       | VAE decode              | convolutions      | TBD | TBD  |
+| janus-pro-1b-bf16.gguf                | vision tower, one image | whole step        | TBD | TBD  |
+
+The cut files hold the first blocks only (1 double and 1 single for
+FLUX.2, 2 for Ideogram 4.6 and Qwen-Image 2.1, 1 for Qwen-Image); a
+full model's step runs each of its blocks the same way.
+
+Limits on this card:
+
+- The weight pool holds about 80% of the free VRAM. A weight it cannot
+  hold is copied to the card for each call, on every step. No full
+  image DiT fits: PixArt-XL (2.3 GB in F32) and T5-XXL (8.9 GB) do
+  not, and the cut FLUX.2 dev file (2.3 GB) does not.
+- Maxwell has no tensor cores and no fast FP16. From 32 token rows a
+  BF16, F16, Q8_0, Q4_K, Q5_K, Q6_K or IQ4_XS linear runs as a
+  dequantize to F32 plus a cuBLAS SGEMM (a weight up to 64 M values),
+  else as a batch kernel. An F32 weight (PixArt-XL's) has neither: it
+  runs one matvec per token.
+- A VAE convolution that does not fit beside the pool runs in tiles of
+  output rows; when not one row fits, it runs on the CPU threads.
+- Attention with heads over 256 wide runs on the CPU: the VAEs' mid
+  attention (one head of every channel) does.
+- The server runs Janus's vision tower on the CPU; its CUDA path runs
+  in the tests only. HiDream-O1 runs on the text model's backend.
+  LTX-Video and the image classifiers have no CUDA path.
 
 ## Raspberry Pi 5
 
