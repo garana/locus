@@ -1138,26 +1138,39 @@ std::vector<chat::Message> vision_turns(const VisionChat& v) {
     return out;
 }
 
-/** The bytes of an OpenAI image_url: a base64 data: URL only. */
-std::vector<std::byte> data_url_bytes(const json& image_url,
-                                      std::size_t max_bytes) {
-    const json& u = image_url.is_object() ? image_url.value("url", json())
-                                          : image_url;
-    if (!u.is_string()) {
+/**
+ * Checks an OpenAI image_url: a base64 data: URL only.
+ * @returns The URL's base64 text (a view into image_url).
+ */
+std::string_view data_url_base64(const json& image_url) {
+    const json* u = &image_url;
+    if (image_url.is_object()) {
+        const auto it = image_url.find("url");
+        if (it == image_url.end()) {
+            throw std::invalid_argument("image_url.url must be a string");
+        }
+        u = &*it;
+    }
+    if (!u->is_string()) {
         throw std::invalid_argument("image_url.url must be a string");
     }
-    const std::string url = u.get<std::string>();
-    if (url.rfind("data:", 0) != 0) {
+    const std::string_view url = u->get_ref<const std::string&>();
+    if (!url.starts_with("data:")) {
         throw std::invalid_argument(
             "image_url must be a data: URL (locus does not fetch URLs)");
     }
     const std::size_t comma = url.find(',');
     if (comma == std::string::npos || comma < 12 ||
-        url.compare(comma - 7, 7, ";base64") != 0) {
+        url.substr(comma - 7, 7) != ";base64") {
         throw std::invalid_argument("image_url data: URL must be base64");
     }
-    return http::base64_decode(std::string_view(url).substr(comma + 1),
-                               max_bytes);
+    return url.substr(comma + 1);
+}
+
+/** The bytes of an OpenAI image_url: a base64 data: URL only. */
+std::vector<std::byte> data_url_bytes(const json& image_url,
+                                      std::size_t max_bytes) {
+    return http::base64_decode(data_url_base64(image_url), max_bytes);
 }
 
 /** @returns The bytes of an image given as a data: URL or as bare
@@ -1229,17 +1242,27 @@ bool has_image_part(const json& content, bool anthropic) {
  *  each, so its context holds few more than this anyway. */
 constexpr std::size_t kMaxChatImages = 8;
 
+/** What parse_vision_chat does with a request's image parts (i#1755). */
+enum class ImageParts {
+    kDecode,     ///< decode each (a vision model is loaded)
+    kRefuse,     ///< a 400 before any decode (no vision model)
+    kCheckOnly,  ///< every check, no decode (the guard reads text only)
+};
+
 /**
  * One turn's text from its content: text parts as they are, each image
  * as the placeholder, joined by `sep` (Janus: "\n", the reference's
  * "<image_placeholder>\n<question>" form; Qwen2.5-VL: ""); image bytes
  * are appended to `images`. A text part may not contain the
  * placeholder itself.
+ *
+ * @param decode false: every check runs (the source, the count, the
+ *     size), but each image is appended empty, with no base64 decode.
  */
 std::string vision_turn_text(const json& content, bool anthropic,
                              bool allow_images, std::size_t max_bytes,
                              std::vector<std::vector<std::byte>>& images,
-                             std::string_view sep) {
+                             std::string_view sep, bool decode) {
     const auto checked = [](std::string t) {
         if (t.find(image::kImagePlaceholder) != std::string::npos) {
             throw std::invalid_argument(
@@ -1275,11 +1298,21 @@ std::string vision_turn_text(const json& content, bool anthropic,
                         "image source must be base64 (locus does not "
                         "fetch URLs)");
                 }
-                images.push_back(http::base64_decode(
-                    src.at("data").get<std::string>(), max_bytes));
-            } else {
+                const auto& data =
+                    src.at("data").get_ref<const std::string&>();
+                if (decode) {
+                    images.push_back(http::base64_decode(data, max_bytes));
+                } else {
+                    http::base64_decoded_size(data, max_bytes);
+                    images.emplace_back();
+                }
+            } else if (decode) {
                 images.push_back(
                     data_url_bytes(p.at("image_url"), max_bytes));
+            } else {
+                http::base64_decoded_size(data_url_base64(p.at("image_url")),
+                                          max_bytes);
+                images.emplace_back();
             }
             piece = std::string(image::kImagePlaceholder);
         } else {
@@ -1390,17 +1423,21 @@ engine::LogprobsOpt read_logprobs(const json& body, bool chat) {
  * Parses a chat (OpenAI messages[]) or messages (Anthropic, with a
  * top-level system) body that carries images.
  *
+ * @param raw The body as received (for output_grammar; no second dump).
  * @param sep What joins a turn's parts: "\n" for Janus (its reference's
  *     "<image_placeholder>\n<question>"), "" for Qwen2.5-VL (its chat
  *     template adds nothing between parts).
+ * @param images What to do with image parts (i#1755).
  * @returns nullopt when no message has an image part, so the request
  *     takes the text path unchanged.
  */
 std::optional<VisionChat> parse_vision_chat(const json& body,
+                                            std::string_view raw,
                                             bool anthropic,
                                             std::uint32_t max_tokens_cap,
                                             std::size_t max_bytes,
-                                            std::string_view sep) {
+                                            std::string_view sep,
+                                            ImageParts images) {
     const json& msgs = body.at("messages");
     bool any = false;
     for (const auto& m : msgs) {
@@ -1409,6 +1446,10 @@ std::optional<VisionChat> parse_vision_chat(const json& body,
         }
     }
     if (!any) return std::nullopt;
+    if (images == ImageParts::kRefuse) {
+        throw std::invalid_argument("this model does not accept image input");
+    }
+    const bool decode = images == ImageParts::kDecode;
 
     VisionChat vc;
     if (anthropic && body.contains("system") && !body["system"].is_null()) {
@@ -1430,7 +1471,8 @@ std::optional<VisionChat> parse_vision_chat(const json& body,
             // Anthropic: as parse_anthropic_messages, after the
             // top-level system text.
             const std::string text = vision_turn_text(
-                m["content"], anthropic, false, max_bytes, vc.images, sep);
+                m["content"], anthropic, false, max_bytes, vc.images, sep,
+                decode);
             if (!vc.system.empty() && !text.empty()) vc.system += "\n";
             vc.system += text;
             vc.has_system = true;
@@ -1438,7 +1480,7 @@ std::optional<VisionChat> parse_vision_chat(const json& body,
             vc.turns.push_back(
                 {role, vision_turn_text(m["content"], anthropic,
                                         role == "user", max_bytes,
-                                        vc.images, sep)});
+                                        vc.images, sep, decode)});
         } else {
             throw std::invalid_argument("unsupported message role: " + role);
         }
@@ -1447,7 +1489,7 @@ std::optional<VisionChat> parse_vision_chat(const json& body,
         throw std::invalid_argument(
             "stream is not supported with image input yet");
     }
-    if (body.contains("tools") || output_grammar(body, body.dump())) {
+    if (body.contains("tools") || output_grammar(body, raw)) {
         throw std::invalid_argument(
             "tools and output formats are not supported with image input "
             "yet");
@@ -3161,9 +3203,11 @@ void OpenAiServer::install_routes() {
                     throw std::invalid_argument(
                         "messages must be a non-empty array");
                 }
-                vision = parse_vision_chat(body, false, opt_.max_tokens_cap,
-                                           opt_.max_body_bytes,
-                                           qwen_vision_ ? "" : "\n");
+                vision = parse_vision_chat(
+                    body, req.body, false, opt_.max_tokens_cap,
+                    opt_.max_body_bytes, qwen_vision_ ? "" : "\n",
+                    vision_ || qwen_vision_ ? ImageParts::kDecode
+                                            : ImageParts::kRefuse);
             }
             if (chat && !vision) {
                 bool tool_history = false;
@@ -3527,9 +3571,11 @@ void OpenAiServer::install_routes() {
                 throw std::invalid_argument(
                     "messages must be a non-empty array");
             }
-            vision = parse_vision_chat(body, true, opt_.max_tokens_cap,
-                                       opt_.max_body_bytes,
-                                       qwen_vision_ ? "" : "\n");
+            vision = parse_vision_chat(
+                body, req.body, true, opt_.max_tokens_cap,
+                opt_.max_body_bytes, qwen_vision_ ? "" : "\n",
+                vision_ || qwen_vision_ ? ImageParts::kDecode
+                                        : ImageParts::kRefuse);
             if (!vision) {
                 constraint =
                     output_constraint(output_grammar(body, req.body));
@@ -6297,9 +6343,12 @@ void OpenAiServer::install_routes() {
                     throw std::invalid_argument(
                         "messages must be a non-empty array");
                 }
+                // The guard judges the turns' text: the image checks
+                // run, but no image is decoded (i#1755).
                 const auto vision = parse_vision_chat(
-                    body, anthropic, opt_.max_tokens_cap, opt_.max_body_bytes,
-                    qwen_vision_ ? "" : "\n");
+                    body, req.body, anthropic, opt_.max_tokens_cap,
+                    opt_.max_body_bytes, qwen_vision_ ? "" : "\n",
+                    ImageParts::kCheckOnly);
                 if (vision) {
                     turns = vision_turns(*vision);
                 } else if (anthropic) {

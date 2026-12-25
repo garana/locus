@@ -31,4 +31,16 @@ std::string base64_encode(std::span<const std::byte> data);
 std::vector<std::byte> base64_decode(std::string_view text,
                                      std::size_t max_bytes);
 
+/**
+ * base64_decode's length and size checks, with no decode (i#1755).
+ *
+ * @param text The encoded characters.
+ * @param max_bytes Refuse input that would decode to more than this.
+ * @returns The bytes the text decodes to.
+ * @throws std::invalid_argument as base64_decode does for the length
+ *     and the size; the characters themselves are not checked.
+ */
+std::size_t base64_decoded_size(std::string_view text,
+                                std::size_t max_bytes);
+
 }  // namespace locus::http
