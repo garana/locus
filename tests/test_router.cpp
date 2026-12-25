@@ -55,6 +55,8 @@ struct FakeInstance {
     std::atomic<int> delay_ms{0};
     /** Answer 503 with Retry-After, as a busy media instance does. */
     std::atomic<bool> busy{false};
+    /** Requests it got, /v1/models polls left out. */
+    std::atomic<int> hits{0};
     std::unique_ptr<locus::http::Server> server;
     int port = 0;
 
@@ -79,6 +81,7 @@ struct FakeInstance {
                         "application/json");
                     return;
                 }
+                ++hits;
                 {
                     std::lock_guard lk(mu);
                     last_headers = req.headers;
@@ -685,12 +688,12 @@ TEST_CASE("router: an SRV name lists instances and follows changes",
         }
         rf.router->refresh();
     };
+    // Gone, or out of the table (a new address took its slot, i#1680).
     const auto gone = [&](int port) {
         for (const auto& in : rf.router->instances()) {
             if (in.port == port) return in.gone;
         }
-        FAIL("no instance on port " << port);
-        return false;
+        return true;
     };
 
     // Priority 10 is used; C (priority 20) is a fallback, not listed.
@@ -702,6 +705,7 @@ TEST_CASE("router: an SRV name lists instances and follows changes",
     CHECK(reached() == std::set<std::string>{"A", "C"});
     CHECK(gone(b.port));
     CHECK_FALSE(gone(c.port));
+    CHECK(rf.router->instances().size() == 2);  // C took B's slot
 
     // An empty answer (a DNS failure) keeps the last list.
     set({});
@@ -712,7 +716,7 @@ TEST_CASE("router: an SRV name lists instances and follows changes",
     CHECK(reached() == std::set<std::string>{"A", "B"});
     CHECK_FALSE(gone(b.port));
     CHECK(gone(c.port));
-    CHECK(rf.router->instances().size() == 3);  // the list only grows
+    CHECK(rf.router->instances().size() == 2);  // B took C's slot
 
     RouterConfig bad;
     bad.instances = {"srv:"};
@@ -853,6 +857,139 @@ TEST_CASE("router: instances register themselves", "[router]") {
                              {{"Authorization", "Bearer k1"}},
                              json{{"address", a.addr()}, {"ttl_s", 0}}.dump()});
     CHECK(r.head.status == 400);
+}
+
+namespace {
+
+/** A router with registration on (key "rk") and no other instance. */
+struct RegRouter {
+    RouterFixture rf;
+    Client c;
+    RegRouter()
+        : rf({},
+             [] {
+                 RouterConfig cfg;
+                 cfg.register_keys = {"rk"};
+                 return cfg;
+             }()),
+          c("127.0.0.1", rf.port) {}
+    /** @returns The status of a registration of `addr` for ttl_s. */
+    int reg(const std::string& addr, int ttl_s) {
+        return c
+            .send(ClientRequest{
+                "POST", "/locus/register", {{"Authorization", "Bearer rk"}},
+                json{{"address", addr}, {"ttl_s", ttl_s}}.dump()})
+            .head.status;
+    }
+    /** @returns The body of one proxied completion ("" on a failure). */
+    std::string complete() {
+        const auto r = rf.post("/v1/completions",
+                               json{{"prompt", "x"}, {"max_tokens", 1}});
+        return r.ok && r.head.status == 200 ? r.body : std::string();
+    }
+    std::string metrics() {
+        return Client("127.0.0.1", rf.port)
+            .send(ClientRequest{"GET", "/metrics", {}, ""})
+            .body;
+    }
+};
+
+}  // namespace
+
+// i#1680: a gone entry's slot goes to the next new address, so a router
+// that saw 1024 addresses over its life still takes a new one.
+TEST_CASE("router: lapsed instances free their slots for new ones",
+          "[router]") {
+    FakeInstance a("A", {"text"}, "m");
+    RegRouter rr;
+    // A's port on other loopback addresses: A holds it on 127.0.0.1
+    // only, so a connect there is refused at once and the probe of each
+    // registration is quick.
+    const auto junk = [&](int k) {
+        return "127.0." + std::to_string(1 + k / 250) + "." +
+               std::to_string(1 + k % 250) + ":" + std::to_string(a.port);
+    };
+    for (int k = 0; k < 1024; ++k) {
+        INFO("registration " << k);
+        REQUIRE(rr.reg(junk(k), 1) == 200);
+    }
+    CHECK(rr.rf.router->instances().size() <= locus::router::kMaxInstances);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+    // The 1025th address, and a 1026th: both join the full table.
+    REQUIRE(rr.reg(a.addr(), 30) == 200);
+    CHECK(rr.reg(junk(1024), 30) == 200);
+    CHECK(rr.rf.router->instances().size() <= locus::router::kMaxInstances);
+    CHECK(rr.complete().rfind("A ", 0) == 0);
+    CHECK(a.hits.load() == 1);
+}
+
+// i#1680: a slot given to a new address drops the old address's pooled
+// connections and starts its /metrics counters from zero.
+TEST_CASE("router: a reused slot starts clean", "[router]") {
+    FakeInstance x("X", {"text"}, "m"), y("Y", {"text"}, "m");
+    RegRouter rr;
+    REQUIRE(rr.reg(x.addr(), 1) == 200);
+    for (int k = 0; k < 3; ++k) CHECK(rr.complete().rfind("X ", 0) == 0);
+    REQUIRE(x.hits.load() == 3);  // and a kept-alive client to X is pooled
+    std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+    REQUIRE(rr.reg(y.addr(), 30) == 200);
+    const auto in = rr.rf.router->instances();
+    REQUIRE(in.size() == 1);  // Y took X's slot
+    CHECK(in[0].port == y.port);
+    // A pooled client to X would reach X here.
+    CHECK(rr.complete().rfind("Y ", 0) == 0);
+    CHECK(x.hits.load() == 3);
+    CHECK(y.hits.load() == 1);
+    const std::string text = rr.metrics();
+    CHECK(text.find("locus_router_requests_total{instance=\"" + y.addr() +
+                    "\"} 1\n") != std::string::npos);
+    CHECK(text.find("\"" + x.addr() + "\"") == std::string::npos);
+}
+
+// i#1680: a gone slot with a request in flight is not reused until the
+// request is done.
+TEST_CASE("router: a slot is not reused while a request is in flight",
+          "[router]") {
+    FakeInstance x("X", {"text"}, "m"), y("Y", {"text"}, "m"),
+        z("Z", {"text"}, "m");
+    RegRouter rr;
+    REQUIRE(rr.reg(x.addr(), 1) == 200);
+    x.delay_ms = 2500;
+    auto slow = std::async(std::launch::async, [&] { return rr.complete(); });
+    for (int k = 0; k < 100 && x.hits == 0; ++k) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(x.hits.load() == 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1300));  // lapsed
+    REQUIRE(rr.reg(y.addr(), 30) == 200);
+    auto in = rr.rf.router->instances();
+    REQUIRE(in.size() == 2);  // a new slot: X's is busy
+    CHECK(in[0].port == x.port);
+    CHECK(in[1].port == y.port);
+    CHECK(slow.get().rfind("X ", 0) == 0);  // the request finished
+    REQUIRE(rr.reg(z.addr(), 30) == 200);
+    in = rr.rf.router->instances();
+    REQUIRE(in.size() == 2);
+    CHECK(in[0].port == z.port);  // X's slot, free now
+}
+
+// i#1680: a gone address that comes back takes its own slot back, with
+// its counters, while no new address took it.
+TEST_CASE("router: a gone address that comes back keeps its slot",
+          "[router]") {
+    FakeInstance x("X", {"text"}, "m"), y("Y", {"text"}, "m");
+    RegRouter rr;
+    REQUIRE(rr.reg(x.addr(), 1) == 200);
+    for (int k = 0; k < 2; ++k) CHECK(rr.complete().rfind("X ", 0) == 0);
+    REQUIRE(rr.reg(y.addr(), 30) == 200);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1300));  // X lapsed
+    REQUIRE(rr.reg(x.addr(), 30) == 200);
+    const auto in = rr.rf.router->instances();
+    REQUIRE(in.size() == 2);
+    CHECK(in[0].port == x.port);
+    CHECK_FALSE(in[0].gone);
+    CHECK(rr.metrics().find("locus_router_requests_total{instance=\"" +
+                            x.addr() + "\"} 2\n") != std::string::npos);
 }
 
 // A register key must not be a way to collect the router's keys: an
