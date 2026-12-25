@@ -616,6 +616,123 @@ TEST_CASE("http server: fast-path route answers while the pool is busy",
     REQUIRE(r.find("fast") != std::string::npos);
 }
 
+// i#1679: a fast-path request whose head stage would block (an auth
+// credential not in the cache: a helper round trip) goes to the pool
+// when serve_inline says so, so the acceptor still serves the next
+// fast-path request at once. The head handler sleeps 500 ms for the key
+// "new", as a slow auth helper would. Without serve_inline the acceptor
+// runs that sleep inline and the second request waits for it.
+TEST_CASE("http server: serve_inline sends a blocking fast-path request "
+          "to the pool", "[http_server]") {
+    const bool gate = GENERATE(true, false);
+    CAPTURE(gate);
+    auto head = [](const Request& req, ServerResponse&,
+                   locus::http::RequestContext&) {
+        if (req.get_header_value("x-api-key") == "new") {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        return false;  // proceed
+    };
+    auto handler = [](const Request& req, ServerResponse& res,
+                      const locus::http::RequestContext&) {
+        res.status = 200;
+        res.set_content(req.path, "text/plain");
+    };
+    ServerConfig cfg;
+    cfg.worker_threads = 2;
+    cfg.fast_path = [](std::string_view m, std::string_view t) {
+        return m == "GET" && (t == "/metrics" || t == "/health");
+    };
+    if (gate) {
+        cfg.serve_inline = [](const Request& req) {
+            return req.get_header_value("x-api-key") != "new";
+        };
+    }
+    Fixture f(handler, head, cfg);
+
+    const int slow = client_connect(f.port);
+    send_all(slow, "GET /metrics HTTP/1.1\r\nHost: h\r\nx-api-key: new\r\n"
+                   "Connection: close\r\n\r\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const auto t0 = std::chrono::steady_clock::now();
+    const int c = client_connect(f.port);
+    send_all(c, "GET /health HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+    const std::string r = drain(c, 1500);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    ::close(c);
+    const std::string rs = drain(slow, 1500);
+    ::close(slow);
+    INFO("/health answered in " << ms << " ms");
+    REQUIRE(r.find("HTTP/1.1 200 OK") != std::string::npos);
+    REQUIRE(rs.find("HTTP/1.1 200 OK") != std::string::npos);
+    // A fast-path reply closes the connection, so drain() ends on it.
+    if (gate) {
+        CHECK(ms < 150);
+    } else {
+        CHECK(ms >= 350);  // it waited for the inline 500 ms sleep
+    }
+}
+
+// i#1679: a fast-path request that serve_inline keeps (a cached
+// credential) is still served on the acceptor while every worker is
+// busy, which is what the fast path is for.
+TEST_CASE("http server: serve_inline keeps a cheap fast-path request on "
+          "the acceptor", "[http_server]") {
+    std::atomic<bool> slow_started{false};
+    std::atomic<bool> release{false};
+    auto handler = [&](const Request& req, ServerResponse& res) {
+        if (req.path != "/slow") {
+            res.status = 200;
+            res.set_content("fast", "text/plain");
+            return;
+        }
+        slow_started.store(true);
+        while (!release.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        res.status = 200;
+    };
+    ServerConfig cfg;
+    cfg.worker_threads = 1;
+    cfg.fast_path = [](std::string_view m, std::string_view t) {
+        return m == "GET" && t == "/metrics";
+    };
+    cfg.serve_inline = [](const Request& req) {
+        return req.get_header_value("x-api-key") == "known";
+    };
+    Fixture f(handler, cfg);
+    std::jthread slow([&] {
+        const int c = client_connect(f.port);
+        send_all(c, "GET /slow HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+        drain(c, 3000);
+        ::close(c);
+    });
+    struct Releaser {
+        std::atomic<bool>& release;
+        std::jthread& t;
+        ~Releaser() {
+            release.store(true);
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+    } releaser{release, slow};
+    for (int i = 0; i < 2000 && !slow_started.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(slow_started.load());
+
+    const int c = client_connect(f.port);
+    send_all(c, "GET /metrics HTTP/1.1\r\nHost: h\r\nx-api-key: known\r\n"
+                "Connection: close\r\n\r\n");
+    const std::string r = drain(c, 1000);
+    ::close(c);
+    REQUIRE(r.find("HTTP/1.1 200 OK") != std::string::npos);
+    REQUIRE(r.find("fast") != std::string::npos);
+}
+
 // i#85 blocker: a fast-path connection must be served ONE request and
 // closed, even on a keep-alive request. serve_connection is a keep-alive
 // loop, so if the acceptor adopted the connection for more than one

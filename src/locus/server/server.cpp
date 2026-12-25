@@ -2127,6 +2127,20 @@ std::vector<std::pair<std::string, std::string>> OpenAiServer::engines()
     return out;
 }
 
+/** The request's credential: "Authorization: Bearer <token>" or
+ *  "x-api-key: <token>"; empty when it has neither. */
+static std::string credential_of(const http::Request& req) {
+    if (req.has_header("Authorization")) {
+        const std::string h = req.get_header_value("Authorization");
+        const std::string kw = "Bearer ";
+        return (h.rfind(kw, 0) == 0) ? h.substr(kw.size()) : h;
+    }
+    if (req.has_header("x-api-key")) {
+        return req.get_header_value("x-api-key");
+    }
+    return {};
+}
+
 bool OpenAiServer::authorize(const http::Request& req,
                              http::ServerResponse& res,
                              std::string& identity) {
@@ -2134,15 +2148,7 @@ bool OpenAiServer::authorize(const http::Request& req,
         identity.clear();
         return true;  // auth disabled -> open
     }
-    // Accept "Authorization: Bearer <token>" or "x-api-key: <token>".
-    std::string cred;
-    if (req.has_header("Authorization")) {
-        const std::string h = req.get_header_value("Authorization");
-        const std::string kw = "Bearer ";
-        cred = (h.rfind(kw, 0) == 0) ? h.substr(kw.size()) : h;
-    } else if (req.has_header("x-api-key")) {
-        cred = req.get_header_value("x-api-key");
-    }
+    const std::string cred = credential_of(req);
     auth::AuthClient::Result r =
         cred.empty() ? auth::AuthClient::Result{}
                      : auth_->resolve(cred);
@@ -2783,13 +2789,27 @@ int OpenAiServer::build_and_start(const std::string& host, int port) {
     // (when enabled) is unchanged -- only the serving thread differs.
     // A fast-path route must answer at once and never stream: on the
     // event loop it runs on the I/O thread itself. So there only
-    // /health takes it; /metrics waits up to one engine step for the
-    // engine's gauges (and may call the auth helper), which would stall
-    // every connection's I/O, so it runs on the job pool.
+    // /health takes it; /metrics may call the auth helper, which would
+    // stall every connection's I/O, so it runs on the job pool.
     cfg.fast_path = [mp = opt_.metrics_path, loop = opt_.event_loop](
                         std::string_view method, std::string_view target) {
         return method == "GET" &&
                (target == "/health" || (!loop && target == mp));
+    };
+    // On http::Server the acceptor serves /metrics inline only when its
+    // head stage does no I/O (i#1679): auth off, or a credential the
+    // auth cache answers (a scraper's token after its first scrape). A
+    // miss goes to the worker pool, so a stream of new tokens cannot
+    // hold the acceptor in helper calls; it then needs a free worker.
+    // An entry that expires between this check and the head stage's
+    // resolve (microseconds apart) costs that one request a helper call
+    // on the acceptor; the window is that short, so it stays open.
+    cfg.serve_inline = [this](const http::Request& req) {
+        if (!auth_ || route_of(req.method, req.path) == Route::kHealth) {
+            return true;
+        }
+        const std::string cred = credential_of(req);
+        return cred.empty() || auth_->cached(cred);  // empty: a 401, no I/O
     };
     // Every route route_of serves; anything else counts as "other".
     http_metrics_ = std::make_shared<http::HttpMetrics>(
@@ -2936,7 +2956,9 @@ void OpenAiServer::install_routes() {
     // (when on) is enforced by the head stage before this runs.
     auto handle_metrics = [this](const http::Request&,
                                  http::ServerResponse& res) {
-            const auto s = loop_.stats();
+            // The last published gauges: never waits for a step, as this
+            // may run on the acceptor (i#1679).
+            const auto s = loop_.stats_snapshot();
             // Every series carries the model and backend (i#285).
             const std::string backend(model_.active_backend().name);
             MetricsText mt({{"model", opt_.model_name},

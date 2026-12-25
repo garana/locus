@@ -57,6 +57,11 @@ AuthClient::Outcome AuthClient::query_helper(
     return o;
 }
 
+bool AuthClient::cached(const std::string& credential) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return positive_.contains(credential) || negative_.contains(credential);
+}
+
 AuthClient::Result AuthClient::resolve(
     const std::string& credential) {
     std::shared_ptr<InFlight> shared;

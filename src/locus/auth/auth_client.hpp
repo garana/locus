@@ -69,6 +69,16 @@ class AuthClient {
      * worker thread). */
     Result resolve(const std::string& credential);
 
+    /**
+     * Tells if resolve(credential) would answer from the cache (an
+     * allow or a deny that has not expired), so it would do no helper
+     * I/O. A pure lookup: no LRU promotion, no metrics. An expired entry
+     * is a miss, so a revoked token goes back to the helper.
+     *
+     * @returns true on a live cache entry of either kind.
+     */
+    bool cached(const std::string& credential);
+
     /** Fire-and-forget push of a request-lifecycle event (create /
      * update / cancel) to a helper. */
     void report_event(HelperMessage ev);

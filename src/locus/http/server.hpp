@@ -262,9 +262,16 @@ struct ServerConfig {
      * connection is served exactly ONE request and closed, so a
      * keep-alive connection can never carry a later (inference) request
      * into the acceptor. Empty (default) = no fast path; every request
-     * goes to the pool. The predicate must be cheap and must not block. */
+     * goes to the pool. The predicate must be cheap and must not block.
+     * The route's head handler and handler run on the acceptor too, so
+     * they must not block either: no helper I/O, no engine wait. */
     std::function<bool(std::string_view method, std::string_view target)>
         fast_path;
+    /** Asked on the acceptor once a fast_path request is whole: false
+     * sends it to the pool instead, for a request whose head handler
+     * would block (an auth credential not in the cache). Empty = every
+     * fast_path match is served inline. Must be cheap and not block. */
+    std::function<bool(const Request& req)> serve_inline;
     /** Per-route request metrics, recorded for every answered request
      * (handler responses, head-stage rejects, parse and deadline
      * errors); null records nothing. */

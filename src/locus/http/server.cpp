@@ -514,6 +514,9 @@ Server::Classified Server::peek_classify(int fd) {
     Request req;
     const ParseResult r = parse_request(buf, cfg_.limits, ctx, req);
     if (r.state == ParseState::kComplete) {
+        if (cfg_.serve_inline && !cfg_.serve_inline(req)) {
+            return Classified::kPool;  // its head stage would block here
+        }
         return Classified::kServe;
     }
     if (r.state == ParseState::kError || full) {

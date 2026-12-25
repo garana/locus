@@ -111,6 +111,11 @@ void TokenCache::insert(const std::string& key,
     push_tail(raw);
 }
 
+bool TokenCache::contains(const std::string& key) const {
+    const auto it = index_.find(key);
+    return it != index_.end() && clock_.now() < it->second->expiry;
+}
+
 const std::string* TokenCache::lookup(const std::string& key) {
     const auto it = index_.find(key);
     if (it == index_.end()) {

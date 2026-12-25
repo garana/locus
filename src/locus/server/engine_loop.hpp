@@ -234,7 +234,14 @@ class EngineLoop {
         std::uint64_t disk_hits = 0, disk_loaded_tokens = 0,
                       disk_swapped_tokens = 0, disk_refused_tokens = 0;
     };
+    /** The exact gauges: waits for the engine mutex (up to one step). */
     Stats stats();
+    /**
+     * The gauges as of the worker's last turn (or the last release),
+     * read under pmu_ only, so it never waits for a step: /metrics
+     * uses it (i#1679). free_blocks may be one step old.
+     */
+    Stats stats_snapshot();
     /** The engine's timing metrics; read without the lock, so
      * /metrics never waits for a step. */
     const engine::EngineMetrics& metrics() const {
@@ -273,6 +280,9 @@ class EngineLoop {
     /** Publishes the watched requests' progress (call with mu_ held)
      *  and wakes their waiters when any changed. */
     void publish_locked();
+    /** Reads the engine's gauges into stats_ (call with mu_ held):
+     *  counters the engine keeps, so O(1) per turn. */
+    void refresh_stats_locked();
     /**
      * Sleeps until the worker has published more than n_seen tokens or
      * a terminal state for id, or until `until` (time_point::max()
@@ -327,6 +337,8 @@ class EngineLoop {
     std::unordered_map<std::uint64_t, Watch> watched_;
     /** Followed requests (follow()), under pmu_. */
     std::unordered_map<std::uint64_t, Follow> followed_;
+    /** stats_snapshot()'s copy, under pmu_. */
+    Stats stats_;
     /** Runs after a publish that queued follow progress (under mu_). */
     ProgressHook progress_hook_;
     /** The ids one publish queued, for the hook (under mu_). */
