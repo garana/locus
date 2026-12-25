@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "locus/backend/cpu_ops.hpp"
 #include "locus/image/dense.hpp"
 #include "locus/image/tensor_read.hpp"
 
@@ -19,6 +20,16 @@ namespace {
 constexpr const char* kName = "qwen_image_21";
 
 using dense::silu;
+
+/** x[t][i] += g[i] * o[t][i] over n rows of width w, rows in parallel. */
+void gated_add(std::span<float> x, std::span<const float> g,
+               std::span<const float> o, std::uint32_t n, std::uint32_t w) {
+    dense::parallel(n, [&](std::size_t t) {
+        float* xr = &x[t * w];
+        const float* orow = &o[t * w];
+        for (std::uint32_t i = 0; i < w; ++i) xr[i] += g[i] * orow[i];
+    });
+}
 
 /** RMSNorm over each of n rows of width d: x * rsqrt(mean(x^2) + eps) *
  *  (w + add), in place (add 1 for the zero-centered norm). */
@@ -202,8 +213,8 @@ void QwenImage21Dit::rope(std::span<const std::int32_t> pos, std::uint32_t n,
 void QwenImage21Dit::block(const Block& b, std::span<float> x, std::uint32_t n,
                            std::span<const float> mod, std::span<const float> c,
                            std::span<const float> s,
-                           std::span<const float> kv_k,
-                           std::span<const float> kv_v, std::uint32_t kv_n,
+                           std::span<float> kv_k, std::span<float> kv_v,
+                           std::uint32_t kv_n,
                            std::span<const std::uint32_t> horizon,
                            const backend::Ops& op,
                            std::vector<float>* k_out,
@@ -242,25 +253,52 @@ void QwenImage21Dit::block(const Block& b, std::span<float> x, std::uint32_t n,
     std::vector<float> att(nw);
     const std::uint32_t nk = kv_n + n;
     if (horizon.empty()) {
-        // The target: full attention over the prefix and itself.
-        std::vector<float> kk(std::size_t{nk} * w), vv(kk.size());
-        std::copy(kv_k.begin(), kv_k.end(), kk.begin());
-        std::copy(kv_v.begin(), kv_v.end(), vv.begin());
-        std::copy(k.begin(), k.end(),
-                  kk.begin() + static_cast<std::ptrdiff_t>(kv_k.size()));
-        std::copy(v.begin(), v.end(),
-                  vv.begin() + static_cast<std::ptrdiff_t>(kv_v.size()));
-        dense::attention(op, q, n, kk, vv, nk, heads_, hd, att);
+        // The target: full attention over the prefix and itself. The
+        // prefix rows already sit in kv_k / kv_v; only the tokens' own
+        // n rows are written, so a step copies no prefix rows (R35).
+        if (kv_k.size() != std::size_t{nk} * w ||
+            kv_v.size() != kv_k.size()) {
+            throw std::invalid_argument(
+                "qwen image 21: block needs kv_n + n key and value rows");
+        }
+        const auto at = static_cast<std::ptrdiff_t>(std::size_t{kv_n} * w);
+        std::copy(k.begin(), k.end(), kv_k.begin() + at);
+        std::copy(v.begin(), v.end(), kv_v.begin() + at);
+        dense::attention(op, q, n, kv_k, kv_v, nk, heads_, hd, att);
     } else {
         // The prefix, block-causal: token i sees the extra rows and
         // tokens 0 .. horizon[i] - 1 (i + 1 for text, its block's end
-        // for an image token).
+        // for an image token). A run of tokens with one horizon h (an
+        // image block) and no extra rows attends over k's first h rows
+        // in one dense::attention call; the rest (text tokens, one
+        // horizon each) take the scalar loop below.
+        constexpr std::uint32_t kMinRun = 8;
+        std::vector<std::uint32_t> lone;
+        for (std::uint32_t t = 0; t < n;) {
+            std::uint32_t e = t + 1;
+            while (e < n && horizon[e] == horizon[t]) ++e;
+            const std::uint32_t hz = horizon[t];
+            if (kv_n == 0 && e - t >= kMinRun && hz <= n) {
+                const std::size_t r0 = std::size_t{t} * w;
+                const std::size_t rn = std::size_t{e - t} * w;
+                const std::size_t kn = std::size_t{hz} * w;
+                dense::attention(op, std::span<const float>(q).subspan(r0, rn),
+                                 e - t, std::span<const float>(k).first(kn),
+                                 std::span<const float>(v).first(kn), hz,
+                                 heads_, hd,
+                                 std::span<float>(att).subspan(r0, rn));
+            } else {
+                for (std::uint32_t i = t; i < e; ++i) lone.push_back(i);
+            }
+            t = e;
+        }
         const float sc = 1.0f / std::sqrt(static_cast<float>(hd));
-        dense::parallel(std::size_t{n} * heads_, [&](std::size_t item) {
-            const std::size_t t = item / heads_, hh = item % heads_;
+        dense::parallel(lone.size() * heads_, [&](std::size_t item) {
+            const std::size_t t = lone[item / heads_], hh = item % heads_;
             const float* qi = &q[t * w + hh * hd];
             const std::size_t m = kv_n + horizon[t];
-            std::vector<float> p(m);
+            thread_local std::vector<float> p;
+            p.resize(m);
             float mx = -INFINITY;
             for (std::size_t j = 0; j < m; ++j) {
                 const float* kj = j < kv_n ? &kv_k[j * w + hh * hd]
@@ -287,19 +325,25 @@ void QwenImage21Dit::block(const Block& b, std::span<float> x, std::uint32_t n,
     }
     std::vector<float> o(nw);
     dense::linear(op, b.o.w, {}, att, n, o);
-    for (std::size_t i = 0; i < nw; ++i) {
-        x[i] += std::tanh(gate1[i % w]) * o[i];
+    // The gates' tanh has w distinct values: once per block, not per
+    // element.
+    std::vector<float> tg1(w), tg2(w);
+    for (std::uint32_t i = 0; i < w; ++i) {
+        tg1[i] = std::tanh(gate1[i]);
+        tg2[i] = std::tanh(gate2[i]);
     }
+    gated_add(x, tg1, o, n, w);
 
     dense::ln_modulate(x, n, w, eps_, zero.data(), scale2, h);
     std::vector<float> g(std::size_t{n} * ffn_), up(g.size());
     dense::linear(op, b.gate.w, {}, h, n, g);
     dense::linear(op, b.up.w, {}, h, n, up);
-    for (std::size_t i = 0; i < g.size(); ++i) g[i] = silu(g[i]) * up[i];
+    dense::parallel(n, [&](std::size_t t) {
+        const std::span<float> gt(&g[t * ffn_], ffn_);
+        backend::silu_mul(gt, {&up[t * ffn_], ffn_}, gt);
+    });
     dense::linear(op, b.down.w, {}, g, n, o);
-    for (std::size_t i = 0; i < nw; ++i) {
-        x[i] += std::tanh(gate2[i % w]) * o[i];
-    }
+    gated_add(x, tg2, o, n, w);
 }
 
 QwenImage21Dit::Prefix QwenImage21Dit::prefill(std::span<const float> text,
@@ -430,13 +474,13 @@ QwenImage21Dit::Prefix QwenImage21Dit::prefill_edit(
                       horizon, static_cast<std::uint32_t>(position), op);
 }
 
-void QwenImage21Dit::step(const Prefix& p, std::span<const float> latents,
+void QwenImage21Dit::step(Prefix& p, std::span<const float> latents,
                           std::uint32_t gh, std::uint32_t gw, float t,
                           const backend::Ops& op, std::span<float> out) const {
     const std::uint32_t n = gh * gw;
     if (n == 0 || latents.size() != std::size_t{n} * in_ch_ ||
         out.size() != std::size_t{n} * out_ch_ ||
-        p.k.size() != blocks_.size()) {
+        p.k.size() != blocks_.size() || p.v.size() != blocks_.size()) {
         throw std::invalid_argument(
             "qwen image 21: step needs gh * gw latents and a prefix");
     }
@@ -459,7 +503,12 @@ void QwenImage21Dit::step(const Prefix& p, std::span<const float> latents,
     }
     std::vector<float> c, s;
     rope(pos, n, c, s);
+    // Each layer's prefix keys and values get room for the target's n
+    // rows once (a later step of the same size reuses it).
+    const std::size_t rows = (std::size_t{p.n} + n) * width_;
     for (std::size_t l = 0; l < blocks_.size(); ++l) {
+        p.k[l].resize(rows);
+        p.v[l].resize(rows);
         block(blocks_[l], x, n, mod, c, s, p.k[l], p.v[l], p.n, {}, op,
               nullptr, nullptr);
     }

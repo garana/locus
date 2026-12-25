@@ -10,10 +10,14 @@
 #include <string>
 #include <vector>
 
+#include <chrono>
+
 #include "catch_amalgamated.hpp"
 #include "gguf_builder.hpp"
 #include "locus/image/qwen_image_sampler.hpp"
+#include "locus/backend/metal/matvec.hpp"
 #include "locus/backend/registry.hpp"
+#include "locus/backend/variants.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/image/qwen_image_21_dit.hpp"
 #include "locus/image/qwen_image_21_pipeline.hpp"
@@ -43,7 +47,7 @@ std::vector<float> read_f32(const std::string& path) {
 // floats past q. A size past 2^20, or a product that is not the width,
 // is refused before any tensor is read.
 TEST_CASE("qwen image 21 transformer refuses wrapping head sizes",
-          "[qwen_image_21][image]") {
+          "[qwen-image-21][image]") {
     const auto header = [](std::uint32_t heads, std::uint32_t width) {
         GgufBuilder b;
         b.header(0, 13);
@@ -227,7 +231,7 @@ TEST_CASE("qwen image 21 transformer matches diffusers on 2 blocks",
     REQUIRE(ref.size() == n_img * 64);
 
     const auto& op = locus::backend::best_backend().ops;
-    const auto p = dit.prefill(text, kText, op);
+    auto p = dit.prefill(text, kText, op);
     REQUIRE(p.n == kText);
     REQUIRE(p.next == kText);
     std::vector<float> out(n_img * 64), again(out.size());
@@ -283,8 +287,8 @@ TEST_CASE("qwen image 21 transformer with a condition image matches "
     for (std::uint32_t i = 0; i < n_cond / 4; ++i) pads.push_back(kPad0 + i);
     const QwenImage21Dit::Grid grid{kCh, kCw};
     const auto& op = locus::backend::best_backend().ops;
-    const auto p = dit.prefill_edit(text, kText, pads, cond,
-                                    std::span(&grid, 1), op);
+    auto p = dit.prefill_edit(text, kText, pads, cond, std::span(&grid, 1),
+                              op);
     REQUIRE(p.n == kText - n_cond / 4 + n_cond);
     std::vector<float> out(n_img * 64);
     dit.step(p, lat, kGh, kGw, kT, op, out);
@@ -438,4 +442,38 @@ TEST_CASE("qwen image 21 pipeline matches diffusers on small parts",
     r.width = 100;
     REQUIRE_THROWS_AS(p->generate_from(noise, r, op, {}),
                       std::invalid_argument);
+}
+
+// i#1693: one step at 1024 x 1024 (64 x 64 tokens) after a 64-token text
+// prefix, on the 2-block transformer, per backend; three steps each, the
+// first warms up.
+TEST_CASE("bench: qwen image 21 step at 1024", "[.][bench][qwen-image-21]") {
+    const std::string path = kDir + "models/qwen-image-21-2b-bf16.gguf";
+    if (!std::filesystem::exists(path)) {
+        SKIP("qwen-image-21-2b-bf16.gguf absent");
+    }
+    constexpr std::uint32_t kText = 64, kG = 64;
+    const auto g = locus::gguf::GgufFile::open(path);
+    const auto dit = QwenImage21Dit::load(g);
+    std::uint32_t s1 = 5, s2 = 6;
+    auto text = qwen_tiny::lcg(s1, std::size_t{kText} * dit.context_dim());
+    const auto lat = qwen_tiny::lcg(s2, std::size_t{kG} * kG * 64);
+    std::vector<float> out(lat.size());
+    std::vector<std::pair<const char*, const locus::backend::Ops*>> legs = {
+        {"cpu", &locus::backend::best_backend().ops}};
+    if (locus::backend::metal::Context::usable()) {
+        legs.push_back({"metal", &locus::backend::metal::image_ops()});
+    }
+    for (const auto& [name, op] : legs) {
+        auto p = dit.prefill(text, kText, *op);
+        for (int rep = 0; rep < 3; ++rep) {
+            const auto t0 = std::chrono::steady_clock::now();
+            dit.step(p, lat, kG, kG, 0.5f, *op, out);
+            const double s = std::chrono::duration<double>(
+                                 std::chrono::steady_clock::now() - t0)
+                                 .count();
+            WARN(name << ": step " << s << " s");
+            REQUIRE(std::isfinite(out[0]));
+        }
+    }
 }
