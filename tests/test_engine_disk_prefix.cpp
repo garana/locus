@@ -70,9 +70,10 @@ class SlowStore : public DiskPrefixStore {
         : DiskPrefixStore(std::move(dir), std::move(key), bb, 64 << 20),
           gate_(std::move(gate)) {}
     bool read(std::span<const TokenId> prompt, std::uint32_t n_blocks,
-              std::span<std::uint8_t* const> dst) override {
+              std::span<std::uint8_t* const> dst,
+              std::uint64_t scope = 0) override {
         gate_.wait();
-        return DiskPrefixStore::read(prompt, n_blocks, dst);
+        return DiskPrefixStore::read(prompt, n_blocks, dst, scope);
     }
 
   private:

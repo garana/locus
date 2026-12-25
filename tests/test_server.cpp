@@ -2577,6 +2577,57 @@ TEST_CASE("prompt caching reports cache-hit usage fields",
     }
 }
 
+// i#1748: with auth on, cached prefixes are scoped by caller: the same
+// prompt from a second key reports no cached tokens (it cannot learn
+// what the first key sent), the first key's repeat hits. With
+// --prefix-cache-scope global (prefix_cache_per_identity off) both hit.
+TEST_CASE("the prompt cache is scoped by the caller's identity",
+          "[server][e2e]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    std::string prompt;
+    for (int i = 0; i < 40; ++i) {
+        prompt += "the quick brown fox jumps over the lazy dog. ";
+    }
+    const std::string body =
+        json{{"prompt", prompt}, {"max_tokens", 2}}.dump();
+    for (const bool per_identity : {true, false}) {
+        INFO("per identity " << per_identity);
+        locus::server::OpenAiServer::Options opt;
+        opt.auth_helper_argv = {LOCUS_AUTH_HELPER_BIN, "sk-a", "sk-b"};
+        opt.prefix_cache_per_identity = per_identity;
+        locus::server::OpenAiServer server(model, tok, opt);
+        const int port = server.bind_any_port("127.0.0.1");
+        REQUIRE(port > 0);
+        std::jthread th([&] { server.listen_after_bind(); });
+        httplib::Client client("127.0.0.1", port);
+        const auto cached = [&](const char* key) {
+            auto r = client.Post(
+                "/v1/completions",
+                {{"Authorization", std::string("Bearer ") + key}}, body,
+                "application/json");
+            REQUIRE(r);
+            REQUIRE(r->status == 200);
+            return json::parse(r->body)["usage"]["prompt_tokens_details"]
+                                       ["cached_tokens"]
+                                           .get<int>();
+        };
+        CHECK(cached("sk-a") == 0);  // nothing cached yet
+        CHECK(cached("sk-a") > 0);   // the same caller hits
+        if (per_identity) {
+            CHECK(cached("sk-b") == 0);  // another caller does not
+        } else {
+            CHECK(cached("sk-b") > 0);   // one shared cache
+        }
+        server.stop();
+        th.join();
+    }
+}
+
 namespace {
 
 /** Minimal HTTP/1.1 POST with a JSON body and Connection: close, so the

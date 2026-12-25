@@ -38,6 +38,12 @@ std::uint64_t accum_push(std::uint64_t h, tok::TokenId t) {
                     static_cast<std::uint32_t>(t))) * kFnvPrime;
 }
 
+/** The digest's starting value for `scope` (i#1748): the shared scope
+ *  0 keeps the plain seed, so its digests do not change. */
+std::uint64_t seed_for(std::uint64_t scope) {
+    return scope == 0 ? kDigestSeed : kDigestSeed ^ mix64(scope);
+}
+
 }  // namespace
 
 PrefixCache::PrefixCache(kv::PagedKvCache& cache,
@@ -68,17 +74,17 @@ void PrefixCache::unhold(kv::BlockId b) {
 
 std::optional<PrefixCache::EntryIt> PrefixCache::find_exact(
     std::span<const tok::TokenId> prompt, std::size_t blocks,
-    std::uint64_t digest) const {
+    std::uint64_t digest, std::uint64_t scope) const {
     const auto bucket = index_.find(digest);
     if (bucket == index_.end()) {
         return std::nullopt;
     }
     const std::size_t klen = blocks * block_tokens_;
     for (const EntryIt& it : bucket->second) {
-        // The digest only narrowed the candidates; the token sequence
-        // is the key. Verify it in full, so a collision costs this
-        // comparison and never yields a wrong hit.
-        if (it->key.size() == klen &&
+        // The digest only narrowed the candidates; the scope and the
+        // token sequence are the key. Verify them in full, so a
+        // collision costs this comparison and never yields a wrong hit.
+        if (it->scope == scope && it->key.size() == klen &&
             std::equal(it->key.begin(), it->key.end(), prompt.begin())) {
             return it;
         }
@@ -87,7 +93,7 @@ std::optional<PrefixCache::EntryIt> PrefixCache::find_exact(
 }
 
 std::vector<kv::BlockId> PrefixCache::match(
-    std::span<const tok::TokenId> prompt) const {
+    std::span<const tok::TokenId> prompt, std::uint64_t scope) const {
     const std::size_t prompt_blocks = prompt.size() / block_tokens_;
     if (prompt_blocks == 0 || index_.empty()) {
         return {};
@@ -96,7 +102,7 @@ std::vector<kv::BlockId> PrefixCache::match(
     // j blocks, so the array is 1-based and slot 0 is unused padding
     // (the empty prefix is never a key).
     std::vector<std::uint64_t> digest(prompt_blocks + 1);
-    std::uint64_t acc = kDigestSeed;
+    std::uint64_t acc = seed_for(scope);
     for (std::size_t j = 1; j <= prompt_blocks; ++j) {
         const std::size_t base = (j - 1) * block_tokens_;
         for (std::uint32_t i = 0; i < block_tokens_; ++i) {
@@ -110,7 +116,7 @@ std::vector<kv::BlockId> PrefixCache::match(
     // both prefixes of this prompt are the same key, and insert()
     // keeps keys unique.
     for (std::size_t j = prompt_blocks; j >= 1; --j) {
-        if (const auto it = find_exact(prompt, j, digest[j])) {
+        if (const auto it = find_exact(prompt, j, digest[j], scope)) {
             return (*it)->blocks;
         }
     }
@@ -119,18 +125,18 @@ std::vector<kv::BlockId> PrefixCache::match(
 
 std::uint32_t PrefixCache::insert(
     std::span<const tok::TokenId> prompt,
-    const std::vector<kv::BlockId>& seq_blocks) {
+    const std::vector<kv::BlockId>& seq_blocks, std::uint64_t scope) {
     const std::size_t full = prompt.size() / block_tokens_;
     if (full == 0 || full > seq_blocks.size()) {
         return 0;
     }
     const std::size_t klen = full * block_tokens_;
-    std::uint64_t acc = kDigestSeed;
+    std::uint64_t acc = seed_for(scope);
     for (std::size_t i = 0; i < klen; ++i) {
         acc = accum_push(acc, prompt[i]);
     }
     const std::uint64_t h = mix64(acc);
-    if (const auto it = find_exact(prompt, full, h)) {
+    if (const auto it = find_exact(prompt, full, h, scope)) {
         entries_.splice(entries_.begin(), entries_, *it);
         return 0;  // already cached; refresh LRU only
     }
@@ -138,6 +144,7 @@ std::uint32_t PrefixCache::insert(
     e.key.assign(prompt.begin(), prompt.begin() + klen);
     e.blocks.assign(seq_blocks.begin(), seq_blocks.begin() + full);
     e.digest = h;
+    e.scope = scope;
     for (kv::BlockId b : e.blocks) {
         cache_.retain_block(b);
         hold(b);
@@ -168,7 +175,8 @@ void PrefixCache::evict_lru() {
     }
     const EntryIt last = std::prev(entries_.end());
     if (on_evict) {
-        on_evict(last->key, last->blocks);  // blocks still pinned here
+        // Blocks still pinned here.
+        on_evict(last->key, last->blocks, last->scope);
     }
     for (kv::BlockId b : last->blocks) {
         cache_.release_block(b);

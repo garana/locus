@@ -20,7 +20,8 @@ DiskPrefixWorker::~DiskPrefixWorker() {
 
 bool DiskPrefixWorker::write(std::vector<tok::TokenId> tokens,
                              std::uint32_t n_blocks,
-                             std::vector<std::uint8_t> bytes) {
+                             std::vector<std::uint8_t> bytes,
+                             std::uint64_t scope) {
     {
         std::lock_guard lock(mu_);
         if (backlog_ + bytes.size() > backlog_cap_) {
@@ -29,6 +30,7 @@ bool DiskPrefixWorker::write(std::vector<tok::TokenId> tokens,
         backlog_ += bytes.size();
         Job j;
         j.tokens = std::move(tokens);
+        j.scope = scope;
         j.n_blocks = n_blocks;
         j.bytes = std::move(bytes);
         writes_.push_back(std::move(j));
@@ -43,11 +45,11 @@ bool DiskPrefixWorker::would_accept(std::uint64_t bytes) const {
 }
 
 std::uint32_t DiskPrefixWorker::queued_blocks(
-    std::span<const tok::TokenId> tokens) const {
+    std::span<const tok::TokenId> tokens, std::uint64_t scope) const {
     std::lock_guard lock(mu_);
     std::uint32_t most = 0;
     auto look = [&](const Job& w) {
-        if (w.tokens.size() <= tokens.size() &&
+        if (w.scope == scope && w.tokens.size() <= tokens.size() &&
             std::equal(w.tokens.begin(), w.tokens.end(), tokens.begin())) {
             most = std::max(most, w.n_blocks);
         }
@@ -64,13 +66,15 @@ std::uint32_t DiskPrefixWorker::queued_blocks(
 void DiskPrefixWorker::read(std::uint64_t id,
                             std::vector<tok::TokenId> tokens,
                             std::uint32_t n_blocks,
-                            std::vector<std::uint8_t*> dst) {
+                            std::vector<std::uint8_t*> dst,
+                            std::uint64_t scope) {
     {
         std::lock_guard lock(mu_);
-        // A queued write of these blocks: copy them now. The worker
-        // runs reads first, so the store would not have them yet.
+        // A queued write of these blocks (same scope): copy them now.
+        // The worker runs reads first, so the store would not have them.
         for (const Job& w : writes_) {
-            if (n_blocks <= w.n_blocks && tokens.size() <= w.tokens.size() &&
+            if (w.scope == scope && n_blocks <= w.n_blocks &&
+                tokens.size() <= w.tokens.size() &&
                 std::equal(tokens.begin(), tokens.end(), w.tokens.begin())) {
                 const std::size_t bb = w.bytes.size() / w.n_blocks;
                 for (std::uint32_t i = 0; i < n_blocks; ++i) {
@@ -84,6 +88,7 @@ void DiskPrefixWorker::read(std::uint64_t id,
         j.is_read = true;
         j.id = id;
         j.tokens = std::move(tokens);
+        j.scope = scope;
         j.n_blocks = n_blocks;
         j.dst = std::move(dst);
         reads_.push_back(std::move(j));
@@ -126,14 +131,14 @@ void DiskPrefixWorker::run(std::stop_token stop) {
         lock.unlock();
         bool ok;
         if (j.is_read) {
-            ok = store_->read(j.tokens, j.n_blocks, j.dst);
+            ok = store_->read(j.tokens, j.n_blocks, j.dst, j.scope);
         } else {
             const std::size_t bb = j.bytes.size() / j.n_blocks;
             std::vector<const std::uint8_t*> src(j.n_blocks);
             for (std::uint32_t i = 0; i < j.n_blocks; ++i) {
                 src[i] = j.bytes.data() + i * bb;
             }
-            store_->write(j.tokens, j.n_blocks, src);
+            store_->write(j.tokens, j.n_blocks, src, j.scope);
             ok = true;
         }
         lock.lock();

@@ -83,6 +83,20 @@ others can write. It prints its cache key at boot (`prefix cache key
 --keep KEY DIR` (a KEY for each server sharing DIR) removes the files
 no server will read again.
 
+The prefix cache is scoped by caller (`--prefix-cache-scope identity`,
+the default): a request reuses only prefixes that the same auth
+identity sent, in RAM and on disk, so `cached_tokens` cannot tell one
+client what another sent. Each caller then holds its own copy of a
+shared system prompt. The scope needs an auth helper that names its
+callers (`locus-auth-helper` names each key `user:N`): with auth off,
+or a helper that gives no identity, every caller shares one scope, and
+so does every client behind `locus-router` in `--upstream-auth key`
+mode (the server sees the router's one key). `--prefix-cache-scope
+global` shares one cache across callers on purpose (one tenant with
+many keys); `--no-prompt-cache` turns the RAM cache off. Files written
+before scopes, and every file of the shared scope, keep their names
+and stay readable.
+
 Structured output forces the reply to match a format, by masking the
 tokens that would break it:
 

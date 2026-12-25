@@ -242,12 +242,12 @@ std::optional<HelperMessage> HelperPrefixStore::call(
     return std::nullopt;
 }
 
-std::uint32_t HelperPrefixStore::find(
-    std::span<const tok::TokenId> prompt) const {
+std::uint32_t HelperPrefixStore::find(std::span<const tok::TokenId> prompt,
+                                      std::uint64_t scope) const {
     if (off_.load()) {
         return 0;
     }
-    const std::vector<std::uint64_t> d = digests(prompt);
+    const std::vector<std::uint64_t> d = digests(prompt, scope);
     std::lock_guard lock(mu_);
     for (std::size_t j = d.size() - 1; j >= 1; --j) {
         if (names_.contains(d[j])) {
@@ -264,12 +264,13 @@ std::size_t HelperPrefixStore::known() const {
 
 bool HelperPrefixStore::read(std::span<const tok::TokenId> prompt,
                              std::uint32_t n_blocks,
-                             std::span<std::uint8_t* const> dst) {
+                             std::span<std::uint8_t* const> dst,
+                             std::uint64_t scope) {
     if (off_.load() || n_blocks == 0 || dst.size() < n_blocks ||
         prompt.size() < std::size_t{n_blocks} * key().block_tokens) {
         return false;
     }
-    const std::uint64_t digest = digest_of(prompt, n_blocks);
+    const std::uint64_t digest = digest_of(prompt, n_blocks, scope);
     {
         std::lock_guard lock(mu_);
         if (!names_.contains(digest)) {
@@ -277,7 +278,7 @@ bool HelperPrefixStore::read(std::span<const tok::TokenId> prompt,
         }
     }
     const std::uint64_t bytes =
-        file_bytes(header(prompt, n_blocks).size(), n_blocks);
+        file_bytes(header(prompt, n_blocks, scope).size(), n_blocks);
     Shm shm;
     const std::string name = shm_name(++shm_seq_);
     if (!shm.create(name, bytes)) {
@@ -293,7 +294,7 @@ bool HelperPrefixStore::read(std::span<const tok::TokenId> prompt,
         return false;  // no answer: the name may still be good
     }
     if (says_ok(r) &&
-        decode({shm.data(), shm.size()}, prompt, n_blocks, dst)) {
+        decode({shm.data(), shm.size()}, prompt, n_blocks, dst, scope)) {
         return true;
     }
     {
@@ -319,19 +320,20 @@ bool HelperPrefixStore::read(std::span<const tok::TokenId> prompt,
 
 bool HelperPrefixStore::write(std::span<const tok::TokenId> prompt,
                               std::uint32_t n_blocks,
-                              std::span<const std::uint8_t* const> src) {
+                              std::span<const std::uint8_t* const> src,
+                              std::uint64_t scope) {
     if (off_.load() || n_blocks == 0 || src.size() < n_blocks ||
         prompt.size() < std::size_t{n_blocks} * key().block_tokens) {
         return false;
     }
-    const std::uint64_t digest = digest_of(prompt, n_blocks);
+    const std::uint64_t digest = digest_of(prompt, n_blocks, scope);
     {
         std::lock_guard lock(mu_);
         if (names_.contains(digest)) {
             return true;
         }
     }
-    const std::vector<std::uint8_t> m = meta(prompt, n_blocks, src);
+    const std::vector<std::uint8_t> m = meta(prompt, n_blocks, src, scope);
     const std::size_t bb = block_bytes();
     const std::uint64_t bytes = m.size() +
                                 static_cast<std::uint64_t>(bb) * n_blocks +

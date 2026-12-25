@@ -126,8 +126,11 @@ class DiskPrefixStore {
     /**
      * @returns the blocks of the longest prefix of `prompt` with a
      *     file on disk (0 if none). The file is only checked by read().
+     *     Every call takes the request's `scope` (i#1748; 0 shared):
+     *     a file of one scope is invisible to another.
      */
-    virtual std::uint32_t find(std::span<const tok::TokenId> prompt) const;
+    virtual std::uint32_t find(std::span<const tok::TokenId> prompt,
+                               std::uint64_t scope = 0) const;
 
     /**
      * Reads the stored blocks of `prompt`'s first `n_blocks` blocks,
@@ -140,7 +143,8 @@ class DiskPrefixStore {
      */
     virtual bool read(std::span<const tok::TokenId> prompt,
                       std::uint32_t n_blocks,
-              std::span<std::uint8_t* const> dst);
+                      std::span<std::uint8_t* const> dst,
+                      std::uint64_t scope = 0);
 
     /**
      * Stores `prompt`'s first `n_blocks` blocks, block i read from
@@ -152,13 +156,15 @@ class DiskPrefixStore {
      */
     virtual bool write(std::span<const tok::TokenId> prompt,
                        std::uint32_t n_blocks,
-               std::span<const std::uint8_t* const> src);
+                       std::span<const std::uint8_t* const> src,
+                       std::uint64_t scope = 0);
 
     /** @returns the file that holds `prompt`'s first `n_blocks`
      *  blocks (whether or not it exists); empty when the prompt is
      *  shorter than that or n_blocks is 0. */
     std::filesystem::path path_for(std::span<const tok::TokenId> prompt,
-                                   std::uint32_t n_blocks) const;
+                                   std::uint32_t n_blocks,
+                                   std::uint64_t scope = 0) const;
 
     /** @returns bytes of the indexed files in the directory. */
     std::uint64_t used_bytes() const;
@@ -214,15 +220,20 @@ class DiskPrefixStore {
 
     /** @returns the digest naming `prompt`'s first `n_blocks` blocks. */
     std::uint64_t digest_of(std::span<const tok::TokenId> prompt,
-                            std::uint32_t n_blocks) const;
+                            std::uint32_t n_blocks,
+                            std::uint64_t scope = 0) const;
     /** @returns the digest of every block count 1..prompt blocks
-     *  (index 0 unused). */
-    std::vector<std::uint64_t> digests(
-        std::span<const tok::TokenId> prompt) const;
+     *  (index 0 unused). A nonzero `scope` (i#1748) salts the seed, so
+     *  its files are named apart; scope 0 keeps the plain names. */
+    std::vector<std::uint64_t> digests(std::span<const tok::TokenId> prompt,
+                                       std::uint64_t scope = 0) const;
     /** The serialized header for `n_blocks` blocks of `prompt`,
-     *  without its trailing checksum. */
+     *  without its trailing checksum. A nonzero `scope` follows the
+     *  tokens, so a file of one scope never reads as another's; scope
+     *  0 writes nothing there, so existing files stay valid. */
     std::vector<std::uint8_t> header(std::span<const tok::TokenId> prompt,
-                                     std::uint32_t n_blocks) const;
+                                     std::uint32_t n_blocks,
+                                     std::uint64_t scope = 0) const;
     /** @returns the bytes of a file whose header has `header_bytes`. */
     std::uint64_t file_bytes(std::size_t header_bytes,
                              std::uint32_t n_blocks) const;
@@ -233,8 +244,8 @@ class DiskPrefixStore {
      */
     std::vector<std::uint8_t> meta(std::span<const tok::TokenId> prompt,
                                    std::uint32_t n_blocks,
-                                   std::span<const std::uint8_t* const> src)
-        const;
+                                   std::span<const std::uint8_t* const> src,
+                                   std::uint64_t scope = 0) const;
     /**
      * Checks `blob` (one file's bytes) against this key, `prompt`'s
      * first `n_blocks` blocks and every checksum, as read() checks a
@@ -244,7 +255,8 @@ class DiskPrefixStore {
      */
     bool decode(std::span<const std::uint8_t> blob,
                 std::span<const tok::TokenId> prompt, std::uint32_t n_blocks,
-                std::span<std::uint8_t* const> dst) const;
+                std::span<std::uint8_t* const> dst,
+                std::uint64_t scope = 0) const;
     /** @returns whether files end with a tag (set_mac_key). */
     bool keyed() const { return !mac_key_.empty(); }
     /** Bytes of the tag at a keyed file's end. */

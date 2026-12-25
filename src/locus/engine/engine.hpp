@@ -77,6 +77,8 @@ struct Request {
     std::unique_ptr<model::TokenConstraint> constraint;
     /** Logprobs request (disabled by default). */
     LogprobsOpt logprobs_opt;
+    /** Prefix-cache scope (i#1748): reuse only this scope's prefixes. */
+    std::uint64_t scope = 0;
     /** One entry per generated token when logprobs_opt.enabled. */
     std::vector<LogprobEntry> logprobs;
 
@@ -230,6 +232,9 @@ class Engine {
      *
      * @param sampling Sampling params (default greedy/argmax).
      * @param seed RNG seed; 0 draws a nondeterministic one.
+     * @param scope The prefix-cache scope (i#1748): a request reuses
+     *     cached prefixes (RAM and disk) of its own scope only; 0 is
+     *     the shared scope.
      * @returns Request id for get().
      */
     std::uint64_t submit(
@@ -237,7 +242,7 @@ class Engine {
         std::uint32_t max_new_tokens,
         model::SamplingParams sampling = {}, std::uint64_t seed = 0,
         std::unique_ptr<model::TokenConstraint> constraint = nullptr,
-        LogprobsOpt logprobs = {});
+        LogprobsOpt logprobs = {}, std::uint64_t scope = 0);
 
     /**
      * Runs one scheduling iteration.
@@ -444,7 +449,8 @@ class Engine {
      * when nothing was written or queued (no blocks, or the backlog
      * cap). */
     bool write_back(std::span<const tok::TokenId> key,
-                    const std::vector<kv::BlockId>& blocks);
+                    const std::vector<kv::BlockId>& blocks,
+                    std::uint64_t scope);
     /** @returns false, from then on, once this run computes K/V another
      * way than the store's key says (i#1410): the CUDA prefill GEMM
      * went off or on (cuda_gemm_changes moved), or the KV mirror that

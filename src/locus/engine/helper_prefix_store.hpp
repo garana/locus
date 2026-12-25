@@ -65,11 +65,14 @@ class HelperPrefixStore : public DiskPrefixStore {
     /** Stops the refresh thread, then the helper. */
     ~HelperPrefixStore() override;
 
-    std::uint32_t find(std::span<const tok::TokenId> prompt) const override;
+    std::uint32_t find(std::span<const tok::TokenId> prompt,
+                       std::uint64_t scope = 0) const override;
     bool read(std::span<const tok::TokenId> prompt, std::uint32_t n_blocks,
-              std::span<std::uint8_t* const> dst) override;
+              std::span<std::uint8_t* const> dst,
+              std::uint64_t scope = 0) override;
     bool write(std::span<const tok::TokenId> prompt, std::uint32_t n_blocks,
-               std::span<const std::uint8_t* const> src) override;
+               std::span<const std::uint8_t* const> src,
+               std::uint64_t scope = 0) override;
 
     /** @returns false once the tier turned off (the helper died
      *  twice). */

@@ -116,6 +116,27 @@ TEST_CASE("PrefixCache keeps its entries when eviction cannot cover the need",
     cache.release(t);
 }
 
+// i#1748: an entry matches only its own scope (0 is the shared one), so
+// one caller's prompts are not visible to another's lookups; the same
+// tokens can be cached once per scope.
+TEST_CASE("PrefixCache matches only within a scope", "[prefix]") {
+    PagedKvCache cache(geom());
+    PrefixCache pc(cache, /*slots=*/4);
+    const std::vector<TokenId> p{1, 2, 3, 4, 5, 6, 7, 8, 9};
+    auto ba = alloc_blocks(cache, 2);
+    pc.insert(p, ba, /*scope=*/11);
+    CHECK(pc.match(p, 11).size() == 2);
+    CHECK(pc.match(p, 22).empty());
+    CHECK(pc.match(p).empty());  // the shared scope
+    auto bb = alloc_blocks(cache, 2);
+    CHECK(pc.insert(p, bb, 22) == 8);  // a second entry, scope 22
+    CHECK(pc.match(p, 22) == std::vector<locus::kv::BlockId>(
+                                 bb.begin(), bb.begin() + 2));
+    CHECK(pc.match(p, 11) == std::vector<locus::kv::BlockId>(
+                                 ba.begin(), ba.begin() + 2));
+    CHECK(pc.insert(p, ba, 11) == 0);  // already cached in scope 11
+}
+
 // ---- issue 65: the digest index must not change behaviour ----
 
 namespace {

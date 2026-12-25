@@ -256,6 +256,13 @@ class OpenAiServer {
          * byte-exact, reported via the API usage cache fields. Enables
          * engine.prefix_cache. */
         bool prompt_cache = true;
+        /** Scope cached prefixes by the caller's auth identity
+         *  (i#1748, --prefix-cache-scope identity, the default): a
+         *  client reuses, and so learns about, only its own recent
+         *  prompts. false (global) shares one cache across callers.
+         *  With auth off every caller has the identity "", so the
+         *  cache is shared either way. */
+        bool prefix_cache_per_identity = true;
     };
 
     OpenAiServer(const model::TransformerModel& m,
@@ -404,6 +411,12 @@ class OpenAiServer {
      * (no-op when auth is off). */
     void auth_event(const char* event, const std::string& kind,
                     const std::string& identity);
+    /**
+     * @returns the prefix-cache scope for a caller (i#1748): 0 (shared)
+     *     for an empty identity or with prefix_cache_per_identity off,
+     *     else a nonzero 64-bit hash of the identity.
+     */
+    std::uint64_t cache_scope(const std::string& identity) const;
     /**
      * Answers a chat (OpenAI) or messages (Anthropic) request whose
      * messages carry images (i#241): the Janus vision encoder (or

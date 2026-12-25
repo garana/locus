@@ -138,9 +138,8 @@ Engine::Engine(const model::TransformerModel& m, tok::TokenId eos,
             cfg_.disk_prefix, cfg_.disk_write_backlog);
         prefix_cache_->on_evict =
             [this](std::span<const tok::TokenId> key,
-                   const std::vector<kv::BlockId>& blocks) {
-                write_back(key, blocks);
-            };
+                   const std::vector<kv::BlockId>& blocks,
+                   std::uint64_t scope) { write_back(key, blocks, scope); };
     }
 }
 
@@ -164,12 +163,14 @@ Engine::~Engine() {
         struct Entry {
             std::span<const tok::TokenId> key;
             const std::vector<kv::BlockId>* blocks;
+            std::uint64_t scope;
         };
         std::vector<Entry> entries;
         prefix_cache_->for_each_oldest_first(
             [&](std::span<const tok::TokenId> key,
-                const std::vector<kv::BlockId>& blocks) {
-                entries.push_back({key, &blocks});
+                const std::vector<kv::BlockId>& blocks,
+                std::uint64_t scope) {
+                entries.push_back({key, &blocks, scope});
             });
         const std::uint64_t bb = cache_.block_bytes();
         std::uint64_t budget = cfg_.disk_prefix->cap_bytes();
@@ -182,14 +183,16 @@ Engine::~Engine() {
         for (std::size_t i = first; i < entries.size(); ++i) {
             const auto n =
                 static_cast<std::uint32_t>(entries[i].blocks->size());
-            if (n == 0 || cfg_.disk_prefix->find(entries[i].key) >= n) {
+            if (n == 0 ||
+                cfg_.disk_prefix->find(entries[i].key, entries[i].scope) >=
+                    n) {
                 continue;
             }
             std::vector<const std::uint8_t*> src;
             for (const kv::BlockId b : *entries[i].blocks) {
                 src.push_back(cache_.block_data(b));
             }
-            cfg_.disk_prefix->write(entries[i].key, n, src);
+            cfg_.disk_prefix->write(entries[i].key, n, src, entries[i].scope);
         }
     } catch (...) {
         // Out of memory at shutdown: the disk tier is only a cache.
@@ -200,7 +203,7 @@ std::uint64_t Engine::submit(
     std::vector<tok::TokenId> prompt, std::uint32_t max_new_tokens,
     model::SamplingParams sampling, std::uint64_t seed,
     std::unique_ptr<model::TokenConstraint> constraint,
-    LogprobsOpt logprobs) {
+    LogprobsOpt logprobs, std::uint64_t scope) {
     const std::uint64_t id = next_id_++;  // monotonic; never reused
     auto r = std::make_unique<Request>();
     r->id = id;
@@ -209,6 +212,7 @@ std::uint64_t Engine::submit(
     r->sampling = sampling;
     r->constraint = std::move(constraint);
     r->logprobs_opt = logprobs;
+    r->scope = scope;
     r->rng.seed(seed != 0 ? seed
                           : std::random_device{}() ^
                                 (id * 0x9e3779b97f4a7c15ULL));
@@ -641,13 +645,13 @@ void Engine::preempt(std::uint64_t victim_id) {
             const std::vector<kv::BlockId> blocks(
                 v.seq.blocks.begin(), v.seq.blocks.begin() + n);
             const std::vector<tok::TokenId> key = context_of(v, n * bt);
-            bool swapped = write_back(key, blocks);
+            bool swapped = write_back(key, blocks, v.scope);
             if (!swapped) {
                 std::vector<const std::uint8_t*> src;
                 for (const kv::BlockId b : blocks) {
                     src.push_back(cache_.block_data(b));
                 }
-                swapped = cfg_.disk_prefix->write(key, n, src);
+                swapped = cfg_.disk_prefix->write(key, n, src, v.scope);
             }
             (swapped ? disk_swapped_tokens_ : disk_refused_tokens_) +=
                 n * bt;
@@ -711,7 +715,7 @@ void Engine::finish(Request& r, Status s, std::string error) {
     // later request sharing it can adopt the (still-pinned) KV.
     if (prefix_cache_ && s == Status::kDone && !r.prompt.empty()) {
         const std::uint32_t written =
-            prefix_cache_->insert(r.prompt, r.seq.blocks);
+            prefix_cache_->insert(r.prompt, r.seq.blocks, r.scope);
         // Report only tokens cached BEYOND the reused prefix (the
         // reused portion was already resident) -- the cache_creation
         // count in the API usage block.
@@ -815,7 +819,7 @@ void Engine::try_adopt(Request& r) {
     if (n_prompt < 2) {
         return;
     }
-    std::vector<kv::BlockId> blocks = prefix_cache_->match(r.prompt);
+    std::vector<kv::BlockId> blocks = prefix_cache_->match(r.prompt, r.scope);
     const std::uint32_t bt = cache_.geometry().block_tokens;
     // Leave at least one prompt token to reprefill so the sampler
     // has logits for the last position.
@@ -856,8 +860,9 @@ bool Engine::try_disk_load(Request& r) {
     const std::vector<tok::TokenId> ctx = context_of(r, n_total);
     // A victim readmitted before the worker wrote its blocks finds them
     // in the worker's queue (i#675).
-    const std::uint32_t on_disk = std::max(cfg_.disk_prefix->find(ctx),
-                                           disk_worker_->queued_blocks(ctx));
+    const std::uint32_t on_disk =
+        std::max(cfg_.disk_prefix->find(ctx, r.scope),
+                 disk_worker_->queued_blocks(ctx, r.scope));
     // One token is always fed again, so the disk gives at most
     // n_total - 1 positions. Load only for at least one more block
     // than RAM gave: a block-aligned prompt cached in RAM (which keeps
@@ -887,7 +892,7 @@ bool Engine::try_disk_load(Request& r) {
     disk_worker_->read(
         r.id,
         std::vector<tok::TokenId>(ctx.begin(), ctx.begin() + on_disk * bt),
-        on_disk, std::move(dst));
+        on_disk, std::move(dst), r.scope);
     r.status = Status::kLoading;
     if (r.t_admit == std::chrono::steady_clock::time_point{}) {
         r.t_admit = std::chrono::steady_clock::now();
@@ -956,13 +961,14 @@ bool Engine::disk_open() {
 }
 
 bool Engine::write_back(std::span<const tok::TokenId> key,
-                        const std::vector<kv::BlockId>& blocks) {
+                        const std::vector<kv::BlockId>& blocks,
+                        std::uint64_t scope) {
     const auto n = static_cast<std::uint32_t>(blocks.size());
     const std::size_t bb = cache_.block_bytes();
     if (n == 0 || !disk_open()) {
         return false;
     }
-    if (cfg_.disk_prefix->find(key) >= n) {
+    if (cfg_.disk_prefix->find(key, scope) >= n) {
         return true;  // already on disk
     }
     if (!disk_worker_->would_accept(std::size_t{n} * bb)) {
@@ -976,7 +982,7 @@ bool Engine::write_back(std::span<const tok::TokenId> key,
     }
     return disk_worker_->write(
         std::vector<tok::TokenId>(key.begin(), key.end()), n,
-        std::move(bytes));
+        std::move(bytes), scope);
 }
 
 bool Engine::spec_decode_step(Request& r) {

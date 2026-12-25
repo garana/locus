@@ -284,6 +284,9 @@ OpenAI + Anthropic compatible inference server (default port 8080):
             opt.engine.n_blocks = (args.ctx + 15) / 16;
         }
         opt.engine.speculative = args.speculative;
+        opt.prompt_cache = !args.no_prompt_cache;
+        opt.prefix_cache_per_identity =
+            args.prefix_cache_scope == "identity";
         if (args.spec_draft > 0) {
             opt.engine.spec_draft = args.spec_draft;
         }

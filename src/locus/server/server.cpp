@@ -2186,6 +2186,19 @@ bool OpenAiServer::authorize(const http::Request& req,
     return true;
 }
 
+std::uint64_t OpenAiServer::cache_scope(const std::string& identity) const {
+    if (!opt_.prefix_cache_per_identity || identity.empty()) {
+        return 0;
+    }
+    // FNV-1a over the identity's bytes; 0 is the shared scope, so a
+    // hash of 0 maps to 1.
+    std::uint64_t h = 0xcbf29ce484222325ull;
+    for (const unsigned char c : identity) {
+        h = (h ^ c) * 0x100000001b3ull;
+    }
+    return h != 0 ? h : 1;
+}
+
 void OpenAiServer::auth_event(const char* event,
                               const std::string& kind,
                               const std::string& identity) {
@@ -3386,7 +3399,7 @@ void OpenAiServer::install_routes() {
                                        std::memory_order_relaxed);
         const std::uint64_t id = loop_.submit(
             std::move(prompt_ids), max_tokens, sampling, seed,
-            std::move(constraint), lp);
+            std::move(constraint), lp, cache_scope(ctx.identity));
         const std::string object =
             chat ? "chat.completion" : "text_completion";
         const std::string sse_object =
@@ -3748,7 +3761,8 @@ void OpenAiServer::install_routes() {
                                        std::memory_order_relaxed);
         const std::uint64_t id =
             loop_.submit(std::move(ids), max_tokens, sampling, seed,
-                         std::move(constraint));
+                         std::move(constraint), {},
+                         cache_scope(ctx.identity));
         const std::string rid = "msg_locus-" + std::to_string(id);
 
         // As the completions path (i#932): the driver waits for the end
@@ -5395,7 +5409,8 @@ void OpenAiServer::install_routes() {
         prompt_tokens_total_.fetch_add(n_prompt, std::memory_order_relaxed);
         const std::uint64_t id = loop_.submit(
             std::move(prompt_ids), max_tokens, sampling, seed,
-            output_constraint(std::move(grammar)), {});
+            output_constraint(std::move(grammar)), {},
+            cache_scope(ctx.identity));
         auto r = std::make_shared<ResponsesResult>();
         r->id = "resp_" + std::to_string(id);
         r->model = opt_.model_name;

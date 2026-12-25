@@ -79,7 +79,7 @@ class EngineGroup {
         std::vector<tok::TokenId> prompt, std::uint32_t max_new_tokens,
         model::SamplingParams sampling = {}, std::uint64_t seed = 0,
         std::unique_ptr<model::TokenConstraint> constraint = nullptr,
-        engine::LogprobsOpt logprobs = {});
+        engine::LogprobsOpt logprobs = {}, std::uint64_t scope = 0);
 
     /** The EngineLoop calls, on the engine that holds `id`. @{ */
     EngineLoop::View view(std::uint64_t id);

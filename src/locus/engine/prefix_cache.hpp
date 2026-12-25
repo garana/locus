@@ -43,17 +43,22 @@ class PrefixCache {
     PrefixCache(kv::PagedKvCache& cache, std::uint32_t slots);
 
     /** @returns the blocks of the longest cached prefix of `prompt`
-     * (empty if none), i.e. the blocks to adopt. */
-    std::vector<kv::BlockId> match(
-        std::span<const tok::TokenId> prompt) const;
+     * (empty if none), i.e. the blocks to adopt. Only entries of the
+     * same `scope` match (i#1748: a client must not see from its
+     * cached tokens what another client sent; 0 is the shared scope).
+     */
+    std::vector<kv::BlockId> match(std::span<const tok::TokenId> prompt,
+                                   std::uint64_t scope = 0) const;
 
-    /** Registers `prompt`'s full block-aligned prefix, mapping it to
-     * the leading blocks of `seq_blocks` and pinning them. No-op if
-     * the prefix is already cached (just refreshes LRU).
+    /** Registers `prompt`'s full block-aligned prefix under `scope`,
+     * mapping it to the leading blocks of `seq_blocks` and pinning
+     * them. No-op if the prefix is already cached in that scope (just
+     * refreshes LRU).
      * @returns prompt tokens newly written to the cache (0 if the
      *     prefix was already cached, or nothing was cacheable). */
     std::uint32_t insert(std::span<const tok::TokenId> prompt,
-                         const std::vector<kv::BlockId>& seq_blocks);
+                         const std::vector<kv::BlockId>& seq_blocks,
+                         std::uint64_t scope = 0);
 
     /** Evicts LRU entries until the pool has `need` free blocks or
      * the cache is empty. Evicts nothing when even emptying the cache
@@ -88,20 +93,21 @@ class PrefixCache {
         return holders_.at(b);
     }
 
-    /** Calls `fn(key, blocks)` for every entry, least recently used
-     *  first. */
+    /** Calls `fn(key, blocks, scope)` for every entry, least recently
+     *  used first. */
     template <typename F>
     void for_each_oldest_first(F&& fn) const {
         for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
-            fn(std::span<const tok::TokenId>(it->key), it->blocks);
+            fn(std::span<const tok::TokenId>(it->key), it->blocks,
+               it->scope);
         }
     }
 
-    /** When set, called with an entry's key and blocks as it is
+    /** When set, called with an entry's key, blocks and scope as it is
      *  evicted, before its blocks are released (the disk tier's
      *  write-back, i#416). */
     std::function<void(std::span<const tok::TokenId>,
-                       const std::vector<kv::BlockId>&)>
+                       const std::vector<kv::BlockId>&, std::uint64_t)>
         on_evict;
 
   private:
@@ -109,6 +115,7 @@ class PrefixCache {
         std::vector<tok::TokenId> key;    // block-aligned prefix
         std::vector<kv::BlockId> blocks;  // one per block_tokens
         std::uint64_t digest = 0;         // index key (see class note)
+        std::uint64_t scope = 0;          // who may match it (i#1748)
     };
     using EntryIt = std::list<Entry>::iterator;
 
@@ -126,7 +133,8 @@ class PrefixCache {
      * token-by-token before being accepted. */
     std::optional<EntryIt> find_exact(std::span<const tok::TokenId> prompt,
                                       std::size_t blocks,
-                                      std::uint64_t digest) const;
+                                      std::uint64_t digest,
+                                      std::uint64_t scope) const;
 
     kv::PagedKvCache& cache_;
     std::uint32_t block_tokens_;

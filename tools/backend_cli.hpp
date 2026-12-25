@@ -359,6 +359,14 @@ inline constexpr const char* kCommonHelp =
     "                   of each file's bytes per read and write (a few\n"
     "                   hundred MB/s per core). Make a key file:\n"
     "                     umask 077; head -c 32 /dev/urandom > cache.key\n"
+    "  --prefix-cache-scope S  identity (the default): each caller reuses\n"
+    "                   only its own cached prefixes, so no caller can\n"
+    "                   tell from its cached tokens what another sent;\n"
+    "                   it needs an auth helper that names callers (with\n"
+    "                   auth off every caller shares one scope); a long\n"
+    "                   system prompt is then cached once per caller.\n"
+    "                   global: one cache for all callers (one tenant)\n"
+    "  --no-prompt-cache  turn the RAM prompt-prefix cache off\n"
     "  --batch-decode   enable R10 cross-sequence batched decode\n"
     "  --no-batch-prefill  force per-token prompt ingestion\n"
     "  --remote-experts H:P=LO:HI  locus-run: MoE experts LO..HI-1 of\n"
@@ -585,6 +593,11 @@ struct BackendArgs {
     /** From --prefix-cache-dir DIR: the disk tier of the prefix cache
      * (i#416; empty = off). */
     std::string prefix_cache_dir;
+    /** From --prefix-cache-scope: "identity" (per caller, the default)
+     *  or "global" (i#1748). */
+    std::string prefix_cache_scope = "identity";
+    /** From --no-prompt-cache: the RAM prompt-prefix cache off. */
+    bool no_prompt_cache = false;
     /** From --prefix-cache-disk-mib N: its cap in MiB. */
     std::uint32_t prefix_cache_disk_mib = 4096;
     /** From --prefix-cache-helper PATH and --prefix-cache-helper-arg:
@@ -793,6 +806,7 @@ inline const SwitchFlag* find_switch_flag(std::string_view name) {
         {"--no-batch-prefill", &BackendArgs::no_batch_prefill},
         {"--timing", &BackendArgs::timing},
         {"--warmup", &BackendArgs::warmup},
+        {"--no-prompt-cache", &BackendArgs::no_prompt_cache},
     };
     for (const SwitchFlag& f : kFlags) {
         if (f.name == name) return &f;
@@ -893,6 +907,8 @@ inline const ValueFlag* find_value_flag(std::string_view name) {
              o.kv_type_set = true;
          }},
         {"--prefix-cache-dir", [](A& o, S v) { o.prefix_cache_dir = v; }},
+        {"--prefix-cache-scope",
+         [](A& o, S v) { o.prefix_cache_scope = v; }},
         {"--prefix-cache-helper",
          [](A& o, S v) { o.prefix_cache_helper = {v}; }},
         {"--prefix-cache-helper-arg",
@@ -1013,6 +1029,11 @@ inline std::string positional_error(const BackendArgs& a, std::size_t max) {
 /** @returns what is wrong with the disk prefix tier flags, or an
  *  empty string when nothing is. */
 inline std::string prefix_cache_error(const BackendArgs& a) {
+    if (a.prefix_cache_scope != "identity" &&
+        a.prefix_cache_scope != "global") {
+        return "--prefix-cache-scope takes identity or global, not '" +
+               a.prefix_cache_scope + "'";
+    }
     const bool helper = !a.prefix_cache_helper.empty();
     if (!a.prefix_cache_helper_args.empty() && !helper) {
         return "--prefix-cache-helper-arg needs --prefix-cache-helper";

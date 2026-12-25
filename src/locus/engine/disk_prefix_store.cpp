@@ -256,7 +256,8 @@ DiskPrefixStore::DiskPrefixStore(fs::path dir, DiskKey key,
 }
 
 std::vector<std::uint8_t> DiskPrefixStore::header(
-    std::span<const tok::TokenId> prompt, std::uint32_t n_blocks) const {
+    std::span<const tok::TokenId> prompt, std::uint32_t n_blocks,
+    std::uint64_t scope) const {
     const std::uint32_t n_tokens = n_blocks * key_.block_tokens;
     std::vector<std::uint8_t> h(kMagic, kMagic + sizeof kMagic);
     put(h, kFormatVersion);
@@ -291,6 +292,11 @@ std::vector<std::uint8_t> DiskPrefixStore::header(
     }
     for (std::uint32_t i = 0; i < n_tokens; ++i) {
         put(h, prompt[i]);
+    }
+    if (scope != 0) {
+        // i#1748: after the tokens, so scope 0's layout (and its files)
+        // do not change; a file of another scope never matches `want`.
+        put(h, scope);
     }
     return h;
 }
@@ -329,8 +335,8 @@ void DiskPrefixStore::set_mac_key(std::string key) {
 
 std::vector<std::uint8_t> DiskPrefixStore::meta(
     std::span<const tok::TokenId> prompt, std::uint32_t n_blocks,
-    std::span<const std::uint8_t* const> src) const {
-    std::vector<std::uint8_t> m = header(prompt, n_blocks);
+    std::span<const std::uint8_t* const> src, std::uint64_t scope) const {
+    std::vector<std::uint8_t> m = header(prompt, n_blocks, scope);
     for (std::uint32_t i = 0; i < n_blocks; ++i) {
         put(m, checksum(src[i], block_bytes_));
     }
@@ -341,12 +347,13 @@ std::vector<std::uint8_t> DiskPrefixStore::meta(
 bool DiskPrefixStore::decode(std::span<const std::uint8_t> blob,
                              std::span<const tok::TokenId> prompt,
                              std::uint32_t n_blocks,
-                             std::span<std::uint8_t* const> dst) const {
+                             std::span<std::uint8_t* const> dst,
+                             std::uint64_t scope) const {
     if (n_blocks == 0 || dst.size() < n_blocks ||
         prompt.size() < std::size_t{n_blocks} * key_.block_tokens) {
         return false;
     }
-    const std::vector<std::uint8_t> want = header(prompt, n_blocks);
+    const std::vector<std::uint8_t> want = header(prompt, n_blocks, scope);
     if (blob.size() != file_bytes(want.size(), n_blocks)) {
         return false;
     }
@@ -380,10 +387,11 @@ bool DiskPrefixStore::decode(std::span<const std::uint8_t> blob,
 }
 
 std::vector<std::uint64_t> DiskPrefixStore::digests(
-    std::span<const tok::TokenId> prompt) const {
+    std::span<const tok::TokenId> prompt, std::uint64_t scope) const {
     const std::size_t blocks = prompt.size() / key_.block_tokens;
     std::vector<std::uint64_t> d(blocks + 1);
-    std::uint64_t acc = key_seed_;
+    // i#1748: a nonzero scope salts the seed; scope 0 keeps the names.
+    std::uint64_t acc = scope == 0 ? key_seed_ : key_seed_ ^ mix64(scope);
     for (std::size_t j = 1; j <= blocks; ++j) {
         const std::size_t base = (j - 1) * key_.block_tokens;
         for (std::uint32_t i = 0; i < key_.block_tokens; ++i) {
@@ -396,9 +404,10 @@ std::vector<std::uint64_t> DiskPrefixStore::digests(
 }
 
 std::uint64_t DiskPrefixStore::digest_of(
-    std::span<const tok::TokenId> prompt, std::uint32_t n_blocks) const {
-    return digests(prompt.first(std::size_t{n_blocks} *
-                                key_.block_tokens))[n_blocks];
+    std::span<const tok::TokenId> prompt, std::uint32_t n_blocks,
+    std::uint64_t scope) const {
+    return digests(prompt.first(std::size_t{n_blocks} * key_.block_tokens),
+                   scope)[n_blocks];
 }
 
 fs::path DiskPrefixStore::path_of(std::uint64_t digest) const {
@@ -409,17 +418,18 @@ fs::path DiskPrefixStore::path_of(std::uint64_t digest) const {
 }
 
 fs::path DiskPrefixStore::path_for(std::span<const tok::TokenId> prompt,
-                                   std::uint32_t n_blocks) const {
+                                   std::uint32_t n_blocks,
+                                   std::uint64_t scope) const {
     if (n_blocks == 0 ||
         prompt.size() < std::size_t{n_blocks} * key_.block_tokens) {
         return {};
     }
-    return path_of(digest_of(prompt, n_blocks));
+    return path_of(digest_of(prompt, n_blocks, scope));
 }
 
-std::uint32_t DiskPrefixStore::find(
-    std::span<const tok::TokenId> prompt) const {
-    const std::vector<std::uint64_t> d = digests(prompt);
+std::uint32_t DiskPrefixStore::find(std::span<const tok::TokenId> prompt,
+                                    std::uint64_t scope) const {
+    const std::vector<std::uint64_t> d = digests(prompt, scope);
     std::lock_guard lock(mu_);
     for (std::size_t j = d.size() - 1; j >= 1; --j) {
         if (files_.contains(d[j])) {
@@ -464,13 +474,14 @@ void stamp(const fs::path& p) {
 
 bool DiskPrefixStore::read(std::span<const tok::TokenId> prompt,
                            std::uint32_t n_blocks,
-                           std::span<std::uint8_t* const> dst) {
+                           std::span<std::uint8_t* const> dst,
+                           std::uint64_t scope) {
     if (n_blocks == 0 || dst.size() < n_blocks ||
         prompt.size() < std::size_t{n_blocks} * key_.block_tokens) {
         return false;
     }
-    const std::uint64_t digest = digest_of(prompt, n_blocks);
-    const std::vector<std::uint8_t> want = header(prompt, n_blocks);
+    const std::uint64_t digest = digest_of(prompt, n_blocks, scope);
+    const std::vector<std::uint8_t> want = header(prompt, n_blocks, scope);
     // Open under the lock, read and verify without it: the open file
     // stays readable even if another call unlinks it meanwhile, and
     // find() never waits behind a long read.
@@ -566,14 +577,15 @@ bool DiskPrefixStore::read(std::span<const tok::TokenId> prompt,
 
 bool DiskPrefixStore::write(std::span<const tok::TokenId> prompt,
                             std::uint32_t n_blocks,
-                            std::span<const std::uint8_t* const> src) {
+                            std::span<const std::uint8_t* const> src,
+                            std::uint64_t scope) {
     if (n_blocks == 0 || src.size() < n_blocks ||
         prompt.size() < std::size_t{n_blocks} * key_.block_tokens) {
         return false;
     }
-    const std::uint64_t digest = digest_of(prompt, n_blocks);
+    const std::uint64_t digest = digest_of(prompt, n_blocks, scope);
     const std::vector<std::uint8_t> meta =
-        this->meta(prompt, n_blocks, src);
+        this->meta(prompt, n_blocks, src, scope);
     const std::uint64_t bytes =
         meta.size() + static_cast<std::uint64_t>(block_bytes_) * n_blocks +
         (keyed() ? kTagBytes : 0);
