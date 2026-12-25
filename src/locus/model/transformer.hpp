@@ -587,6 +587,13 @@ class TransformerModel {
      * today, since pipeline stages run CPU/CUDA and never take that path.
      * @returns the pool size in bytes.
      */
+    /**
+     * @returns the positions make_cache(n_blocks) would hold (0 = its
+     *     default), without allocating: its geometry's blocks x block
+     *     tokens (i#1754: the speech route checks a prompt fits first).
+     */
+    std::uint32_t cache_tokens(std::uint32_t n_blocks = 0) const;
+
     std::size_t kv_pool_bytes(
         std::uint32_t n_blocks = 0,
         kv::KvType kv_type = kv::KvType::kF32) const;

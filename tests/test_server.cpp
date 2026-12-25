@@ -3356,6 +3356,52 @@ TEST_CASE("audio speech streams the same audio as the buffered response",
     REQUIRE(r->status == 400);
 }
 
+// i#1754: a speech prompt that cannot fit the audio cache (with room for
+// one frame) is a 400 naming the counts, before any prefill and before
+// a stream's header; it used to be a 200 with no audio after a whole
+// context of prefill.
+TEST_CASE("audio speech refuses a prompt the audio cache cannot hold",
+          "[server][audio][e2e]") {
+    if (!std::filesystem::exists(orpheus_path()) ||
+        !std::filesystem::exists(snac_path())) {
+        SKIP("orpheus model or snac decoder absent");
+    }
+    AudioServer as(49);
+    std::string input;
+    for (int i = 0; i < 1300; ++i) {
+        input += "one two three four ";  // about 5,000 tokens
+    }
+    for (const bool stream : {false, true}) {
+        INFO("stream " << stream);
+        json req{{"input", input}, {"voice", "tara"}, {"stream", stream}};
+        const auto t0 = std::chrono::steady_clock::now();
+        auto r = as.post(req);
+        const double s = std::chrono::duration<double>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+        REQUIRE_RES(r);
+        CHECK(r->status == 400);
+        CHECK(r->body.find("the audio cache holds") != std::string::npos);
+        CHECK(s < 30.0);  // tokenizing only, no prefill
+    }
+}
+
+// i#1754: cache_tokens() is make_cache()'s capacity, computed without
+// allocating; it runs on every host (stories260K only).
+TEST_CASE("cache_tokens matches make_cache's capacity", "[server]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    for (const std::uint32_t n : {0u, 3u, 20u}) {
+        INFO("n_blocks " << n);
+        const auto c = model.make_cache(n);
+        CHECK(model.cache_tokens(n) ==
+              c.total_blocks() * c.geometry().block_tokens);
+    }
+}
+
 // The point of sampling: greedy decoding never ends the utterance and
 // decodes to near-silence (RMS ~0.001), while sampling ends speech on
 // its own with audible output. Takes about 90 s on m2, so it is opt-in.
