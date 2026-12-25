@@ -1,7 +1,9 @@
 #include "locus/server/image_engine.hpp"
 
+#include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "catch_amalgamated.hpp"
 
@@ -10,8 +12,8 @@ using locus::server::ImageEngineHost;
 using locus::server::pick_image_engine;
 
 // i#1617: with LOCUS_IMAGE_ENGINE unset, unified-memory Vulkan, else the
-// CPU; a discrete Vulkan device or a CUDA device is not taken (a whole
-// image ran slower on the 2 GB cards' CUDA than on the CPU, i#1659).
+// CPU; a discrete Vulkan device is not taken, nor a CUDA device while
+// the DiT's weight type is unknown (i#1660 covers the known types).
 TEST_CASE("the image engine follows the host's devices", "[server]") {
     struct Row {
         bool unified, vulkan, cuda;
@@ -111,4 +113,109 @@ TEST_CASE("a forced LOCUS_IMAGE_ENGINE wins over the Metal DiT picks",
     CHECK_FALSE(dit_wants_metal(false, false));
     CHECK_FALSE(dit_wants_metal(true, true));
     CHECK_FALSE(dit_wants_metal(false, true));
+}
+
+// i#1660: on a host with a CUDA device and no unified-memory Vulkan one,
+// a DiT whose weights the CUDA GEMM takes (quantized) runs on CUDA; any
+// other (F32, and BF16 / F16 until PR#1834) stays on the CPU, and the
+// reason says which.
+TEST_CASE("CUDA is the automatic image engine for a quantized DiT",
+          "[server]") {
+    using locus::gguf::TensorType;
+    const ImageEngineHost cuda{false, false, true};
+    for (const TensorType t : {TensorType::kQ8_0, TensorType::kQ4_K,
+                               TensorType::kQ5_K, TensorType::kQ6_K,
+                               TensorType::kIQ4_XS}) {
+        CAPTURE(static_cast<int>(t));
+        const auto pick = pick_image_engine(cuda, nullptr, t);
+        CHECK(pick.engine == ImageEngine::kCuda);
+        CHECK_FALSE(pick.forced);
+    }
+    CHECK(pick_image_engine(cuda, nullptr, TensorType::kQ8_0).why ==
+          "a CUDA device, whose GEMM takes the DiT's q8_0 weights");
+    // F32: no CUDA GEMM (i#1642).
+    const auto f32 = pick_image_engine(cuda, nullptr, TensorType::kF32);
+    CHECK(f32.engine == ImageEngine::kCpu);
+    CHECK(f32.why.find("f32") != std::string::npos);
+    CHECK(f32.why.find("LOCUS_IMAGE_ENGINE=cuda") != std::string::npos);
+    // BF16 and F16 wait for PR#1834's switch.
+    CHECK(pick_image_engine(cuda, nullptr, TensorType::kBF16).engine ==
+          (locus::server::kCudaGemm16Bit ? ImageEngine::kCuda
+                                         : ImageEngine::kCpu));
+    // A type with no GEMM dequant (Q4_0) stays on the CPU.
+    CHECK(pick_image_engine(cuda, nullptr, TensorType::kQ4_0).engine ==
+          ImageEngine::kCpu);
+    // Unified Vulkan first; no CUDA device, the CPU; forced wins.
+    CHECK(pick_image_engine(ImageEngineHost{true, true, true}, nullptr,
+                            TensorType::kQ8_0)
+              .engine == ImageEngine::kVulkan);
+    CHECK(pick_image_engine(ImageEngineHost{}, nullptr, TensorType::kQ8_0)
+              .engine == ImageEngine::kCpu);
+    const auto cpu = pick_image_engine(cuda, "cpu", TensorType::kQ8_0);
+    CHECK(cpu.engine == ImageEngine::kCpu);
+    CHECK(cpu.forced);
+}
+
+// The GEMM's types, and PR#1834's 16-bit switch.
+TEST_CASE("cuda_gemm_takes follows the CUDA GEMM's types", "[server]") {
+    using locus::gguf::TensorType;
+    using locus::server::cuda_gemm_takes;
+    CHECK(cuda_gemm_takes(TensorType::kQ8_0, false));
+    CHECK(cuda_gemm_takes(TensorType::kIQ4_XS, false));
+    CHECK_FALSE(cuda_gemm_takes(TensorType::kBF16, false));
+    CHECK_FALSE(cuda_gemm_takes(TensorType::kF16, false));
+    CHECK(cuda_gemm_takes(TensorType::kBF16, true));
+    CHECK(cuda_gemm_takes(TensorType::kF16, true));
+    CHECK_FALSE(cuda_gemm_takes(TensorType::kF32, true));
+    CHECK_FALSE(cuda_gemm_takes(TensorType::kQ4_0, true));
+}
+
+// i#1660 with i#1661: a DiT on CUDA by the automatic rule puts the VAE
+// stage on the CPU; a forced LOCUS_IMAGE_ENGINE=cuda keeps it with the
+// DiT; LOCUS_IMAGE_VAE_ENGINE still wins.
+TEST_CASE("an automatic CUDA DiT keeps the VAE on the CPU", "[server]") {
+    using locus::gguf::TensorType;
+    using locus::server::pick_image_vae_engine;
+    const ImageEngineHost cuda{false, false, true};
+    const auto dit = pick_image_engine(cuda, nullptr, TensorType::kQ8_0);
+    REQUIRE(dit.engine == ImageEngine::kCuda);
+    const auto vae = pick_image_vae_engine(cuda, dit, nullptr);
+    CHECK(vae.engine == ImageEngine::kCpu);
+    CHECK(vae.why.find("LOCUS_IMAGE_VAE_ENGINE=cuda") != std::string::npos);
+    CHECK(pick_image_vae_engine(cuda, dit, "cuda").engine ==
+          ImageEngine::kCuda);
+    const auto forced = pick_image_engine(cuda, "cuda", TensorType::kQ8_0);
+    CHECK(pick_image_vae_engine(cuda, forced, nullptr).engine ==
+          ImageEngine::kCuda);
+}
+
+// The DiT's weight type: the type with the most bytes among matrices, so
+// F32 norms and biases do not hide a quantized DiT.
+TEST_CASE("main_weight_type reads a DiT's matrices", "[server]") {
+    using locus::gguf::TensorInfo;
+    using locus::gguf::TensorType;
+    using locus::server::main_weight_type;
+    const auto t = [](TensorType type, std::uint32_t dims,
+                      std::uint64_t bytes) {
+        TensorInfo i;
+        i.n_dims = dims;
+        i.type = type;
+        i.nbytes = bytes;
+        return i;
+    };
+    const std::vector<TensorInfo> q8 = {
+        t(TensorType::kF32, 1, 1000000),  // a norm: not a matrix
+        t(TensorType::kF32, 2, 400), t(TensorType::kQ8_0, 2, 1000),
+        t(TensorType::kQ8_0, 2, 1000)};
+    CHECK(main_weight_type(q8) == TensorType::kQ8_0);
+    const std::vector<TensorInfo> f32 = {t(TensorType::kF32, 2, 5000),
+                                         t(TensorType::kQ8_0, 2, 1000)};
+    CHECK(main_weight_type(f32) == TensorType::kF32);
+    CHECK_FALSE(main_weight_type(std::vector<TensorInfo>{
+                    t(TensorType::kF32, 1, 64)})
+                    .has_value());
+    CHECK(locus::server::is_dit_arch("qwen_image_21"));
+    CHECK(locus::server::is_dit_arch("flux"));
+    CHECK_FALSE(locus::server::is_dit_arch("autoencoder_kl"));
+    CHECK_FALSE(locus::server::is_dit_arch("qwen3vl"));
 }
