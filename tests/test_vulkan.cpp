@@ -873,6 +873,11 @@ TEST_CASE("vulkan memory_available drops as buffers are allocated",
     if (!VulkanContext::available()) {
         SKIP("no usable Vulkan device / kernels not built");
     }
+    if (VulkanContext::devices().front().type == "cpu") {
+        // i#1814: llvmpipe's heap usage is system memory and does not
+        // move for a buffer whose pages are not touched.
+        SKIP("a CPU Vulkan driver's budget does not track allocations");
+    }
     VulkanContext ctx;
     REQUIRE(ctx.memory_available() > 0);
     // memory_used, not memory_available: on a UMA device the budget

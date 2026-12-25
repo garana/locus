@@ -491,6 +491,23 @@ class VulkanContext {
     };
 
     /**
+     * Bytes past the asked size of every create_buffer VkBuffer
+     * (i#1814): llvmpipe misreads a 16-byte load that ends at a
+     * buffer's last byte, which a weight whose size is a multiple of
+     * 16 does. The slack is never written or read on purpose.
+     */
+    static constexpr std::size_t kBufferSlack = 16;
+
+    /**
+     * @param bytes A create_buffer size.
+     * @returns The range a VK_WHOLE_SIZE binding of that buffer covers:
+     *     compare it, not `bytes`, to maxStorageBufferRange.
+     */
+    static constexpr std::size_t bound_bytes(std::size_t bytes) {
+        return bytes + kBufferSlack;
+    }
+
+    /**
      * @param bytes Buffer size.
      * @param kind What it holds, for the memory-by-kind metrics. A
      *     kWeights or kTable buffer on a discrete GPU is filled through

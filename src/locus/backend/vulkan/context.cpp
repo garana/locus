@@ -1884,12 +1884,12 @@ struct VulkanContext::Impl {
             return ~0u;
         };
         // One buffer and its memory; false (nothing kept) on failure.
-        const auto make = [&](VkBufferUsageFlags usage,
+        const auto make = [&](VkDeviceSize bsize, VkBufferUsageFlags usage,
                               VkMemoryPropertyFlags want, VkBuffer& buf,
                               VkDeviceMemory& mem, VkDeviceSize& bytes) {
             VkBufferCreateInfo bci{};
             bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-            bci.size = size;
+            bci.size = bsize;
             bci.usage = usage;
             bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
             if (vkCreateBuffer(device, &bci, nullptr, &buf) != VK_SUCCESS) {
@@ -1920,7 +1920,10 @@ struct VulkanContext::Impl {
             return true;
         };
         VkDeviceSize stage_alloc = 0;
-        if (!make(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+        // The device buffer takes the tail slack; its staging buffer,
+        // copied from, holds only the asked bytes.
+        if (!make(VulkanContext::bound_bytes(size),
+                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                       VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, b.buf, b.mem,
                   b.bytes)) {
@@ -1932,7 +1935,7 @@ struct VulkanContext::Impl {
                 --fail_staging;  // fail_staging_for_test
                 return false;
             }
-            if (!make(VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            if (!make(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                       b.stage_buf, b.stage_mem, stage_alloc)) {
@@ -2172,7 +2175,7 @@ struct VulkanContext::Impl {
         }
         VkBufferCreateInfo bci{};
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bci.size = size;
+        bci.size = VulkanContext::bound_bytes(size);
         bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         check(vkCreateBuffer(device, &bci, nullptr, &b.buf),
