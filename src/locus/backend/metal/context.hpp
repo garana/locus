@@ -87,6 +87,19 @@ class Context {
     void time_next_batch();
 
     /**
+     * Sets how many dispatches a batch commits early, without waiting,
+     * before it records the rest in a second command buffer
+     * (LOCUS_METAL_EARLY_COMMIT's value). Takes effect from the next
+     * batch (tests).
+     * @param n Dispatches in the early part (0: one command buffer a
+     *     batch).
+     */
+    void set_early_commit(std::size_t n);
+
+    /** @returns The dispatches a batch commits early (0: none). */
+    std::size_t early_commit() const;
+
+    /**
      * @param bytes The size (0 gives a 1-byte buffer).
      * @returns A zeroed shared-storage buffer.
      * @throws std::runtime_error when the device cannot allocate it.
@@ -127,7 +140,11 @@ class Context {
     /**
      * Opens a batch: dispatches record into one command buffer, each
      * after a barrier, so it sees every earlier one's writes (unless
-     * overlap_next() says otherwise), until end_batch().
+     * overlap_next() says otherwise), until end_batch(). After the
+     * first LOCUS_METAL_EARLY_COMMIT dispatches (16) the buffer is
+     * committed and a second one opened, so the GPU may run a dispatch
+     * before end_batch(): write a buffer a dispatch reads before
+     * recording that dispatch.
      * @throws std::logic_error when a batch is already open.
      */
     void begin_batch();
@@ -150,8 +167,9 @@ class Context {
      */
     void end_batch();
 
-    /** Drops the open batch unsubmitted, so its dispatches never run
-     *  (a no-op without one): an error path's way out of a batch. */
+    /** Drops the open batch unsubmitted, so its dispatches after the
+     *  early commit never run, and waits for the early part if it was
+     *  committed (a no-op without a batch): an error path's way out. */
     void abandon_batch() noexcept;
 
     /**

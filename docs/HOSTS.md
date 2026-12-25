@@ -139,6 +139,13 @@ Q4_K or Q6_K model runs the fastest kernels by default instead, as on
 Vulkan, and `LOCUS_METAL_BATCH_INVARIANT=1` makes it invariant at the
 cost above.
 
+A batch commits its first 16 dispatches early, so the GPU starts while
+the CPU encodes the rest (`LOCUS_METAL_EARLY_COMMIT`, 0 turns it off;
+i#1689). Decode gains 3.1% on Llama 3.2 1B Q4_K_M (308.1 to 317.5) and
+2.7% on Qwen3-Coder-30B-A3B Q4_K_M (94.8 to 97.4); prefill is unchanged.
+More parts, or a later split, made a short prompt's first token up to
+2x slower on the MoE model.
+
 | workload, model                    | locus Metal | locus Vulkan | llama.cpp Metal | source |
 |------------------------------------|-------------|--------------|-----------------|--------|
 | decode, Llama 3.2 1B Q4_K_M        | 293.7       | 291.9        | 311.7           | #1064  |

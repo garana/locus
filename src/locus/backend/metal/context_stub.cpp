@@ -28,6 +28,10 @@ bool Context::samples_stage_boundary() { return false; }
 
 void Context::time_next_batch() {}
 
+void Context::set_early_commit(std::size_t) {}
+
+std::size_t Context::early_commit() const { return 0; }
+
 const std::string& Context::device_name() const {
     static const std::string none;
     return none;

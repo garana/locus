@@ -14,7 +14,9 @@
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
+#include <functional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -34,6 +36,33 @@ std::string ns_error(NSError* err) {
                       : std::string("unknown error");
 }
 
+/**
+ * metal_early_commit()'s default. M4 Max, one split a batch: decode
+ * +3.1% (Llama 3.2 1B) and +2.7% (Qwen3-Coder-30B-A3B), prefill as
+ * before (docs/HOSTS.md has the numbers). More splits, or a later
+ * one, slowed a short prompt's first token by up to 2x on the MoE
+ * model (i#1689).
+ */
+constexpr std::size_t kEarlyCommit = 16;
+
+/**
+ * LOCUS_METAL_EARLY_COMMIT: a batch commits its first this many
+ * dispatches without waiting and records the rest in a second command
+ * buffer, so the GPU starts while the CPU still encodes (i#1689); 0
+ * keeps one command buffer a batch. Read when the context is made.
+ */
+std::size_t metal_early_commit() {
+    const char* e = std::getenv("LOCUS_METAL_EARLY_COMMIT");
+    if (e != nullptr) {
+        char* end = nullptr;
+        const unsigned long long v = std::strtoull(e, &end, 10);
+        if (end != e && *end == '\0') {
+            return static_cast<std::size_t>(v);
+        }
+    }
+    return kEarlyCommit;
+}
+
 }  // namespace
 
 struct Context::Impl {
@@ -47,10 +76,30 @@ struct Context::Impl {
         id<MTLComputePipelineState> pso = nil;
         KernelCount* count = nullptr;
     };
-    std::unordered_map<std::string, Kernel> kernels;
+    // Hashes a string_view, so a dispatch finds its kernel without
+    // building a std::string from the name.
+    struct NameHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view s) const noexcept {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
+    std::unordered_map<std::string, Kernel, NameHash, std::equal_to<>>
+        kernels;
     // The open batch (nil when none).
     id<MTLCommandBuffer> batch = nil;
     id<MTLComputeCommandEncoder> enc = nil;
+    // The open batch's command buffers already committed by the early
+    // commit (i#1689), oldest first, and the dispatches recorded since
+    // the last commit.
+    std::vector<id<MTLCommandBuffer>> pending;
+    std::size_t since_commit = 0;
+    // Dispatches in a batch's early part; 0: one command buffer a batch.
+    // From LOCUS_METAL_EARLY_COMMIT; set_early_commit() overrides it.
+    std::size_t early_commit = metal_early_commit();
+    // The dispatches the open part takes before it commits: early_commit
+    // at begin_batch, 0 once the early part is committed.
+    std::size_t part_len = 0;
     // Dispatches recorded in the open batch, and whether the next one
     // may run alongside the one before (no barrier between them).
     std::size_t n_rec = 0;
@@ -174,20 +223,20 @@ double host_to_steady_ns() {
 }
 
 /**
- * Commits cb, waits for it, and adds it to the GPU counters (i#1381):
- * one submit, the host wait, and its GPU time (GPUStartTime to
- * GPUEndTime, which Metal fills in at no cost to the GPU) in all and
+ * Waits for the committed cb and adds it to the GPU counters (i#1381):
+ * one submit, the host wait since t0, and its GPU time (GPUStartTime
+ * to GPUEndTime, which Metal fills in at no cost to the GPU) in all and
  * for this thread's phase. Batches never overlap (each is waited for
- * here before the next is made), so the times add up to busy time.
+ * before the next is made), and a batch's command buffers run in
+ * commit order on the one queue, so the times add up to busy time.
  * While gpu_profile() records (i#1426), the same span goes to it as
  * "metal <device>;<phase>;<what>": "batch" for a batch, the kernel's
  * name for a dispatch run alone; not when `span` is false (a timed
  * batch, which reports its kernels instead).
  */
-void finish(id<MTLCommandBuffer> cb, std::string_view what,
-            const std::string& device, bool span = true) {
-    const auto t0 = std::chrono::steady_clock::now();
-    [cb commit];
+void settle(id<MTLCommandBuffer> cb, std::string_view what,
+            const std::string& device, bool span,
+            std::chrono::steady_clock::time_point t0) {
     [cb waitUntilCompleted];
     const auto wait = std::chrono::steady_clock::now() - t0;
     if ([cb status] != MTLCommandBufferStatusCompleted) {
@@ -221,6 +270,14 @@ void finish(id<MTLCommandBuffer> cb, std::string_view what,
         }
     }
     gm.device_samples.fetch_add(1, kRelaxed);
+}
+
+/** Commits cb, then settle()s it. */
+void finish(id<MTLCommandBuffer> cb, std::string_view what,
+            const std::string& device, bool span = true) {
+    const auto t0 = std::chrono::steady_clock::now();
+    [cb commit];
+    settle(cb, what, device, span, t0);
 }
 
 /**
@@ -437,8 +494,12 @@ bool Context::samples_stage_boundary() { return impl_->can_sample(); }
 
 void Context::time_next_batch() { impl_->time_next = true; }
 
+void Context::set_early_commit(std::size_t n) { impl_->early_commit = n; }
+
+std::size_t Context::early_commit() const { return impl_->early_commit; }
+
 bool Context::has_kernel(std::string_view name) const {
-    return impl_->kernels.count(std::string(name)) != 0;
+    return impl_->kernels.contains(name);
 }
 
 void Context::begin_batch() {
@@ -451,6 +512,8 @@ void Context::begin_batch() {
     @autoreleasepool {
     impl_->batch = [impl_->queue commandBuffer];
     impl_->n_rec = 0;
+    impl_->since_commit = 0;
+    impl_->part_len = impl_->early_commit;
     impl_->overlap_next = false;
     // While gpu_profile() records, one batch in each stride of
     // timed_every() is timed, at a random place in the stride (one
@@ -500,8 +563,36 @@ void Context::end_batch() {
     impl_->batch = nil;
     const bool timed = impl_->timed;
     impl_->timed = false;
+    std::vector<id<MTLCommandBuffer>> parts;
+    parts.swap(impl_->pending);
     @autoreleasepool {
-        finish(cb, "batch", impl_->name, !timed);
+        const auto t0 = std::chrono::steady_clock::now();
+        // The open part is empty when the last dispatch ended a part: it
+        // is dropped, never committed.
+        const bool tail = parts.empty() || impl_->since_commit != 0;
+        if (tail) {
+            [cb commit];
+        }
+        // Wait for every part before any check can throw: a caller that
+        // goes on after an error must not write a buffer a part still
+        // reads. Then each part counts as a submit of its own, the first
+        // failed one throws, and the host wait (t0 to the last one done)
+        // is counted once, on the last.
+        for (id<MTLCommandBuffer> p : parts) {
+            [p waitUntilCompleted];
+        }
+        if (tail) {
+            [cb waitUntilCompleted];
+        }
+        const auto done = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const bool last = !tail && i + 1 == parts.size();
+            settle(parts[i], "batch", impl_->name, true,
+                   last ? t0 : done);
+        }
+        if (tail) {
+            settle(cb, "batch", impl_->name, !timed, t0);
+        }
         GpuProfile* gp = gpu_profile();
         if (!timed || gp == nullptr || impl_->timed_names.empty()) {
             return;
@@ -560,18 +651,24 @@ void Context::abandon_batch() noexcept {
     if (impl_->batch == nil) {
         return;
     }
-    // Never committed, so the GPU never touches its buffers.
+    // The open part is never committed, so the GPU never runs it. The
+    // parts already committed run: wait for them, so no buffer they use
+    // is freed under them.
     [impl_->enc endEncoding];  // nil (a no-op) for a timed batch
     impl_->enc = nil;
     impl_->batch = nil;
     impl_->timed = false;
+    for (id<MTLCommandBuffer> p : impl_->pending) {
+        [p waitUntilCompleted];
+    }
+    impl_->pending.clear();
 }
 
 void Context::dispatch(std::string_view name, std::span<const Arg> args,
                        std::span<const std::byte> params,
                        std::uint32_t threads, std::uint32_t group,
                        std::uint32_t tg_mem) {
-    const auto it = impl_->kernels.find(std::string(name));
+    const auto it = impl_->kernels.find(name);
     if (it == impl_->kernels.end()) {
         throw std::invalid_argument("metal: no kernel " + std::string(name));
     }
@@ -664,6 +761,22 @@ void Context::dispatch(std::string_view name, std::span<const Arg> args,
             impl_->enc = [impl_->batch
                 computeCommandEncoderWithDispatchType:
                     MTLDispatchTypeConcurrent];
+        } else if (++impl_->since_commit == impl_->part_len) {
+            // The early commit (i#1689): the GPU starts on this part now.
+            // The next part's first dispatch needs no barrier: the queue
+            // runs command buffers in order and tracks their buffers.
+            // since_commit counts on after it, so end_batch sees whether
+            // the tail holds any dispatch.
+            [enc endEncoding];
+            [cb commit];
+            impl_->pending.push_back(cb);
+            impl_->batch = [impl_->queue commandBuffer];
+            impl_->enc = [impl_->batch
+                computeCommandEncoderWithDispatchType:
+                    MTLDispatchTypeConcurrent];
+            impl_->n_rec = 0;
+            impl_->since_commit = 0;
+            impl_->part_len = 0;
         }
     }
 }
