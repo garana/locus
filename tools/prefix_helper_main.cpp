@@ -4,9 +4,9 @@
 //
 // Keeps each prefix blob as DIR/<name>.lkv (the file a DiskPrefixStore
 // writes for the same name), evicting the least recently used files by
-// mtime to stay under CAP_MIB (no cap when absent). It speaks the
-// framed text protocol on stdin / stdout and answers one request at a
-// time:
+// mtime to stay under CAP_MIB (1 or more; no cap when absent). It
+// speaks the framed text protocol on stdin / stdout and answers one
+// request at a time:
 //
 //   list                    -> names=<name> <name> ...
 //   read name= shm= bytes=  -> ok=1 when DIR/<name>.lkv has `bytes`
@@ -33,8 +33,9 @@
 #include <tuple>
 #include <vector>
 
-#include "locus/sys/helper_message.hpp"
+#include "cli_spec.hpp"
 #include "locus/engine/disk_prefix_store.hpp"
+#include "locus/sys/helper_message.hpp"
 
 namespace {
 
@@ -242,10 +243,26 @@ int main(int argc, char** argv) {
     Store store;
     long exit_after = -1;
     std::vector<std::string> pos;
+    // Every number goes through the guarded parse (i#1712): strtoull
+    // read "abc" as 0, which is no cap, and "4G" as 4 MiB.
+    const auto refuse = [](const std::string& msg) {
+        std::fprintf(stderr, "locus-prefix-helper: %s\n", msg.c_str());
+        return 2;
+    };
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--exit-after" && i + 1 < argc) {
-            exit_after = std::strtol(argv[++i], nullptr, 10);
+        if (a == "--exit-after") {
+            int n = 0;
+            if (i + 1 >= argc ||
+                !locus_tools::parse_nonneg_int(argv[i + 1], n)) {
+                return refuse("--exit-after needs a whole number, got '" +
+                              std::string(i + 1 < argc ? argv[i + 1] : "") +
+                              "'");
+            }
+            exit_after = n;
+            ++i;
+        } else if (a.rfind("--", 0) == 0) {
+            return refuse("unknown flag " + a);
         } else {
             pos.push_back(a);
         }
@@ -258,7 +275,14 @@ int main(int argc, char** argv) {
     }
     store.dir = pos[0];
     if (pos.size() == 2) {
-        store.cap = std::strtoull(pos[1].c_str(), nullptr, 10) << 20;
+        // [1, INT_MAX] MiB, so the shift stays under 2^51 bytes; 0 reads
+        // as no cap, so it is refused (leave CAP_MIB out for none).
+        int mib = 0;
+        if (!locus_tools::parse_nonneg_int(pos[1], mib) || mib == 0) {
+            return refuse("CAP_MIB must be a whole number of MiB in "
+                          "1..2147483647, got '" + pos[1] + "'");
+        }
+        store.cap = static_cast<std::uint64_t>(mib) << 20;
     }
     std::error_code ec;
     try {
