@@ -153,6 +153,22 @@ TEST_CASE("the audio-max-tokens flag sets the speech token cap", "[cli]") {
     REQUIRE(c.audio_max_tokens == 0);  // default: the server's 1024
 }
 
+TEST_CASE("the max-embedding-tokens flag sets the embedding token cap",
+          "[cli]") {
+    const auto parse = [](std::vector<const char*> argv) {
+        return locus_tools::parse_backend_args(
+            static_cast<int>(argv.size()), const_cast<char**>(argv.data()));
+    };
+    CHECK(parse({"prog", "--max-embedding-tokens", "4096", "m.gguf"})
+              .max_embedding_tokens == 4096);
+    CHECK(parse({"prog", "--max-embedding-tokens=0", "m.gguf"})
+              .max_embedding_tokens == 0);  // no cap
+    CHECK(parse({"prog", "m.gguf"}).max_embedding_tokens ==
+          UINT32_MAX);  // not given: the server's 65536
+    const auto bad = parse({"prog", "--max-embedding-tokens=-1", "m.gguf"});
+    CHECK(bad.bad_number_flag == "--max-embedding-tokens");
+}
+
 TEST_CASE("the host flag sets the server's listen address", "[cli]") {
     std::array<const char*, 4> argv1 = {"prog", "--host", "127.0.0.1",
                                         "m.gguf"};

@@ -1603,10 +1603,11 @@ void TransformerModel::forward_layers(tok::TokenId token,
     }
 }
 
-void TransformerModel::embed(std::span<const tok::TokenId> tokens,
+bool TransformerModel::embed(std::span<const tok::TokenId> tokens,
                        kv::PagedKvCache& cache,
                        kv::PagedKvCache::Seq& seq, Workspace& ws,
-                       std::span<float> out) const {
+                       std::span<float> out,
+                       const std::function<bool()>& alive) const {
     if (tokens.empty()) {
         throw std::invalid_argument("embed: empty input");
     }
@@ -1619,15 +1620,42 @@ void TransformerModel::embed(std::span<const tok::TokenId> tokens,
     }
     // Run the sequence through the layer stack; forward() leaves the
     // last token's final-normed hidden in ws.xb (the LM head reads
-    // it), which is the embedding under last-token pooling.
-    std::vector<float> logits(hp_.n_vocab);
-    for (tok::TokenId t : tokens) {
-        if (!cache.ensure_capacity(seq, 1)) {
+    // it), which is the embedding under last-token pooling. The
+    // tokens before the last run in batched chunks with no head
+    // (i#1746: one forward a token, each with the whole LM head, made
+    // a long input many times slower than a prefill).
+    const auto reserve = [&](std::size_t n) {
+        if (!cache.ensure_capacity(seq, static_cast<std::uint32_t>(n))) {
             throw std::runtime_error("embed: cache exhausted");
         }
-        forward(t, cache, seq, ws, logits);
+    };
+    const std::size_t head = tokens.size() - 1;
+    const bool batched = supports_batch_prefill();
+    const std::size_t chunk =
+        batched ? std::max<std::size_t>(prefill_chunk(), 1) : 1;
+    std::vector<float> logits(hp_.n_vocab);
+    for (std::size_t at = 0; at < head;) {
+        if (alive && !alive()) {
+            return false;
+        }
+        const std::size_t nb = std::min(chunk, head - at);
+        reserve(nb);
+        if (batched && nb >= 2) {
+            forward_batch(tokens.subspan(at, nb), cache, seq, ws, {});
+        } else {
+            for (std::size_t k = 0; k < nb; ++k) {
+                forward(tokens[at + k], cache, seq, ws, logits);
+            }
+        }
+        at += nb;
     }
+    if (alive && !alive()) {
+        return false;
+    }
+    reserve(1);
+    forward(tokens.back(), cache, seq, ws, logits);
     std::copy_n(ws.xb.data(), hp_.n_embd, out.data());
+    return true;
 }
 
 bool TransformerModel::f16_kv_rows() const {
