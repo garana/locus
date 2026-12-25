@@ -5,6 +5,7 @@
 #include "locus/model/expert_metrics.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <iterator>
 #include <string_view>
 #include <thread>
@@ -1053,9 +1054,61 @@ struct VulkanContext::Impl {
         }
     };
     std::unordered_map<SetKey, VkDescriptorSet, SetKeyHash> sets;
+    /** Each bound VkBuffer's cached keys (i#1703), so destroy_buffer
+     *  drops only the sets that name it; no entry is left empty. */
+    std::unordered_map<VkBuffer, std::vector<SetKey>> keys_of;
     std::vector<VkDescriptorPool> dpools;
+    /** Sets allocated since the last reset_sets, those dropped from
+     *  `sets` included (they stay in their pool until the reset). */
     std::size_t sets_live = 0;
-    bool sets_stale = false;
+    /** end_batch resets every pool past this many live sets. */
+    std::size_t sets_cap = 65536;
+
+    /** Caches `ds` under `key` and indexes it by each buffer it binds. */
+    void cache_set(const SetKey& key, VkDescriptorSet ds) {
+        sets.emplace(key, ds);
+        for (std::size_t i = 0; i < kMaxBufs; ++i) {
+            const VkBuffer b = key.bufs[i];
+            if (b == VK_NULL_HANDLE ||
+                std::find(key.bufs.begin(), key.bufs.begin() + i, b) !=
+                    key.bufs.begin() + i) {
+                continue;  // none, or bound twice: indexed once
+            }
+            keys_of[b].push_back(key);
+        }
+    }
+
+    /**
+     * Drops every cached set that binds `b` (it is being destroyed, and
+     * its handle may come back for another buffer), from the map and
+     * from the index entries of the other buffers those keys bind. The
+     * sets stay allocated: a pending batch may still use them, and the
+     * pools cannot free one set; sets_cap's reset frees them.
+     */
+    void forget_buffer(VkBuffer b) {
+        const auto it = keys_of.find(b);
+        if (it == keys_of.end()) {
+            return;
+        }
+        const std::vector<SetKey> keys = std::move(it->second);
+        keys_of.erase(it);
+        for (const SetKey& key : keys) {
+            sets.erase(key);
+            for (const VkBuffer other : key.bufs) {
+                if (other == VK_NULL_HANDLE || other == b) {
+                    continue;
+                }
+                const auto o = keys_of.find(other);
+                if (o == keys_of.end()) {
+                    continue;  // bound twice in this key: already done
+                }
+                std::erase(o->second, key);
+                if (o->second.empty()) {
+                    keys_of.erase(o);
+                }
+            }
+        }
+    }
 
     VkDescriptorPool new_dpool() {
         VkDescriptorPoolSize dps{};
@@ -1094,6 +1147,7 @@ struct VulkanContext::Impl {
     /** Frees every cached set; only when no batch is pending. */
     void reset_sets() {
         sets.clear();
+        keys_of.clear();
         for (std::size_t i = 1; i < dpools.size(); ++i) {
             vkDestroyDescriptorPool(device, dpools[i], nullptr);
         }
@@ -1101,7 +1155,6 @@ struct VulkanContext::Impl {
         check(vkResetDescriptorPool(device, dpools[0], 0),
               "reset descriptor pool");
         sets_live = 0;
-        sets_stale = false;
     }
 
     struct Pipe {
@@ -2388,8 +2441,9 @@ bool VulkanContext::timestamps() const {
 void VulkanContext::destroy_buffer(Buffer b) {
     auto* hb = static_cast<Impl::HostBuffer*>(b.impl);
     if (hb != nullptr) {
-        impl_->sets.clear();
-        impl_->sets_stale = true;
+        // Only this buffer's sets: a reused handle must not find a set
+        // pointing at the old buffer (i#1703).
+        impl_->forget_buffer(hb->buf);
         impl_->destroy_buffer(*hb);
         delete hb;
     }
@@ -2415,6 +2469,14 @@ bool VulkanContext::batch_open() const { return impl_->batch_is_open; }
 
 std::array<std::uint32_t, 3> VulkanContext::max_groups() const {
     return impl_->max_groups;
+}
+
+VulkanContext::SetCacheStats VulkanContext::set_cache_stats() const {
+    return {impl_->sets_live, impl_->sets.size(), impl_->keys_of.size()};
+}
+
+void VulkanContext::set_descriptor_set_cap_for_test(std::size_t n) {
+    impl_->sets_cap = n;
 }
 
 void VulkanContext::set_max_groups_for_test(
@@ -2528,6 +2590,13 @@ void VulkanContext::dispatch(Kernel k,
     VkDescriptorSet ds;
     if (auto it = im.sets.find(key); it != im.sets.end()) {
         ds = it->second;
+#ifndef NDEBUG
+        // A cached key names only live buffers: destroy_buffer drops
+        // every key of the buffer it destroys (i#1703).
+        for (const VkBuffer b : key.bufs) {
+            assert(b == VK_NULL_HANDLE || im.keys_of.contains(b));
+        }
+#endif
     } else {
         ds = im.alloc_set(p.dsl);
         VkDescriptorBufferInfo infos[Impl::kMaxBufs];
@@ -2550,7 +2619,7 @@ void VulkanContext::dispatch(Kernel k,
         vkUpdateDescriptorSets(
             im.device, static_cast<std::uint32_t>(buffers.size()),
             writes, 0, nullptr);
-        im.sets.emplace(key, ds);
+        im.cache_set(key, ds);
     }
 
     vkCmdBindPipeline(im.batch_cmd,
@@ -2780,8 +2849,9 @@ void VulkanContext::end_batch() {
     }
     im.free_batch_cmd();
     // Bound the cache when keys keep changing (e.g. a paging
-    // budget cycling per-expert buffers).
-    if (im.sets_stale || im.sets_live > 65536) {
+    // budget cycling per-expert buffers, or transient weights whose
+    // dropped sets stay allocated until here).
+    if (im.sets_live > im.sets_cap) {
         im.reset_sets();
     }
 }
@@ -2990,6 +3060,12 @@ VulkanContext::Buffer VulkanContext::import_host(const void*, std::size_t,
 }
 bool VulkanContext::host_import() const { no_kernels(); }
 std::array<std::uint32_t, 3> VulkanContext::max_groups() const {
+    no_kernels();
+}
+VulkanContext::SetCacheStats VulkanContext::set_cache_stats() const {
+    no_kernels();
+}
+void VulkanContext::set_descriptor_set_cap_for_test(std::size_t) {
     no_kernels();
 }
 void VulkanContext::set_max_groups_for_test(std::array<std::uint32_t, 3>) {

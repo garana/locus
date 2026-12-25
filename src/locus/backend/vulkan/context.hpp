@@ -311,6 +311,22 @@ class VulkanContext {
      */
     void set_max_groups_for_test(std::array<std::uint32_t, 3> lim);
 
+    /** Descriptor-set cache counters for tests (i#1703). */
+    struct SetCacheStats {
+        std::size_t allocated;  ///< sets allocated since the last reset
+        std::size_t cached;     ///< sets a dispatch can still find
+        std::size_t indexed;    ///< buffers in the reverse index
+    };
+    /** @returns The descriptor-set cache's counters. */
+    SetCacheStats set_cache_stats() const;
+
+    /**
+     * Sets how many live descriptor sets end_batch allows before it
+     * resets every pool (65,536 by default), for tests.
+     * @param n The cap.
+     */
+    void set_descriptor_set_cap_for_test(std::size_t n);
+
     /**
      * The most workgroups one V3D job of kernel `name` may run: on V3D a
      * larger grid is recorded as several dispatches (i#682: the kernel's
