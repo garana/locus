@@ -1276,7 +1276,7 @@ MultiScratch& multi_scratch() {
 bool TransformerModel::metal_forward_multi(
     std::span<const tok::TokenId> toks,
     std::span<kv::PagedKvCache::Seq* const> seqs, kv::PagedKvCache& cache,
-    std::span<float> logits) const {
+    std::span<float> logits, std::span<float> hidden) const {
     using namespace backend;
     const auto n = static_cast<std::uint32_t>(toks.size());
     const std::uint32_t E = hp_.n_embd, hd = hp_.head_dim, H = hp_.n_heads,
@@ -1286,7 +1286,8 @@ bool TransformerModel::metal_forward_multi(
     if ((multi_env != nullptr && std::string_view(multi_env) == "0") ||
         n == 0 || n > kMultiMax || seqs.size() != n ||
         !metal_forward_supported() || !kv_type_ok(cache) ||
-        logits.size() < std::size_t{n} * V) {
+        logits.size() < std::size_t{n} * V ||
+        (!hidden.empty() && hidden.size() < std::size_t{n} * E)) {
         return false;
     }
     // Dense layers without per-head q / k norms: a MoE row's picks
@@ -1634,6 +1635,12 @@ bool TransformerModel::metal_forward_multi(
             std::copy_n(lg + std::size_t{c} * V, V, row.begin());
             scale_logits(row);
             seqs[c]->n_tokens = pos[c] + 1;
+        }
+        if (!hidden.empty()) {
+            // s.xb holds the rows after the final norm (the head's
+            // input), as metal_forward copies its one row (i#1821).
+            std::copy_n(static_cast<const float*>(s.xb.data),
+                        std::size_t{n} * E, hidden.begin());
         }
         g_metal_tokens.fetch_add(n);
         g_metal_multi_tokens.fetch_add(n);
