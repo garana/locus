@@ -35,16 +35,8 @@ std::string base64_encode(std::span<const std::byte> data) {
     return out;
 }
 
-std::vector<std::byte> base64_decode(std::string_view text,
-                                     std::size_t max_bytes) {
-    const auto val = [](char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '+') return 62;
-        if (c == '/') return 63;
-        return -1;
-    };
+std::size_t base64_decoded_size(std::string_view text,
+                                std::size_t max_bytes) {
     if (text.size() % 4 != 0) {
         throw std::invalid_argument("base64: length is not a multiple of 4");
     }
@@ -55,6 +47,21 @@ std::vector<std::byte> base64_decode(std::string_view text,
     if (n > max_bytes) {
         throw std::invalid_argument("base64: decoded data over the limit");
     }
+    return n;
+}
+
+std::vector<std::byte> base64_decode(std::string_view text,
+                                     std::size_t max_bytes) {
+    const auto val = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    const std::size_t n = base64_decoded_size(text, max_bytes);
+    const std::size_t pad = text.size() / 4 * 3 - n;
     std::vector<std::byte> out;
     out.reserve(n);
     for (std::size_t i = 0; i < text.size(); i += 4) {

@@ -3622,14 +3622,71 @@ TEST_CASE("image input on a text-only model is a 400", "[server][image]") {
     REQUIRE(b->status == 400);
     REQUIRE(json::parse(b->body)["type"] == "error");
 
-    // i#625 F14: past 8 images a request is refused while it is parsed,
-    // before any image is decoded or run through a vision tower.
-    json many = openai_image_chat(url, "What are these?");
+    // i#1755: the 400 comes before any image is decoded: an image that
+    // is not base64 gets it too, not a base64 error.
+    for (const char* path : {"/v1/chat/completions", "/v1/messages"}) {
+        CAPTURE(path);
+        const bool anthropic = std::string(path) == "/v1/messages";
+        const json bad =
+            anthropic ? anthropic_image_chat("!!!!", "What is this?")
+                      : openai_image_chat("data:image/png;base64,!!!!",
+                                          "What is this?");
+        auto r = client.Post(path, bad.dump(), "application/json");
+        REQUIRE(r);
+        CHECK(r->status == 400);
+        CHECK(r->body.find("does not accept image input") !=
+              std::string::npos);
+        CHECK(r->body.find("base64") == std::string::npos);
+    }
+}
+
+// i#1755: the guard route judges an image chat's text on a text-only
+// server. Its image checks still run (i#625 F14: past 8 images a
+// request is refused while it is parsed), but no image is decoded.
+TEST_CASE("the guard route checks image parts without decoding them",
+          "[server][image][guard]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    locus::server::OpenAiServer::Options o;
+    o.model_path = model_path();
+    o.extra_guards = {std::make_shared<WordGuard>("harm", "BAD", "S1")};
+    TestServer ts(model, tok, o);
+    httplib::Client client("127.0.0.1", ts.port);
+    // "!!!!" has a base64 length but is not base64: only a decode sees it.
+    const std::string bad = "data:image/png;base64,!!!!";
+    auto ok = client.Post("/v1/guard/chat/completions",
+                          openai_image_chat(bad, "What is this?").dump(),
+                          "application/json");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    CHECK(json::parse(ok->body) == json{{"allow", true}});
+    auto flagged = client.Post("/v1/guard/messages",
+                               anthropic_image_chat("!!!!", "say BAD").dump(),
+                               "application/json");
+    REQUIRE(flagged);
+    CHECK(flagged->status == 400);
+    CHECK(json::parse(flagged->body)["type"] == "error");
+    CHECK(flagged->body.find("harm") != std::string::npos);
+    // The structure is still checked: a length no base64 has.
+    auto odd = client.Post("/v1/guard/chat/completions",
+                           openai_image_chat("data:image/png;base64,abc",
+                                             "What is this?")
+                               .dump(),
+                           "application/json");
+    REQUIRE(odd);
+    CHECK(odd->status == 400);
+    CHECK(odd->body.find("multiple of 4") != std::string::npos);
+
+    json many = openai_image_chat(bad, "What are these?");
     json& parts = many["messages"][0]["content"];
     while (parts.size() < 9 + 1) {
         parts.insert(parts.begin(), parts[0]);
     }
-    auto c = client.Post("/v1/chat/completions", many.dump(),
+    auto c = client.Post("/v1/guard/chat/completions", many.dump(),
                          "application/json");
     REQUIRE(c);
     REQUIRE(c->status == 400);
