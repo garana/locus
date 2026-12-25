@@ -178,7 +178,8 @@ void HandshakeGate::run() {
         if (fd < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK ||
                 errno == ECONNABORTED) {
-                return true;  // the peer left, or a spurious wake
+                failures = 0;  // not a lasting failure: the run ends
+                return true;   // the peer left, or a spurious wake
             }
             // A lasting failure (out of fds, say) would spin: back off,
             // and give up after 100 in a row.
