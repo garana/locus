@@ -12,7 +12,10 @@
 // nibble 8, a non-finite scale stores 0, the scale is clamped to f16's
 // range and rounded through it before the codes, and every value is
 // clamped before its cast to int (i#1763). The float tests are bit
-// tests: a driver's fast-math mode may fold isnan / isinf away.
+// tests: a driver's fast-math mode may fold isnan / isinf away. Up to
+// one code step apart from the CPU: packHalf2x16 rounds d (and may
+// flush an f16 subnormal) the driver's way, and floor(|t| + 0.5) gives
+// 1 for t = 0.49999997, where std::round gives 0.
 
 layout(local_size_x = 1) in;
 
