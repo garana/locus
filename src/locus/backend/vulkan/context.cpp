@@ -243,6 +243,7 @@ static_assert(locus::backend::vk::kAttnGrpDvMax ==
 #include <chrono>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "attn_paged_q_spv.h"
@@ -1054,9 +1055,18 @@ struct VulkanContext::Impl {
         }
     };
     std::unordered_map<SetKey, VkDescriptorSet, SetKeyHash> sets;
+    /** One buffer's cached keys; `stale` of them were dropped through
+     *  another buffer and are compacted out lazily. */
+    struct BufKeys {
+        std::vector<SetKey> keys;
+        std::size_t stale = 0;
+    };
     /** Each bound VkBuffer's cached keys (i#1703), so destroy_buffer
-     *  drops only the sets that name it; no entry is left empty. */
-    std::unordered_map<VkBuffer, std::vector<SetKey>> keys_of;
+     *  drops only the sets that name it. A list is compacted once half
+     *  of it is stale, so a buffer bound in nearly every key (the
+     *  scratch) costs O(1) amortized a dropped key, and a list with no
+     *  live key left goes. */
+    std::unordered_map<VkBuffer, BufKeys> keys_of;
     std::vector<VkDescriptorPool> dpools;
     /** Sets allocated since the last reset_sets, those dropped from
      *  `sets` included (they stay in their pool until the reset). */
@@ -1074,37 +1084,55 @@ struct VulkanContext::Impl {
                     key.bufs.begin() + i) {
                 continue;  // none, or bound twice: indexed once
             }
-            keys_of[b].push_back(key);
+            keys_of[b].keys.push_back(key);
+        }
+    }
+
+    /** Keeps the keys still in `sets`, once each; drops the entry when
+     *  none is left. */
+    void compact(std::unordered_map<VkBuffer, BufKeys>::iterator o) {
+        std::unordered_set<SetKey, SetKeyHash> seen;
+        std::erase_if(o->second.keys, [&](const SetKey& k) {
+            return !sets.contains(k) || !seen.insert(k).second;
+        });
+        o->second.stale = 0;
+        if (o->second.keys.empty()) {
+            keys_of.erase(o);
         }
     }
 
     /**
      * Drops every cached set that binds `b` (it is being destroyed, and
-     * its handle may come back for another buffer), from the map and
-     * from the index entries of the other buffers those keys bind. The
-     * sets stay allocated: a pending batch may still use them, and the
-     * pools cannot free one set; sets_cap's reset frees them.
+     * its handle may come back for another buffer), from the map; the
+     * other buffers those keys bind count them as stale and compact
+     * their lists once half is stale. The sets stay allocated: a
+     * pending batch may still use them, and the pools cannot free one
+     * set; sets_cap's reset frees them.
      */
     void forget_buffer(VkBuffer b) {
         const auto it = keys_of.find(b);
         if (it == keys_of.end()) {
             return;
         }
-        const std::vector<SetKey> keys = std::move(it->second);
+        const std::vector<SetKey> keys = std::move(it->second.keys);
         keys_of.erase(it);
         for (const SetKey& key : keys) {
-            sets.erase(key);
-            for (const VkBuffer other : key.bufs) {
-                if (other == VK_NULL_HANDLE || other == b) {
-                    continue;
+            if (sets.erase(key) == 0) {
+                continue;  // dropped before, through another buffer
+            }
+            for (std::size_t i = 0; i < kMaxBufs; ++i) {
+                const VkBuffer other = key.bufs[i];
+                if (other == VK_NULL_HANDLE || other == b ||
+                    std::find(key.bufs.begin(), key.bufs.begin() + i,
+                              other) != key.bufs.begin() + i) {
+                    continue;  // none, this buffer, or counted already
                 }
                 const auto o = keys_of.find(other);
                 if (o == keys_of.end()) {
-                    continue;  // bound twice in this key: already done
+                    continue;
                 }
-                std::erase(o->second, key);
-                if (o->second.empty()) {
-                    keys_of.erase(o);
+                if (2 * ++o->second.stale > o->second.keys.size()) {
+                    compact(o);
                 }
             }
         }
