@@ -1,4 +1,4 @@
-#include "locus/pipeline/net.hpp"
+#include "locus/sys/net.hpp"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -23,7 +23,7 @@
 #include <string>
 #include <vector>
 
-namespace locus::pipeline {
+namespace locus::sys {
 
 namespace {
 
@@ -645,4 +645,4 @@ std::string peer_address(int fd) {
     return "";
 }
 
-}  // namespace locus::pipeline
+}  // namespace locus::sys

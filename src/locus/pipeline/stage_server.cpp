@@ -23,10 +23,10 @@
 #include <vector>
 
 #include "locus/http/loop_connection.hpp"
+#include "locus/http/metrics_text.hpp"
 #include "locus/pipeline/message.hpp"
 #include "locus/pipeline/resolver.hpp"
 #include "locus/pipeline/stage_executor.hpp"
-#include "locus/server/metrics_text.hpp"
 #include "locus/sys/features.hpp"
 #include "locus/sys/poller.hpp"
 #include "locus/sys/sha256.hpp"
@@ -318,7 +318,7 @@ struct StageGauges {
 std::string render_stage_metrics(
     const StageStats& st, const StageGauges& g,
     const std::vector<std::pair<std::string, std::string>>& labels) {
-    using server::MetricsText;
+    using http::MetricsText;
     MetricsText m(labels);
     m.counter("locus_stage_sessions_accepted_total",
               "Upstream connections accepted.", st.sessions_accepted);

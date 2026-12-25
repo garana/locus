@@ -4,14 +4,14 @@
 #include <cmath>
 #include <cstring>
 
-#include "locus/backend/cpu_ops.hpp"  // f16_to_f32, f32_to_f16
+#include "locus/sys/f16.hpp"
 
 namespace locus::kv {
 
 namespace {
 
-using backend::f16_to_f32;
-using backend::f32_to_f16;
+using sys::f16_to_f32;
+using sys::f32_to_f16;
 
 void store_u16(void* p, std::uint16_t v) {
     std::memcpy(p, &v, sizeof v);

@@ -6,9 +6,9 @@
 #include <string>
 #include <vector>
 
-#include "locus/auth/helper_connection.hpp"
+#include "locus/sys/helper_connection.hpp"
 
-namespace locus::auth {
+namespace locus::sys {
 
 namespace detail {
 
@@ -62,4 +62,4 @@ class SpawnedChild {
 std::unique_ptr<HelperConnection> spawn_helper(
     const std::vector<std::string>& argv, std::string* err);
 
-}  // namespace locus::auth
+}  // namespace locus::sys

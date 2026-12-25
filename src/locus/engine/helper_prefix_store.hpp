@@ -12,8 +12,8 @@
 #include <unordered_set>
 #include <vector>
 
-#include "locus/auth/helper_connection.hpp"
 #include "locus/engine/disk_prefix_store.hpp"
+#include "locus/sys/helper_connection.hpp"
 
 namespace locus::engine {
 
@@ -85,8 +85,8 @@ class HelperPrefixStore : public DiskPrefixStore {
     /** Sends `req`, starting the helper again once when it died.
      *  @param timeout Overrides the call timeout.
      *  @returns the reply, or nullopt (a miss). */
-    std::optional<auth::HelperMessage> call(
-        auth::HelperMessage req,
+    std::optional<sys::HelperMessage> call(
+        sys::HelperMessage req,
         std::optional<std::chrono::milliseconds> timeout = std::nullopt);
     /** Starts the helper and replaces names_ with its list.
      *  @returns false when it does not answer. Called under start_mu_. */
@@ -102,7 +102,7 @@ class HelperPrefixStore : public DiskPrefixStore {
 
     /** Guards conn_ and names_. */
     mutable std::mutex mu_;
-    std::shared_ptr<auth::HelperConnection> conn_;
+    std::shared_ptr<sys::HelperConnection> conn_;
     std::unordered_set<std::uint64_t> names_;
 
     /** Names this process's shm objects. */

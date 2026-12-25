@@ -74,9 +74,6 @@ add_library(locus
     src/locus/engine/metrics.cpp
     src/locus/engine/prefix_cache.cpp
     src/locus/auth/token_cache.cpp
-    src/locus/auth/helper_message.cpp
-    src/locus/auth/helper_connection.cpp
-    src/locus/auth/helper_spawn.cpp
     src/locus/auth/auth_client.cpp
     src/locus/gguf/gguf.cpp
     src/locus/kv/block_allocator.cpp
@@ -171,7 +168,6 @@ add_library(locus
     src/locus/pipeline/handshake.cpp
     src/locus/pipeline/message.cpp
     src/locus/pipeline/mdns.cpp
-    src/locus/pipeline/net.cpp
     src/locus/pipeline/resolver.cpp
     src/locus/router/router.cpp
     src/locus/pipeline/stage.cpp
@@ -184,7 +180,6 @@ add_library(locus
     src/locus/server/errors.cpp
     src/locus/server/gen_reply.cpp
     src/locus/server/server.cpp
-    src/locus/server/metrics_text.cpp
     src/locus/server/responses.cpp
     src/locus/server/tools.cpp
     src/locus/server/image_lora.cpp
@@ -198,8 +193,14 @@ add_library(locus
     src/locus/http/loop_server.cpp
     src/locus/http/server.cpp
     src/locus/http/metrics.cpp
+    src/locus/http/metrics_text.cpp
     src/locus/sys/child_fds.cpp
+    src/locus/sys/f16.cpp
+    src/locus/sys/helper_connection.cpp
+    src/locus/sys/helper_message.cpp
+    src/locus/sys/helper_spawn.cpp
     src/locus/sys/mmap_file.cpp
+    src/locus/sys/net.cpp
     src/locus/sys/poller.cpp
     src/locus/sys/pprof.cpp
     src/locus/sys/sha256.cpp

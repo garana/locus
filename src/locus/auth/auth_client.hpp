@@ -10,11 +10,16 @@
 #include <unordered_map>
 #include <vector>
 
-#include "locus/auth/helper_connection.hpp"
-#include "locus/auth/helper_message.hpp"
 #include "locus/auth/token_cache.hpp"
+#include "locus/sys/helper_connection.hpp"
+#include "locus/sys/helper_message.hpp"
 
 namespace locus::auth {
+
+// The helper transport lives in sys/ (R65); the auth protocol on top of
+// it stays here.
+using sys::HelperConnection;
+using sys::HelperMessage;
 
 /** AuthClient tuning (derived from server config by the caller). */
 struct AuthConfig {

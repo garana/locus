@@ -16,7 +16,7 @@
 #include <optional>
 #include <thread>
 
-#include "locus/pipeline/net.hpp"
+#include "locus/sys/net.hpp"
 #include "locus/sys/thread_name.hpp"
 
 namespace locus::http {
@@ -330,14 +330,14 @@ int Server::start() {
     make_nonblocking(wake_r_);
     make_nonblocking(wake_w_);
 
-    listen_fd_ = locus::pipeline::listen_on(cfg_.host, cfg_.port, &bound_port_);
+    listen_fd_ = locus::sys::listen_on(cfg_.host, cfg_.port, &bound_port_);
     if (listen_fd_ < 0) {
         return -1;
     }
     make_nonblocking(listen_fd_);
     // i#851: refused peers' SYNs are dropped in the kernel; the check at
     // accept stays as the second layer.
-    if (!locus::pipeline::attach_allow_filter(listen_fd_, cfg_.allow)) {
+    if (!locus::sys::attach_allow_filter(listen_fd_, cfg_.allow)) {
         std::fprintf(stderr,
                      "http server: --allow is not in the kernel (filter "
                      "refused); it applies at accept\n");
@@ -561,11 +561,11 @@ void Server::unwatch_unclassified(int fd) {
 
 void Server::accept_one_conn() {
     std::string peer_ip;
-    const int fd = locus::pipeline::accept_one(listen_fd_, &peer_ip, 0);
+    const int fd = locus::sys::accept_one(listen_fd_, &peer_ip, 0);
     if (fd < 0) {
         return;  // transient
     }
-    if (!locus::pipeline::ip_allowed(peer_ip, cfg_.allow)) {
+    if (!locus::sys::ip_allowed(peer_ip, cfg_.allow)) {
         ::close(fd);
         return;
     }

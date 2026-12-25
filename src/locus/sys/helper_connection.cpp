@@ -1,4 +1,4 @@
-#include "locus/auth/helper_connection.hpp"
+#include "locus/sys/helper_connection.hpp"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -11,7 +11,7 @@
 #include <ctime>
 #include <mutex>
 
-namespace locus::auth {
+namespace locus::sys {
 
 namespace {
 
@@ -267,4 +267,4 @@ bool HelperConnection::notify(HelperMessage msg) {
     return write_all(wire, kNotifyWriteTimeout);
 }
 
-}  // namespace locus::auth
+}  // namespace locus::sys

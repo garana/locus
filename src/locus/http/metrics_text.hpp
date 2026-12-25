@@ -8,7 +8,8 @@
 
 #include "locus/sys/histogram.hpp"
 
-namespace locus::server {
+// In http/ (R65): the server and the pipeline stages both serve it.
+namespace locus::http {
 
 /**
  * Writes the Prometheus text format (version 0.0.4) with one fixed
@@ -72,4 +73,4 @@ class MetricsText {
 /** @returns `v` in the shortest form that reads back the same. */
 std::string format_double(double v);
 
-}  // namespace locus::server
+}  // namespace locus::http

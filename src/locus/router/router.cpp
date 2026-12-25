@@ -11,9 +11,9 @@
 #include <thread>
 
 #include "json.hpp"
-#include "locus/auth/helper_spawn.hpp"
 #include "locus/http/json_body.hpp"
 #include "locus/pipeline/net.hpp"
+#include "locus/sys/helper_spawn.hpp"
 
 namespace locus::router {
 
@@ -373,11 +373,11 @@ Router::Router(RouterConfig cfg)
         guard_cache_.emplace_back(host, port);
     }
     if (!cfg_.auth_helper_argv.empty()) {
-        std::vector<std::unique_ptr<auth::HelperConnection>> conns;
+        std::vector<std::unique_ptr<sys::HelperConnection>> conns;
         for (std::size_t i = 0; i < std::max<std::size_t>(1, cfg_.auth_helpers);
              ++i) {
             std::string err;
-            auto c = auth::spawn_helper(cfg_.auth_helper_argv, &err);
+            auto c = sys::spawn_helper(cfg_.auth_helper_argv, &err);
             if (!c) {
                 throw std::runtime_error("auth helper spawn: " + err);
             }

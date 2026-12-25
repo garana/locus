@@ -1,8 +1,8 @@
-#include "locus/server/metrics_text.hpp"
+#include "locus/http/metrics_text.hpp"
 
 #include <charconv>
 
-namespace locus::server {
+namespace locus::http {
 
 namespace {
 
@@ -138,4 +138,4 @@ void MetricsText::info(std::string_view name, std::string_view help,
     sample(name, render_labels(extra), "1");
 }
 
-}  // namespace locus::server
+}  // namespace locus::http
