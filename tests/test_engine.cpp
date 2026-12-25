@@ -550,6 +550,65 @@ TEST_CASE("speculative decoding matches greedy output",
     }
 }
 
+// i#1749: the verify step argmaxes raw logits and records no logprobs,
+// so a greedy request with a penalty or with logprobs takes the
+// per-token path: the same tokens and one logprob entry per token as
+// with speculative off. The gate is per request: a plain greedy request
+// beside them still drafts.
+TEST_CASE("speculative decoding skips requests with penalties or logprobs",
+          "[engine][e2e]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    // A repetitive prompt, so the n-gram drafter finds drafts.
+    const auto prompt = tok.encode(
+        "the cat sat on the mat the cat sat on the mat the cat sat "
+        "on the mat the cat sat on the",
+        true);
+    locus::model::SamplingParams pen;  // greedy, with a penalty
+    pen.frequency_penalty = 1.0f;
+    const locus::engine::LogprobsOpt lp{true, 3};
+    struct Case {
+        const char* name;
+        locus::model::SamplingParams sampling;
+        locus::engine::LogprobsOpt logprobs;
+    };
+    const Case cases[] = {{"frequency penalty", pen, {}},
+                          {"logprobs", {}, lp}};
+    Engine::Config spec_cfg;
+    spec_cfg.speculative = true;
+    spec_cfg.spec_ngram = 2;
+    spec_cfg.spec_adaptive = false;  // drafts depend on the output only
+    for (const Case& c : cases) {
+        INFO(c.name);
+        Engine base(model, tok.eos_id(), Engine::Config{});
+        const auto b = base.submit(prompt, 32, c.sampling, 0, nullptr,
+                                   c.logprobs);
+        base.run_to_completion();
+        // The case and a plain greedy request in one speculative engine.
+        Engine engine(model, tok.eos_id(), spec_cfg);
+        const auto s = engine.submit(prompt, 32, c.sampling, 0, nullptr,
+                                     c.logprobs);
+        const auto plain = engine.submit(prompt, 32);
+        engine.run_to_completion();
+        const auto* rs = engine.get(s);
+        REQUIRE(rs->status == Status::kDone);
+        REQUIRE(rs->generated == base.get(b)->generated);
+        REQUIRE(rs->logprobs.size() == base.get(b)->logprobs.size());
+        if (c.logprobs.enabled) {
+            REQUIRE(rs->logprobs.size() == rs->generated.size());
+        }
+        // It never took a verify step; the plain one did.
+        CHECK(rs->spec.accepted + rs->spec.rejected == 0);
+        const auto* rp = engine.get(plain);
+        CHECK(rp->spec.accepted + rp->spec.rejected > 0);
+        CHECK(engine.spec_steps() > 0);
+    }
+}
+
 TEST_CASE("speculative decoding on the vulkan backend matches greedy",
           "[engine][e2e][vulkan]") {
     if (!std::filesystem::exists(model_path())) {
