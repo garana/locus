@@ -4041,10 +4041,14 @@ void OpenAiServer::install_routes() {
                     const auto& alive = ctx.client_alive;
                     for (std::size_t i = 0; i < ids.size(); ++i) {
                         if (alive && !alive()) {
-                            return;  // the client left: no reply
+                            // The client left: a diagnosable 499
+                            // rather than the default 200/empty.
+                            res.status = 499;
+                            return;
                         }
                         auto e = embed_text(ids[i], alive);
                         if (e.empty()) {
+                            res.status = 499;  // left mid-input
                             return;
                         }
                         data.push_back({{"object", "embedding"},
