@@ -67,10 +67,26 @@ class PrefixCache {
      * references all come from cache entries. A block held by anything
      * else (a sequence, or any other ref) stays out. A block held by
      * several entries (nested prefixes share their leading blocks)
-     * counts once. One pass over the entries' block lists: at most
-     * slots x (blocks per entry) map updates.
+     * counts once. One pass over the distinct blocks the entries hold
+     * (i#1799: a count per block kept by insert and eviction, no map).
      */
     std::uint32_t reclaimable() const;
+
+    /**
+     * reclaimable() that stops once it has found `n` blocks, for
+     * evict_until_free's "can eviction reach the need" test.
+     * @returns min(n, reclaimable()).
+     */
+    std::uint32_t reclaimable_at_least(std::uint32_t n) const;
+
+    /** The same count the old way, a map over every entry's blocks
+     *  (tests compare the two). */
+    std::uint32_t reclaimable_by_map_for_test() const;
+
+    /** @returns The entries holding block `b` (tests). */
+    std::uint32_t holders_for_test(kv::BlockId b) const {
+        return holders_.at(b);
+    }
 
     /** Calls `fn(key, blocks)` for every entry, least recently used
      *  first. */
@@ -97,6 +113,10 @@ class PrefixCache {
     using EntryIt = std::list<Entry>::iterator;
 
     void evict_lru();
+    /** One more entry holds `b` (beside its retain_block). */
+    void hold(kv::BlockId b);
+    /** One entry less holds `b` (beside its release_block). */
+    void unhold(kv::BlockId b);
     /** Removes `it` from its digest bucket, dropping the bucket when
      * it empties. Called with `it` still valid. */
     void unindex(EntryIt it);
@@ -118,6 +138,13 @@ class PrefixCache {
     // digest -> the entries carrying it. A vector because a collision
     // is possible (and harmless: see the class note).
     std::unordered_map<std::uint64_t, std::vector<EntryIt>> index_;
+    /** Entries holding each block (i#1799), one count per pool block:
+     *  +1 beside each retain_block, -1 beside each release_block. */
+    std::vector<std::uint32_t> holders_;
+    /** The distinct blocks with holders_ > 0, in no order; pos_[b] is
+     *  b's index in held_ while it is there. reclaimable() walks it. */
+    std::vector<kv::BlockId> held_;
+    std::vector<std::uint32_t> pos_;
 };
 
 }  // namespace locus::engine
