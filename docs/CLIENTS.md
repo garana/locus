@@ -49,6 +49,14 @@ GGUF headers once, at startup; it hashes no weights. An error reply
 (400, 503) may carry them too, naming the model that would have run.
 A GGUF whose architecture is not a header token gets no `X-Model`.
 
+Embeddings, rerank, classify, speech and image chat run one request
+at a time per model. While one runs, up to `--model-queue` (default 2)
+embedding, rerank or classify requests wait, and the rest get a 503
+with `Retry-After: 1`; speech and image chat never wait (a 503 with
+`Retry-After: 10`). Retry a 503 after `Retry-After` seconds. All
+waiting and running requests on these routes together leave two of the
+server's HTTP threads free for the other routes.
+
 The chat endpoints and `/v1/responses` accept a `tools` list and
 return structured tool calls (OpenAI `tool_calls`, Anthropic
 `tool_use`, Responses `function_call` items), streamed or not.
