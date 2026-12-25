@@ -15,6 +15,11 @@ Some choices are automatic:
   `locus-server` prints one `engine:` line per kind of request.
 - On Apple GPUs, the Metal kernels pick their layout by GPU family
   (the Q6_K matvec, #1060; the decode norm fold, #1082).
+- The Vulkan pipelines are kept in one file per GPU and driver, in
+  `$XDG_CACHE_HOME/locus` (else `~/Library/Caches/locus` on macOS,
+  `~/.cache/locus` elsewhere), so a later start builds them from it
+  (#1704). `LOCUS_VK_PIPELINE_CACHE` names another folder; `0` turns it
+  off.
 
 The text model is not automatic yet: without `--backend` it runs on
 the CPU, and `locus-server` warns when a GPU is usable.

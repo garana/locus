@@ -222,6 +222,7 @@ void VulkanContext::report_profile() const {
 #if defined(LOCUS_HAS_VULKAN_KERNELS)
 
 #include "locus/backend/vulkan/limits.hpp"
+#include "locus/backend/vulkan/pipeline_cache.hpp"
 
 // The shaders were compiled with the limits CMake extracted from
 // limits.hpp; the host must use the same values.
@@ -242,6 +243,8 @@ static_assert(locus::backend::vk::kAttnGrpDvMax ==
 #include <bit>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -1213,6 +1216,16 @@ struct VulkanContext::Impl {
     std::uint64_t max_storage_range = std::uint64_t{1} << 27;
     std::string device_name;  ///< VkPhysicalDeviceProperties::deviceName
     std::uint32_t vendor_id = 0;  ///< VkPhysicalDeviceProperties::vendorID
+    /** The pipeline cache (i#1704); VK_NULL_HANDLE when off. */
+    VkPipelineCache pcache = VK_NULL_HANDLE;
+    /** Its folder and file name; no folder when the cache is off. */
+    std::optional<std::filesystem::path> pcache_dir;
+    std::string pcache_name;
+    /** Bytes the file gave the cache at init (0: started empty). */
+    std::size_t pcache_loaded_bytes = 0;
+    /** Whether the cache started from the file, and was written. */
+    bool pcache_loaded = false;
+    bool pcache_saved = false;
     /** Whether the matmul smaller-tile step-down has been logged. */
     bool matmul_stepdown_logged = false;
     std::chrono::steady_clock::time_point batch_t0;
@@ -1721,6 +1734,7 @@ struct VulkanContext::Impl {
                              "f16 kernels skipped (--prefill-f16 off)\n");
             }
         }
+        open_pipeline_cache();
         for (int k = 0; k < static_cast<int>(Kernel::kCount_);
              ++k) {
             if (has_f16 ||
@@ -1728,6 +1742,7 @@ struct VulkanContext::Impl {
                 create_pipe(static_cast<Kernel>(k));
             }
         }
+        save_pipeline_cache();
 
         new_dpool();
 
@@ -1748,6 +1763,95 @@ struct VulkanContext::Impl {
             check(vkCreateQueryPool(device, &qpi, nullptr, &qpool),
                   "create query pool");
         }
+    }
+
+    /**
+     * Makes pcache (i#1704), seeded from this device's file when its
+     * header matches. Every pipeline is built through it; on MoltenVK it
+     * keeps the SPIR-V to Metal conversion, which no driver cache does.
+     * A context with the cache off, or whose cache cannot be made,
+     * builds with no cache, as before. Two GPUs, or two drivers, read
+     * and write different files (pipeline_cache_file_name).
+     */
+    void open_pipeline_cache() {
+        std::string why_off;
+        pcache_dir = pipeline_cache_dir(why_off);
+        if (!pcache_dir) {
+            static bool told = false;
+            if (!told) {
+                told = true;
+                std::fprintf(stderr,
+                             "locus: Vulkan pipeline cache off (%s)\n",
+                             why_off.c_str());
+            }
+            return;
+        }
+        VkPhysicalDeviceProperties pp;
+        vkGetPhysicalDeviceProperties(phys, &pp);
+        PipelineCacheKey key;
+        key.vendor = pp.vendorID;
+        key.device = pp.deviceID;
+        key.driver = pp.driverVersion;
+        std::memcpy(key.uuid.data(), pp.pipelineCacheUUID, key.uuid.size());
+        pcache_name = pipeline_cache_file_name(key);
+        std::vector<std::uint8_t> data =
+            read_pipeline_cache(*pcache_dir / pcache_name);
+        if (!data.empty() && !pipeline_cache_header_ok(data, key)) {
+            data.clear();  // another device's or a cut file: start empty
+        }
+        VkPipelineCacheCreateInfo pci{};
+        pci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        pci.initialDataSize = data.size();
+        pci.pInitialData = data.empty() ? nullptr : data.data();
+        if (vkCreatePipelineCache(device, &pci, nullptr, &pcache) !=
+            VK_SUCCESS) {
+            pcache = VK_NULL_HANDLE;
+            pci.initialDataSize = 0;
+            pci.pInitialData = nullptr;
+            if (data.empty() ||
+                vkCreatePipelineCache(device, &pci, nullptr, &pcache) !=
+                    VK_SUCCESS) {
+                pcache = VK_NULL_HANDLE;
+                pcache_dir.reset();
+                return;
+            }
+            data.clear();
+        }
+        pcache_loaded_bytes = data.size();
+        pcache_loaded = !data.empty();
+    }
+
+    /**
+     * Writes pcache's data to its file when it differs in size from
+     * what was loaded (a warm start writes nothing). Another context
+     * of the same device may write the same file at the same time:
+     * each write is whole (write_pipeline_cache), and the last wins. A
+     * failure logs one line; the context goes on.
+     */
+    void save_pipeline_cache() {
+        if (pcache == VK_NULL_HANDLE || !pcache_dir) {
+            return;
+        }
+        std::size_t size = 0;
+        if (vkGetPipelineCacheData(device, pcache, &size, nullptr) !=
+                VK_SUCCESS ||
+            size == pcache_loaded_bytes || size > kPipelineCacheMaxBytes) {
+            return;
+        }
+        std::vector<std::uint8_t> data(size);
+        if (vkGetPipelineCacheData(device, pcache, &size, data.data()) !=
+            VK_SUCCESS) {
+            return;
+        }
+        data.resize(size);
+        std::string error;
+        if (!write_pipeline_cache(*pcache_dir, pcache_name, data, error)) {
+            std::fprintf(stderr,
+                         "locus: Vulkan pipeline cache not saved: %s\n",
+                         error.c_str());
+            return;
+        }
+        pcache_saved = true;
     }
 
     void create_pipe(Kernel k) {
@@ -1858,7 +1962,7 @@ struct VulkanContext::Impl {
                       ? 0
                   : split_forced ? split_groups
                                  : v3d_split_budget(kd.name);
-        check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1,
+        check(vkCreateComputePipelines(device, pcache, 1,
                                        &cpci, nullptr,
                                        &p.pipeline),
               "create pipeline");
@@ -2444,6 +2548,9 @@ struct VulkanContext::Impl {
             }
             for (VkDescriptorPool p : dpools) {
                 vkDestroyDescriptorPool(device, p, nullptr);
+            }
+            if (pcache != VK_NULL_HANDLE) {
+                vkDestroyPipelineCache(device, pcache, nullptr);
             }
             for (const Pipe& p : pipes) {
                 vkDestroyPipeline(device, p.pipeline, nullptr);
@@ -3034,6 +3141,14 @@ void VulkanContext::abandon_batch() {
 
 bool VulkanContext::moltenvk() const { return impl_->moltenvk; }
 
+bool VulkanContext::pipeline_cache_loaded() const {
+    return impl_->pcache_loaded;
+}
+
+bool VulkanContext::pipeline_cache_saved() const {
+    return impl_->pcache_saved;
+}
+
 bool VulkanContext::serial_dispatch() const {
     return impl_->serial_dispatch;
 }
@@ -3246,6 +3361,8 @@ std::size_t VulkanContext::stage_cap() const { no_kernels(); }
 std::size_t VulkanContext::stage_peak_bytes() const { no_kernels(); }
 void VulkanContext::reset_stage_peak_for_test() { no_kernels(); }
 bool VulkanContext::moltenvk() const { no_kernels(); }
+bool VulkanContext::pipeline_cache_loaded() const { no_kernels(); }
+bool VulkanContext::pipeline_cache_saved() const { no_kernels(); }
 bool VulkanContext::timestamps() const { no_kernels(); }
 void VulkanContext::destroy_buffer(Buffer) { no_kernels(); }
 void VulkanContext::write_buffer(Buffer,
