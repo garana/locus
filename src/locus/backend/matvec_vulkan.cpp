@@ -279,8 +279,12 @@ struct State {
         // resident and an MoE's experts never pin the whole model.
         // Unified memory has nothing to spill.
         if (ctx.device_local_weights()) {
+            // A weight whose staging buffer failed (host memory short,
+            // i#1686) is in system memory too, but the device is not
+            // full: it counts as a device entry, so the pool neither
+            // clamps its budget nor spills the weights after it.
             pool.spilled = [this](VulkanContext::Buffer b) {
-                return !ctx.device_local(b);
+                return !ctx.device_local(b) && !ctx.staging_failed(b);
             };
             pool.spill_cap_ =
                 static_cast<std::size_t>(sys::total_ram_bytes() / 4);

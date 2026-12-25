@@ -554,8 +554,14 @@ device memory still runs.
   the first HOST_VISIBLE, HOST_COHERENT type is not DEVICE_LOCAL),
   weights and tables live in DEVICE_LOCAL memory. The upload writes a
   host-visible staging buffer, the next dispatch records its copy, and
-  the staging buffer is freed when that batch ends; a full device
-  falls back to mappable memory. Activations, KV and scratch stay
+  the staging buffer is freed when that batch ends. A batch holds at
+  most 256 MB of staging (`LOCUS_VK_STAGE_CAP_MB`): past it, the
+  pending copies go in a one-shot submit and free their staging at
+  once, so a first forward does not hold staging for the whole model
+  (#1686: llama 1B Q8_0 on a GT 1030, peak RSS 3.1 to 2.4 GB, first
+  prefill +5%). A full device falls back to mappable memory; a weight
+  whose staging buffer fails does too, without marking the device
+  full. Activations, KV and scratch stay
   mappable. GTX 750 Ti, Llama 3.2 1B decode: Q8_0 4.8 to 25.2 tok/s,
   Q4_K_M 6.9 to 23.6 (#1121). `LOCUS_VK_HOST_WEIGHTS=1` keeps the
   weights in mappable memory.

@@ -475,7 +475,10 @@ class VulkanContext {
 
     /**
      * @param bytes Buffer size.
-     * @param kind What it holds, for the memory-by-kind metrics.
+     * @param kind What it holds, for the memory-by-kind metrics. A
+     *     kWeights or kTable buffer on a discrete GPU is filled through
+     *     mapped() before the next call on this context: its staging
+     *     copy may be submitted at that call (i#1686).
      * @throws std::runtime_error when allocation fails.
      */
     Buffer create_buffer(std::size_t bytes,
@@ -502,6 +505,31 @@ class VulkanContext {
     /** @returns Command buffers allocated and not yet freed (tests:
      *  a failed batch must leave none behind, i#1140). */
     int command_buffers_for_test() const;
+
+    /**
+     * Test seam (i#1686): the next `n` staging allocations of a
+     * device-local buffer fail, as a full host would; 0 clears it.
+     */
+    void fail_staging_for_test(int n);
+
+    /**
+     * Test seam (i#1686): the staging bytes a batch may hold before its
+     * pending copies go in a one-shot submit (LOCUS_VK_STAGE_CAP_MB,
+     * default 256 MB).
+     * @param bytes The new cap.
+     */
+    void set_stage_cap_for_test(std::size_t bytes);
+
+    /** @returns The staging cap in bytes (i#1686). */
+    std::size_t stage_cap() const;
+
+    /** @returns The most staging bytes held at once since the context
+     *  began or reset_stage_peak_for_test (i#1686). */
+    std::size_t stage_peak_bytes() const;
+
+    /** Test seam (i#1686): the staging high-water mark restarts from
+     *  what is held now. */
+    void reset_stage_peak_for_test();
 
     /**
      * Wraps host memory [ptr, ptr + bytes) as a buffer without copying
@@ -538,6 +566,14 @@ class VulkanContext {
      *     memory because the device heap was full (i#1164).
      */
     bool device_local(Buffer b) const;
+
+    /**
+     * @returns Whether `b` is in mappable memory because its staging
+     *     buffer could not be allocated (i#1686), not because the device
+     *     heap was full: the weight pool must not read it as a full
+     *     device.
+     */
+    bool staging_failed(Buffer b) const;
 
     /**
      * @returns Whether batches can carry GPU timestamps (device time):
