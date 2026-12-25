@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <filesystem>
@@ -767,6 +768,42 @@ TEST_CASE("the server host defaults to loopback and takes an auth helper",
     const int rc = std::system(cmd.c_str());
     REQUIRE(WIFEXITED(rc));
     REQUIRE(WEXITSTATUS(rc) == 2);
+}
+
+// i#1780: locus-server decides loopback as locus-stage, the driver and
+// locus-router do (127.0.0.0/8, ::1, localhost). Off loopback with no
+// auth helper it warns; on loopback with --register it says a router on
+// another machine cannot reach it. "" is every interface ("*" maps to
+// it in the parser).
+TEST_CASE("locus-server's listen warnings use the shared loopback test",
+          "[cli]") {
+    using locus_tools::listen_warnings;
+    const auto exposed = [](const std::vector<std::string>& w) {
+        return std::any_of(w.begin(), w.end(), [](const std::string& s) {
+            return s.find("no --auth-helper") != std::string::npos;
+        });
+    };
+    const auto hint = [](const std::vector<std::string>& w) {
+        return std::any_of(w.begin(), w.end(), [](const std::string& s) {
+            return s.find("cannot reach this server") != std::string::npos;
+        });
+    };
+    for (const char* lo : {"127.0.0.1", "127.0.0.2", "::1", "localhost"}) {
+        INFO(lo);
+        CHECK(listen_warnings(lo, false, false).empty());
+        const auto w = listen_warnings(lo, false, true);
+        CHECK_FALSE(exposed(w));
+        CHECK(hint(w));
+        CHECK(w.at(0).find(std::string("listening on ") + lo) !=
+              std::string::npos);
+    }
+    for (const char* off : {"", "0.0.0.0", "10.0.0.5", "::", "fe80::1"}) {
+        INFO("host '" << off << "'");
+        CHECK(exposed(listen_warnings(off, false, false)));
+        CHECK(listen_warnings(off, true, false).empty());
+        CHECK_FALSE(hint(listen_warnings(off, false, true)));
+        CHECK(listen_warnings(off, true, true).empty());
+    }
 }
 
 TEST_CASE("remote-experts values parse as HOST:PORT=LO:HI", "[cli]") {
