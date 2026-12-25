@@ -1062,7 +1062,6 @@ TEST_CASE("vulkan f16 prefill staging tracks the f32 prefill",
                              "device; the f16 staging cannot run");
                 continue;
             }
-            ++ran;
             std::mt19937 rng(67);
             std::uniform_int_distribution<int> id(
                 100, static_cast<int>(model.hparams().n_vocab) - 100);
@@ -1078,16 +1077,19 @@ TEST_CASE("vulkan f16 prefill staging tracks the f32 prefill",
             locus::backend::vulkan_set_prefill_f16(false);
             if (vulkan_per_token_declines() != before) {
                 // The batched prefill declined (a KV pool refused to
-                // host memory, for one): no staging ran.
-                SKIP(name << ": the batched prefill declined on this "
+                // host memory, for one): no staging ran. Next model.
+                WARN(name << ": the batched prefill declined on this "
                              "device; the f16 staging did not run");
+                continue;
             }
+            ++ran;
             REQUIRE(cosine(f16_l, f32_l) > 0.999);
             REQUIRE(f16_l != f32_l);  // the staging really ran
         }
     }
     if (ran == 0) {
-        SKIP("no prefill test model present (llama-3.2-1b-q8_0.gguf)");
+        SKIP("no prefill test model present (llama-3.2-1b-q8_0.gguf), "
+             "or none staged f16 on this device");
     }
 }
 
