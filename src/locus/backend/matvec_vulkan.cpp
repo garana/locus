@@ -4617,9 +4617,12 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
     const auto bgate = s.chunk_buf(C::kCGate, ff_rows);
     const auto bup = s.chunk_buf(C::kCUp, ff_rows);
     const auto batt_out = s.chunk_buf(C::kCAttOut, std::size_t{n} * att_dim);
-    const auto batt =
-        s.chunk_buf(C::kCAtt, std::size_t{attn_block(n, H, n_pos)} * H *
-                                  n_pos);
+    // Sized by the same limit as the sub-blocks (rec_attn_*), as every
+    // binding covers the whole buffer.
+    const auto batt = s.chunk_buf(
+        C::kCAtt, std::size_t{attn_block(n, H, n_pos,
+                                         s.ctx.max_storage_range())} *
+                      H * n_pos);
     const auto blogits = s.chunk_buf(C::kCLogits, n_logits);
     s.grow(s.table, s.table_n, cache.total_blocks());
 
