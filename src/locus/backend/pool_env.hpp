@@ -3,6 +3,9 @@
 #include <cstddef>
 #include <cstdlib>
 #include <optional>
+#include <string>
+
+#include "locus/sys/env.hpp"
 
 namespace locus::backend {
 
@@ -21,14 +24,17 @@ enum class PoolMbParse {
  *     std::nullopt when the variable is not set.
  */
 inline std::optional<std::size_t> gpu_pool_mb_env(PoolMbParse how) {
-    const char* mb = std::getenv("LOCUS_GPU_POOL_MB");
-    if (mb == nullptr) {
+    // Through the sys/env helper (no raw getenv), but parsed here: each
+    // pool keeps its own parse.
+    const std::optional<std::string> mb = sys::env_str("LOCUS_GPU_POOL_MB");
+    if (!mb) {
         return std::nullopt;
     }
     if (how == PoolMbParse::kSigned) {
-        return static_cast<std::size_t>(std::atoll(mb)) << 20;
+        return static_cast<std::size_t>(std::atoll(mb->c_str())) << 20;
     }
-    return static_cast<std::size_t>(std::strtoull(mb, nullptr, 10)) << 20;
+    return static_cast<std::size_t>(std::strtoull(mb->c_str(), nullptr, 10))
+           << 20;
 }
 
 }  // namespace locus::backend

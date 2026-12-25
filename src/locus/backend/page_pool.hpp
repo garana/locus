@@ -508,7 +508,7 @@ class PagePool {
         if (budget_ == 0) {
             init_budget();
         }
-        if (std::getenv("LOCUS_GPU_POOL_MB") != nullptr ||
+        if (sys::env_str("LOCUS_GPU_POOL_MB").has_value() ||
             weight_bytes <= budget_) {
             return false;
         }
