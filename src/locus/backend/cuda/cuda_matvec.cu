@@ -5947,7 +5947,11 @@ DemandBuf& dev_demand() {
  * frees them all at the reset, and the next one makes one chunk of
  * that total. Every caller's forward ends in cuda_dev_finish on all its
  * paths (transformer_cuda.cpp: "every exit goes through
- * cuda_dev_finish"; conv2d_cuda the same), so the reset always runs.
+ * cuda_dev_finish"; conv2d_cuda the same), so the reset always runs;
+ * an exception past both would only defer it to that thread's next
+ * finish, which resets whatever was taken. The chunks are on the
+ * device the thread had when they were made: a thread that moves to
+ * another device frees them on the old one first (get()).
  */
 struct ConstArena {
     struct Chunk {
@@ -5957,13 +5961,25 @@ struct ConstArena {
     std::vector<Chunk> chunks;
     std::size_t used = 0;  // in the last chunk
     std::size_t want = 0;  // the next first chunk's size
+    int device = -1;       // the device the chunks are on
 
-    /** @returns Room for `bytes`, 256 B aligned; nullptr when cudaMalloc
-     *  fails or bytes is 0. */
+    /** @returns Room for `bytes`, 256 B aligned, on the thread's current
+     *  device; nullptr when cudaMalloc fails or bytes is 0. */
     void* get(std::size_t bytes) {
         if (bytes == 0) {
             return nullptr;
         }
+        // The thread moved to another device (cuda_set_device): the old
+        // chunks are that device's memory, so they go (after a sync of
+        // that device, in free_all) and new ones come on this one.
+        int cur = 0;
+        if (!cuda_ok(cudaGetDevice(&cur))) {
+            return nullptr;
+        }
+        if (!chunks.empty() && cur != device) {
+            free_all();
+        }
+        device = cur;
         const std::size_t need = (bytes + 255) & ~std::size_t{255};
         if (chunks.empty() || used + need > chunks.back().cap) {
             const std::size_t last = chunks.empty() ? 0 : chunks.back().cap;
@@ -5995,6 +6011,18 @@ struct ConstArena {
     /** Frees every chunk (taking its bytes off the scratch metric).
      *  @returns The bytes they held. */
     std::size_t free_all() {
+        if (chunks.empty()) {
+            return 0;
+        }
+        // On the chunks' device, after its queued work (a kernel may
+        // still read a block when the thread switched devices mid-step);
+        // then back to the thread's current one.
+        int cur = device;
+        cudaGetDevice(&cur);
+        if (cur != device) {
+            cudaSetDevice(device);
+            cudaDeviceSynchronize();
+        }
         std::size_t total = 0;
         for (const Chunk& c : chunks) {
             total += c.cap;
@@ -6005,6 +6033,9 @@ struct ConstArena {
         }
         chunks.clear();
         used = 0;
+        if (cur != device) {
+            cudaSetDevice(cur);
+        }
         return total;
     }
 
