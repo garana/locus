@@ -85,8 +85,9 @@ no server will read again.
 
 The prefix cache is scoped by caller (`--prefix-cache-scope identity`,
 the default): a request reuses only prefixes that the same auth
-identity sent, in RAM and on disk, so `cached_tokens` cannot tell one
-client what another sent. Each caller then holds its own copy of a
+identity sent, in RAM and on disk, and so does a `--guard` model's
+own prompt cache, so neither `cached_tokens` nor a guard check's time
+can tell one client what another sent. Each caller then holds its own copy of a
 shared system prompt. The scope needs an auth helper that names its
 callers (`locus-auth-helper` names each key `user:N`): with auth off,
 or a helper that gives no identity, every caller shares one scope, and

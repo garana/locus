@@ -433,6 +433,38 @@ TEST_CASE("a guard loads a llama GGUF and runs it", "[guard]") {
     CHECK(g->last_prefill().second < 2 * 16 + 64);
 }
 
+// i#1748: the guard's prefix cache is per caller scope, as the chat
+// engine's is: the same guard prompt under another scope reuses nothing
+// (so a caller cannot time the guard to learn another's conversation),
+// and the first scope's repeat still hits. Through GuardBatcher too, the
+// path the server takes.
+TEST_CASE("a loaded guard's prompt cache is per caller scope", "[guard]") {
+    const std::string path =
+        std::string(LOCUS_SOURCE_DIR) + "/tests/models/stories260K.gguf";
+    if (!std::ifstream(path)) SKIP("stories260K.gguf absent");
+    auto g = LlamaGuard::load(path, locus::backend::best_backend(), 256, {});
+    const std::vector<Message> chat{{"user", "<|eot_id|>safe"},
+                                    {"assistant", "no"},
+                                    {"user", "and now?"}};
+    g->check(chat, {}, 1);
+    const auto [prompt, first_fill] = g->last_prefill();
+    CHECK(first_fill >= prompt);  // nothing cached yet
+    g->check(chat, {}, 2);
+    const auto [prompt2, other_fill] = g->last_prefill();
+    INFO("prompt " << prompt << ": scope 1 prefilled " << first_fill
+                   << ", scope 2 prefilled " << other_fill);
+    CHECK(prompt2 == prompt);
+    CHECK(other_fill >= prompt);  // scope 2 reuses none of scope 1's
+    g->check(chat, {}, 1);
+    CHECK(g->last_prefill().second < 2 * 16 + 64);  // scope 1 hits
+    // The batcher carries each check's scope to the guard.
+    locus::server::GuardBatcher batcher(*g);
+    batcher.check(chat, {}, 3);
+    CHECK(g->last_prefill().second >= prompt);
+    batcher.check(chat, {}, 3);
+    CHECK(g->last_prefill().second < 2 * 16 + 64);
+}
+
 // i#1106: Qwen3Guard-Gen's two-line verdict, its nine category names, and
 // Controversial under the strict (reject) and loose (allow) modes.
 TEST_CASE("a Qwen3Guard verdict parses", "[guard]") {

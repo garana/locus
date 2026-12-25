@@ -407,10 +407,12 @@ struct LlamaGuard::Loaded {
      * tokens agree with the full prompt's) runs first, the whole
      * batch's together: the full prompts then adopt them, and the next
      * turn's conversation part adopts them too, prefilling only the
-     * new turn.
+     * new turn. Each prompt runs under its scope (empty: all 0), so the
+     * cache serves a caller only its own prompts (i#1748).
      */
     std::vector<Reply> replies(
-        std::span<const chat::ChatTemplate::Prompt> prompts) {
+        std::span<const chat::ChatTemplate::Prompt> prompts,
+        std::span<const std::uint64_t> scopes = {}) {
         const std::size_t n = prompts.size();
         std::vector<Reply> out(n);
         std::vector<std::vector<tok::TokenId>> ids(n), heads(n);
@@ -434,12 +436,12 @@ struct LlamaGuard::Loaded {
         }
         std::uint32_t prefilled = 0, prompt = 0;
         // The conversation parts, then the full prompts.
-        run(heads, 1, prefilled, out);
+        run(heads, 1, prefilled, out, scopes);
         for (std::size_t i = 0; i < n; ++i) {
             if (!out[i].error.empty()) ids[i].clear();
             prompt += static_cast<std::uint32_t>(ids[i].size());
         }
-        const auto gens = run(ids, kMaxReply, prefilled, out);
+        const auto gens = run(ids, kMaxReply, prefilled, out, scopes);
         for (std::size_t i = 0; i < n; ++i) {
             if (!out[i].error.empty() || ids[i].empty()) continue;
             try {
@@ -460,16 +462,20 @@ struct LlamaGuard::Loaded {
      * what the prefix cache served) to `prefilled`; a request that does
      * not finish sets its item's error.
      *
+     * @param scopes Empty (all 0), or each item's prefix-cache scope.
      * @returns Each item's generated tokens (empty for a skipped one).
      */
     std::vector<std::vector<tok::TokenId>> run(
         const std::vector<std::vector<tok::TokenId>>& batch,
         std::uint32_t max_new, std::uint32_t& prefilled,
-        std::vector<Reply>& out) {
+        std::vector<Reply>& out, std::span<const std::uint64_t> scopes) {
         std::vector<std::optional<std::uint64_t>> rid(batch.size());
         for (std::size_t i = 0; i < batch.size(); ++i) {
             if (!batch[i].empty() && out[i].error.empty()) {
-                rid[i] = engine.submit(batch[i], max_new);
+                const std::uint64_t scope =
+                    i < scopes.size() ? scopes[i] : 0;
+                rid[i] = engine.submit(batch[i], max_new, {}, 0, nullptr,
+                                       {}, scope);
             }
         }
         engine.run_to_completion();
@@ -731,6 +737,12 @@ std::unique_ptr<Guard> make_guard(const GuardSpec& spec,
 
 std::vector<GuardVerdict> LlamaGuard::check_batch(
     std::span<const Turns> requests, const Runner& run) {
+    return check_batch_scoped(requests, {}, run);
+}
+
+std::vector<GuardVerdict> LlamaGuard::check_batch_scoped(
+    std::span<const Turns> requests, std::span<const std::uint64_t> scopes,
+    const Runner& run) {
     std::vector<chat::ChatTemplate::Prompt> prompts;
     prompts.reserve(requests.size());
     for (const Turns& t : requests) {
@@ -741,7 +753,7 @@ std::vector<GuardVerdict> LlamaGuard::check_batch(
     std::vector<Loaded::Reply> got(prompts.size());
     const auto work = [&] {
         if (loaded_) {
-            got = loaded_->replies(prompts);
+            got = loaded_->replies(prompts, scopes);
             return;
         }
         for (std::size_t i = 0; i < prompts.size(); ++i) {
@@ -781,8 +793,9 @@ std::vector<GuardVerdict> LlamaGuard::check_batch(
 }
 
 GuardVerdict GuardBatcher::check(Guard::Turns turns,
-                                 const Guard::Runner& run) {
-    Pending mine{turns, {}, false};
+                                 const Guard::Runner& run,
+                                 std::uint64_t scope) {
+    Pending mine{turns, scope, {}, false};
     std::unique_lock<std::mutex> lk(mu_);
     queue_.push_back(&mine);
     while (!mine.done) {
@@ -796,11 +809,16 @@ GuardVerdict GuardBatcher::check(Guard::Turns turns,
         batch.swap(queue_);
         lk.unlock();
         std::vector<Guard::Turns> requests;
+        std::vector<std::uint64_t> scopes;
         requests.reserve(batch.size());
-        for (const Pending* p : batch) requests.push_back(p->turns);
+        scopes.reserve(batch.size());
+        for (const Pending* p : batch) {
+            requests.push_back(p->turns);
+            scopes.push_back(p->scope);
+        }
         std::vector<GuardVerdict> verdicts;
         try {
-            verdicts = guard_.check_batch(requests, run);
+            verdicts = guard_.check_batch_scoped(requests, scopes, run);
         } catch (...) {
             // Anything thrown fails every check closed; busy_ must be
             // cleared below, or later checks of this guard would wait

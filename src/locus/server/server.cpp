@@ -2685,14 +2685,15 @@ std::unique_ptr<model::TokenConstraint> OpenAiServer::output_constraint(
 OpenAiServer::~OpenAiServer() { stop(); }
 
 std::optional<std::pair<std::string, GuardVerdict>>
-OpenAiServer::guard_flags(std::span<const chat::Message> turns) {
+OpenAiServer::guard_flags(std::span<const chat::Message> turns,
+                          std::uint64_t scope) {
     const Guard::Runner run = [this](std::function<void()> f) {
         loop_.run_on_worker(std::move(f));
     };
     for (const auto& slot : guards_) {
         Guard& g = *slot->guard;
         const auto t0 = std::chrono::steady_clock::now();
-        const GuardVerdict v = slot->batcher->check(turns, run);
+        const GuardVerdict v = slot->batcher->check(turns, run, scope);
         slot->check_ns.fetch_add(
             static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -3369,7 +3370,8 @@ void OpenAiServer::install_routes() {
         if (vision) {
             guard_turns = vision_turns(*vision);
         }
-        if (const auto flagged = guard_flags(guard_turns)) {
+        if (const auto flagged =
+                guard_flags(guard_turns, cache_scope(ctx.identity))) {
             set_guard_error(res, flagged->first, flagged->second, false);
             return;
         }
@@ -3733,7 +3735,8 @@ void OpenAiServer::install_routes() {
         if (vision) {
             guard_turns = vision_turns(*vision);
         }
-        if (const auto flagged = guard_flags(guard_turns)) {
+        if (const auto flagged =
+                guard_flags(guard_turns, cache_scope(ctx.identity))) {
             set_guard_error(res, flagged->first, flagged->second, true);
             return;
         }
@@ -5390,7 +5393,8 @@ void OpenAiServer::install_routes() {
             std::min<std::uint64_t>(
                 rq.max_output_tokens.value_or(opt_.max_tokens_cap),
                 opt_.max_tokens_cap));
-        if (const auto flagged = guard_flags(rq.messages)) {
+        if (const auto flagged =
+                guard_flags(rq.messages, cache_scope(ctx.identity))) {
             set_guard_error(res, flagged->first, flagged->second, false);
             return;
         }
@@ -6212,7 +6216,8 @@ void OpenAiServer::install_routes() {
             fail(400, e.what());
             return;
         }
-        if (const auto flagged = guard_flags(turns)) {
+        if (const auto flagged =
+                guard_flags(turns, cache_scope(ctx.identity))) {
             set_guard_error(res, flagged->first, flagged->second, anthropic);
             return;
         }

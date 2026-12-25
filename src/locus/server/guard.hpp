@@ -206,9 +206,25 @@ class Guard {
     virtual std::vector<GuardVerdict> check_batch(
         std::span<const Turns> requests, const Runner& run = {}) = 0;
 
-    /** check_batch() of one request. */
-    GuardVerdict check(Turns turns, const Runner& run = {}) {
-        return check_batch({&turns, 1}, run).at(0);
+    /**
+     * check_batch() with each request's prefix-cache scope (i#1748: a
+     * hash of the caller's identity), for a guard that caches prompts
+     * across requests: a request may reuse only its own scope's. The
+     * default ignores the scopes (a guard with no such cache).
+     *
+     * @param scopes Empty (all scope 0), or one per request.
+     */
+    virtual std::vector<GuardVerdict> check_batch_scoped(
+        std::span<const Turns> requests,
+        std::span<const std::uint64_t> scopes, const Runner& run = {}) {
+        (void)scopes;
+        return check_batch(requests, run);
+    }
+
+    /** check_batch_scoped() of one request. */
+    GuardVerdict check(Turns turns, const Runner& run = {},
+                       std::uint64_t scope = 0) {
+        return check_batch_scoped({&turns, 1}, {&scope, 1}, run).at(0);
     }
 
     /** @returns Why the last check failed (it threw), or "". */
@@ -291,6 +307,14 @@ class LlamaGuard final : public Guard {
     std::vector<GuardVerdict> check_batch(std::span<const Turns> requests,
                                           const Runner& run = {}) override;
 
+    /** check_batch() with each prompt submitted under its request's
+     *  scope, so the guard's prefix cache serves a caller only its own
+     *  prompts (i#1748). */
+    std::vector<GuardVerdict> check_batch_scoped(
+        std::span<const Turns> requests,
+        std::span<const std::uint64_t> scopes,
+        const Runner& run = {}) override;
+
     /**
      * @returns The last check's prompt tokens and the positions it
      *     prefilled (the guard's prefix cache served the rest); {0, 0}
@@ -324,9 +348,11 @@ class GuardBatcher {
     /**
      * @param turns The request's messages.
      * @param run Where the guard runs (see Guard::check_batch).
+     * @param scope The caller's prefix-cache scope (i#1748).
      * @returns The request's verdict.
      */
-    GuardVerdict check(Guard::Turns turns, const Guard::Runner& run);
+    GuardVerdict check(Guard::Turns turns, const Guard::Runner& run,
+                       std::uint64_t scope = 0);
 
     /** @returns The batches run so far (tests and /metrics). */
     std::uint64_t batches() const { return batches_.load(); }
@@ -340,6 +366,7 @@ class GuardBatcher {
   private:
     struct Pending {
         Guard::Turns turns;
+        std::uint64_t scope = 0;
         GuardVerdict verdict;
         bool done = false;
     };

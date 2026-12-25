@@ -453,11 +453,13 @@ class OpenAiServer {
      *
      * @param turns The request's messages; a completion's prompt is
      *     one user turn.
+     * @param scope The caller's prefix-cache scope (cache_scope), so a
+     *     guard's own prompt cache is per caller too (i#1748).
      * @returns The rejecting guard's name and verdict, or nullopt (no
      *     guard, or every guard let it through).
      */
     std::optional<std::pair<std::string, GuardVerdict>> guard_flags(
-        std::span<const chat::Message> turns);
+        std::span<const chat::Message> turns, std::uint64_t scope);
     /** The gate test_hold_model_lock names; throws on an unknown name. */
     ModelGate& gate_named(const std::string& name);
 
