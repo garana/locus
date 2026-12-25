@@ -188,6 +188,8 @@ Engine::~Engine() {
                     n) {
                 continue;
             }
+            // The blocks may be current only on the device (i#1687).
+            cache_.pull_blocks(*entries[i].blocks);
             std::vector<const std::uint8_t*> src;
             for (const kv::BlockId b : *entries[i].blocks) {
                 src.push_back(cache_.block_data(b));
@@ -647,6 +649,7 @@ void Engine::preempt(std::uint64_t victim_id) {
             const std::vector<tok::TokenId> key = context_of(v, n * bt);
             bool swapped = write_back(key, blocks, v.scope);
             if (!swapped) {
+                cache_.pull_blocks(blocks);  // device-held (i#1687)
                 std::vector<const std::uint8_t*> src;
                 for (const kv::BlockId b : blocks) {
                     src.push_back(cache_.block_data(b));
@@ -889,6 +892,9 @@ bool Engine::try_disk_load(Request& r) {
     for (const kv::BlockId b : r.seq.blocks) {
         dst.push_back(cache_.block_data(b));
     }
+    // The worker fills these host blocks until absorb_disk_loads pushes
+    // them (LOCUS_VK_KV_CHECK must not poison them, i#1687).
+    cache_.hold_blocks(r.seq.blocks, true);
     disk_worker_->read(
         r.id,
         std::vector<tok::TokenId>(ctx.begin(), ctx.begin() + on_disk * bt),
@@ -906,6 +912,7 @@ void Engine::absorb_disk_loads() {
     const std::uint32_t bt = cache_.geometry().block_tokens;
     for (const DiskPrefixWorker::Done& d : disk_worker_->take_done()) {
         if (auto o = orphans_.find(d.id); o != orphans_.end()) {
+            cache_.hold_blocks(o->second.blocks, false);
             cache_.release(o->second);  // cancelled while loading
             orphans_.erase(o);
             continue;
@@ -916,6 +923,7 @@ void Engine::absorb_disk_loads() {
         }
         loading_.erase(it);
         Request& r = *requests_.at(d.id);
+        cache_.hold_blocks(r.seq.blocks, false);
         if (d.ok) {
             for (const kv::BlockId b : r.seq.blocks) {
                 cache_.sync_block(b);
@@ -975,6 +983,8 @@ bool Engine::write_back(std::span<const tok::TokenId> key,
         return false;  // no room queued: dropped
     }
     // Copied now: the blocks are freed and reused right after this.
+    // They may be current only on the device (i#1687).
+    cache_.pull_blocks(blocks);
     std::vector<std::uint8_t> bytes(std::size_t{n} * bb);
     for (std::uint32_t i = 0; i < n; ++i) {
         std::memcpy(bytes.data() + i * bb, cache_.block_data(blocks[i]),

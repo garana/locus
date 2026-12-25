@@ -994,12 +994,19 @@ kv::PagedKvCache TransformerModel::make_cache(
     // GPU-mapped KV pool when the backend provides one (alloc_kv is
     // set only for Vulkan today; it hands back unified-memory float*).
     if (backend_->ops.alloc_kv != nullptr) {
+        if (backend_->name == "vulkan") {
+            // A KV mirror only where these weights still fit (i#1687).
+            backend::vulkan_kv_mirror_reserve(weight_bytes_);
+        }
         if (kv_type == kv::KvType::kF32) {
             float* storage = backend_->ops.alloc_kv(
                 kv::PagedKvCache::pool_floats(geom));
             if (storage != nullptr) {
-                return kv::PagedKvCache(geom, storage,
-                                        backend_->ops.free_kv);
+                kv::PagedKvCache c(geom, storage, backend_->ops.free_kv);
+                c.attach_device_sync({backend_->ops.kv_pull,
+                                      backend_->ops.kv_push,
+                                      backend_->ops.kv_to_host});
+                return c;
             }
         } else {
             // R14 #45: quantized GPU-mapped KV pool. Size the float
@@ -1011,9 +1018,13 @@ kv::PagedKvCache TransformerModel::make_cache(
             float* storage =
                 backend_->ops.alloc_kv((bytes + 3) / 4);
             if (storage != nullptr) {
-                return kv::PagedKvCache(
+                kv::PagedKvCache c(
                     geom, reinterpret_cast<std::uint8_t*>(storage),
                     backend_->ops.free_kv);
+                c.attach_device_sync({backend_->ops.kv_pull,
+                                      backend_->ops.kv_push,
+                                      backend_->ops.kv_to_host});
+                return c;
             }
         }
     }
@@ -1480,6 +1491,7 @@ void TransformerModel::forward_layers(tok::TokenId token,
             throw std::invalid_argument(
                 "forward_layers: this arch runs the whole model only");
         }
+        cache.to_host();  // the host reads and writes its rows (i#1687)
         spec_->forward(*this, token, cache, seq, ws, out);
         lap.lap(kNoLayer, Stage::kLayer);
         seq.n_tokens += 1;
@@ -1494,6 +1506,9 @@ void TransformerModel::forward_layers(tok::TokenId token,
         lap.lap(kNoLayer, Stage::kDevice);  // one submit, as forward()
         return;
     }
+    // From here the host reads and writes this cache's rows: a device
+    // copy (a Vulkan mirror, i#1687) is pulled once and dropped.
+    cache.to_host();
     const std::uint32_t pos = seq.n_tokens;
     if (first && last && backend_->name == "cuda") {
         // Plain llama on CUDA, the whole model: the layers on the GPU

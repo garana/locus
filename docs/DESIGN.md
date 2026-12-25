@@ -567,10 +567,24 @@ device memory still runs.
   (#1686: llama 1B Q8_0 on a GT 1030, peak RSS 3.1 to 2.4 GB, first
   prefill +5%). A full device falls back to mappable memory; a weight
   whose staging buffer fails does too, without marking the device
-  full. Activations, KV and scratch stay
+  full. Activations and scratch stay
   mappable. GTX 750 Ti, Llama 3.2 1B decode: Q8_0 4.8 to 25.2 tok/s,
   Q4_K_M 6.9 to 23.6 (#1121). `LOCUS_VK_HOST_WEIGHTS=1` keeps the
   weights in mappable memory.
+- On such a device the KV pool also gets a DEVICE_LOCAL mirror the
+  kernels bind (#1687), made only when the model's weights still fit
+  whole beside it (a spill costs more than the mirror gains); its
+  bytes come off a bounded `LOCUS_GPU_POOL_MB`. The mapped pool stays
+  as the cache's pointer, so the KV costs host RAM and VRAM. The GPU
+  holds the current rows: the host pulls blocks before it reads them
+  (a disk prefix save, a fork) and pushes blocks it wrote (a disk
+  prefix load). The CPU forward, reached when the Vulkan forward
+  declines, first pulls the whole mirror and frees it, once per
+  cache. GT 1030, Llama 3.2 1B Q8_0, f32 KV, decode at 506 / 2046 /
+  8192 prompt tokens: 12.9 / 6.4 / 2.2 to 13.7 / 7.4 / 2.6 tok/s.
+  `LOCUS_VK_KV_MIRROR=0` turns it off; `LOCUS_VK_KV_CHECK=1` (debug)
+  fills the host copy with NaN before each forward, so a host read
+  that missed its pull fails the goldens.
 - Vulkan uploads only the routed experts of a token, not every expert
   of the layer (6 of 64 on DeepSeek-V2-Lite).
 - Where the device has `VK_EXT_external_memory_host` (MoltenVK),

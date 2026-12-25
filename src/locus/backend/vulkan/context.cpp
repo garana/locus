@@ -1995,11 +1995,13 @@ struct VulkanContext::Impl {
      * @param kind What it holds (weights or a table).
      * @param staging_failed Set when the device buffer fit but its
      *     staging buffer did not (i#1686): the device is not full.
+     * @param stage False for a buffer only the GPU fills (a KV mirror,
+     *     i#1687): no staging buffer and no host mapping.
      * @returns The buffer, or one with no `buf` when either allocation
      *     fails (out of device memory), with nothing left behind.
      */
     HostBuffer make_local(VkDeviceSize size, MemKind kind,
-                          bool& staging_failed) {
+                          bool& staging_failed, bool stage = true) {
         staging_failed = false;
         HostBuffer b;
         b.kind = kind;
@@ -2057,10 +2059,18 @@ struct VulkanContext::Impl {
         // copied from, holds only the asked bytes.
         if (!make(VulkanContext::bound_bytes(size),
                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                       VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, b.buf, b.mem,
                   b.bytes)) {
             return HostBuffer{};
+        }
+        if (!stage) {
+            b.range = VulkanContext::bound_bytes(size);
+            local_allocated += b.bytes;
+            gpu_metrics(GpuApi::kVulkan)
+                .add_bytes(kind, static_cast<std::int64_t>(b.bytes));
+            return b;
         }
         // The staging buffer, mapped; false (nothing kept) on failure.
         const auto make_stage = [&] {
@@ -2310,7 +2320,11 @@ struct VulkanContext::Impl {
         VkBufferCreateInfo bci{};
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bci.size = VulkanContext::bound_bytes(size);
-        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        // Transfer usage: copy_buffer may copy to or from it (a KV
+        // mirror's pulls and pushes, i#1687).
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         check(vkCreateBuffer(device, &bci, nullptr, &b.buf),
               "create buffer");
@@ -3291,6 +3305,45 @@ void VulkanContext::copy_buffer(Buffer src, std::size_t src_off,
                          1, &mb, 0, nullptr, 0, nullptr);
 }
 
+VulkanContext::Buffer VulkanContext::create_device_buffer(
+    std::size_t bytes, MemKind kind) {
+    Impl& im = *impl_;
+    if (!im.split_memory || bytes == 0) {
+        return {};
+    }
+    bool staging_failed = false;
+    Impl::HostBuffer b = im.make_local(bytes, kind, staging_failed,
+                                       /*stage=*/false);
+    if (b.buf == VK_NULL_HANDLE) {
+        return {};
+    }
+    return {new Impl::HostBuffer(b)};
+}
+
+void VulkanContext::fill_zero(Buffer b, std::size_t bytes) {
+    Impl& im = *impl_;
+    if (!im.pending_stage.empty()) {
+        im.record_staged();
+    }
+    auto* hb = static_cast<Impl::HostBuffer*>(b.impl);
+    VkMemoryBarrier mb{};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(im.batch_cmd,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0,
+                         nullptr, 0, nullptr);
+    vkCmdFillBuffer(im.batch_cmd, hb->buf, hb->desc_off, bytes, 0u);
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(im.batch_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb,
+                         0, nullptr, 0, nullptr);
+}
+
 void VulkanContext::matvec_f32(Buffer w, std::uint32_t rows,
                                std::uint32_t cols, Buffer x,
                                Buffer out) {
@@ -3442,6 +3495,11 @@ void VulkanContext::copy_buffer(Buffer, std::size_t, Buffer,
                                 std::size_t, std::size_t) {
     no_kernels();
 }
+VulkanContext::Buffer VulkanContext::create_device_buffer(std::size_t,
+                                                          MemKind) {
+    no_kernels();
+}
+void VulkanContext::fill_zero(Buffer, std::size_t) { no_kernels(); }
 void VulkanContext::matvec_f32(Buffer, std::uint32_t,
                                std::uint32_t, Buffer, Buffer) {
     no_kernels();

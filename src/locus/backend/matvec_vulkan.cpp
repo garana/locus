@@ -319,6 +319,18 @@ State::State(int d) : ctx(d), device(d) {
     std::call_once(report_once, [] { std::atexit(report_states); });
 }
 
+void State::drop_kv_mirror(KvPool& kp) {
+    if (kp.mirror.impl == nullptr) {
+        return;
+    }
+    ctx.destroy_buffer(kp.mirror);
+    kp.mirror = {};
+    if (pool.budget_ != 0 &&
+        pool.budget_ != std::numeric_limits<std::size_t>::max()) {
+        pool.budget_ += kp.bytes;
+    }
+}
+
 State::~State() {
     g_state_alive[device].store(false);
     if (g_states_live.fetch_sub(1) == 1) {
@@ -345,8 +357,9 @@ void State::free_buffers(bool kv) {
     // its cache goes): only at teardown.
     if (kv) {
         std::lock_guard ok(pool_owner_mu());
-        for (auto& [map, buf] : kv_pools) {
-            ctx.destroy_buffer(buf);
+        for (auto& [map, kp] : kv_pools) {
+            drop_kv_mirror(kp);
+            ctx.destroy_buffer(kp.host);
             pool_owner().erase(map);  // gone with this device
         }
         kv_pools.clear();
@@ -434,7 +447,8 @@ void drain_kv_frees(State& s) {
     for (const void* p : mine) {
         const auto it = s.kv_pools.find(p);
         if (it != s.kv_pools.end()) {
-            s.ctx.destroy_buffer(it->second);
+            s.drop_kv_mirror(it->second);
+            s.ctx.destroy_buffer(it->second.host);
             s.kv_pools.erase(it);
         }
     }
@@ -1603,6 +1617,17 @@ bool vulkan_kernels_build() {
     return r == 1;
 }
 
+/**
+ * LOCUS_VK_KV_CHECK=1 (i#1687, debug): each forward that binds a KV
+ * mirror first fills the cache's host copy with 0xFF bytes (NaN), but
+ * for blocks a disk load is filling, so a host read that missed its
+ * pull reads NaN and the goldens fail. A memset of the pool a forward.
+ */
+static bool kv_check() {
+    static const bool on = sys::env_flag("LOCUS_VK_KV_CHECK", false);
+    return on;
+}
+
 float* vulkan_alloc_kv(std::size_t n_floats) {
     std::lock_guard lk(state_mu());
     State& s = state();
@@ -1634,7 +1659,36 @@ float* vulkan_alloc_kv(std::size_t n_floats) {
     auto buf = s.ctx.create_buffer(n_floats * 4, MemKind::kKv);
     void* map = s.ctx.mapped(buf);
     std::memset(map, 0, n_floats * 4);
-    s.kv_pools.emplace(map, buf);
+    State::KvPool kp{buf, {}, n_floats * 4};
+    // A split_memory device (a discrete GPU): a device-local mirror the
+    // kernels bind, so decode attention does not read the KV over PCIe
+    // (i#1687). Its bytes come off a bounded weight budget. Only when
+    // the model's weights not yet on the device still fit whole beside
+    // it, with 64 MiB left for scratch: a spill costs far more than the
+    // mirror gains. Not under LOCUS_VK_KV_MIRROR=0.
+    constexpr std::uint64_t kScratchRoom = std::uint64_t{64} << 20;
+    const std::uint64_t weights_left =
+        s.kv_weight_reserve > s.pool.used_
+            ? s.kv_weight_reserve - s.pool.used_
+            : 0;
+    if (s.ctx.device_local_weights() &&
+        sys::env_flag("LOCUS_VK_KV_MIRROR", true) &&
+        s.ctx.memory_available() >= bytes + weights_left + kScratchRoom) {
+        kp.mirror = s.ctx.create_device_buffer(kp.bytes, MemKind::kKv);
+        if (kp.mirror.impl != nullptr) {
+            s.ctx.begin_batch();
+            s.ctx.fill_zero(kp.mirror, kp.bytes);
+            s.ctx.end_batch();
+            if (s.pool.budget_ == 0) {
+                s.pool.init_budget();
+            }
+            if (s.pool.budget_ !=
+                std::numeric_limits<std::size_t>::max()) {
+                s.pool.budget_ -= std::min(s.pool.budget_, kp.bytes);
+            }
+        }
+    }
+    s.kv_pools.emplace(map, kp);
     {
         std::lock_guard ok(pool_owner_mu());
         pool_owner()[map] = s.device;
@@ -1648,6 +1702,118 @@ std::size_t vulkan_kv_pool_count() {
     }
     std::lock_guard lk(state_mu());
     return state().kv_pools.size();
+}
+
+namespace {
+
+/** The State owning `pool` with its device lock held, and the pool's
+ *  entry there; throws on a pool no device knows or a caller already
+ *  inside a backend call (a copy must not run in an open batch). */
+struct KvLock {
+    std::unique_lock<DeviceMutex> lk;
+    State* s = nullptr;
+    State::KvPool* kp = nullptr;
+};
+
+KvLock lock_kv(const void* pool) {
+    int d = -1;
+    {
+        std::lock_guard ok(pool_owner_mu());
+        const auto it = pool_owner().find(pool);
+        if (it == pool_owner().end()) {
+            return {};
+        }
+        d = it->second;
+    }
+    if (!g_state_alive[d].load()) {
+        return {};
+    }
+    if (DeviceMutex::holds_other(d)) {
+        throw std::logic_error(
+            "vulkan KV copy: called while holding another device");
+    }
+    KvLock k{std::unique_lock<DeviceMutex>(device_mu(d)),
+             states()[d].get(), nullptr};
+    if (k.s == nullptr) {
+        return {};
+    }
+    if (k.s->ctx.batch_open()) {
+        throw std::logic_error("vulkan KV copy: called inside a batch");
+    }
+    const auto it = k.s->kv_pools.find(pool);
+    if (it != k.s->kv_pools.end()) {
+        k.kp = &it->second;
+    }
+    return k;
+}
+
+/** One batch of range copies between kp's host buffer and mirror. */
+void kv_copy(State& s, State::KvPool& kp, const std::size_t* off,
+             const std::size_t* len, std::size_t n, bool to_host) {
+    std::size_t total = 0;
+    s.ctx.begin_batch();
+    for (std::size_t i = 0; i < n; ++i) {
+        if (len[i] == 0) {
+            continue;
+        }
+        if (off[i] + len[i] > kp.bytes) {
+            s.ctx.abandon_batch();
+            throw std::out_of_range("vulkan KV copy: range past the pool");
+        }
+        if (to_host) {
+            s.ctx.copy_buffer(kp.mirror, off[i], kp.host, off[i], len[i]);
+        } else {
+            s.ctx.copy_buffer(kp.host, off[i], kp.mirror, off[i], len[i]);
+        }
+        total += len[i];
+    }
+    s.ctx.end_batch();
+    (to_host ? s.kv_stats.pulls : s.kv_stats.pushes) += 1;
+    s.kv_stats.bytes += total;
+}
+
+}  // namespace
+
+void vulkan_kv_pull(const void* pool, const std::size_t* off,
+                    const std::size_t* len, std::size_t n) {
+    KvLock k = lock_kv(pool);
+    if (k.kp != nullptr && k.kp->mirror.impl != nullptr && n > 0) {
+        kv_copy(*k.s, *k.kp, off, len, n, true);
+    }
+}
+
+void vulkan_kv_push(const void* pool, const std::size_t* off,
+                    const std::size_t* len, std::size_t n) {
+    KvLock k = lock_kv(pool);
+    if (k.kp != nullptr && k.kp->mirror.impl != nullptr && n > 0) {
+        kv_copy(*k.s, *k.kp, off, len, n, false);
+    }
+}
+
+void vulkan_kv_to_host(const void* pool) {
+    KvLock k = lock_kv(pool);
+    if (k.kp == nullptr || k.kp->mirror.impl == nullptr) {
+        return;
+    }
+    const std::size_t off = 0, len = k.kp->bytes;
+    kv_copy(*k.s, *k.kp, &off, &len, 1, true);
+    k.s->drop_kv_mirror(*k.kp);
+    ++k.s->kv_stats.demotions;
+}
+
+void vulkan_kv_mirror_reserve(std::uint64_t weight_bytes) {
+    std::lock_guard lk(state_mu());
+    state().kv_weight_reserve = weight_bytes;
+}
+
+bool vulkan_kv_mirrored(const void* pool) {
+    KvLock k = lock_kv(pool);
+    return k.kp != nullptr && k.kp->mirror.impl != nullptr;
+}
+
+VulkanKvStats vulkan_kv_stats() {
+    std::lock_guard lk(state_mu());
+    return state().kv_stats;
 }
 
 void vulkan_fail_allocations_for_test(int n) {
@@ -1701,7 +1867,8 @@ void vulkan_free_kv(float* pool) {
     drain_kv_frees(s);
     const auto it = s.kv_pools.find(pool);
     if (it != s.kv_pools.end()) {
-        s.ctx.destroy_buffer(it->second);
+        s.drop_kv_mirror(it->second);
+        s.ctx.destroy_buffer(it->second.host);
         s.kv_pools.erase(it);
     }
 }
@@ -2659,7 +2826,10 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
         s.table,
         std::as_bytes(std::span<const kv::BlockId>(seq.blocks)));
 
-    const auto pool = pool_it->second;
+    const auto pool = pool_it->second.bind();
+    if (pool_it->second.mirror.impl != nullptr && kv_check()) {
+        cache.poison_host();  // LOCUS_VK_KV_CHECK (i#1687)
+    }
     const PagedPool pp{pool, s.table, geom.block_tokens, block_stride,
                        kv_dim, f16};
     const std::uint32_t eps_bits = fbits(hp.rms_eps);
@@ -3789,7 +3959,10 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
     }
     s.ctx.write_buffer(bx, std::as_bytes(std::span<const float>(x_host)));
 
-    const auto pool = pool_it->second;
+    const auto pool = pool_it->second.bind();
+    if (pool_it->second.mirror.impl != nullptr && kv_check()) {
+        cache.poison_host();  // LOCUS_VK_KV_CHECK (i#1687)
+    }
     const std::uint32_t eps_bits = fbits(hp.rms_eps);
     const std::uint32_t base_bits = fbits(hp.rope_freq_base);
     const Kernel rope_k = hp.rope_neox ? Kernel::kRopeNeox : Kernel::kRope;
@@ -4199,7 +4372,10 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
         s.table,
         std::as_bytes(std::span<const kv::BlockId>(seq.blocks)));
 
-    const auto pool = pool_it->second;
+    const auto pool = pool_it->second.bind();
+    if (pool_it->second.mirror.impl != nullptr && kv_check()) {
+        cache.poison_host();  // LOCUS_VK_KV_CHECK (i#1687)
+    }
     const PagedPool pp{pool, s.table, geom.block_tokens, block_stride,
                        kv_dim, f16};
     const std::uint32_t eps_bits = fbits(hp.rms_eps);

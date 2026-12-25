@@ -318,6 +318,48 @@ class PagedKvCache {
      */
     void sync_block(BlockId id);
 
+    /**
+     * The backend copies of an external pool whose current contents
+     * live on a device (a Vulkan device-local mirror, i#1687): byte
+     * ranges of the pool, keyed by its pointer. Any may be null.
+     */
+    struct DeviceSync {
+        void (*pull)(const void* pool, const std::size_t* off,
+                     const std::size_t* len, std::size_t n) = nullptr;
+        void (*push)(const void* pool, const std::size_t* off,
+                     const std::size_t* len, std::size_t n) = nullptr;
+        void (*to_host)(const void* pool) = nullptr;
+    };
+    /** Attaches the backend copies of the external pool. */
+    void attach_device_sync(const DeviceSync& sync) { dev_sync_ = sync; }
+
+    /** Device to host copy of whole blocks, before the host reads them
+     *  (a disk prefix save). No-op without a DeviceSync. */
+    void pull_blocks(std::span<const BlockId> ids);
+    /** Host to device copy of whole blocks, after the host wrote them
+     *  in bulk (a disk prefix load, a fork's copy). */
+    void push_blocks(std::span<const BlockId> ids);
+    /**
+     * Makes the host pool the only copy (the backend pulls the device
+     * copy once and drops it), before the CPU forward reads or writes
+     * rows of this cache. No-op without a DeviceSync or after the
+     * first call.
+     */
+    void to_host();
+
+    /**
+     * Marks blocks the host is filling (a disk load between its read
+     * and its push), so poison_host keeps their bytes; `on` false
+     * clears the mark.
+     */
+    void hold_blocks(std::span<const BlockId> ids, bool on);
+    /**
+     * Debug (LOCUS_VK_KV_CHECK, i#1687): fills the host copy of every
+     * block not held with 0xFF bytes (NaN), so a host read that missed
+     * its pull since the last forward reads NaN. No-op once to_host ran.
+     */
+    void poison_host();
+
     const Geometry& geometry() const { return geom_; }
     std::uint32_t free_blocks() const { return alloc_.free_blocks(); }
     std::uint32_t total_blocks() const {
@@ -368,6 +410,19 @@ class PagedKvCache {
     /** External storage the cache releases when destroyed (null when
      *  owned here or when the caller keeps it). */
     std::unique_ptr<float, void (*)(float*)> external_{nullptr, nullptr};
+    /** The backend copies of a device-held external pool (i#1687). */
+    DeviceSync dev_sync_;
+    /** to_host ran: the host pool is the only copy. */
+    bool host_only_ = false;
+    /** hold_blocks marks, one per block (empty until the first). */
+    std::vector<std::uint8_t> held_;
+    /** The pool's pointer, the key of DeviceSync's calls. */
+    const void* pool_key() const {
+        return quantized() ? static_cast<const void*>(qpool_ptr_)
+                           : static_cast<const void*>(pool_ptr_);
+    }
+    /** pull_blocks / push_blocks' work. */
+    void copy_blocks(std::span<const BlockId> ids, bool pull);
     /** Device mirror (null when none), released with the cache. */
     std::unique_ptr<void, void (*)(void*)> mirror_{nullptr, nullptr};
     /** Mirror::store of the attached mirror. */

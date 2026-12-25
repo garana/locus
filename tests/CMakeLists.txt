@@ -94,6 +94,7 @@ add_executable(locus_tests
     test_vulkan_device.cpp
     test_vulkan_staging.cpp
     test_vk_pipeline_cache.cpp
+    test_vulkan_kv_mirror.cpp
     test_vulkan_two_devices.cpp
     test_vulkan_rope.cpp
     test_vulkan_conv1d.cpp
