@@ -1831,9 +1831,9 @@ class MuxServer {
         // the loop never stalls on connect(2), so a slow or unreachable
         // downstream no longer delays accepting or serving others.
         if (!set_nonblocking(in_fd)) {
-            ::close(in_fd);  // this connection only, not the listener
-            all_clean = false;
-            return Accept::kOk;
+            // This connection only, not the listener: counted as an
+            // ended session, so serve_sessions still bounds the loop.
+            return drop_at_accept(in_fd, "cannot make it non-blocking");
         }
         // A SIGHUP can replace pool_live wholesale, and build_runtime
         // accepts a config with no downstream directives, so the pool
