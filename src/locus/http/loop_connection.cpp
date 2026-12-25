@@ -340,6 +340,7 @@ void LoopConnection::answer() {
     }
     if (!keep) close_after_ = true;
     request_start_ = Clock::now();  // a pipelined next request starts now
+    restart_tracking();             // and its body clock, from now
 }
 
 void LoopConnection::take_reply() {
@@ -409,6 +410,9 @@ void LoopConnection::take_reply() {
         if (!pending_keep_) close_after_ = true;
         pending_.reset();
         request_start_ = Clock::now();  // a pipelined next request
+        // Its body clock starts now too, not when the request before it
+        // was taken: the wait for that reply was the server's.
+        restart_tracking();
     }
 }
 

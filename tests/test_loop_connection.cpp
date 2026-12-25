@@ -531,6 +531,41 @@ TEST_CASE("loop connection answers a deferred reply when woken",
     CHECK(p.recv_all().empty());
 }
 
+// i#1677: a pipelined request's body clock starts when the reply before
+// it is done, not when that request was taken: the wait was the
+// server's.
+TEST_CASE("loop connection starts a pipelined body clock after the reply",
+          "[http][loop]") {
+    using std::chrono::milliseconds;
+    Pair p;
+    Wake w;
+    Keep k;
+    LoopConfig cfg = with_wake(w);
+    cfg.head_deadline_ms = 200;
+    cfg.min_ingest_bytes_per_sec = 1000;
+    LoopConnection c(p.fd[0], cfg, k.handler());
+    // GET 1, then POST 2's head and half its body, in one send.
+    p.send(get("/first") +
+           "POST /second HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n" +
+           "01234");
+    REQUIRE(c.on_event(readable(p.fd[0])) == Next::kRead);
+    REQUIRE(k.replies.size() == 1);
+    std::this_thread::sleep_for(milliseconds(300));  // past the grace
+    Response res;
+    res.set_content("one\n", "text/plain");
+    k.replies[0]->send(std::move(res));
+    w.drain();
+    REQUIRE(c.on_wake() == Next::kRead);
+    CHECK(p.recv_all().find("one\n") != std::string::npos);
+    // POST 2's clock runs from reply 1's end: not due, not a 408.
+    CHECK(c.deadline() > LoopConnection::Clock::now() + milliseconds(100));
+    REQUIRE(c.on_timeout() == Next::kRead);
+    p.send("56789");
+    REQUIRE(c.on_event(readable(p.fd[0])) == Next::kRead);
+    REQUIRE(k.paths.size() == 2);
+    CHECK(k.paths[1] == "/second");
+}
+
 TEST_CASE("loop connection streams a chunked reply, then the next request",
           "[http][loop]") {
     Pair p;
