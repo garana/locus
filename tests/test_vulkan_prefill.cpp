@@ -18,6 +18,7 @@
 #include "locus/backend/variants.hpp"
 #include "locus/backend/vulkan/context.hpp"
 #include "locus/backend/vulkan/q8_layout.hpp"
+#include "locus/backend/vulkan_forward.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/model/transformer.hpp"
 
@@ -855,7 +856,14 @@ TEST_CASE("vulkan batched prefill reads and writes a quantized KV cache",
     const auto run = [](const locus::model::TransformerModel& model,
                         KvType kv, const std::vector<locus::tok::TokenId>& p,
                         bool batched) {
-        auto cache = model.make_cache(0, kv);
+        // 8 blocks (128 tokens at 16 a block) hold the 40-token prompt;
+        // the default (the model's whole context) would hold six large
+        // pools in turn, too much for a 4 GB host.
+        const std::size_t pools = locus::backend::vulkan_kv_pool_count();
+        auto cache = model.make_cache(8, kv);
+        // The pool is on the device (not refused to host memory, where
+        // attention would run on the CPU and both paths would match).
+        REQUIRE(locus::backend::vulkan_kv_pool_count() == pools + 1);
         auto ws = model.make_workspace();
         locus::kv::PagedKvCache::Seq seq;
         const std::uint32_t V = model.hparams().n_vocab;
@@ -884,16 +892,24 @@ TEST_CASE("vulkan batched prefill reads and writes a quantized KV cache",
     };
     std::size_t ran = 0;
     for (const auto& [name, batched_path] :
-         {std::pair{"qwen2.5-0.5b-instruct-q8_0.gguf", true},
+         {std::pair{"llama-3.2-1b-q8_0.gguf", true},
+          std::pair{"qwen2.5-0.5b-instruct-q8_0.gguf", true},
           std::pair{"stories260K.gguf", false}}) {
         const std::string path = test_model(name);
         if (!std::filesystem::exists(path)) {
             continue;
         }
-        ++ran;
         auto g = locus::gguf::GgufFile::open(path);
         auto model = locus::model::TransformerModel::load(g);
         model.use_backend(*locus::backend::find_backend("vulkan"));
+        // A model the GPU forward declines on this device (llama's and
+        // qwen's heads are past llvmpipe's 128 MiB binding limit) runs
+        // per op in both paths, which match by construction: no check.
+        if (!locus::backend::vulkan_forward_supported(model)) {
+            WARN(name << ": the GPU forward declines it on this device");
+            continue;
+        }
+        ++ran;
         std::mt19937 rng(1827);
         std::uniform_int_distribution<int> id(
             3, static_cast<int>(model.hparams().n_vocab) - 3);
@@ -902,8 +918,22 @@ TEST_CASE("vulkan batched prefill reads and writes a quantized KV cache",
         for (auto& t : prompt) {
             t = id(rng);
         }
+        // The F32 cache's logits: the quantized runs are judged by how
+        // close each comes to them. Batched and per-token rows differ in
+        // the last bits, and a Q4 / Q8 store can round such rows to
+        // different codes, so the two quantized runs need not agree to
+        // 0.999; a bug in the batched store or attention would put it
+        // clearly further from F32 than the per-token run.
+        const auto ref = run(model, KvType::kF32, prompt, false);
+        // The F32 cache through the batched path: the rows it stores
+        // (biases, rope) match the per-token ones, so the quantized
+        // runs below start from the same K / V values.
+        const auto ref_b = run(model, KvType::kF32, prompt, true);
+        WARN(name << " f32: batched vs per-token " << cosine(ref_b, ref));
+        CHECK(cosine(ref_b, ref) > 0.9999);
         for (const KvType kv : {KvType::kQ8, KvType::kQ4}) {
-            INFO(name << (kv == KvType::kQ8 ? " q8" : " q4"));
+            const char* kname = kv == KvType::kQ8 ? " q8" : " q4";
+            INFO(name << kname);
             const auto want = run(model, kv, prompt, false);
             const std::uint64_t before = vulkan_per_token_declines();
             const auto got = run(model, kv, prompt, true);
@@ -914,12 +944,22 @@ TEST_CASE("vulkan batched prefill reads and writes a quantized KV cache",
             } else {
                 CHECK(declined > 0);  // a 34 B row declines, as designed
             }
-            REQUIRE(cosine(got, want) > 0.999);
-            REQUIRE(argmax(got) == argmax(want));
+            // The batched path is deterministic (no race between its
+            // workgroups): a second run gives the same logits.
+            const auto again = run(model, kv, prompt, true);
+            const double tok_ref = cosine(want, ref);
+            const double bat_ref = cosine(got, ref);
+            WARN(name << kname << ": per-token vs f32 " << tok_ref
+                      << ", batched vs f32 " << bat_ref
+                      << ", batched vs per-token " << cosine(got, want)
+                      << ", batched rerun " << cosine(again, got));
+            CHECK(again == got);
+            CHECK(bat_ref > tok_ref - 0.01);
         }
     }
     if (ran == 0) {
-        SKIP("no quantized-KV prefill model present");
+        SKIP("no quantized-KV prefill model present, or none the GPU "
+             "forward takes on this device");
     }
 }
 
