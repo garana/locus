@@ -12,6 +12,7 @@ small, vendored dependency set.
   [docs/COMPARISON.md](docs/COMPARISON.md)
 - How a transformer model works, as locus implements it:
   [docs/MODELS.md](docs/MODELS.md)
+- Every `LOCUS_*` environment variable: [docs/ENV.md](docs/ENV.md)
 
 ## Status
 

@@ -83,6 +83,7 @@ add_executable(locus_tests
     test_server_errors.cpp
     test_request_checks.cpp
     test_image_routes.cpp
+    test_env.cpp
     test_image_engine.cpp
     test_tools.cpp
     test_vulkan.cpp

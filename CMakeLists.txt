@@ -196,6 +196,7 @@ add_library(locus
     src/locus/http/metrics.cpp
     src/locus/http/metrics_text.cpp
     src/locus/sys/child_fds.cpp
+    src/locus/sys/env.cpp
     src/locus/sys/f16.cpp
     src/locus/sys/helper_connection.cpp
     src/locus/sys/helper_message.cpp

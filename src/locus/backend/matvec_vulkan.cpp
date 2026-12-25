@@ -31,6 +31,7 @@
 #include "locus/model/expert_metrics.hpp"
 #include "locus/model/moe_stats.hpp"
 #include "locus/model/stage_metrics.hpp"
+#include "locus/sys/env.hpp"
 #include "locus/sys/meminfo.hpp"
 #include "locus/sys/mmap_file.hpp"
 
@@ -2584,8 +2585,7 @@ bool experts_fit(State& s, const model::TransformerModel& m);
 bool gpu_route_ok(State& s, const model::TransformerModel& m,
                   const model::TransformerModel::Layer& lay) {
     const auto& hp = m.hparams();
-    static const bool forced_cpu =
-        std::getenv("LOCUS_VK_CPU_ROUTE") != nullptr;
+    static const bool forced_cpu = sys::env_flag("LOCUS_VK_CPU_ROUTE", false);
     if (forced_cpu || model::MoeStats::enabled()) {
         return false;
     }

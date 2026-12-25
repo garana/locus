@@ -1,5 +1,7 @@
 #include "locus/model/moe_stats.hpp"
 
+#include "locus/sys/env.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -29,7 +31,7 @@ const char* trace_path() {
 
 bool MoeStats::enabled() {
     static const bool on =
-        std::getenv("LOCUS_MOE_STATS") != nullptr ||
+        sys::env_flag("LOCUS_MOE_STATS", false) ||
         trace_path() != nullptr;
     return on;
 }
