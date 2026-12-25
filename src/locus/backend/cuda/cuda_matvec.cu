@@ -3449,6 +3449,8 @@ namespace {
  * file) must still drop their pages before the buffer is freed and
  * its address reused, with cuda_evict() per weight or
  * cuda_pool_reset(); else a matvec reads the old weights' device copy.
+ * A smaller request at a resident address is served from that bigger
+ * page (a row view, i#1769), so this rule covers it too.
  */
 /** A pool page's key (i#1769): the host pointer and the bytes copied
  *  from it, so a row view of a weight (same pointer, fewer bytes) and
