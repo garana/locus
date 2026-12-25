@@ -1,5 +1,7 @@
 #include "locus/router/router.hpp"
 
+#include "locus/router/router_json.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -107,9 +109,25 @@ std::string content_text(const json& c) {
 
 }  // namespace
 
+namespace {
+std::atomic<std::uint64_t> g_body_parses{0};
+}  // namespace
+
+json parse_body(std::string_view body) {
+    if (body.empty()) return json();
+    ++g_body_parses;
+    return http::parse_json_or_discarded(body);
+}
+
+std::uint64_t body_parses() { return g_body_parses.load(); }
+
 std::string session_key(std::string_view header, std::string_view body) {
     if (!header.empty()) return "h:" + std::string(header);
-    const json j = http::parse_json_or_discarded(body);
+    return session_key(header, parse_body(body));
+}
+
+std::string session_key(std::string_view header, const json& j) {
+    if (!header.empty()) return "h:" + std::string(header);
     if (!j.is_object()) return "";
     if (const auto k = j.find("prompt_cache_key");
         k != j.end() && k->is_string() && !k->get<std::string>().empty()) {
@@ -272,15 +290,14 @@ std::optional<Kind> parse_kind(std::string_view name) {
 }
 
 std::optional<Route> classify(std::string_view path, std::string_view body) {
+    return classify(path, parse_body(body));
+}
+
+std::optional<Route> classify(std::string_view path, const json& j) {
     Route r;
-    json j;
-    if (!body.empty()) {
-        j = http::parse_json_or_discarded(body);
-        if (j.is_object()) {
-            if (const auto m = j.find("model");
-                m != j.end() && m->is_string()) {
-                r.model = m->get<std::string>();
-            }
+    if (j.is_object()) {
+        if (const auto m = j.find("model"); m != j.end() && m->is_string()) {
+            r.model = m->get<std::string>();
         }
     }
     if (path == "/v1/completions" || path == "/v1/embeddings") {
@@ -577,6 +594,7 @@ int Router::start() {
     sc.port = cfg_.port;
     sc.worker_threads = cfg_.worker_threads;
     sc.max_conns_per_ip = cfg_.max_conns_per_ip;
+    sc.limits.max_body_bytes = cfg_.max_body_bytes;
     sc.keepalive_idle_s = cfg_.keepalive_idle_s;
     sc.keepalive_intvl_s = cfg_.keepalive_intvl_s;
     sc.keepalive_count = cfg_.keepalive_count;
@@ -1348,7 +1366,8 @@ bool Router::check_guard(const http::Request& req, const Route& rt,
     http::ClientRequest up;
     up.method = "POST";
     up.target = "/v1/guard" + req.path.substr(3);  // "/v1/x" -> "/v1/guard/x"
-    up.body = req.body;
+    // No copy: req (and its body) outlives every guard call here.
+    up.body_ref = req.body;
     std::string last;
     for (const auto& t : targets) {
         const std::string key = key_of(t);
@@ -1457,7 +1476,10 @@ void Router::handle(const http::Request& req, http::ServerResponse& res,
         metrics(res);
         return;
     }
-    const auto route = classify(req.path, req.body);
+    // The body is parsed once (a parse failure kept as a discarded
+    // value) for both the route and the session key.
+    const json body_json = parse_body(req.body);
+    const auto route = classify(req.path, body_json);
     if (!route) {
         res.status = 404;
         res.set_content(error_body("no route for " + req.path,
@@ -1466,7 +1488,7 @@ void Router::handle(const http::Request& req, http::ServerResponse& res,
         return;
     }
     Route rt = *route;
-    rt.session = session_key(req.get_header_value("X-Session-Id"), req.body);
+    rt.session = session_key(req.get_header_value("X-Session-Id"), body_json);
     // The guard check first (i#1161), on the four endpoints a guard
     // judges (text and image-to-text; not embeddings).
     const bool guarded = req.path == "/v1/chat/completions" ||
@@ -1522,7 +1544,10 @@ void Router::handle(const http::Request& req, http::ServerResponse& res,
     http::ClientRequest up;
     up.method = req.method;
     up.target = target;
-    up.body = req.body;
+    // No copy: req.body lives in this frame through every candidate's
+    // begin(), which sends the whole body before it returns; the stream
+    // provider below only reads the reply.
+    up.body_ref = req.body;
     const auto copy_head = [&](const http::ResponseHead& h) {
         res.status = h.status;
         for (const auto& [k, v] : h.headers) {

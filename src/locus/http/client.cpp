@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -377,7 +378,8 @@ bool Client::stale() const {
     return n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK);
 }
 
-bool Client::write_all(std::string_view data, std::string& err) {
+bool Client::write_all(std::string_view head, std::string_view body,
+                       std::string& err) {
     // Non-blocking sends with a poll between them, so a server that
     // stops reading a large body trips the write deadline. The socket
     // is non-blocking only for the write (MSG_DONTWAIT is not honoured
@@ -390,10 +392,25 @@ bool Client::write_all(std::string_view data, std::string& err) {
             if (flags >= 0) ::fcntl(fd, F_SETFL, flags);
         }
     } restore{fd_, flags};
+    // `off` counts the bytes sent of head and body as one run.
+    const std::size_t total = head.size() + body.size();
     std::size_t off = 0;
-    while (off < data.size()) {
-        const ssize_t n =
-            ::send(fd_, data.data() + off, data.size() - off, kSendFlags);
+    while (off < total) {
+        iovec iov[2];
+        int count = 0;
+        if (off < head.size()) {
+            iov[count++] = {const_cast<char*>(head.data() + off),
+                            head.size() - off};
+        }
+        const std::size_t boff = off > head.size() ? off - head.size() : 0;
+        if (boff < body.size()) {
+            iov[count++] = {const_cast<char*>(body.data() + boff),
+                            body.size() - boff};
+        }
+        msghdr msg{};
+        msg.msg_iov = iov;
+        msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(count);
+        const ssize_t n = ::sendmsg(fd_, &msg, kSendFlags);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             pollfd p{fd_, POLLOUT, 0};
@@ -521,11 +538,15 @@ ClientResponse Client::begin(const ClientRequest& req) {
         }
         out += k + ": " + v + "\r\n";
     }
-    if (!req.body.empty() || req.method == "POST" || req.method == "PUT") {
-        out += "Content-Length: " + std::to_string(req.body.size()) + "\r\n";
+    // The body is sent from where it is (write_all gathers it with the
+    // head), never copied into `out`.
+    const std::string_view body =
+        req.body_ref.data() != nullptr ? req.body_ref
+                                       : std::string_view(req.body);
+    if (!body.empty() || req.method == "POST" || req.method == "PUT") {
+        out += "Content-Length: " + std::to_string(body.size()) + "\r\n";
     }
     out += "\r\n";
-    out += req.body;
     const bool head_req = req.method == "HEAD";
     // Safe to send twice: the server's state does not change (RFC 9110
     // section 9.2.2).
@@ -553,7 +574,7 @@ ClientResponse Client::begin(const ClientRequest& req) {
         }
         res.connected = true;
         std::string err;
-        if (!write_all(out, err)) {
+        if (!write_all(out, body, err)) {
             close();
             // A closed connection never had the whole request, so it is
             // sent again on a new one. A timeout means the server is

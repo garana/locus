@@ -77,6 +77,11 @@ struct Route {
  */
 std::string session_key(std::string_view header, std::string_view body);
 
+/** @returns How many request bodies the router parsed in this process
+ *  (parse_body in router_json.hpp; for tests: handle() parses each
+ *  proxied body once). */
+std::uint64_t body_parses();
+
 /**
  * The id the router gives a video job, so a later GET /v1/videos/{id}
  * reaches the instance that made it with no table: "video_", the
@@ -197,6 +202,9 @@ struct RouterConfig {
     double load_factor = 1.25;
     /** Idle kept-alive connections kept per instance. */
     int pool_size = 8;
+    /** The largest request body the router reads (bytes; the http
+     *  server's default, 8 MiB); a larger one is refused. */
+    std::size_t max_body_bytes = http::Limits{}.max_body_bytes;
     /** Toward the instances. Media requests can take minutes, so the
      * read deadline is per gap between reads, not per request. */
     http::ClientOptions upstream;
