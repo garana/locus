@@ -50,7 +50,7 @@ std::string model_path() {
 /** Server bound to an ephemeral port, serving on a thread. */
 struct TestServer {
     TestServer(const locus::model::TransformerModel& m,
-               const locus::tok::SpmTokenizer& tok,
+               const locus::tok::Tokenizer& tok,
                locus::server::OpenAiServer::Options opt = {})
         : server(m, tok, std::move(opt)) {
         port = server.bind_any_port("127.0.0.1");
@@ -1061,6 +1061,38 @@ TEST_CASE("openai endpoints serve completions", "[server][e2e]") {
         REQUIRE(t2 == t3);
         REQUIRE(!t1.empty());
     }
+}
+
+// i#1741: on a tokenizer with no BOS (Qwen's byte-level BPE) "" encodes
+// to no tokens; /v1/completions answers 400 and the server stays up.
+TEST_CASE("an empty completions prompt on a no-BOS tokenizer is a 400",
+          "[server]") {
+    const std::string path = std::string(LOCUS_SOURCE_DIR) +
+                             "/tests/models/qwen2.5-0.5b-instruct-q8_0.gguf";
+    if (!std::filesystem::exists(path)) {
+        SKIP("model not present");
+    }
+    auto g = locus::gguf::GgufFile::open(path);
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::tokenizer_from_gguf(g);
+    REQUIRE(tok->encode("", true).empty());  // the precondition
+    locus::server::OpenAiServer::Options opt;
+    opt.engine.n_blocks = 16;  // 256 positions: a small KV pool
+    TestServer ts(model, *tok, std::move(opt));
+    httplib::Client client("127.0.0.1", ts.port);
+    client.set_read_timeout(60, 0);
+    auto res = client.Post("/v1/completions",
+                           json{{"prompt", ""}, {"max_tokens", 4}}.dump(),
+                           "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    CHECK(json::parse(res->body)["error"]["message"] == "prompt is empty");
+    // The server still serves a normal prompt.
+    res = client.Post("/v1/completions",
+                      json{{"prompt", "Hi"}, {"max_tokens", 2}}.dump(),
+                      "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 200);
 }
 
 TEST_CASE("embeddings endpoint returns normalized vectors",

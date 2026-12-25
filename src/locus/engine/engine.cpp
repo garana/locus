@@ -196,7 +196,17 @@ std::uint64_t Engine::submit(
                           : std::random_device{}() ^
                                 (id * 0x9e3779b97f4a7c15ULL));
     r->t_submit = std::chrono::steady_clock::now();
+    Request& req = *r;
     requests_.emplace(id, std::move(r));
+    if (req.prompt.empty()) {
+        // No prompt: no scheduler state fits it (it would sit in
+        // running_ for ever, or read generated[0] of an empty vector).
+        // The server refuses it in admit_error; this is the backstop
+        // for other callers (i#1741). Terminal at once, so a view() or
+        // a follow() sees it.
+        finish(req, Status::kFailed, "prompt is empty");
+        return id;
+    }
     waiting_.push_back(id);
     return id;
 }
@@ -207,6 +217,10 @@ std::uint32_t Engine::blocks_for(std::uint32_t n_tokens) const {
 }
 
 std::string Engine::admit_error(std::uint32_t n_prompt) const {
+    if (n_prompt == 0) {
+        // "" encodes to no tokens on tokenizers with no BOS (i#1741).
+        return "prompt is empty";
+    }
     const std::uint32_t n_ctx = model_.hparams().n_ctx;
     if (n_prompt >= n_ctx) {
         return "prompt length " + std::to_string(n_prompt) +

@@ -708,6 +708,48 @@ TEST_CASE("admit_error rejects prompts the pool can never hold",
     REQUIRE_FALSE(small.admit_error(n_ctx - 1).empty());
 }
 
+// i#1741: "" encodes to no tokens on a tokenizer with no BOS. The
+// server refuses it in admit_error; a direct submit of no tokens ends
+// at once as kFailed on every scheduler (it used to sit in running_ for
+// ever, or read generated[0] of an empty vector on the per-token path),
+// and a normal request beside it still finishes.
+TEST_CASE("an empty prompt fails at once on every scheduler", "[engine]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+
+    Engine probe(model, tok.eos_id());
+    REQUIRE(probe.admit_error(0) == "prompt is empty");
+
+    struct Mode {
+        bool batched, speculative;
+    };
+    for (const Mode m : {Mode{true, false}, Mode{false, false},
+                         Mode{false, true}}) {
+        INFO("batched " << m.batched << " speculative " << m.speculative);
+        Engine::Config cfg;
+        cfg.batched_decode = m.batched;
+        cfg.speculative = m.speculative;
+        Engine engine(model, tok.eos_id(), cfg);
+        const auto empty = engine.submit({}, 16);
+        // Terminal before any step, and nothing left to run.
+        REQUIRE(engine.get(empty)->status == Status::kFailed);
+        REQUIRE(engine.get(empty)->error == "prompt is empty");
+        REQUIRE_FALSE(engine.has_runnable_work());
+        const auto ok = engine.submit(tok.encode("Once upon a time", true),
+                                      8);
+        engine.run_to_completion();
+        REQUIRE(engine.get(ok)->status == Status::kDone);
+        REQUIRE(engine.get(empty)->status == Status::kFailed);
+        REQUIRE(engine.get(empty)->generated.empty());
+        REQUIRE_FALSE(engine.has_runnable_work());
+        REQUIRE(engine.free_blocks() == engine.total_blocks());
+    }
+}
+
 TEST_CASE("un-admissible prompt parks the loop instead of wedging it",
           "[engine]") {
     if (!std::filesystem::exists(model_path())) {
