@@ -167,10 +167,11 @@ class LoopReply {
 /**
  * Runs on the loop thread for each request, as LoopHandler, but answers
  * through `reply`, now or later from another thread. It must not block;
- * an exception before it answers becomes a 500.
+ * an exception before it answers becomes a 500. The request is moved
+ * in, so a handler that queues it keeps it with no copy.
  */
 using AsyncLoopHandler =
-    std::function<void(const Request& req, std::shared_ptr<LoopReply> reply)>;
+    std::function<void(Request&& req, std::shared_ptr<LoopReply> reply)>;
 
 /**
  * One HTTP/1.1 connection driven by an event loop it does not own
@@ -222,6 +223,14 @@ class LoopConnection {
 
     /** @returns The fd this connection serves. */
     int fd() const { return fd_; }
+
+    /**
+     * Tells if this is an idle keep-alive connection: it has served a
+     * request and holds no input, no reply and no output (i#1677: one the
+     * server may close to make room).
+     * @param since Takes the time of its last read or write when idle.
+     */
+    bool idle_keepalive(Clock::time_point& since) const;
 
     /**
      * Handles one Poller event for fd(): reads what is readable, answers

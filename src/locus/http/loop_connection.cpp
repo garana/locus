@@ -273,7 +273,8 @@ void LoopConnection::answer() {
         pending_keep_ = keep;
         pending_head_ = req.is_head;
         try {
-            async_(req, reply);
+            // Moved: the pool's job takes it with no copy (i#1677).
+            async_(std::move(req), reply);
         } catch (...) {
             bool answered;
             {
@@ -283,7 +284,7 @@ void LoopConnection::answer() {
             }
             if (!answered) {
                 pending_.reset();
-                queue_status(500, req.is_head);
+                queue_status(500, pending_head_);
                 return;
             }
         }
@@ -410,6 +411,15 @@ bool LoopConnection::pump() {
         answer();
         if (out_.empty() && !pending_) return true;  // nothing complete
     }
+}
+
+bool LoopConnection::idle_keepalive(Clock::time_point& since) const {
+    if (served_ == 0 || pending_ || !in_.empty() || !out_.empty() ||
+        close_after_ || peer_gone_ || abort_) {
+        return false;
+    }
+    since = last_progress_;
+    return true;
 }
 
 LoopConnection::Next LoopConnection::next() const {
