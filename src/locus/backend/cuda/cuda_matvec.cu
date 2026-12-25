@@ -22,6 +22,7 @@
 #endif
 
 #include <algorithm>
+#include <map>
 #include <atomic>
 #include <condition_variable>
 #include <chrono>
@@ -3449,114 +3450,123 @@ namespace {
  * its address reused, with cuda_evict() per weight or
  * cuda_pool_reset(); else a matvec reads the old weights' device copy.
  */
+/** A pool page's key (i#1769): the host pointer and the bytes copied
+ *  from it, so a row view of a weight (same pointer, fewer bytes) and
+ *  the whole weight are separate pages. */
+struct PageKey {
+    const void* host = nullptr;
+    std::size_t bytes = 0;
+    bool operator==(const PageKey&) const = default;
+};
+
+struct PageKeyHash {
+    std::size_t operator()(const PageKey& k) const noexcept {
+        return std::hash<const void*>{}(k.host) ^
+               (std::hash<std::size_t>{}(k.bytes) * 0x9e3779b97f4a7c15ull);
+    }
+};
+
 class WeightPool {
  public:
-    /** @returns device buffer for `host` (uploading on miss) with the
-     *  page pinned, or nullptr if it cannot be cached. */
-    const void* acquire(const void* host, std::size_t bytes) {
+    /**
+     * @returns The device copy of `bytes` from `host`, its page pinned,
+     *     or nullptr if it cannot be cached. The page is the exact one
+     *     ({host, bytes}) when resident; else a resident page of the
+     *     same pointer with more bytes, whose first `bytes` are the
+     *     same data (a row view of a weight is a prefix of it: pages
+     *     are byte copies, see cover_locked); else a new page uploaded
+     *     now.
+     * @param pinned Takes the key of the page that was pinned; pass it
+     *     to release() (i#1769).
+     */
+    const void* acquire(const void* host, std::size_t bytes,
+                        PageKey& pinned) {
         std::unique_lock<std::mutex> lk(mu_);
         bind_check_locked();
         if (budget_ == 0) {
             init_budget();
         }
         const std::uint64_t now = ++clock_;
-        Retire freed;
+        const PageKey want{host, bytes};
         for (;;) {
-            auto it = table_.find(host);
-            if (it == table_.end()) {
+            // The exact page first (the hot path: no ordered-map walk),
+            // then a bigger page of the same pointer (i#1769).
+            PageKey k = want;
+            if (!table_.contains(k) && !cover_locked(host, bytes, k)) {
                 break;  // a miss: upload below
             }
-            Page& pg = it->second;
-            if (pg.bytes == bytes && pg.loading) {
+            Page& pg = table_.at(k);
+            if (pg.loading) {
                 // Another thread's upload of this page (or its wait for
                 // a prefetch copy) runs unlocked (i#1751): wait for it,
-                // then take the page, or miss when that upload failed
-                // and the page is gone.
+                // then look again (the page, or a miss when that upload
+                // failed and the page is gone).
                 cv_.wait(lk, [&] {
-                    const auto j = table_.find(host);
+                    const auto j = table_.find(k);
                     return j == table_.end() || !j->second.loading;
                 });
                 continue;
             }
-            if (pg.bytes == bytes) {
-                pg.last_use = now;
-                pg.pins++;
-                hits_++;
-                if (!pg.inflight) {
-                    return pg.dptr;
-                }
-                // A prefetch copy in flight: this thread owns the wait
-                // (loading keeps others on cv_ and keeps the page from
-                // eviction) and waits for the event with mu_ released.
-                pg.loading = true;
-                const cudaEvent_t ev = pg.ev;
-                void* const d = pg.dptr;
-                lk.unlock();
-                cudaEventSynchronize(ev);
-                cudaEventDestroy(ev);
-                lk.lock();
-                // The pin and loading keep the page in the table:
-                // eviction, drop and release_range skip it, and reset
-                // waits for loading pages first.
-                Page& p = table_.at(host);
-                p.ev = nullptr;
-                p.inflight = false;
-                p.loading = false;
-                cv_.notify_all();
-                return d;
+            pg.last_use = now;
+            pg.pins++;
+            hits_++;
+            pinned = k;
+            if (!pg.inflight) {
+                return pg.dptr;
             }
-            // Same host pointer, different size: a recycled address, or
-            // a row view of a live weight (mat_rows(w, 0, n): Janus runs
-            // the backbone with one logit row, janus.cpp, while the
-            // engine thread may hold the full head). With a live pin a
-            // kernel may still read the page: keep it and send this
-            // call to the caller's demand copy, as prefetch() does
-            // (i#1742). With no pin, drop the stale page and re-upload.
-            if (pg.pins != 0 || pg.loading) {
-                return nullptr;
-            }
-            freed.add(pg);
-            used_ -= pg.bytes;
-            note_used();
-            table_.erase(it);
-            break;
+            // A prefetch copy in flight: this thread owns the wait
+            // (loading keeps others on cv_ and keeps the page from
+            // eviction) and waits for the event with mu_ released.
+            pg.loading = true;
+            const cudaEvent_t ev = pg.ev;
+            void* const d = pg.dptr;
+            lk.unlock();
+            cudaEventSynchronize(ev);
+            cudaEventDestroy(ev);
+            lk.lock();
+            // The pin and loading keep the page in the table: eviction,
+            // drop and release_range skip it, and reset waits for
+            // loading pages first.
+            Page& p = table_.at(k);
+            p.ev = nullptr;
+            p.inflight = false;
+            p.loading = false;
+            cv_.notify_all();
+            return d;
         }
         void* dptr = alloc(lk, bytes);  // may release mu_ for a while
         if (dptr == nullptr) {
-            lk.unlock();
-            freed.run();
             return nullptr;  // too big / all pinned: caller demand path
         }
-        if (table_.contains(host)) {
-            // Another thread took this host pointer while mu_ was
-            // released: give back this page and use the demand copy
+        PageKey other = want;
+        if (table_.contains(want) || cover_locked(host, bytes, other)) {
+            // Another thread put a page that serves this call while mu_
+            // was released: give back this one and use the demand copy
             // for this call (rare: two first uses at once).
             used_ -= bytes;
             note_used();
-            freed.ptrs.push_back(dptr);
             lk.unlock();
-            freed.run();
+            cudaFree(dptr);
             return nullptr;
         }
         upload_bytes_ += bytes;
         misses_++;
         Page fresh{dptr, bytes, now, 1, nullptr, false};
         fresh.loading = true;
-        table_.emplace(host, fresh);
+        insert_locked(want, fresh);
         lk.unlock();
-        freed.run();
         // The upload runs with mu_ released (i#1751), so other threads'
         // acquires of resident weights do not wait behind it.
         const bool ok = upload(dptr, host, bytes);
         lk.lock();
-        const auto it = table_.find(host);  // reset waits for loading
+        const auto it = table_.find(want);  // reset waits for loading
         if (!ok) {
             // Erase the page and wake its waiters: they miss and take
             // their demand copy, never a page without its bytes.
             if (it != table_.end() && it->second.dptr == dptr) {
                 used_ -= bytes;
                 note_used();
-                table_.erase(it);
+                erase_locked(it);
             }
             cv_.notify_all();
             lk.unlock();
@@ -3567,6 +3577,7 @@ class WeightPool {
             it->second.loading = false;
         }
         cv_.notify_all();
+        pinned = want;
         return dptr;
     }
 
@@ -3578,32 +3589,27 @@ class WeightPool {
             init_budget();
         }
         const std::uint64_t now = ++clock_;
-        Retire freed;
-        if (auto it = table_.find(host); it != table_.end()) {
-            if (it->second.bytes == bytes) {
-                it->second.last_use = now;  // resident / in flight
-                return;
-            }
-            if (it->second.pins != 0 || it->second.loading) {
-                return;  // in use; let a later acquire refresh it
-            }
-            freed.add(it->second);  // recycled address: drop stale
-            used_ -= it->second.bytes;
-            note_used();
-            table_.erase(it);
+        const PageKey want{host, bytes};
+        // Resident or in flight, as the exact page or a bigger one of
+        // the same pointer (i#1769): only refresh its LRU stamp.
+        if (PageKey k = want;
+            table_.contains(k) || cover_locked(host, bytes, k)) {
+            table_.at(k).last_use = now;
+            return;
         }
         ensure_stream();
         void* dptr = alloc(lk, bytes);  // may release mu_ for a while
-        if (dptr == nullptr || table_.contains(host)) {
+        PageKey other = want;
+        if (dptr == nullptr || table_.contains(want) ||
+            cover_locked(host, bytes, other)) {
             // No room now (matvec will demand-load it), or another
-            // thread took this host pointer while mu_ was released.
+            // thread put a page that serves it while mu_ was released.
             if (dptr != nullptr) {
                 used_ -= bytes;
                 note_used();
-                freed.ptrs.push_back(dptr);
+                lk.unlock();
+                cudaFree(dptr);
             }
-            lk.unlock();
-            freed.run();
             return;
         }
         // Reserved as loading, then the copy is queued with mu_
@@ -3611,10 +3617,9 @@ class WeightPool {
         // host while it stages.
         Page fresh{dptr, bytes, now, 0, nullptr, false};
         fresh.loading = true;
-        table_.emplace(host, fresh);
+        insert_locked(want, fresh);
         const cudaStream_t stream = stream_;
         lk.unlock();
-        freed.run();
         cudaEvent_t ev = nullptr;
         bool queued = false;
         if (stream != nullptr &&
@@ -3641,11 +3646,11 @@ class WeightPool {
             ok = upload(dptr, host, bytes);
         }
         lk.lock();
-        Page& p = table_.at(host);  // loading: nobody erases it
+        Page& p = table_.at(want);  // loading: nobody erases it
         if (!ok) {
             used_ -= bytes;
             note_used();
-            table_.erase(host);
+            erase_locked(table_.find(want));
             cv_.notify_all();
             lk.unlock();
             cudaFree(dptr);
@@ -3659,29 +3664,37 @@ class WeightPool {
         cv_.notify_all();
     }
 
-    void release(const void* host) {
+    /** Unpins the page acquire() pinned. @param pinned acquire()'s key. */
+    void release(const PageKey& pinned) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (auto it = table_.find(host);
+        if (auto it = table_.find(pinned);
             it != table_.end() && it->second.pins > 0) {
             it->second.pins--;
         }
     }
 
-    /** Frees `host`'s page now (Ops.evict). A pinned page stays; LRU
-     *  frees it later. */
+    /** Frees every page of `host` now, of any size (Ops.evict). A
+     *  pinned or loading page stays; LRU frees it later. */
     void drop(const void* host) {
         std::unique_lock<std::mutex> lk(mu_);
-        auto it = table_.find(host);
-        if (it == table_.end() || it->second.pins != 0 ||
-            it->second.loading) {
+        const auto h = by_host_.find(host);
+        if (h == by_host_.end()) {
             return;
         }
         Retire freed;
-        freed.add(it->second);  // its copy waited on before the free
-        used_ -= it->second.bytes;
+        const std::vector<std::size_t> sizes = h->second;  // erase edits it
+        for (const std::size_t b : sizes) {
+            const auto it = table_.find(PageKey{host, b});
+            if (it == table_.end() || it->second.pins != 0 ||
+                it->second.loading) {
+                continue;
+            }
+            freed.add(it->second);  // its copy waited on before the free
+            used_ -= it->second.bytes;
+            drops_++;
+            erase_locked(it);
+        }
         note_used();
-        drops_++;
-        table_.erase(it);
         lk.unlock();
         freed.run();
     }
@@ -3706,15 +3719,25 @@ class WeightPool {
         if (table_.empty()) {
             return;
         }
-        const auto lo = reinterpret_cast<std::uintptr_t>(p);
-        const std::uintptr_t hi = lo + n;
-        const auto in_range = [&](const void* k) {
-            const auto h = reinterpret_cast<std::uintptr_t>(k);
-            return h >= lo && h < hi;
+        const auto* lo = static_cast<const char*>(p);
+        const char* hi = lo + n;
+        // The pages whose pointer lies in [lo, hi), through the ordered
+        // index: O(log n + pages in range) per unmap (i#1769).
+        const auto range_keys = [&] {
+            std::vector<PageKey> keys;
+            for (auto h = by_host_.lower_bound(lo);
+                 h != by_host_.end() &&
+                 static_cast<const char*>(h->first) < hi;
+                 ++h) {
+                for (const std::size_t b : h->second) {
+                    keys.push_back(PageKey{h->first, b});
+                }
+            }
+            return keys;
         };
         cv_.wait(lk, [&] {
-            for (const auto& [host, pg] : table_) {
-                if (pg.loading && in_range(host)) {
+            for (const PageKey& k : range_keys()) {
+                if (table_.at(k).loading) {
                     return false;
                 }
             }
@@ -3722,16 +3745,13 @@ class WeightPool {
         });
         bool pinned = false;
         Retire freed;
-        for (auto it = table_.begin(); it != table_.end();) {
-            if (!in_range(it->first)) {
-                ++it;
-                continue;
-            }
+        for (const PageKey& k : range_keys()) {
+            const auto it = table_.find(k);
             pinned = pinned || it->second.pins != 0;
             freed.add(it->second);  // its copy waited on before the free
             used_ -= it->second.bytes;
             drops_++;
-            it = table_.erase(it);
+            erase_locked(it);
         }
         note_used();
         lk.unlock();
@@ -3924,6 +3944,7 @@ class WeightPool {
             freed.add(pg);
         }
         table_.clear();
+        by_host_.clear();
         cv_.notify_all();  // waiters see their page gone and miss
         freed.run();  // under mu_: reset is a test call, not a hot path
         used_ = 0;
@@ -4209,7 +4230,7 @@ class WeightPool {
         used_ -= victim->second.bytes;
         note_used();
         evictions_++;
-        table_.erase(victim);
+        erase_locked(victim);
         return true;
     }
 
@@ -4221,7 +4242,55 @@ class WeightPool {
                    std::memory_order_relaxed);
     }
 
-    std::unordered_map<const void*, Page> table_;
+    using Table = std::unordered_map<PageKey, Page, PageKeyHash>;
+    Table table_;
+    /** The sizes each host pointer has pages of (i#1769), ordered by
+     *  pointer so release_range walks only its range; kept beside
+     *  table_ by insert_locked and erase_locked. */
+    std::map<const void*, std::vector<std::size_t>> by_host_;
+
+    void insert_locked(const PageKey& k, const Page& pg) {
+        table_.emplace(k, pg);
+        by_host_[k.host].push_back(k.bytes);
+    }
+
+    void erase_locked(Table::iterator it) {
+        const PageKey k = it->first;
+        table_.erase(it);
+        const auto h = by_host_.find(k.host);
+        std::erase(h->second, k.bytes);
+        if (h->second.empty()) {
+            by_host_.erase(h);
+        }
+    }
+
+    /**
+     * Finds a page of `host` with more than `bytes`, to serve a row view
+     * of that weight: the smallest such (i#1769). Right because a page
+     * is a byte copy of its host buffer (upload() is one cudaMemcpy, no
+     * repack), and a weight's rows are contiguous, so its first `bytes`
+     * are the view's rows. A type repacked at upload must not be served
+     * here.
+     * @param k Takes the page's key when one is found.
+     * @returns Whether one was found.
+     */
+    bool cover_locked(const void* host, std::size_t bytes, PageKey& k) const {
+        const auto h = by_host_.find(host);
+        if (h == by_host_.end()) {
+            return false;
+        }
+        std::size_t best = 0;
+        for (const std::size_t b : h->second) {
+            if (b > bytes && (best == 0 || b < best)) {
+                best = b;
+            }
+        }
+        if (best == 0) {
+            return false;
+        }
+        k = PageKey{host, best};
+        return true;
+    }
     cudaStream_t stream_ = nullptr;
     int device_ = -1;  // device the pool bound to (i#24, bind_check_locked)
     std::size_t budget_ = 0;
@@ -4564,8 +4633,8 @@ void launch_kernel(Kind kind, const void* dw,
  */
 class WeightLease {
   public:
-    WeightLease(const void* host, std::size_t bytes) : host_(host) {
-        dev_ = pool().acquire(host, bytes);
+    WeightLease(const void* host, std::size_t bytes) {
+        dev_ = pool().acquire(host, bytes, pinned_);
         pooled_ = dev_ != nullptr;
         if (!pooled_ && demand_.alloc(bytes) &&
             cuda_ok(cudaMemcpy(demand_.p, host, bytes,
@@ -4575,7 +4644,7 @@ class WeightLease {
     }
     ~WeightLease() {
         if (pooled_) {
-            pool().release(host_);
+            pool().release(pinned_);
         }
     }
     WeightLease(const WeightLease&) = delete;
@@ -4585,7 +4654,7 @@ class WeightLease {
     const void* get() const { return dev_; }
 
   private:
-    const void* host_;
+    PageKey pinned_;  ///< the page acquire() pinned (i#1769)
     const void* dev_ = nullptr;
     bool pooled_ = false;
     DevBuf demand_;
@@ -5701,9 +5770,10 @@ void cuda_set_device(int ordinal) {
 
 namespace {
 
-/** Weights pinned by cuda_dev_matvec since the last cuda_dev_finish. */
-std::vector<const void*>& dev_pins() {
-    thread_local std::vector<const void*> pins;
+/** The pool pages cuda_dev_matvec pinned since the last
+ *  cuda_dev_finish, by the key each acquire pinned (i#1769). */
+std::vector<PageKey>& dev_pins() {
+    thread_local std::vector<PageKey> pins;
     return pins;
 }
 
@@ -5770,8 +5840,9 @@ const void* dev_weight(const Mat& w, std::size_t bytes) {
     if (bytes == 0) {
         return nullptr;
     }
-    if (const void* dw = pool().acquire(w.data, bytes)) {
-        dev_pins().push_back(w.data);
+    PageKey pinned;
+    if (const void* dw = pool().acquire(w.data, bytes, pinned)) {
+        dev_pins().push_back(pinned);
         return dw;
     }
     void* p = dev_demand().get(bytes);
@@ -5966,9 +6037,10 @@ bool cuda_dev_download(float* h, const float* d, std::size_t n) {
 
 const float* cuda_dev_const(const float* h, std::size_t n) {
     ensure_device();
-    const void* p = pool().acquire(h, n * sizeof(float));
+    PageKey pinned;
+    const void* p = pool().acquire(h, n * sizeof(float), pinned);
     if (p != nullptr) {
-        dev_pins().push_back(h);
+        dev_pins().push_back(pinned);
     }
     return static_cast<const float*>(p);
 }
@@ -6137,8 +6209,8 @@ bool cuda_dev_kv_scatter(const float* dk, const float* dv,
 bool cuda_dev_finish() {
     const bool ok = sync_counted();
     prof_poll();  // after the sync: every span of the step is done
-    for (const void* p : dev_pins()) {
-        pool().release(p);
+    for (const PageKey& k : dev_pins()) {
+        pool().release(k);
     }
     dev_pins().clear();
     // After the sync, so its cudaFree waits for nothing; the room goes

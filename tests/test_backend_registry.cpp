@@ -3,6 +3,8 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <random>
 #include <span>
@@ -16,6 +18,7 @@
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
 #include "locus/sys/features.hpp"
+#include "locus/sys/mmap_file.hpp"
 
 using namespace locus::backend;
 
@@ -1960,6 +1963,108 @@ TEST_CASE("cuda pool shares one upload among first users",
         CHECK(cuda_pool_resident().first == 1);
         CHECK(cuda_pool_uploaded() - before == w.size());
     }
+}
+
+// i#1769: pages are keyed by (pointer, bytes). A row view (the same
+// pointer, fewer bytes) is served by a resident bigger page of that
+// pointer with no upload; with only the view resident, the whole weight
+// gets a page of its own. Alternating the two (Janus's one-row forward
+// beside the chat head) uploads nothing after the first round, and
+// cuda_evict frees every page of the pointer.
+TEST_CASE("cuda pool serves a row view from the whole weight's page",
+          "[backend][cuda]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    const std::uint32_t rows = 256, cols = 2048;
+    const auto w = random_q8(rows, cols, 17690);
+    const std::size_t row_bytes = std::size_t{cols / 32} * 34;
+    const std::vector<float> x(cols, 0.5f);
+    const Mat full{locus::gguf::TensorType::kQ8_0, w.data(), rows, cols};
+    const Mat view{locus::gguf::TensorType::kQ8_0, w.data(), 1, cols};
+    PoolCase pc;
+    float* dx = pc.make(cols);
+    float* dfull = pc.make(rows);
+    float* dview = pc.make(1);
+    REQUIRE(dx != nullptr);
+    REQUIRE(dfull != nullptr);
+    REQUIRE(dview != nullptr);
+    REQUIRE(cuda_dev_upload(dx, x.data(), x.size()));
+    cuda_pool_reset();
+    const auto want = dev_matvec_once(full, dx, dfull);
+    REQUIRE(want.size() == rows);
+    SECTION("the whole weight first: the view takes its page") {
+        const std::uint64_t up = cuda_pool_uploaded();
+        for (int round = 0; round < 3; ++round) {
+            const auto one = dev_matvec_once(view, dx, dview);
+            REQUIRE(one.size() == 1);
+            CHECK(one[0] == want[0]);
+            CHECK(dev_matvec_once(full, dx, dfull) == want);
+        }
+        CHECK(cuda_pool_resident().first == 1);  // one page serves both
+        CHECK(cuda_pool_uploaded() == up);       // the view uploaded none
+    }
+    SECTION("the view first: each gets its page, uploaded once") {
+        cuda_pool_reset();
+        const std::uint64_t up = cuda_pool_uploaded();
+        for (int round = 0; round < 3; ++round) {
+            const auto one = dev_matvec_once(view, dx, dview);
+            REQUIRE(one.size() == 1);
+            CHECK(one[0] == want[0]);
+            CHECK(dev_matvec_once(full, dx, dfull) == want);
+        }
+        // Round 1: the view's page (one row), then the whole weight's;
+        // later rounds find the whole page for both.
+        CHECK(cuda_pool_resident().first == 2);
+        CHECK(cuda_pool_uploaded() - up == row_bytes + w.size());
+        // cuda_evict frees every page of the pointer, both sizes.
+        cuda_evict(full);
+        CHECK(cuda_pool_resident() ==
+              std::pair<std::size_t, std::size_t>{0, 0});
+    }
+}
+
+// i#1769: a model file going away (its unmap hook, release_range) frees
+// every page of every pointer in its range, the view pages included,
+// and no page outside it.
+TEST_CASE("cuda pool frees a file's pages of every size when it unmaps",
+          "[backend][cuda]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    const std::uint32_t rows = 128, cols = 1024;
+    const auto bytes = random_q8(rows, cols, 17691);
+    const std::string path =
+        (std::filesystem::temp_directory_path() / "locus_i1769_pool.bin")
+            .string();
+    {
+        std::ofstream f(path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(bytes.data()),
+                static_cast<std::streamsize>(bytes.size()));
+    }
+    const auto other = random_q8(rows, cols, 17692);  // heap, not mapped
+    const std::vector<float> x(cols, 0.25f);
+    PoolCase pc;
+    float* dx = pc.make(cols);
+    float* dy = pc.make(rows);
+    REQUIRE(dx != nullptr);
+    REQUIRE(dy != nullptr);
+    REQUIRE(cuda_dev_upload(dx, x.data(), x.size()));
+    cuda_pool_reset();
+    const Mat kept{locus::gguf::TensorType::kQ8_0, other.data(), rows, cols};
+    REQUIRE(!dev_matvec_once(kept, dx, dy).empty());
+    {
+        locus::sys::MappedFile mf(path);
+        const std::byte* base = mf.bytes().data();
+        const Mat view{locus::gguf::TensorType::kQ8_0, base, 1, cols};
+        const Mat full{locus::gguf::TensorType::kQ8_0, base, rows, cols};
+        REQUIRE(!dev_matvec_once(view, dx, dy).empty());  // its own page
+        REQUIRE(!dev_matvec_once(full, dx, dy).empty());  // and the whole
+        CHECK(cuda_pool_resident().first == 3);
+    }  // unmapped here: the hook frees the file's two pages
+    CHECK(cuda_pool_resident().first == 1);  // the heap weight's page
+    CHECK(cuda_pool_resident().second == other.size());
+    std::filesystem::remove(path);
 }
 
 // i#1407: a model a little over the 80% budget, on a card that holds it
