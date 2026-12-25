@@ -610,6 +610,15 @@ class VulkanContext {
     bool staging_failed(Buffer b) const;
 
     /**
+     * Test seam (i#1814).
+     * @returns The range a VK_WHOLE_SIZE binding of `b` covers.
+     */
+    std::size_t bound_range_for_test(Buffer b) const;
+
+    /** @returns Whether the opened device is a CPU driver (llvmpipe). */
+    bool cpu_device() const;
+
+    /**
      * @returns Whether batches can carry GPU timestamps (device time):
      *     every batch under LOCUS_VK_PROFILE, else about 1 in 16.
      */

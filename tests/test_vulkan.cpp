@@ -868,17 +868,34 @@ TEST_CASE("vulkan matvec validates sizes", "[vulkan]") {
                       std::runtime_error);
 }
 
+TEST_CASE("vulkan buffers bind past their bytes by the tail slack",
+          "[vulkan]") {
+    if (!VulkanContext::available()) {
+        SKIP("no usable Vulkan device / kernels not built");
+    }
+    // i#1814: llvmpipe misreads a 16-byte load ending at a buffer's
+    // last byte, so no binding may end at the data's last byte.
+    VulkanContext ctx;
+    using locus::backend::MemKind;
+    for (const MemKind kind : {MemKind::kScratch, MemKind::kWeights}) {
+        auto b = ctx.create_buffer(3024, kind);
+        CHECK(ctx.bound_range_for_test(b) ==
+              VulkanContext::bound_bytes(3024));
+        ctx.destroy_buffer(b);
+    }
+}
+
 TEST_CASE("vulkan memory_available drops as buffers are allocated",
           "[vulkan]") {
     if (!VulkanContext::available()) {
         SKIP("no usable Vulkan device / kernels not built");
     }
-    if (VulkanContext::devices().front().type == "cpu") {
+    VulkanContext ctx;
+    if (ctx.cpu_device()) {
         // i#1814: llvmpipe's heap usage is system memory and does not
         // move for a buffer whose pages are not touched.
         SKIP("a CPU Vulkan driver's budget does not track allocations");
     }
-    VulkanContext ctx;
     REQUIRE(ctx.memory_available() > 0);
     // memory_used, not memory_available: on a UMA device the budget
     // follows system free memory, so another process freeing memory
@@ -983,6 +1000,9 @@ TEST_CASE("vulkan import_host reads host memory in place", "[vulkan]") {
         auto b = ctx.import_host(src, n * 4, n * 4);
         REQUIRE(b.impl != nullptr);
         REQUIRE(ctx.mapped(b) == src);
+        // Its binding runs past the tensor by the tail slack (i#1814).
+        REQUIRE(ctx.bound_range_for_test(b) >=
+                VulkanContext::bound_bytes(n * 4));
         // A kernel reads it through the descriptor offset: element 0
         // is src[0], not the 256-aligned word below it.
         auto out = ctx.create_buffer(n * 4);
@@ -1004,6 +1024,10 @@ TEST_CASE("vulkan import_host reads host memory in place", "[vulkan]") {
     // (the caller then copies).
     auto* tail = base + span - 64;
     REQUIRE(ctx.import_host(tail, 128, 64).impl == nullptr);
+    // So is a tensor whose tail slack would: it ends 8 bytes before
+    // the last mapped byte.
+    auto* near = base + span - 72;
+    REQUIRE(ctx.import_host(near, 64, 64).impl == nullptr);
     munmap(map, span);
 }
 

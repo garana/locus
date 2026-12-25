@@ -1266,6 +1266,10 @@ struct VulkanContext::Impl {
          *  it (an import binds buf below the tensor, at the memory
          *  alignment, and starts here). */
         VkDeviceSize desc_off = 0;
+        /** buf's size past desc_off: what a VK_WHOLE_SIZE binding
+         *  covers, at least VulkanContext::bound_bytes of the asked
+         *  size (i#1814). */
+        VkDeviceSize range = 0;
         /** mem is device-local, not mappable (split_memory weights). */
         bool local = false;
         /** While a local buffer's first copy is not recorded: the
@@ -1971,6 +1975,7 @@ struct VulkanContext::Impl {
             return HostBuffer{};
         }
         b.stage_bytes = size;
+        b.range = VulkanContext::bound_bytes(size);
         staged_bytes += size;
         stage_peak = std::max(stage_peak, staged_bytes);
         local_allocated += b.bytes;
@@ -2180,6 +2185,7 @@ struct VulkanContext::Impl {
         bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         check(vkCreateBuffer(device, &bci, nullptr, &b.buf),
               "create buffer");
+        b.range = bci.size;
         try {
             fill_buffer(b, size, kind);
         } catch (...) {
@@ -2290,8 +2296,10 @@ struct VulkanContext::Impl {
         const std::uintptr_t base = p / import_align * import_align;
         const std::uintptr_t end =
             (p + mapped + import_align - 1) / import_align * import_align;
-        if (p + bytes > end) {
-            return b;  // the padding would reach an unmapped page
+        if (p + VulkanContext::bound_bytes(bytes) > end) {
+            // The padding or the tail slack (i#1814) would reach an
+            // unmapped page: the caller copies instead.
+            return b;
         }
         auto props_fn =
             reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
@@ -2330,9 +2338,9 @@ struct VulkanContext::Impl {
         const VkDeviceSize bind = off / req.alignment * req.alignment;
         const VkDeviceSize rem = off - bind;
         if (req.alignment <= 256) {
-            // Now the alignment is known: exactly rem + bytes.
+            // Now the alignment is known: rem + bytes and the slack.
             vkDestroyBuffer(device, b.buf, nullptr);
-            bci.size = rem + bytes;
+            bci.size = rem + VulkanContext::bound_bytes(bytes);
             if (vkCreateBuffer(device, &bci, nullptr, &b.buf) !=
                 VK_SUCCESS) {
                 return HostBuffer{};
@@ -2379,6 +2387,7 @@ struct VulkanContext::Impl {
         b.imported = true;
         b.kind = MemKind::kMapped;
         b.desc_off = rem;
+        b.range = bci.size - rem;
         gpu_metrics(GpuApi::kVulkan)
             .add_bytes(b.kind, static_cast<std::int64_t>(b.bytes));
         return b;
@@ -2555,6 +2564,17 @@ bool VulkanContext::device_local(Buffer b) const {
 
 bool VulkanContext::staging_failed(Buffer b) const {
     return static_cast<const Impl::HostBuffer*>(b.impl)->staging_failed;
+}
+
+std::size_t VulkanContext::bound_range_for_test(Buffer b) const {
+    return static_cast<std::size_t>(
+        static_cast<const Impl::HostBuffer*>(b.impl)->range);
+}
+
+bool VulkanContext::cpu_device() const {
+    VkPhysicalDeviceProperties p{};
+    vkGetPhysicalDeviceProperties(impl_->phys, &p);
+    return p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
 }
 
 void VulkanContext::fail_staging_for_test(int n) {
@@ -3194,6 +3214,10 @@ void VulkanContext::set_max_groups_for_test(std::array<std::uint32_t, 3>) {
 bool VulkanContext::device_local_weights() const { no_kernels(); }
 bool VulkanContext::device_local(Buffer) const { no_kernels(); }
 bool VulkanContext::staging_failed(Buffer) const { no_kernels(); }
+std::size_t VulkanContext::bound_range_for_test(Buffer) const {
+    no_kernels();
+}
+bool VulkanContext::cpu_device() const { no_kernels(); }
 void VulkanContext::fail_staging_for_test(int) { no_kernels(); }
 void VulkanContext::set_stage_cap_for_test(std::size_t) { no_kernels(); }
 std::size_t VulkanContext::stage_cap() const { no_kernels(); }
