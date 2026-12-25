@@ -1667,13 +1667,25 @@ constexpr std::uint32_t kAttnPartBlocks = 256;
 /** The cap in use (vulkan_set_attn_part_blocks; tests only). */
 std::atomic<std::uint32_t> attn_part_blocks{kAttnPartBlocks};
 
-/** vulkan_attn_block at the cap in use. */
+/**
+ * vulkan_attn_block at the cap in use, also kept within a storage
+ * binding of `limit_bytes` (the device's maxStorageBufferRange less
+ * the buffer slack: 128 MiB on llvmpipe, under the 1 GiB cap; i#1818).
+ */
 std::uint32_t attn_block(std::uint32_t n, std::uint32_t heads,
-                         std::uint32_t n_pos) {
+                         std::uint32_t n_pos,
+                         std::uint64_t limit_bytes = UINT64_MAX) {
     const std::size_t per = std::size_t{heads} * n_pos;
+    std::size_t cap = attn_scratch_floats.load();
+    if (limit_bytes != UINT64_MAX) {
+        const std::uint64_t room =
+            limit_bytes > VulkanContext::kBufferSlack
+                ? limit_bytes - VulkanContext::kBufferSlack
+                : 0;
+        cap = std::min<std::size_t>(cap, static_cast<std::size_t>(room / 4));
+    }
     return static_cast<std::uint32_t>(std::clamp<std::size_t>(
-        attn_scratch_floats.load() / std::max<std::size_t>(per, 1), 1,
-        std::max(n, 1u)));
+        cap / std::max<std::size_t>(per, 1), 1, std::max(n, 1u)));
 }
 
 /**
@@ -1839,7 +1851,8 @@ void rec_attn_gqa(State& s, const PagedPool& pp, VulkanContext::Buffer q,
         return;
     }
     const std::uint32_t n_kv = heads / group;
-    const std::uint32_t mb = attn_block(n, heads, n_pos);
+    const std::uint32_t mb =
+        attn_block(n, heads, n_pos, s.ctx.max_storage_range());
     for (std::uint32_t t0 = 0; t0 < n; t0 += mb) {
         // Queries t0 .. t0 + m - 1 see positions [0, np).
         const std::uint32_t m = std::min(mb, n - t0);
@@ -1906,7 +1919,8 @@ void rec_attn_mla(State& s, const PagedPool& pp, VulkanContext::Buffer q,
     // Query sub-blocks as rec_attn_gqa: tokens t0 .. t0 + m - 1 are
     // rows t0 * heads .. of q_abs / q / lat and see positions [0, np).
     const std::uint32_t qw = nope + rope_d;
-    const std::uint32_t mb = attn_block(n, heads, n_pos);
+    const std::uint32_t mb =
+        attn_block(n, heads, n_pos, s.ctx.max_storage_range());
     for (std::uint32_t t0 = 0; t0 < n; t0 += mb) {
         const std::uint32_t m = std::min(mb, n - t0);
         const std::uint32_t np = base + t0 + m;
@@ -1967,8 +1981,9 @@ bool vulkan_prefill_f16() {
 }
 
 std::uint32_t vulkan_attn_block(std::uint32_t n, std::uint32_t heads,
-                                std::uint32_t n_pos) {
-    return attn_block(n, heads, n_pos);
+                                std::uint32_t n_pos,
+                                std::uint64_t limit_bytes) {
+    return attn_block(n, heads, n_pos, limit_bytes);
 }
 
 void vulkan_set_attn_scratch_floats(std::size_t floats) {

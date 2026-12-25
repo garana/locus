@@ -851,6 +851,42 @@ TEST_CASE("vulkan prefill attention sub-blocks fit the scratch cap",
     }
 }
 
+// i#1818: the score scratch also fits one storage binding of the
+// device's maxStorageBufferRange (llvmpipe 128 MiB, under the 1 GiB
+// cap): each sub-block's bound range (its floats plus the buffer
+// slack) stays within the limit.
+TEST_CASE("vulkan prefill attention sub-blocks fit the storage limit",
+          "[vulkan]") {
+    using locus::backend::vulkan_attn_block;
+    using locus::backend::vk::VulkanContext;
+    struct Shape {
+        std::uint32_t n, heads, n_pos;
+        std::uint64_t limit;
+    };
+    for (const Shape c :
+         {Shape{2048, 32, 4096, std::uint64_t{128} << 20},
+          Shape{512, 14, 32768, std::uint64_t{128} << 20},
+          Shape{64, 8, 4096, std::uint64_t{1} << 20},
+          Shape{1, 64, 1u << 20, std::uint64_t{128} << 20}}) {
+        const std::uint32_t m =
+            vulkan_attn_block(c.n, c.heads, c.n_pos, c.limit);
+        const std::uint64_t row = std::uint64_t{c.heads} * c.n_pos * 4;
+        INFO("n " << c.n << " heads " << c.heads << " n_pos " << c.n_pos
+                  << " limit " << c.limit);
+        REQUIRE(m >= 1);
+        REQUIRE(m <= c.n);
+        if (VulkanContext::bound_bytes(row) <= c.limit) {
+            REQUIRE(VulkanContext::bound_bytes(m * row) <= c.limit);
+        }
+        if (m < c.n && m > 1) {
+            // The largest block that fits.
+            REQUIRE(VulkanContext::bound_bytes((m + 1) * row) > c.limit);
+        }
+        // Without a limit, the 1 GiB cap alone decides, as before.
+        CHECK(vulkan_attn_block(c.n, c.heads, c.n_pos) >= m);
+    }
+}
+
 TEST_CASE("vulkan f16 prefill staging tracks the f32 prefill",
           "[e2e][vulkan]") {
     if (!locus::backend::vulkan_backend_usable()) {
