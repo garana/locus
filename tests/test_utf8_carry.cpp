@@ -50,7 +50,11 @@ TEST_CASE("Utf8Carry joins 2, 3 and 4 byte characters split anywhere",
             } else {
                 CHECK(first == text.substr(0, cut));
             }
-            CHECK(first + c.push(text.substr(cut)) + c.flush() == text);
+            // push before flush: in one + chain their order is
+            // unspecified (GCC runs flush first).
+            const std::string second = c.push(text.substr(cut));
+            const std::string tail = c.flush();
+            CHECK(first + second + tail == text);
         }
         Utf8Carry c;
         std::string joined;
