@@ -228,14 +228,17 @@ void make_state();
  *     caller is about to use it anyway, and the limit must be known.
  *     That only happens from a caller that holds no lock: the forwards
  *     and the MoE route call state() before they check, so their slot
- *     is set. If the device cannot start, state() throws here, as the
- *     caller's own state() would; callers run only with the Vulkan
- *     backend picked.
+ *     is set. With no usable Vulkan device (a CPU-only run, a test
+ *     asking vulkan_forward_supported), no State is made and the answer
+ *     is true, as before: nothing can bind then.
  */
 bool gpu_bytes_fit(std::uint64_t bytes) {
     const int d = current_device();
     std::uint64_t lim = g_bind_limit[d].load(std::memory_order_relaxed);
     if (lim == 0) {
+        if (!vulkan_backend_usable()) {
+            return true;  // no device: nothing will bind (a CPU-only run)
+        }
         make_state();
         lim = g_bind_limit[d].load(std::memory_order_relaxed);
     }
