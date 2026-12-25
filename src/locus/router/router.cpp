@@ -1555,12 +1555,15 @@ void Router::handle(const http::Request& req, http::ServerResponse& res,
         // Released when the request is done here, or when the stream
         // provider that holds it is gone; it also adds the wall time.
         const auto t0 = std::chrono::steady_clock::now();
+        // The time goes on before the slot is released: with inflight
+        // above 0 the slot cannot be reused, so the time lands on this
+        // instance's counter, not a new one's.
         std::shared_ptr<void> guard(nullptr, [&slot, t0](void*) {
-            --slot.inflight;
             slot.busy_ns += static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - t0)
                     .count());
+            --slot.inflight;
         });
         std::shared_ptr<http::Client> client = take(p);
         const bool media = rt.kind == Kind::kImage ||
