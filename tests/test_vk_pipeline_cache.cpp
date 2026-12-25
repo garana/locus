@@ -292,9 +292,10 @@ TEST_CASE("vk pipeline cache: a context saves, then loads, its pipelines",
         CHECK(warm.pipeline_cache_loaded());
         CHECK_FALSE(warm.pipeline_cache_saved());  // nothing new
     }
-    // One UUID byte changed: ignored, and written again.
+    // One UUID byte changed: ignored, and written again. A driver may
+    // save only the 32-byte header (llvmpipe does); the UUID is in it.
     std::vector<std::uint8_t> d = read_pipeline_cache(files[0]);
-    REQUIRE(d.size() > 32);
+    REQUIRE(d.size() >= 32);
     d[16] ^= 0xff;
     {
         std::ofstream(files[0], std::ios::binary | std::ios::trunc)
