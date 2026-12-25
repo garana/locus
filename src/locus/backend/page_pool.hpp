@@ -1129,7 +1129,14 @@ class PagePool {
         lk.lock();
         mapped = m ? 1 : 0;
         if (dev_.map_gen() != g) {
-            return;  // the answer may be stale: use it for this call only
+            // The answer may be stale: use it for this call only, not
+            // cached. Safe, with no retry: the only way this call makes a
+            // page for bytes no longer mapped is a caller reading a
+            // weight while its own file is being unmapped, which is
+            // already a use after unmap (the upload reads the gone
+            // bytes). Any other map or unmap only moves the generation,
+            // and the unmap hook drops that file's pages as before.
+            return;
         }
         if (g != verdicts_gen_ || verdicts_.size() >= kMaxVerdicts) {
             verdicts_.clear();
