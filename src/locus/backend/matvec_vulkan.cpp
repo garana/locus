@@ -2023,7 +2023,8 @@ float* vulkan_alloc_kv(std::size_t n_floats) {
     // offsets. A pool past maxStorageBufferRange (a uint32_t, so also
     // past any 2^32 offset) gets nullptr: make_cache then keeps the KV
     // in host memory and the forwards decline to the per-op path
-    // (i#1673).
+    // (i#1673). Binding the pool per layer (offset + range) would make
+    // the limit per binding, so a larger pool could stay on the GPU.
     const std::uint64_t bytes = std::uint64_t{n_floats} * 4;
     const std::uint64_t limit = s.ctx.max_storage_range();
     if (bytes > limit) {
