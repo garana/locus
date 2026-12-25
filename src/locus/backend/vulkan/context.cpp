@@ -441,6 +441,10 @@ void check(VkResult r, const char* what) {
  */
 std::atomic<std::uint32_t> g_validation_errors{0};
 
+/** set_row_groups_z_for_test's value (0: the default), read when a
+ *  context builds its pipelines. */
+std::atomic<std::uint32_t> g_row_groups_z_for_test{0};
+
 /**
  * Debug-messenger callback: counts error-severity messages (a
  * GPU-assisted out-of-bounds buffer access is reported as an error)
@@ -1211,6 +1215,9 @@ struct VulkanContext::Impl {
     /** The limit vulkan_alloc_kv checks: dev_storage_range, or lower
      *  in a test (i#1673). */
     std::uint64_t max_storage_range = std::uint64_t{1} << 27;
+    /** The matvec shaders' ROW_GROUPS_Z (i#1770): min(32768, the x
+     *  limit), or the test value, fixed when the pipelines are built. */
+    std::uint32_t row_groups_z = 32768;
     std::string device_name;  ///< VkPhysicalDeviceProperties::deviceName
     std::uint32_t vendor_id = 0;  ///< VkPhysicalDeviceProperties::vendorID
     /** Whether the matmul smaller-tile step-down has been logged. */
@@ -1697,6 +1704,9 @@ struct VulkanContext::Impl {
             max_groups = dev_groups;
             dev_storage_range = pp.limits.maxStorageBufferRange;
             max_storage_range = dev_storage_range;
+            const std::uint32_t rgz = g_row_groups_z_for_test.load();
+            row_groups_z =
+                std::min(rgz != 0 ? rgz : 32768u, dev_groups[0]);
             device_name = pp.deviceName;
             vendor_id = pp.vendorID;
             const char* e = std::getenv("LOCUS_VK_MATMUL_PREFETCH");
@@ -1839,17 +1849,25 @@ struct VulkanContext::Impl {
         cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         cpci.stage.module = sm;
         cpci.stage.pName = "main";
-        // matmul.comp's constant 0 (other shaders declare none).
-        const VkBool32 prefetch = matmul_prefetch ? VK_TRUE : VK_FALSE;
-        const VkSpecializationMapEntry spec_entry{0, 0, sizeof(VkBool32)};
+        // matmul.comp's constant 0, and the matvec shaders' constant 1
+        // (ROW_GROUPS_Z, i#1770). An entry for a constant a shader does
+        // not declare has no effect (Vulkan spec), so every pipeline
+        // gets constant 1.
+        struct {
+            VkBool32 prefetch;
+            std::uint32_t row_groups_z;
+        } const spec_data{matmul_prefetch ? VK_TRUE : VK_FALSE,
+                          row_groups_z};
+        const VkSpecializationMapEntry spec_entries[2] = {
+            {0, 0, sizeof(VkBool32)},
+            {1, sizeof(VkBool32), sizeof(std::uint32_t)}};
+        const bool matmul = std::string_view(kd.name).starts_with("matmul_");
         VkSpecializationInfo spec{};
-        if (std::string_view(kd.name).starts_with("matmul_")) {
-            spec.mapEntryCount = 1;
-            spec.pMapEntries = &spec_entry;
-            spec.dataSize = sizeof(prefetch);
-            spec.pData = &prefetch;
-            cpci.stage.pSpecializationInfo = &spec;
-        }
+        spec.mapEntryCount = matmul ? 2 : 1;
+        spec.pMapEntries = matmul ? spec_entries : spec_entries + 1;
+        spec.dataSize = sizeof(spec_data);
+        spec.pData = &spec_data;
+        cpci.stage.pSpecializationInfo = &spec;
         cpci.layout = p.layout;
         if (split_groups > 0) {
             cpci.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
@@ -2641,6 +2659,24 @@ std::array<std::uint32_t, 3> VulkanContext::max_groups() const {
     return impl_->max_groups;
 }
 
+std::array<std::uint32_t, 2> VulkanContext::matvec_grid(
+    Kernel k, std::uint32_t rows) const {
+    const std::uint32_t groups = matvec_groups(k, rows);
+    if (groups <= impl_->max_groups[0]) {
+        return {groups, 1};
+    }
+    const std::uint32_t per = impl_->row_groups_z;
+    return {per, (groups + per - 1) / per};
+}
+
+std::uint32_t VulkanContext::row_groups_z() const {
+    return impl_->row_groups_z;
+}
+
+void VulkanContext::set_row_groups_z_for_test(std::uint32_t n) {
+    g_row_groups_z_for_test.store(n);
+}
+
 void VulkanContext::set_max_groups_for_test(
     std::array<std::uint32_t, 3> lim) {
     for (int a = 0; a < 3; ++a) {
@@ -2738,9 +2774,8 @@ void VulkanContext::dispatch(Kernel k,
     // A grid past the device's maxComputeWorkGroupCount is undefined
     // behaviour, and record_grid's V3D pieces cannot pass it either
     // (base + count must stay within it): refuse it (i#1685). A caller
-    // whose grid can grow that far splits it (conv2d) or caps it with a
-    // grid-stride shader; the matvec heads of a 262k-token vocabulary
-    // still reach it on a 65535 x limit (i#1770).
+    // whose grid can grow that far splits it (conv2d), caps it with a
+    // grid-stride shader, or runs it as z slices (matvec_grid, i#1770).
     const std::uint32_t grid[3] = {groups_x, groups_y, groups_z};
     for (int a = 0; a < 3; ++a) {
         if (grid[a] > im.max_groups[a]) {
@@ -3149,8 +3184,9 @@ void VulkanContext::matvec_f32(Buffer w, std::uint32_t rows,
     const Buffer bufs[] = {w, x, out};
     const std::uint32_t push[] = {
         rows, cols, 0, 0, 0, 0, std::bit_cast<std::uint32_t>(1.0f)};
-    dispatch(Kernel::kMatvecF32, bufs, push,
-             matvec_groups(Kernel::kMatvecF32, rows));
+    const std::array<std::uint32_t, 2> g =
+        matvec_grid(Kernel::kMatvecF32, rows);
+    dispatch(Kernel::kMatvecF32, bufs, push, g[0], 1, g[1]);
     end_batch();
 }
 
@@ -3233,6 +3269,12 @@ std::uint64_t VulkanContext::max_storage_range() const { no_kernels(); }
 void VulkanContext::set_max_storage_range_for_test(std::uint64_t) {
     no_kernels();
 }
+std::array<std::uint32_t, 2> VulkanContext::matvec_grid(Kernel,
+                                                        std::uint32_t) const {
+    no_kernels();
+}
+std::uint32_t VulkanContext::row_groups_z() const { no_kernels(); }
+void VulkanContext::set_row_groups_z_for_test(std::uint32_t) {}
 bool VulkanContext::device_local_weights() const { no_kernels(); }
 bool VulkanContext::device_local(Buffer) const { no_kernels(); }
 bool VulkanContext::staging_failed(Buffer) const { no_kernels(); }

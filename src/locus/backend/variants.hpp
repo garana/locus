@@ -579,6 +579,16 @@ void vulkan_set_max_groups_for_test(std::uint32_t x, std::uint32_t y,
  * (i#1673).
  */
 void vulkan_set_max_storage_range_for_test(std::uint64_t bytes);
+/**
+ * Drops the calling thread's Vulkan state (its context, pipelines and
+ * cached weights) and sets the matvec z slice size the next state's
+ * pipelines get (VulkanContext::set_row_groups_z_for_test; 0 restores
+ * the default), so a test reaches the z slices of i#1770 with a small
+ * head. TEST USE ONLY: no batch open, and no KV pool of the state
+ * alive.
+ * @throws std::logic_error when a batch is open.
+ */
+void vulkan_rebuild_state_for_test(std::uint32_t row_groups_z);
 /** Drops a vulkan_set_batch_invariant setting: back to the
  * LOCUS_VK_BATCH_INVARIANT or per-device default. */
 void vulkan_reset_batch_invariant();

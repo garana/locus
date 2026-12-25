@@ -31,6 +31,9 @@
 #endif
 
 layout(local_size_x = 128) in;
+// Row groups per z slice (i#1770): a head with more row groups than
+// the device's x limit runs as z slices; the host sets the value.
+layout(constant_id = 1) const uint ROW_GROUPS_Z = 32768u;
 
 layout(std430, binding = 0) readonly buffer W { uint w[]; };
 layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
@@ -181,7 +184,8 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint lane = tid % LANES;
     uint slot = tid / LANES;
-    uint r = gl_WorkGroupID.x * ROWS + slot;
+    uint r = (gl_WorkGroupID.z * ROW_GROUPS_Z + gl_WorkGroupID.x) * ROWS +
+             slot;
     uint nt = min(pc.n_tok, NT);
     uint bt = gl_WorkGroupID.y;
     uint xbase = pc.x_off + bt * pc.x_bstride;

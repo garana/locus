@@ -946,6 +946,20 @@ DeviceMutex& state_mu() {
     return device_mu(d < kMaxDevices ? d : 0);
 }
 
+/**
+ * Records matvec kernel `k` over `rows` rows: the row groups on x, and
+ * as z slices when they pass the device's x limit (i#1770).
+ *
+ * @param gy The kernel's own y count (batch column, slot, segment).
+ */
+void dispatch_rows(VulkanContext& ctx, Kernel k,
+                   std::span<const VulkanContext::Buffer> bufs,
+                   std::span<const std::uint32_t> push, std::uint32_t rows,
+                   std::uint32_t gy = 1) {
+    const std::array<std::uint32_t, 2> g = ctx.matvec_grid(k, rows);
+    ctx.dispatch(k, bufs, push, g[0], gy, g[1]);
+}
+
 /** Records one matvec dispatch into the open batch. */
 void rec_matvec(State& s, const Mat& w, VulkanContext::Buffer x,
                 VulkanContext::Buffer out,
@@ -967,8 +981,7 @@ void rec_matvec(State& s, const Mat& w, VulkanContext::Buffer x,
                                   w_off_units(w, w_byte_off),
                                   x_off,
                                   fbits(scale)};
-    s.ctx.dispatch(k, {bufs, nbuf}, push,
-                   VulkanContext::matvec_groups(k, w.rows));
+    dispatch_rows(s.ctx, k, {bufs, nbuf}, push, w.rows);
 }
 
 /**
@@ -1035,7 +1048,7 @@ void rec_seg_dispatch(State& s, Kernel k, const char* name,
         rope.ro0,     rope.rd0,    rope.hs1,    rope.ro1,
         rope.rd1,     rope.pos,    rope.base_bits, rope.fs_bits,
         rope.lo_bits, rope.hi_bits};
-    s.ctx.dispatch(k, bufs, push, VulkanContext::matvec_groups(k, rows));
+    dispatch_rows(s.ctx, k, bufs, push, rows);
 }
 
 /**
@@ -1168,9 +1181,8 @@ void rec_matvec_b(State& s, const Mat& w, VulkanContext::Buffer wb,
                                   slots,
                                   mode,
                                   row_stride};
-    s.ctx.dispatch(k, {bufs, nbuf}, push,
-                   VulkanContext::matvec_groups(k, w.rows),
-                   (mode & kSlotSum) != 0 ? 1u : slots);
+    dispatch_rows(s.ctx, k, {bufs, nbuf}, push, w.rows,
+                  (mode & kSlotSum) != 0 ? 1u : slots);
 }
 
 /** Token rows up to which a batched forward takes matvec-style
@@ -1386,9 +1398,7 @@ void rec_matmul(State& s, const Mat& w, VulkanContext::Buffer wb,
                                       w_off_units(w, r.w_bstride_bytes),
                                       r.x_bstride,
                                       r.out_bstride};
-        s.ctx.dispatch(small, bufs, push,
-                       VulkanContext::matvec_groups(small, w.rows),
-                       r.n_batch);
+        dispatch_rows(s.ctx, small, bufs, push, w.rows, r.n_batch);
         return;
     }
     const Kernel k = matmul_kernel(w);
@@ -1666,7 +1676,6 @@ std::uint32_t attn_block(std::uint32_t n, std::uint32_t heads,
         std::max(n, 1u)));
 }
 
-/** Records the causal softmax over `rows` score rows (attn_softmax). */
 /**
  * Workgroups for a grid-stride kernel (its shader loops over
  * gl_NumWorkGroups, so fewer groups only take more steps each): groups,
@@ -1678,6 +1687,7 @@ std::uint32_t stride_groups(const VulkanContext& ctx, std::uint64_t groups,
         {groups, cap, ctx.max_groups()[0]}));
 }
 
+/** Records the causal softmax over `rows` score rows (attn_softmax). */
 void rec_softmax(State& s, VulkanContext::Buffer scores, std::uint32_t rows,
                  std::uint32_t n_pos, std::uint32_t heads, std::uint32_t base,
                  float scale, std::uint32_t window = 0) {
@@ -2238,6 +2248,19 @@ void vulkan_set_max_storage_range_for_test(std::uint64_t bytes) {
     state().ctx.set_max_storage_range_for_test(bytes);
 }
 
+void vulkan_rebuild_state_for_test(std::uint32_t row_groups_z) {
+    std::lock_guard lk(state_mu());
+    VulkanContext::set_row_groups_z_for_test(row_groups_z);
+    const int d = current_device();
+    if (d < kMaxDevices && states()[d]) {
+        if (states()[d]->ctx.batch_open()) {
+            throw std::logic_error(
+                "vulkan_rebuild_state_for_test: batch open");
+        }
+        states()[d].reset();
+    }
+}
+
 void vulkan_release_weights(const void* p, std::size_t n) {
     if (!vulkan_backend_usable()) {
         return;
@@ -2276,8 +2299,7 @@ double run_matvec(const Mat& w, std::span<const float> x,
     const std::uint32_t push[] = {w.rows, w.cols, 0, 0, 0, 0,
                                   fbits(1.0f)};
     for (std::uint32_t i = 0; i < reps; ++i) {
-        s.ctx.dispatch(k, {bufs, nbuf}, push,
-                       VulkanContext::matvec_groups(k, w.rows));
+        dispatch_rows(s.ctx, k, {bufs, nbuf}, push, w.rows);
     }
     const auto t0 = std::chrono::steady_clock::now();
     s.end_batch();
@@ -3117,8 +3139,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
             const std::uint32_t push[] = {
                 ff, wg.cols, 0, 0, w_off_units(wg, off_g), 0,
                 fbits(1.0f)};
-            s.ctx.dispatch(k, {bufs, q8 ? 4u : 5u}, push,
-                           VulkanContext::matvec_groups(k, ff));
+            dispatch_rows(s.ctx, k, {bufs, q8 ? 4u : 5u}, push, ff);
         } else {
             rec_matvec(s, g2, s.xb, s.gate, 0, false, off_g, 0, 1.0f,
                        whole_g);
@@ -3618,10 +3639,8 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                     k_used, kRouteIds, 0,
                     static_cast<std::uint32_t>(ff * mat_row_bytes(gs)),
                     0};
-                s.ctx.dispatch(Kernel::kMatvecQ8_0GluShB, bufs, push,
-                               VulkanContext::matvec_groups(
-                                   Kernel::kMatvecQ8_0GluShB, ff),
-                               k_used + n_sh);
+                dispatch_rows(s.ctx, Kernel::kMatvecQ8_0GluShB, bufs, push,
+                              ff, k_used + n_sh);
             } else if (g.type == u.type &&
                        (g.type == gguf::TensorType::kQ8_0 ||
                         g.type == gguf::TensorType::kQ4_K) &&
@@ -3642,9 +3661,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                     ff, g.cols, 0, 0, 0, 0, fbits(1.0f),
                     w_off_units(g, lay.gate_exps.expert_bytes), 0, ff,
                     k_used, kRouteIds, 0};
-                s.ctx.dispatch(glu, bufs, push,
-                               VulkanContext::matvec_groups(glu, ff),
-                               k_used);
+                dispatch_rows(s.ctx, glu, bufs, push, ff, k_used);
             } else {
                 rec_matvec_b(s, g,
                              s.upload_experts(lay.gate_exps, hp.n_expert),
@@ -3672,9 +3689,8 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                     w_off_units(d, lay.down_exps.expert_bytes), ff, 0,
                     k_used, kRouteIds | kSlotSum, 0, ds.cols,
                     k_used * ff};
-                s.ctx.dispatch(Kernel::kMatvecQ8_0ShB, bufs, push,
-                               VulkanContext::matvec_groups(
-                                   Kernel::kMatvecQ8_0ShB, d.rows));
+                dispatch_rows(s.ctx, Kernel::kMatvecQ8_0ShB, bufs, push,
+                              d.rows);
             } else {
                 rec_matvec_b(s, d,
                              s.upload_experts(lay.down_exps, hp.n_expert),
@@ -3928,9 +3944,7 @@ void rec_moe_routed(State& s, const model::Hparams& hp,
                 ff, g.cols, 0, 0, 0, 0, fbits(1.0f),
                 w_off_units(g, lay.gate_exps.expert_bytes), E, ff,
                 0, 0, 0, r_stride, k_used};
-            s.ctx.dispatch(glu_k, bufs, push,
-                           VulkanContext::matvec_groups(glu_k, ff),
-                           n * k_used);
+            dispatch_rows(s.ctx, glu_k, bufs, push, ff, n * k_used);
         }
         {
             const VulkanContext::Buffer bufs[] = {
@@ -3939,8 +3953,7 @@ void rec_moe_routed(State& s, const model::Hparams& hp,
                 d.rows, ff, 0, 1, 0, 0, fbits(1.0f),
                 w_off_units(d, lay.down_exps.expert_bytes), ff, E,
                 0, 0, 0, r_stride, k_used};
-            s.ctx.dispatch(down_k, bufs, push,
-                           VulkanContext::matvec_groups(down_k, d.rows), n);
+            dispatch_rows(s.ctx, down_k, bufs, push, d.rows, n);
         }
         return;
     }
@@ -4205,8 +4218,7 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
             const std::uint32_t push[] = {R, E, 0, 0, 0, 0, fbits(1.0f), n,
                                           E, R, 0, 0, 0};
             const Kernel k = q8n_variant(s.ctx, Kernel::kMatvecQ8_0N, n);
-            s.ctx.dispatch(k, bufs, push,
-                           VulkanContext::matvec_groups(k, R));
+            dispatch_rows(s.ctx, k, bufs, push, R);
         } else {
             proj(lay.wq, bxb, E, bq, 0, q_dim, false);
             proj(lay.wk, bxb, E, bkv, 0, kv_dim, false);
@@ -4331,8 +4343,7 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
                            : n <= 4 ? Kernel::kMatvecQ4_KN4Glu
                                     : Kernel::kMatvecQ4_KNGlu)
                         : q8n_variant(s.ctx, Kernel::kMatvecQ8_0NGlu, n);
-                s.ctx.dispatch(k, bufs, push,
-                               VulkanContext::matvec_groups(k, f));
+                dispatch_rows(s.ctx, k, bufs, push, f);
             } else {
                 proj(wg, bxb, E, bgate, 0, f, false);
                 proj(wu, bxb, E, bup, 0, f, false);
