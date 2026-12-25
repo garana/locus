@@ -36,6 +36,7 @@
 #include "locus/image/qwen_image_text_encoder.hpp"
 #include "locus/image/t5_text_encoder.hpp"
 #include "locus/pipeline/handshake.hpp"
+#include "locus/pipeline/handshake_gate.hpp"
 #include "locus/pipeline/message.hpp"
 #include "locus/pipeline/net.hpp"
 #include "locus/pipeline/text_encoder_client.hpp"
@@ -62,9 +63,9 @@ std::vector<float> read_floats(const std::string& path) {
 }
 
 /**
- * A locus-text-encoder in a thread: it accepts on 127.0.0.1, runs the
- * key handshake when a key is set, and serves one connection at a time,
- * as tools/text_encoder_main.cpp does.
+ * A locus-text-encoder in a thread: it accepts on 127.0.0.1 through a
+ * HandshakeGate (the key handshake when a key is set) and serves one
+ * connection at a time, as tools/text_encoder_main.cpp does.
  */
 class EncoderHost {
   public:
@@ -72,14 +73,19 @@ class EncoderHost {
         : EncoderHost(lp::flux2_service(enc), std::move(key)) {}
     EncoderHost(std::unique_ptr<lp::TextEncodeService> svc,
                 std::string key = {})
-        : svc_(std::move(svc)), key_(std::move(key)) {
+        : svc_(std::move(svc)) {
         lfd_ = lp::listen_on("127.0.0.1", 0, &port_);
         REQUIRE(lfd_ >= 0);
+        lp::HandshakeGateConfig cfg;
+        cfg.key = std::move(key);
+        cfg.name = "test encoder";
+        gate_ = std::make_unique<lp::HandshakeGate>(lfd_, std::move(cfg));
         th_ = std::thread([this] { run(); });
     }
     ~EncoderHost() {
         stop_ = true;
         th_.join();
+        gate_.reset();
         ::close(lfd_);
     }
     int port() const { return port_; }
@@ -92,23 +98,19 @@ class EncoderHost {
   private:
     void run() {
         while (!stop_) {
-            const int fd = lp::accept_one(lfd_, nullptr, 50);
+            const int fd = gate_->pop(nullptr, 50);
             if (fd < 0) continue;
-            if (key_.empty() ||
-                lp::handshake_accept(fd, key_, lp::kHandshakeTimeoutMs)) {
-                if (const int ms = busy_ms_.exchange(0); ms > 0) {
-                    std::this_thread::sleep_for(
-                        std::chrono::milliseconds(ms));
-                }
-                lp::serve_text_encode(*svc_, fd);
-                ++served_;
+            if (const int ms = busy_ms_.exchange(0); ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(ms));
             }
+            lp::serve_text_encode(*svc_, fd);
+            ++served_;
             ::close(fd);
         }
     }
 
     std::unique_ptr<lp::TextEncodeService> svc_;
-    std::string key_;
+    std::unique_ptr<lp::HandshakeGate> gate_;
     int lfd_ = -1, port_ = 0;
     std::atomic<bool> stop_{false};
     std::atomic<int> served_{0}, busy_ms_{0};
@@ -464,7 +466,7 @@ TEST_CASE("remote text encoder failures are clear errors",
     }
     SECTION("a keyed request queued behind a long encode waits for it") {
         // Past the 5 s handshake deadline (kHandshakeTimeoutMs): the
-        // queued client's handshake runs under its encode deadline.
+        // queued client waits under its encode deadline.
         const std::string key = "the encoder's key 0123456789abcdef";
         EncoderHost host(local, key);
         const lp::RemoteTextEncoder remote("127.0.0.1", host.port(), key,
@@ -493,6 +495,20 @@ TEST_CASE("remote text encoder failures are clear errors",
         CHECK(err_probe.empty());
         CHECK(a == want);
         CHECK(b == want);
+    }
+    SECTION("a silent peer does not hold a keyed client (i#1709)") {
+        const std::string key = "the encoder's key 0123456789abcdef";
+        EncoderHost host(local, key);
+        const int silent = lp::connect_to("127.0.0.1", host.port(), 2000);
+        REQUIRE(silent >= 0);
+        const auto t0 = std::chrono::steady_clock::now();
+        const lp::RemoteTextEncoder remote("127.0.0.1", host.port(), key,
+                                           10000);
+        // Served well under the silent peer's 5 s handshake deadline.
+        CHECK(std::chrono::steady_clock::now() - t0 <
+              std::chrono::milliseconds(2000));
+        CHECK(remote.n_layers() == local.n_layers());
+        ::close(silent);
     }
     SECTION("rows past a frame are refused before the encode") {
         CHECK_FALSE(lp::text_rows_fit(4096, 16, 5120));

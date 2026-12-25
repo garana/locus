@@ -1323,10 +1323,12 @@ through `TransformerModel::expert_out`, the step `moe_ffn` takes per
 pick, one connection at a time, and accepts only loopback peers unless
 given `--allow`; with `--key-file` (and locus-run's
 `--remote-experts-key-file`) a peer first passes the stage's key
-handshake, and each side refuses a frame longer than its largest
-message from the length prefix (#850): n_embd floats for the owner,
-`kMaxExpertBatch` x (n_embd + 1) values, about 34 MB at n_embd 2048,
-for the expert host. On the token's
+handshake (on a gate thread, `HandshakeGate`: at most 16 peers in
+handshake and 16 authenticated ones queued, so a silent peer does not
+hold the one slot; i#1709), and each side refuses a frame longer
+than its largest message from the length prefix (#850): n_embd
+floats for the owner, `kMaxExpertBatch` x (n_embd + 1) values,
+about 34 MB at n_embd 2048, for the expert host. On the token's
 side, `TransformerModel::set_remote_experts` takes a
 `model::RemoteExperts` (`pipeline::ExpertClient` over those
 connections): `moe_ffn` starts the remote picks, computes the local
@@ -1422,10 +1424,11 @@ server), sends its prompts (PixArt's prompt and negative prompt
 together, so they take one turn), reads each reply with its size as
 the frame cap, and closes.
 The encoder serves one connection at a time, so several image servers
-share it in arrival order: a queued client's handshake waits in the
-listen backlog, under the client's 10 minute encode deadline, not the
-5 s handshake one. A request past that deadline fails with a clear
-error, as does a lost or refused
+share it in arrival order. The encoder's gate thread (as
+locus-experts') runs the handshake at once and queues the client; past
+16 queued, a client waits in the listen backlog for its hello, under
+its 10 minute encode deadline, not the 5 s handshake one. A request
+past that deadline fails with a clear error, as does a lost or refused
 encoder, and nothing retries. The encoder closes the connection on a
 malformed request, one its model refuses, or an encode with no rows.
 `--allow` defaults to loopback, and `--idle-timeout` (60 s) drops a

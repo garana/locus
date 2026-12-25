@@ -12,7 +12,7 @@
 #include <exception>
 #include <memory>
 #include <string>
-#include <thread>
+#include <utility>
 #include <vector>
 
 #include "locus/backend/registry.hpp"
@@ -23,6 +23,7 @@
 #include "locus/image/qwen_image_text_encoder.hpp"
 #include "locus/image/t5_text_encoder.hpp"
 #include "locus/pipeline/handshake.hpp"
+#include "locus/pipeline/handshake_gate.hpp"
 #include "locus/pipeline/net.hpp"
 #include "locus/pipeline/text_encoder_server.hpp"
 
@@ -229,42 +230,25 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "locus-text-encoder: %s (%u layers, width %u) on :%d\n",
                      what, info.n_layers, info.n_embd, bound);
-        int failures = 0;
+        // The --allow check and the key handshake run on the gate's
+        // thread (i#1709), so a silent peer does not hold the one slot.
+        locus::pipeline::HandshakeGateConfig gate_cfg;
+        gate_cfg.key = key;
+        gate_cfg.allow = allow;
+        gate_cfg.name = "locus-text-encoder";
+        locus::pipeline::HandshakeGate gate(lfd, std::move(gate_cfg));
         for (;;) {
             std::string peer;
-            const int fd = locus::pipeline::accept_one(lfd, &peer);
+            const int fd = gate.pop(&peer);
             if (fd < 0) {
-                // A lasting failure (out of fds, say) would spin: back
-                // off, and give up after 100 in a row.
-                if (++failures >= 100) {
-                    std::fprintf(stderr, "locus-text-encoder: accept keeps "
-                                         "failing; exiting\n");
-                    return 1;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                continue;
+                std::fprintf(stderr, "locus-text-encoder: accept keeps "
+                                     "failing; exiting\n");
+                return 1;
             }
-            failures = 0;
             if (idle_ms > 0) {
                 // read_message then returns kTimeout, which ends the
                 // connection in serve_text_encode.
                 locus::pipeline::set_recv_timeout(fd, idle_ms);
-            }
-            if (!locus::pipeline::ip_allowed(peer, allow)) {
-                std::fprintf(stderr, "locus-text-encoder: refused %s\n",
-                             peer.c_str());
-                ::close(fd);
-                continue;
-            }
-            if (!key.empty() &&
-                !locus::pipeline::handshake_accept(
-                    fd, key, locus::pipeline::kHandshakeTimeoutMs)) {
-                std::fprintf(stderr,
-                             "locus-text-encoder: refused %s (failed the "
-                             "key handshake)\n",
-                             peer.c_str());
-                ::close(fd);
-                continue;
             }
             const auto t0 = std::chrono::steady_clock::now();
             const auto n = locus::pipeline::serve_text_encode(*svc, fd);

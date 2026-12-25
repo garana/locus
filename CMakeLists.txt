@@ -166,6 +166,7 @@ add_library(locus
     src/locus/pipeline/expert_client.cpp
     src/locus/pipeline/expert_server.cpp
     src/locus/pipeline/handshake.cpp
+    src/locus/pipeline/handshake_gate.cpp
     src/locus/pipeline/message.cpp
     src/locus/pipeline/mdns.cpp
     src/locus/pipeline/resolver.cpp
