@@ -616,6 +616,43 @@ TEST_CASE("http server: fast-path route answers while the pool is busy",
     REQUIRE(r.find("fast") != std::string::npos);
 }
 
+// i#1676: the server searches each read for the head end from 3 bytes
+// before the previous read's end. A head whose CRLFCRLF is split across
+// two reads at each inner position still runs the head stage once, and
+// the request (two of them, on one keep-alive connection) is served.
+TEST_CASE("http server: a head end split across reads is found",
+          "[http_server]") {
+    std::atomic<int> heads{0};
+    auto head = [&](const Request&, ServerResponse&,
+                    locus::http::RequestContext&) {
+        heads.fetch_add(1);
+        return false;
+    };
+    auto handler = [](const Request& req, ServerResponse& res,
+                      const locus::http::RequestContext&) {
+        res.status = 200;
+        res.set_content(req.body, "text/plain");
+    };
+    Fixture f(handler, head);
+    const std::string req =
+        "POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nok";
+    const std::size_t end = req.find("\r\n\r\n");
+    const int c = client_connect(f.port);
+    int sent = 0;
+    for (std::size_t cut = end + 1; cut <= end + 3; ++cut) {
+        CAPTURE(cut - end);
+        send_all(c, req.substr(0, cut));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        send_all(c, req.substr(cut));
+        ++sent;
+        const std::string r = drain(c, 500);
+        CHECK(r.find("HTTP/1.1 200 OK") != std::string::npos);
+        CHECK(r.find("\r\n\r\nok") != std::string::npos);
+        CHECK(heads.load() == sent);
+    }
+    ::close(c);
+}
+
 // i#1679: a fast-path request whose head stage would block (an auth
 // credential not in the cache: a helper round trip) goes to the pool
 // when serve_inline says so, so the acceptor still serves the next

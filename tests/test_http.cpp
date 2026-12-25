@@ -689,3 +689,192 @@ TEST_CASE("parse_json refuses nesting past kMaxJsonDepth", "[http]") {
     // Malformed text still raises the library's own parse error.
     REQUIRE_THROWS_AS(parse_json("{not json"), nlohmann::json::parse_error);
 }
+
+namespace {
+// What one feed of a request decided: the state, and for an error its
+// status and text.
+struct Decision {
+    std::size_t at = 0;  ///< bytes fed when it was decided (0: never)
+    ParseState state = ParseState::kNeedMore;
+    int status = 0;
+    std::string error;
+    std::size_t consumed = 0;
+};
+
+// Feeds `req` one byte at a time through ONE context, as a connection
+// does, until a feed decides. @returns that decision, filling `out`.
+Decision dribble(std::string_view req, Request& out, Limits lim = {}) {
+    locus::http::ParseContext ctx;
+    for (std::size_t n = 1; n <= req.size(); ++n) {
+        Request tmp;
+        const auto r = parse_request(req.substr(0, n), lim, ctx, tmp);
+        if (r.state != ParseState::kNeedMore) {
+            out = std::move(tmp);
+            return {n, r.state, r.suggested_status, r.error, r.consumed};
+        }
+    }
+    return {};
+}
+
+// The first prefix a FRESH context decides, the reference for dribble().
+Decision first_decided(std::string_view req, Limits lim = {}) {
+    for (std::size_t n = 1; n <= req.size(); ++n) {
+        Request tmp;
+        locus::http::ParseContext ctx;
+        const auto r = parse_request(req.substr(0, n), lim, ctx, tmp);
+        if (r.state != ParseState::kNeedMore) {
+            return {n, r.state, r.suggested_status, r.error, r.consumed};
+        }
+    }
+    return {};
+}
+}  // namespace
+
+// i#1676: a dribbled head is parsed once a line, not once a byte, and a
+// Content-Length body never parses the head again. Before, a 64 KiB head
+// fed 1 byte a read was parsed about 64,000 times (quadratic scanning).
+TEST_CASE("parse_request: a dribbled head is parsed once a line",
+          "[http]") {
+    std::string head = "POST /big HTTP/1.1\r\nHost: h\r\n";
+    int lines = 2;
+    while (head.size() < 60 * 1024) {
+        head += "X-Pad-" + std::to_string(lines) + ": " +
+                std::string(1000, 'p') + "\r\n";
+        ++lines;
+    }
+    const bool chunked = GENERATE(false, true);
+    CAPTURE(chunked);
+    std::string req = head;
+    const std::string body(4096, 'b');
+    if (chunked) {
+        req += "Transfer-Encoding: chunked\r\n\r\n";
+        req += "800\r\n" + body.substr(0, 2048) + "\r\n";
+        req += "800\r\n" + body.substr(2048) + "\r\n0\r\n\r\n";
+    } else {
+        req += "Content-Length: 4096\r\n\r\n" + body;
+    }
+    lines += 2;  // the framing header and the blank line
+
+    Request whole;
+    REQUIRE(parse(req, whole).state == ParseState::kComplete);
+    const std::uint64_t before = locus::http::head_parses_for_test();
+    Request inc;
+    const Decision d = dribble(req, inc);
+    const std::uint64_t parses =
+        locus::http::head_parses_for_test() - before;
+    INFO(req.size() << " bytes, " << lines << " lines, " << parses
+                    << " head parses");
+    REQUIRE(d.state == ParseState::kComplete);
+    CHECK(d.at == req.size());
+    CHECK(d.consumed == req.size());
+    CHECK(parses <= static_cast<std::uint64_t>(lines));
+    CHECK(inc.method == whole.method);
+    CHECK(inc.path == whole.path);
+    CHECK(inc.headers == whole.headers);
+    CHECK(inc.keep_alive == whole.keep_alive);
+    CHECK(inc.body == body);
+    CHECK(whole.body == body);
+}
+
+// i#1676: skipping the head parse between line ends must not delay an
+// error: each hostile shape, fed 1 byte a read through one context,
+// fails on the same byte, with the same status and text, as a fresh
+// parse of each prefix. A bare LF fails on the LF's byte, not at the
+// head deadline.
+TEST_CASE("parse_request: a dribbled bad request fails on the same byte",
+          "[http]") {
+    Limits tiny;
+    tiny.max_request_line = 16;
+    Limits few;
+    few.max_header_count = 1;
+    Limits small_head;
+    small_head.max_header_bytes = 24;
+    Limits small_body;
+    small_body.max_body_bytes = 4;
+    std::string nul = "GET / HTTP/1.1\r\nX: a";
+    nul.push_back('\0');
+    nul += "b\r\n\r\n";
+    const std::pair<std::string, Limits> cases[] = {
+        {"GET / HTTP/2.0\r\nHost: h\r\n\r\n", {}},
+        {"GET / HTTP/1.1\nHost: h\n\n", {}},
+        {"GET / HTTP/1.1\r\nHost: h\n\r\n", {}},
+        {"GET / HTTP/1.1\r\nHost: h\rX\r\n\r\n", {}},
+        {"GET /\r HTTP/1.1\r\n\r\n", {}},
+        {"POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n", {}},
+        {"POST / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+         {}},
+        {"POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: "
+         "chunked\r\n\r\n0\r\n\r\n",
+         {}},
+        {"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n", {}},
+        {"GET / HTTP/1.1\r\nX: a\r\n b\r\nHost: h\r\n\r\n", {}},
+        {"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n\r\n",
+         {}},
+        {"GET / HTTP/1.1\r\nnocolon\r\n\r\n", {}},
+        {"GET /this/target/is/way/too/long HTTP/1.1\r\n\r\n", tiny},
+        {"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n\r\n", few},
+        {"GET / HTTP/1.1\r\nA: 0123456789012345678901234567\r\n\r\n",
+         small_head},
+        {"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello", small_body},
+        {nul, {}},
+        {"PUT / HTTP/1.1\r\nHost: h\r\n\r\n", {}},
+    };
+    for (const auto& [req, lim] : cases) {
+        CAPTURE(req);
+        const Decision ref = first_decided(req, lim);
+        REQUIRE(ref.state == ParseState::kError);
+        Request r;
+        const Decision d = dribble(req, r, lim);
+        CHECK(d.state == ParseState::kError);
+        CHECK(d.at == ref.at);
+        CHECK(d.status == ref.status);
+        CHECK(d.error == ref.error);
+    }
+}
+
+// i#1676: the head end split across two feeds at each inner position,
+// and two pipelined requests in one feed, through one context: the
+// kept head of the first never leaks into the second.
+TEST_CASE("parse_request: split head ends and pipelined requests",
+          "[http]") {
+    const std::string a =
+        "POST /a HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nhi";
+    const std::size_t end = a.find("\r\n\r\n");
+    for (std::size_t cut = end + 1; cut <= end + 3; ++cut) {
+        CAPTURE(cut - end);
+        locus::http::ParseContext ctx;
+        Request r;
+        REQUIRE(parse_request(std::string_view(a).substr(0, cut), Limits{},
+                              ctx, r)
+                    .state == ParseState::kNeedMore);
+        const auto res = parse_request(a, Limits{}, ctx, r);
+        REQUIRE(res.state == ParseState::kComplete);
+        CHECK(r.path == "/a");
+        CHECK(r.body == "hi");
+    }
+
+    const std::string b = "GET /b HTTP/1.1\r\nX-B: 1\r\n\r\n";
+    std::string both = a + b;
+    locus::http::ParseContext ctx;
+    // The first request dribbled, so its head is kept in ctx, then the
+    // rest arrives with the second request behind it.
+    Request r;
+    for (std::size_t n = 1; n < a.size(); ++n) {
+        REQUIRE(parse_request(std::string_view(both).substr(0, n), Limits{},
+                              ctx, r)
+                    .state == ParseState::kNeedMore);
+    }
+    auto res = parse_request(both, Limits{}, ctx, r);
+    REQUIRE(res.state == ParseState::kComplete);
+    CHECK(r.path == "/a");
+    CHECK(r.body == "hi");
+    both.erase(0, res.consumed);
+    Request r2;
+    res = parse_request(both, Limits{}, ctx, r2);
+    REQUIRE(res.state == ParseState::kComplete);
+    CHECK(r2.path == "/b");
+    CHECK(r2.method == "GET");
+    CHECK(r2.body.empty());
+    CHECK(r2.get_header_value("X-B") == "1");
+    CHECK(r2.get_header_value("Content-Length").empty());
+}

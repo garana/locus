@@ -1,5 +1,6 @@
 #include "locus/http/http.hpp"
 
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -243,9 +244,16 @@ struct HeadInfo {
 // NOT read or frame the body. kComplete means the head is fully parsed and
 // info.body_pos is where the body begins. parse_one and the public
 // parse_head both call this -- there must never be a second head parser.
+static std::atomic<std::uint64_t> g_head_parses{0};
+
+std::uint64_t head_parses_for_test() {
+    return g_head_parses.load(std::memory_order_relaxed);
+}
+
 static ParseResult parse_head_impl(std::string_view buf,
                                    const Limits& limits, Request& out,
                                    HeadInfo& info) {
+    g_head_parses.fetch_add(1, std::memory_order_relaxed);
     out = Request{};
 
     // --- Request line: METHOD SP target SP HTTP/1.x CRLF ---
@@ -413,18 +421,78 @@ static ParseResult parse_head_impl(std::string_view buf,
     return head_ok;
 }
 
+// Whether parse_head_impl could answer other than kNeedMore on `buf`,
+// given that it answered kNeedMore on the bytes before ctx.head_scan
+// (i#1676). Its answer depends only on the complete lines and on the
+// length of the unended tail: so it can change only when a line ends (an
+// LF, bare or not), a CR is followed by a byte that is not LF, or the
+// tail passes its cap (the request line's, else the header section's).
+static bool head_may_change(std::string_view buf, const Limits& limits,
+                            const ParseContext& ctx) {
+    for (std::size_t i = ctx.head_scan; i < buf.size(); ++i) {
+        if (buf[i] == '\n') {
+            return true;
+        }
+        if (buf[i] == '\r' && i + 1 < buf.size() && buf[i + 1] != '\n') {
+            return true;
+        }
+    }
+    return ctx.header_start == 0
+               ? pending_len(buf, 0) > limits.max_request_line
+               : pending_len(buf, ctx.header_start) >
+                     limits.max_header_bytes;
+}
+
 // The full parse: the head (above, the one home) plus body framing. The
-// head and a Content-Length body re-scan from the front each call (both
-// cheap); a CHUNKED body resumes from `ctx` at the last completed chunk
-// boundary so it is scanned once total, not re-scanned every feed. The
-// public parse_request wraps this and owns the context lifetime (below).
+// head is parsed again only when head_may_change says its answer may
+// differ, and kept in `ctx` once whole; a CHUNKED body resumes from `ctx`
+// at the last completed chunk boundary. So a dribbled request is scanned
+// about once in all, not once per feed. A Content-Length body is copied
+// once, at completion. The public parse_request wraps this and owns the
+// context lifetime (below).
 static ParseResult parse_one(std::string_view buf, const Limits& limits,
                              ParseContext& ctx, Request& out) {
-    HeadInfo info;
-    const ParseResult head = parse_head_impl(buf, limits, out, info);
-    if (head.state != ParseState::kComplete) {
-        return head;  // need more head bytes, or a head error
+    if (buf.size() < ctx.head_scan || buf.size() < ctx.body_pos) {
+        ctx = ParseContext{};  // not the buffer the context was built on
     }
+    if (!ctx.head_done) {
+        if (!head_may_change(buf, limits, ctx)) {
+            ctx.head_scan = buf.size();
+            if (!buf.empty() && buf.back() == '\r') {
+                --ctx.head_scan;  // its LF may come next: look again
+            }
+            return need_more();
+        }
+        HeadInfo info;
+        const ParseResult head =
+            parse_head_impl(buf, limits, ctx.head_req, info);
+        if (head.state == ParseState::kError) {
+            return head;
+        }
+        if (head.state == ParseState::kNeedMore) {
+            ctx.head_scan = buf.size();
+            if (buf.back() == '\r') {
+                --ctx.head_scan;
+            }
+            if (ctx.header_start == 0) {
+                const std::size_t cr = buf.find("\r\n");
+                if (cr != std::string_view::npos) {
+                    ctx.header_start = cr + 2;
+                }
+            }
+            return head;
+        }
+        ctx.head_done = true;
+        ctx.body_pos = info.body_pos;
+        ctx.has_te = info.has_te;
+        ctx.have_content_length = info.have_content_length;
+        ctx.content_length = info.content_length;
+    }
+    HeadInfo info;
+    info.body_pos = ctx.body_pos;
+    info.has_te = ctx.has_te;
+    info.have_content_length = ctx.have_content_length;
+    info.content_length = ctx.content_length;
     const std::size_t pos = info.body_pos;
 
     // --- Body framing. ---
@@ -524,6 +592,7 @@ static ParseResult parse_one(std::string_view buf, const Limits& limits,
             }
             p = cr + 2;  // ignore trailer content (bounded above)
         }
+        out = std::move(ctx.head_req);  // the head, parsed once
         out.body = std::move(body);
         ParseResult r;
         r.state = ParseState::kComplete;
@@ -540,6 +609,7 @@ static ParseResult parse_one(std::string_view buf, const Limits& limits,
     if (buf.size() - pos < clen) {
         return need_more();
     }
+    out = std::move(ctx.head_req);  // the head, parsed once
     out.body.assign(buf.substr(pos, static_cast<std::size_t>(clen)));
     ParseResult r;
     r.state = ParseState::kComplete;
@@ -554,8 +624,9 @@ ParseResult parse_request(std::string_view buf, const Limits& limits,
     // meaningful while a request is still being accumulated (kNeedMore).
     // Reset it on any terminal result so the caller cannot carry stale
     // state into the next request on a keep-alive connection -- the
-    // contract is enforced here, not left to a caller to remember (today
-    // ParseContext is empty so this is a no-op; i#70 relies on it).
+    // contract is enforced here, not left to a caller to remember (i#70
+    // and i#1676 rely on it: a pipelined next request never sees the
+    // last one's head).
     if (r.state != ParseState::kNeedMore) {
         ctx = ParseContext{};
     }

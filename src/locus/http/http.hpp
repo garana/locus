@@ -87,14 +87,30 @@ struct ParseResult {
  *
  * It resumes a CHUNKED body across feeds (issue 70): without it, each
  * feed re-scanned and re-decoded every chunk received so far, which is
- * quadratic in the read count for a large dribbled body. The head and a
- * Content-Length body are cheap to re-scan (head bounded by
- * max_header_bytes; a Content-Length body is copied only once, at
- * completion), so only the chunked path carries state here. The fields
- * are a checkpoint at the last COMPLETED chunk boundary; the outcome is
- * byte-identical to the re-scan, just O(n). Do not read or write them
- * directly -- pass a default-constructed value, one per connection. */
+ * quadratic in the read count for a large dribbled body. The head is
+ * resumed too (i#1676): a feed scans only its new bytes for line ends,
+ * the head is parsed again only when a line ended, a bad line end came
+ * or a cap was passed (so each error still comes on the byte that
+ * makes it), and once whole it is kept, so the body phase never parses
+ * it again. A head fed 1 byte a read is so parsed at most once a line,
+ * not once a byte. A Content-Length body is copied only once, at
+ * completion. The chunk fields are a checkpoint at the last COMPLETED
+ * chunk boundary; the outcome is byte-identical to the re-scan, just
+ * O(n). Do not read or write the fields directly; pass a
+ * default-constructed value, one per connection. */
 struct ParseContext {
+    /** Head phase (i#1676): how far the head has been scanned for line
+     *  ends, and where the headers start (0: request line not ended). */
+    std::size_t head_scan = 0;
+    std::size_t header_start = 0;
+    /** The head once it parsed, so the body phase does not parse it
+     *  again on each feed (head_done; head_req and head_info hold it). */
+    bool head_done = false;
+    Request head_req;
+    std::size_t body_pos = 0;
+    bool has_te = false;
+    bool have_content_length = false;
+    std::uint64_t content_length = 0;
     bool chunk_active = false;   /**< a chunked body is mid-resume. */
     std::size_t head_end = 0;    /**< body start the checkpoint anchors to
                                   *   (guards against a stale context). */
@@ -157,11 +173,9 @@ ParseResult parse_request(std::string_view buf, const Limits& limits,
  * list and repeated-TE rejection, obs-fold rejection, the CTL-in-value
  * rule, and the CL+TE smuggling rejection -- has exactly one home.
  *
- * Unlike parse_request this takes no ParseContext, by design: the head
- * is bounded by max_header_bytes, so re-scanning it from the front on
- * every read is negligible (about that bound times the read count). The
- * context exists for the UNBOUNDED body, whose re-scan is quadratic
- * (i#70); the head never needs it.
+ * Unlike parse_request this takes no ParseContext and parses from the
+ * front each call: call it once the head is whole (as the servers' head
+ * stage does), not on each read.
  *
  * @param buf The bytes read so far.
  * @param limits Size/count caps (head caps only apply).
@@ -171,6 +185,10 @@ ParseResult parse_request(std::string_view buf, const Limits& limits,
  */
 ParseResult parse_head(std::string_view buf, const Limits& limits,
                        Request& out);
+
+/** @returns How many head parses this process ran (a test counter for
+ *  i#1676: a dribbled head is parsed once a line, not once a feed). */
+std::uint64_t head_parses_for_test();
 
 /** A response to serialize. `headers` must not contain Content-Length or
  * Transfer-Encoding; the writer sets framing itself. */
