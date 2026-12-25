@@ -16,6 +16,7 @@
 #include "catch_amalgamated.hpp"
 #include "locus/backend/cpu_ops.hpp"
 #include "locus/backend/registry.hpp"
+#include "locus/backend/gpu_metrics.hpp"
 #include "locus/backend/variants.hpp"
 #include "locus/sys/features.hpp"
 #include "locus/sys/mmap_file.hpp"
@@ -2253,6 +2254,26 @@ TEST_CASE("cuda_dev_const copies heap vectors and pools mapped ones",
         }
         CHECK(cuda_dev_const_arena_bytes() <= std::max<std::size_t>(
                                                   after, 13u << 20));
+    }
+    SECTION("a thread that ends gives its scratch back") {
+        auto& gm = locus::backend::gpu_metrics(locus::backend::GpuApi::kCuda);
+        const std::int64_t before =
+            gm.held(locus::backend::MemKind::kScratch);
+        // Catch2 asserts are not thread-safe: the thread records, the
+        // test checks after the join.
+        bool got = false, finished = false;
+        std::size_t held = 0;
+        std::thread t([&] {
+            std::vector<float> v(4096, 3.0f);
+            got = cuda_dev_const(v.data(), v.size()) != nullptr;
+            finished = cuda_dev_finish();
+            held = cuda_dev_const_arena_bytes();
+        });
+        t.join();
+        REQUIRE(got);
+        REQUIRE(finished);
+        CHECK(held > 0);
+        CHECK(gm.held(locus::backend::MemKind::kScratch) == before);
     }
     SECTION("a vector in a mapped file is one pool page, kept") {
         std::vector<float> v(2048, 0.75f);

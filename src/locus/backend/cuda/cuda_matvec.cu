@@ -5945,7 +5945,9 @@ DemandBuf& dev_demand() {
  * the device sync, so no queued kernel still reads a block the next
  * forward's copies overwrite. A forward that took more than one chunk
  * frees them all at the reset, and the next one makes one chunk of
- * that total.
+ * that total. Every caller's forward ends in cuda_dev_finish on all its
+ * paths (transformer_cuda.cpp: "every exit goes through
+ * cuda_dev_finish"; conv2d_cuda the same), so the reset always runs.
  */
 struct ConstArena {
     struct Chunk {
@@ -5985,19 +5987,33 @@ struct ConstArena {
     /** Back to empty. Only after the device sync (cuda_dev_finish). */
     void reset() {
         if (chunks.size() > 1) {
-            std::size_t total = 0;
-            for (const Chunk& c : chunks) {
-                total += c.cap;
-                cudaFree(c.p);
-                gpu_metrics(GpuApi::kCuda)
-                    .add_bytes(MemKind::kScratch,
-                               -static_cast<std::int64_t>(c.cap));
-            }
-            chunks.clear();
-            want = total;
+            want = free_all();
         }
         used = 0;
     }
+
+    /** Frees every chunk (taking its bytes off the scratch metric).
+     *  @returns The bytes they held. */
+    std::size_t free_all() {
+        std::size_t total = 0;
+        for (const Chunk& c : chunks) {
+            total += c.cap;
+            cudaFree(c.p);  // cudartUnloading at process exit: harmless
+            gpu_metrics(GpuApi::kCuda)
+                .add_bytes(MemKind::kScratch,
+                           -static_cast<std::int64_t>(c.cap));
+        }
+        chunks.clear();
+        used = 0;
+        return total;
+    }
+
+    ConstArena() = default;
+    ConstArena(const ConstArena&) = delete;
+    ConstArena& operator=(const ConstArena&) = delete;
+    /** A thread that ends gives its chunks back. Its forwards ended in
+     *  cuda_dev_finish (the device sync), so no kernel reads them. */
+    ~ConstArena() { free_all(); }
 
     /** The bytes its chunks hold (for tests). */
     std::size_t bytes() const {
