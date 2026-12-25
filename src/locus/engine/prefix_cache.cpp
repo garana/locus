@@ -154,7 +154,33 @@ void PrefixCache::evict_lru() {
     entries_.pop_back();
 }
 
+std::uint32_t PrefixCache::reclaimable() const {
+    // Holders per block across entries; a block is reclaimable when
+    // every one of its refs is an entry's.
+    std::unordered_map<kv::BlockId, std::uint32_t> holders;
+    for (const Entry& e : entries_) {
+        for (const kv::BlockId b : e.blocks) {
+            ++holders[b];
+        }
+    }
+    std::uint32_t n = 0;
+    for (const auto& [b, h] : holders) {
+        if (cache_.block_refs(b) == h) {
+            ++n;
+        }
+    }
+    return n;
+}
+
 std::uint32_t PrefixCache::evict_until_free(std::uint32_t need) {
+    if (cache_.free_blocks() >= need) {
+        return 0;
+    }
+    // i#1747: eviction frees only blocks no sequence holds; when even
+    // emptying the cache cannot reach `need`, keep every entry.
+    if (std::uint64_t{cache_.free_blocks()} + reclaimable() < need) {
+        return 0;
+    }
     std::uint32_t freed = 0;
     while (cache_.free_blocks() < need && !entries_.empty()) {
         const std::uint32_t before = cache_.free_blocks();
