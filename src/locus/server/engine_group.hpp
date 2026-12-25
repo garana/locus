@@ -52,6 +52,13 @@ class EngineGroup {
                 const engine::Engine::Config& cfg,
                 const std::vector<Slot>& slots);
 
+    /** Stops the engines first: their workers run the release hook,
+     *  which reads the members below loops_. */
+    ~EngineGroup() { loops_.clear(); }
+
+    EngineGroup(const EngineGroup&) = delete;
+    EngineGroup& operator=(const EngineGroup&) = delete;
+
     /** @returns How many engines serve. */
     std::size_t size() const { return loops_.size(); }
 
@@ -87,6 +94,20 @@ class EngineGroup {
     void unfollow(std::uint64_t id);
     /** @} */
 
+    /**
+     * EngineLoop::post on the engine that holds `id` (i#1752): never
+     * waits for a step. A posted release that drops the request takes
+     * it off its engine's load when the worker applies it, as release()
+     * does at once.
+     */
+    void post(std::uint64_t id, bool cancel, bool release);
+
+    /** EngineLoop::set_step_delay_for_test on engine e (tests). */
+    void set_step_delay_for_test(std::size_t e,
+                                 std::chrono::milliseconds d) {
+        loops_[e]->set_step_delay_for_test(d);
+    }
+
     /** EngineLoop::set_progress_hook on every engine (one hook, run by
      *  each engine's worker), with group ids. */
     void set_progress_hook(const EngineLoop::ProgressHook& hook);
@@ -120,6 +141,8 @@ class EngineGroup {
     std::uint64_t local_id(std::uint64_t id) const {
         return id / loops_.size();
     }
+    /** Takes a released group id off its engine's load (idempotent). */
+    void drop_live(std::uint64_t id);
 
     /** The prompt tokens a prefix key covers: one KV block at the
      *  default geometry. */

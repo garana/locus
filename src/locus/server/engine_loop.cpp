@@ -62,8 +62,16 @@ EngineLoop::~EngineLoop() {
         std::lock_guard<std::mutex> lk(mu_);
         stop_ = true;
     }
-    work_cv_.notify_all();
+    wake();
     worker_.join();
+}
+
+void EngineLoop::wake() {
+    {
+        std::lock_guard<std::mutex> pk(park_mu_);
+        wake_ = true;
+    }
+    park_cv_.notify_one();
 }
 
 std::unique_lock<std::mutex> EngineLoop::lock_turn() {
@@ -240,7 +248,7 @@ std::uint64_t EngineLoop::submit(
                             sampling, seed, std::move(constraint),
                             logprobs);
     }
-    work_cv_.notify_all();
+    wake();
     return id;
 }
 
@@ -254,7 +262,7 @@ void EngineLoop::run_on_worker(std::function<void()> fn) {
         }
         tasks_.push_back(std::move(task));
     }
-    work_cv_.notify_all();
+    wake();
     done.get();
 }
 
@@ -285,6 +293,14 @@ void EngineLoop::run() {
             task();  // an exception lands in the task's future
             lk.lock();
         }
+        // Posted cancels and releases (i#1752), before the step, so the
+        // KV blocks a release frees are free for the admission this
+        // step does.
+        apply_posts_locked();
+        if (const long long d = step_delay_ms_.load();
+            d > 0 && engine_.has_runnable_work()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(d));
+        }
         try {
             engine_.step();
         } catch (const std::exception& e) {
@@ -302,18 +318,27 @@ void EngineLoop::run() {
         // Gating on has_runnable_work (not just idle) keeps the
         // worker from busy-spinning while HOLDING mu_ on a backlog it
         // cannot admit -- the failure that wedged the whole server.
-        if (!engine_.has_runnable_work() && engine_.loading()) {
-            // A disk-tier read is in flight and its end does not
-            // notify work_cv_: look again shortly instead of parking.
-            work_cv_.wait_for(lk, std::chrono::milliseconds(10), [this] {
-                return stop_ || engine_.has_runnable_work() ||
-                       !tasks_.empty();
-            });
-        } else if (!engine_.has_runnable_work()) {
-            work_cv_.wait(lk, [this] {
-                return stop_ || engine_.has_runnable_work() ||
-                       !tasks_.empty();
-            });
+        if (!engine_.has_runnable_work() && !stop_ && tasks_.empty()) {
+            // Park on park_mu_, which no step holds (i#1752): every
+            // waker (submit, cancel, post, run_on_worker, stop) sets
+            // wake_ under it, so a wake that lands between the check
+            // above and the sleep is kept, and a poster never waits for
+            // a step. A disk-tier read in flight does not wake: look
+            // again after 10 ms then.
+            const bool loading = engine_.loading();
+            lk.unlock();
+            {
+                std::unique_lock<std::mutex> pk(park_mu_);
+                const auto woken = [this] { return wake_; };
+                if (loading) {
+                    park_cv_.wait_for(pk, std::chrono::milliseconds(10),
+                                      woken);
+                } else {
+                    park_cv_.wait(pk, woken);
+                }
+                wake_ = false;
+            }
+            lk.lock();
         } else if (read_waiters_.load() > 0) {
             // Active generation with a client reading: release mu_ and
             // let every pending reader acquire it before the next
@@ -329,6 +354,49 @@ void EngineLoop::run() {
             }
             lk.lock();
         }
+    }
+    // Releases posted before the stop free their KV; the hooks are not
+    // run, as their owners may be going away.
+    release_hook_ = {};
+    progress_hook_ = {};
+    apply_posts_locked();
+}
+
+void EngineLoop::post(std::uint64_t id, bool cancel, bool release) {
+    if (!cancel && !release) return;
+    {
+        std::lock_guard<std::mutex> qk(posts_mu_);
+        posts_.push_back({id, cancel, release});
+    }
+    wake();
+}
+
+void EngineLoop::set_release_hook(ReleaseHook hook) {
+    auto lk = lock_turn();
+    release_hook_ = std::move(hook);
+}
+
+void EngineLoop::apply_posts_locked() {
+    std::vector<Post> posts;
+    {
+        std::lock_guard<std::mutex> qk(posts_mu_);
+        if (posts_.empty()) return;
+        posts.swap(posts_);
+    }
+    released_ids_.clear();
+    for (const Post& p : posts) {
+        if (p.cancel) {
+            engine_.cancel(p.id);
+        }
+        if (p.release && release_locked(p.id)) {
+            released_ids_.push_back(p.id);
+        }
+    }
+    // As cancel(): waiters and followers see kCancelled (and released
+    // requests as done) without waiting for a step.
+    publish_locked();
+    if (!released_ids_.empty() && release_hook_) {
+        release_hook_(released_ids_);
     }
 }
 
@@ -424,6 +492,10 @@ EngineLoop::View EngineLoop::wait_done_or_cancel(
 
 bool EngineLoop::release(std::uint64_t id) {
     auto lk = lock_turn();
+    return release_locked(id);
+}
+
+bool EngineLoop::release_locked(std::uint64_t id) {
     const engine::Request* r = engine_.get(id);
     const bool gone = r == nullptr || engine::is_terminal(r->status);
     engine_.release(id);
@@ -451,7 +523,7 @@ void EngineLoop::cancel(std::uint64_t id) {
     }
     // Wake the worker so it re-evaluates has_runnable_work and parks if
     // the cancelled request was the only work (harmless if it was not).
-    work_cv_.notify_all();
+    wake();
 }
 
 }  // namespace locus::server

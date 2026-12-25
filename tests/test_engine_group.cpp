@@ -279,6 +279,236 @@ TEST_CASE("the generation pump reports a stream that fails mid-way",
     }
 }
 
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+/** Waits up to `limit` for `ok`. @returns Whether it became true. */
+template <typename F>
+bool wait_for(F ok, std::chrono::seconds limit) {
+    const auto until = Clock::now() + limit;
+    while (!ok() && Clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return ok();
+}
+
+}  // namespace
+
+// i#1752: the pump serves every engine's replies on one thread, and a
+// cancel or release waited for the engine's step. Engine 0 steps slowly
+// (400 ms, the seam holds the engine mutex as a long prefill chunk
+// does); when a request there ends, the stream on engine 1 (a token
+// every 20 ms) must keep moving. Before, its tokens stopped for about
+// one slow step.
+TEST_CASE("a request that ends on a slow engine does not stall another "
+          "engine's stream",
+          "[engine_group][e2e]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("stories260K model not present");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    const locus::tok::TokenId never = model.hparams().n_vocab;
+    const auto prompt = tok.encode("Once upon a time", true);
+    const bool leaves = GENERATE(false, true);
+    INFO((leaves ? "the client leaves" : "a normal end"));
+
+    EngineGroup group(model, never, {}, EngineGroup::plan(2, {}));
+    group.set_step_delay_for_test(0, std::chrono::milliseconds(400));
+    group.set_step_delay_for_test(1, std::chrono::milliseconds(20));
+    // Engine 0 stays busy with a long request no reply follows.
+    const std::uint64_t busy = group.submit(prompt, 1000);
+    REQUIRE(group.engine_of(busy) == 0);
+
+    std::vector<Clock::time_point> b_times;  // the pump thread's
+    std::atomic<bool> b_done{false}, a_done{false};
+    std::atomic<Clock::rep> a_end{0};
+    {
+        locus::server::GenPump pump(group, std::chrono::milliseconds(0));
+        // The stream on engine 1: the time of each look with new tokens.
+        auto rb = std::make_shared<locus::http::LoopReply>(-1, 1 << 20,
+                                                           10000);
+        locus::server::GenReply gb;
+        gb.stream = true;
+        std::size_t seen = 0;
+        gb.step = [&](const EngineLoop::View& v, std::string& out) {
+            if (v.generated.size() > seen) {
+                seen = v.generated.size();
+                b_times.push_back(Clock::now());
+            }
+            out = "x";
+            return locus::engine::is_terminal(v.status);
+        };
+        // Own prompts: a shared opening would send them to one engine.
+        const std::uint64_t b =
+            group.submit(tok.encode("The little dog", true), 150);
+        REQUIRE(group.engine_of(b) == 1);
+        pump.add(b, std::move(gb),
+                 locus::http::Deferred{
+                     rb, [&](int, std::uint64_t) { b_done = true; }, {}},
+                 locus::http::Response{});
+        REQUIRE(wait_for([&] { return group.view(b).generated.size() > 5; },
+                         std::chrono::seconds(30)));
+
+        // The request that ends on engine 0: three tokens buffered, or a
+        // stream whose step throws at its first token, which the pump
+        // drops (cancel and release) as it does a client that left.
+        auto ra = std::make_shared<locus::http::LoopReply>(-1, 1 << 20,
+                                                           10000);
+        locus::server::GenReply ga;
+        ga.stream = leaves;
+        ga.step = [](const EngineLoop::View&, std::string&) -> bool {
+            throw std::runtime_error("the client left");
+        };
+        ga.finish = [](const EngineLoop::View&,
+                       locus::http::ServerResponse& res) {
+            res.set_content("done", "text/plain");
+        };
+        const std::uint64_t a = group.submit(
+            tok.encode("One day a girl", true), leaves ? 1000 : 3);
+        REQUIRE(group.engine_of(a) == 0);
+        pump.add(a, std::move(ga),
+                 locus::http::Deferred{ra,
+                                       [&](int, std::uint64_t) {
+                                           a_end = Clock::now()
+                                                       .time_since_epoch()
+                                                       .count();
+                                           a_done = true;
+                                       },
+                                       {}},
+                 locus::http::Response{});
+        REQUIRE(wait_for([&] { return a_done.load(); },
+                         std::chrono::seconds(30)));
+        REQUIRE(wait_for([&] { return b_done.load(); },
+                         std::chrono::seconds(30)));
+    }
+    // The largest gap between engine 1's tokens around A's end (the
+    // stall, when there is one, comes just before A's done).
+    const Clock::time_point end{Clock::duration(a_end.load())};
+    const auto from = end - std::chrono::milliseconds(800);
+    const auto to = end + std::chrono::milliseconds(800);
+    Clock::duration gap{0};
+    for (std::size_t i = 1; i < b_times.size(); ++i) {
+        if (b_times[i] >= from && b_times[i - 1] <= to) {
+            gap = std::max(gap, b_times[i] - b_times[i - 1]);
+        }
+    }
+    const auto gap_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(gap).count();
+    INFO("largest gap between engine 1 tokens around A's end: " << gap_ms
+                                                                 << " ms");
+    WARN("engine 1 token gap: " << gap_ms << " ms");
+    CHECK(gap_ms < 150);
+    group.post(busy, true, true);
+}
+
+// i#1752: post() applies a cancel and a release on the worker, before
+// its next step: waiters see kCancelled, a release frees the request's
+// KV and its load, an unknown id is a no-op.
+TEST_CASE("posted cancels and releases reach the worker",
+          "[engine_group][e2e]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("stories260K model not present");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    const locus::tok::TokenId never = model.hparams().n_vocab;
+    const auto prompt = tok.encode("Once upon a time", true);
+    EngineGroup group(model, never, {}, EngineGroup::plan(2, {}));
+    const std::uint32_t total = group.stats().total_blocks;
+
+    const std::uint64_t x = group.submit(prompt, 100000);
+    group.follow(x);
+    REQUIRE(wait_for([&] { return group.view(x).generated.size() > 2; },
+                     std::chrono::seconds(30)));
+    group.post(x, true, false);
+    CHECK(group.wait_done(x).status == locus::engine::Status::kCancelled);
+    EngineLoop::View acc;
+    while (group.take(x, acc)) {
+    }
+    CHECK(acc.status == locus::engine::Status::kCancelled);
+    group.post(x, false, true);
+    // Gone once the worker applied the release (the cancel alone already
+    // freed the KV, so free_blocks does not show the release); the load
+    // hook ran under the engine mutex that view() takes.
+    CHECK(wait_for([&] { return group.view(x).error ==
+                                "unknown request id"; },
+                   std::chrono::seconds(10)));
+    CHECK(group.stats().free_blocks == total);
+    group.post(x, false, true);           // twice, as a stream may
+    group.post(123456789, true, true);    // unknown: nothing happens
+
+    // A posted cancel-and-release takes y0 off engine 0's load, so a new
+    // prompt (no prefix affinity) goes to engine 0, the least loaded.
+    const std::uint64_t y0 = group.submit(prompt, 100000);
+    // Its own prompt: the same opening would follow y0 to engine 0.
+    const std::uint64_t y1 =
+        group.submit(tok.encode("The little dog", true), 100000);
+    REQUIRE(group.engine_of(y0) == 0);
+    REQUIRE(group.engine_of(y1) == 1);
+    group.post(y0, true, true);
+    CHECK(wait_for([&] { return group.view(y0).error ==
+                                "unknown request id"; },
+                   std::chrono::seconds(10)));
+    // Engine 0 is free again (y0 dropped; the hook ran under the engine
+    // mutex that view() took), engine 1 holds y1.
+    const std::uint64_t y2 =
+        group.submit(tok.encode("A big red ball", true), 2);
+    CHECK(group.engine_of(y2) == 0);
+    group.post(y1, true, true);
+    group.post(y2, true, true);
+    CHECK(wait_for([&] { return group.stats().free_blocks == total; },
+                   std::chrono::seconds(10)));
+}
+
+// i#1752 (pi): posted releases run before the step that admits, so on a
+// pool that fits one request, the next one is admitted as soon as the
+// first ends through the pump, with no "kv pool too small".
+TEST_CASE("a posted release frees the pool for the request that waits",
+          "[engine_group][e2e]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("stories260K model not present");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    const locus::tok::TokenId never = model.hparams().n_vocab;
+    const auto prompt = tok.encode("Once upon a time", true);
+    locus::engine::Engine::Config cfg;
+    cfg.n_blocks = 3;  // 48 tokens: one request of 30 at a time
+    EngineGroup group(model, never, cfg, EngineGroup::plan(1, {}));
+    std::atomic<int> done{0};
+    std::atomic<int> status{0};
+    {
+        locus::server::GenPump pump(group, std::chrono::milliseconds(0));
+        for (int i = 0; i < 2; ++i) {
+            auto r = std::make_shared<locus::http::LoopReply>(-1, 1 << 20,
+                                                              10000);
+            locus::server::GenReply gr;
+            gr.finish = [&status](const EngineLoop::View& v,
+                                  locus::http::ServerResponse& res) {
+                // The pump's thread: no Catch2 macro here.
+                if (v.status != locus::engine::Status::kDone) {
+                    status = 1;
+                }
+                res.set_content(std::to_string(v.generated.size()),
+                                "text/plain");
+            };
+            locus::http::Deferred d{
+                r, [&done](int, std::uint64_t) { done.fetch_add(1); }, {}};
+            pump.add(group.submit(prompt, 30), std::move(gr), std::move(d),
+                     locus::http::Response{});
+        }
+        REQUIRE(wait_for([&] { return done.load() == 2; },
+                         std::chrono::seconds(30)));
+    }
+    CHECK(status.load() == 0);
+    CHECK(group.stats().free_blocks == group.stats().total_blocks);
+}
+
 // i#940: each engine has its own prefix cache, so a prompt goes to the
 // engine that last served its first tokens (and reuses their KV there),
 // unless that engine is busier than the least-loaded one by more than
