@@ -128,6 +128,9 @@ void note_bind_limit(std::uint64_t bytes) {
  *     storage-buffer limit (i#1818). A weight past it (a 0.5 to 1B
  *     model's output head on llvmpipe's 128 MiB) runs on the CPU: the
  *     per-op entries fall back and the GPU forwards decline the model.
+ *     The limit is the smallest of the devices in use, so on a host with
+ *     two devices a weight that fits only the larger one runs on the CPU
+ *     (slower, never bound past a device's range).
  */
 bool gpu_bytes_fit(std::uint64_t bytes) {
     const std::uint64_t lim = g_bind_limit.load(std::memory_order_relaxed);
@@ -2294,8 +2297,16 @@ void vulkan_set_max_groups_for_test(std::uint32_t x, std::uint32_t y,
 void vulkan_set_max_storage_range_for_test(std::uint64_t bytes) {
     std::lock_guard lk(state_mu());
     state().ctx.set_max_storage_range_for_test(bytes);
-    // The weight check follows (this device's limit; tests use one).
-    g_bind_limit.store(state().ctx.max_storage_range());
+    // The weight check follows: the smallest limit of the live States
+    // again (a store, not note_bind_limit, so a reset to 0 can raise it).
+    std::uint64_t lim = 0;
+    for (int d = 0; d < kMaxDevices; ++d) {
+        if (const auto& st = states()[d]) {
+            const std::uint64_t r = st->ctx.max_storage_range();
+            lim = lim == 0 ? r : std::min(lim, r);
+        }
+    }
+    g_bind_limit.store(lim);
 }
 
 void vulkan_rebuild_state_for_test(std::uint32_t row_groups_z) {
