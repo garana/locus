@@ -1134,6 +1134,9 @@ bool cuda_kv_attend(const KvAttend& a) {
             }
             return true;
         };
+        // A false return after some flash launches leaves part of dout
+        // written; the caller's host path then computes every query and
+        // never reads dout, so no mixed result goes out.
         // Runs by adjacency: a sequence whose queries come in two places
         // (A, B, A) is two runs, two flash launches over one table.
         // Consecutive runs the flash kernel does not take are one
