@@ -1,4 +1,4 @@
-#include "locus/model/moe_stats.hpp"
+#include "locus/metrics/moe_stats.hpp"
 
 #include "locus/sys/env.hpp"
 
@@ -6,7 +6,7 @@
 #include <cstdlib>
 #include <vector>
 
-namespace locus::model {
+namespace locus::metrics {
 
 namespace {
 
@@ -105,4 +105,4 @@ void MoeStats::report() {
               : 0.0);
 }
 
-}  // namespace locus::model
+}  // namespace locus::metrics

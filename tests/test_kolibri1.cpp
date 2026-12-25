@@ -16,7 +16,7 @@
 #include "locus/backend/fallbacks.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
-#include "locus/model/expert_metrics.hpp"
+#include "locus/metrics/expert_metrics.hpp"
 #include "locus/backend/vulkan_forward.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/model/transformer.hpp"
@@ -445,12 +445,12 @@ TEST_CASE("kolibri1 on Vulkan with its experts on the CPU matches the "
         ~Off() { locus::backend::vulkan_moe_misfit_for_test(false); }
     } off;
     REQUIRE_FALSE(locus::backend::vulkan_moe_gpu_route(model));
-    locus::model::ExpertCalls::reset();
+    locus::metrics::ExpertCalls::reset();
     const std::uint64_t fb0 = vulkan_fallbacks();
     const auto got = run(model, toks);
     CHECK(vulkan_fallbacks() > fb0);  // the host route was taken
     std::uint64_t cpu = 0, gpu = 0;
-    for (const auto& s : locus::model::ExpertCalls::snapshot()) {
+    for (const auto& s : locus::metrics::ExpertCalls::snapshot()) {
         (s.device == "cpu" ? cpu : gpu) += s.calls;
     }
     CHECK(cpu > 0);
@@ -514,10 +514,10 @@ TEST_CASE("kolibri1 under a pool budget runs misfitting picks on the CPU",
     model.use_backend(*locus::backend::find_backend("vulkan"));
     REQUIRE_FALSE(locus::backend::vulkan_moe_gpu_route(model));
     REQUIRE(model.experts_on_host_cpu());
-    locus::model::ExpertCalls::reset();
+    locus::metrics::ExpertCalls::reset();
     const auto got = run(model, toks);
     std::uint64_t cpu = 0, gpu = 0;
-    for (const auto& s : locus::model::ExpertCalls::snapshot()) {
+    for (const auto& s : locus::metrics::ExpertCalls::snapshot()) {
         (s.device == "cpu" ? cpu : gpu) += s.calls;
     }
     CHECK(cpu > 0);

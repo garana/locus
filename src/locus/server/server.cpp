@@ -60,8 +60,8 @@
 #include "locus/image/qwen_image_pipeline.hpp"
 #include "locus/image/snapback.hpp"
 #include "locus/image/vq16.hpp"
+#include "locus/metrics/expert_metrics.hpp"
 #include "locus/model/codec.hpp"
-#include "locus/model/expert_metrics.hpp"
 #include "locus/model/gbnf.hpp"
 #include "locus/model/json_schema_gbnf.hpp"
 #include "locus/model/sampling.hpp"
@@ -755,8 +755,8 @@ void render_http_metrics(MetricsText& mt, const http::HttpMetrics& hm) {
  * The per-layer series list each per-layer stage that has any time, for
  * every layer; embed, head and sample belong to no layer.
  */
-void render_stage_metrics(MetricsText& mt, const model::StageMetrics& sm) {
-    using model::Stage;
+void render_stage_metrics(MetricsText& mt, const metrics::StageMetrics& sm) {
+    using metrics::Stage;
     constexpr auto kStages = static_cast<int>(Stage::kCount);
     const auto secs = [](std::uint64_t ns) {
         return static_cast<double>(ns) / 1e9;
@@ -767,7 +767,7 @@ void render_stage_metrics(MetricsText& mt, const model::StageMetrics& sm) {
     for (int i = 0; i < kStages; ++i) {
         const auto s = static_cast<Stage>(i);
         mt.value("locus_stage_seconds_total",
-                 MetricsText::label("stage", model::stage_name(s)),
+                 MetricsText::label("stage", metrics::stage_name(s)),
                  secs(sm.stage_ns(s)));
     }
     mt.family("locus_layer_seconds_total",
@@ -779,7 +779,7 @@ void render_stage_metrics(MetricsText& mt, const model::StageMetrics& sm) {
         for (std::uint32_t l = 0; l < sm.layers(); ++l) any += sm.ns(l, s);
         if (any == 0) continue;  // e.g. moe on a dense model
         const std::string stage = MetricsText::label("stage",
-                                                     model::stage_name(s));
+                                                     metrics::stage_name(s));
         for (std::uint32_t l = 0; l < sm.layers(); ++l) {
             mt.value("locus_layer_seconds_total",
                      MetricsText::label("layer", std::to_string(l)) + "," +
@@ -847,8 +847,8 @@ void render_gpu_metrics(MetricsText& mt) {
                              api(a) + "," +
                                  MetricsText::label(
                                      "phase",
-                                     model::run_phase_name(
-                                         static_cast<model::RunPhase>(p))) +
+                                     metrics::run_phase_name(
+                                         static_cast<metrics::RunPhase>(p))) +
                                  "," + MetricsText::label("kernel", name),
                              static_cast<double>(n));
                 }
@@ -882,8 +882,9 @@ void render_gpu_metrics(MetricsText& mt) {
             mt.value("locus_gpu_device_phase_seconds_total",
                      api(a) + "," +
                          MetricsText::label(
-                             "phase", model::run_phase_name(
-                                          static_cast<model::RunPhase>(p))),
+                             "phase",
+                             metrics::run_phase_name(
+                                 static_cast<metrics::RunPhase>(p))),
                      secs(ns));
         }
     }
@@ -895,14 +896,15 @@ void render_gpu_metrics(MetricsText& mt) {
               "counter");
     for (const GpuApi a : used) {
         const backend::GpuMetrics& gm = backend::gpu_metrics(a);
-        for (int i = 0; i < static_cast<int>(model::Stage::kCount); ++i) {
+        for (int i = 0; i < static_cast<int>(metrics::Stage::kCount); ++i) {
             const std::uint64_t ns = gm.stage_ns[i].load(kRelaxed);
             if (ns == 0) continue;
             mt.value("locus_gpu_device_stage_seconds_total",
                      api(a) + "," +
                          MetricsText::label(
                              "stage",
-                             model::stage_name(static_cast<model::Stage>(i))),
+                             metrics::stage_name(
+                                 static_cast<metrics::Stage>(i))),
                      secs(ns));
         }
         const std::uint64_t rest = gm.unmarked_ns.load(kRelaxed);
@@ -973,7 +975,7 @@ void render_expert_calls(MetricsText& mt) {
                "Bytes the process read from storage (Linux /proc/self/io "
                "read_bytes, macOS proc_pid_rusage ri_diskio_bytesread).",
                sys::storage_read_bytes());
-    const auto calls = model::ExpertCalls::snapshot();
+    const auto calls = metrics::ExpertCalls::snapshot();
     if (calls.empty()) return;
     const auto where = [](std::uint32_t layer, std::uint32_t expert) {
         return MetricsText::label("layer", std::to_string(layer)) + "," +
@@ -992,7 +994,7 @@ void render_expert_calls(MetricsText& mt) {
                  c.calls);
     }
     // Per expert run (i#1219): CPU and CUDA runs only.
-    const auto runs = model::ExpertCalls::run_snapshot();
+    const auto runs = metrics::ExpertCalls::run_snapshot();
     if (!runs.empty()) {
         mt.family("locus_moe_expert_seconds_total",
                   "Wall time of routed MoE expert runs by the host clock "
@@ -1014,7 +1016,7 @@ void render_expert_calls(MetricsText& mt) {
                      r.runs);
         }
     }
-    const auto disk = model::ExpertCalls::disk_snapshot();
+    const auto disk = metrics::ExpertCalls::disk_snapshot();
     if (!disk.empty()) {
         mt.family("locus_moe_expert_disk_bytes_total",
                   "Bytes of an expert's weights not in RAM when it was "
@@ -1026,7 +1028,7 @@ void render_expert_calls(MetricsText& mt) {
                      where(d.layer, d.expert), d.bytes);
         }
     }
-    const auto tokens = model::ExpertCalls::run_tokens();
+    const auto tokens = metrics::ExpertCalls::run_tokens();
     if (!tokens.empty()) {
         mt.family("locus_moe_expert_run_tokens",
                   "Tokens served per routed MoE expert run, over all layers "
@@ -1037,7 +1039,7 @@ void render_expert_calls(MetricsText& mt) {
                 "locus_moe_expert_run_tokens",
                 on(t.device, t.api) + "," +
                     MetricsText::label("phase",
-                                       model::run_phase_name(t.phase)),
+                                       metrics::run_phase_name(t.phase)),
                 t.tokens);
         }
     }
@@ -3321,7 +3323,7 @@ void OpenAiServer::install_routes() {
                 }
             }
             if (http_metrics_) render_http_metrics(mt, *http_metrics_);
-            if (const model::StageMetrics* sm = model_.stage_metrics()) {
+            if (const metrics::StageMetrics* sm = model_.stage_metrics()) {
                 render_stage_metrics(mt, *sm);
             }
             render_gpu_metrics(mt);

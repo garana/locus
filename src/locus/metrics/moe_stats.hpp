@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace locus::model {
+namespace locus::metrics {
 
 /**
  * Env-gated (LOCUS_MOE_STATS=1) expert-routing telemetry for the
@@ -32,4 +32,4 @@ struct MoeStats {
     static void report();
 };
 
-}  // namespace locus::model
+}  // namespace locus::metrics

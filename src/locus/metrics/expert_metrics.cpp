@@ -1,4 +1,4 @@
-#include "locus/model/expert_metrics.hpp"
+#include "locus/metrics/expert_metrics.hpp"
 
 #include <array>
 #include <atomic>
@@ -9,7 +9,7 @@
 
 #include "locus/backend/variants.hpp"
 
-namespace locus::model {
+namespace locus::metrics {
 
 namespace {
 
@@ -258,4 +258,4 @@ std::string_view expert_api(std::string_view backend, bool& gpu) {
     return backend;
 }
 
-}  // namespace locus::model
+}  // namespace locus::metrics

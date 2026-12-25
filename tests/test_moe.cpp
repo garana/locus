@@ -21,8 +21,8 @@
 #include "locus/engine/disk_prefix_key.hpp"
 #include "locus/engine/engine.hpp"
 #include "locus/gguf/gguf.hpp"
-#include "locus/model/expert_metrics.hpp"
-#include "locus/model/moe_stats.hpp"
+#include "locus/metrics/expert_metrics.hpp"
+#include "locus/metrics/moe_stats.hpp"
 #include "locus/model/transformer.hpp"
 #include "locus/pipeline/expert_client.hpp"
 #include "locus/pipeline/expert_server.hpp"
@@ -554,7 +554,7 @@ TEST_CASE("the engine keys the disk prefix store on the vulkan expert "
     // the host.
     if (std::getenv("LOCUS_VK_CPU_ROUTE") == nullptr &&
         std::getenv("LOCUS_GPU_POOL_MB") == nullptr &&
-        !locus::model::MoeStats::enabled()) {
+        !locus::metrics::MoeStats::enabled()) {
         REQUIRE(store->key().experts_on_gpu);
     }
     const auto id = engine.submit({3, 7, 1}, 2);
@@ -581,7 +581,7 @@ TEST_CASE("the engine keys the disk prefix store on the vulkan expert "
     const char* host_experts = std::getenv("LOCUS_VK_HOST_EXPERTS");
     if (std::getenv("LOCUS_VK_CPU_ROUTE") == nullptr &&
         std::getenv("LOCUS_GPU_POOL_MB") == nullptr &&
-        !locus::model::MoeStats::enabled() &&
+        !locus::metrics::MoeStats::enabled() &&
         (host_experts == nullptr || std::string_view(host_experts) != "0")) {
         REQUIRE(store2->key().experts_on_host_cpu);
     }
@@ -1038,7 +1038,7 @@ TEST_CASE("batched forward matches sequential (llama MoE)",
 
 TEST_CASE("cuda MoE hybrid prefill and decode match the all-GPU run",
           "[moe][cuda]") {
-    using locus::model::ExpertCalls;
+    using locus::metrics::ExpertCalls;
     if (!locus::backend::cuda_backend_usable()) {
         SKIP("no usable CUDA device");
     }
@@ -1112,7 +1112,7 @@ TEST_CASE("cuda MoE hybrid prefill and decode match the all-GPU run",
 
 TEST_CASE("moe_hybrid_on is what the forward runs after a backend switch",
           "[moe][cuda]") {
-    using locus::model::ExpertCalls;
+    using locus::metrics::ExpertCalls;
     if (!locus::backend::cuda_backend_usable()) {
         SKIP("no usable CUDA device");
     }
@@ -2125,8 +2125,8 @@ TEST_CASE("a forward with remote experts is one process's bits",
 // runs served add up to the calls.
 TEST_CASE("expert runs land under their forward call's phase",
           "[moe][metrics]") {
-    using locus::model::ExpertCalls;
-    using locus::model::RunPhase;
+    using locus::metrics::ExpertCalls;
+    using locus::metrics::RunPhase;
     ModelBuilder moe;
     moe.common();
     moe.tensor("blk.0.ffn_gate_inp.weight", {kE, 4}, weights(kE * 4, 80));
@@ -2154,8 +2154,8 @@ TEST_CASE("expert runs land under their forward call's phase",
     std::uint64_t calls = 0;
     for (const auto& c : ExpertCalls::snapshot()) calls += c.calls;
     REQUIRE(calls == 20);
-    const locus::model::ExpertCalls::RunTokens* pre = nullptr;
-    const locus::model::ExpertCalls::RunTokens* dec = nullptr;
+    const locus::metrics::ExpertCalls::RunTokens* pre = nullptr;
+    const locus::metrics::ExpertCalls::RunTokens* dec = nullptr;
     const auto rt = ExpertCalls::run_tokens();
     for (const auto& t : rt) {
         REQUIRE(t.device == "cpu");
@@ -2187,7 +2187,7 @@ TEST_CASE("expert runs land under their forward call's phase",
 // is a timed run of one token under the CPU api.
 TEST_CASE("vulkan host-routed experts are timed as CPU runs",
           "[moe][metrics][vulkan]") {
-    using locus::model::ExpertCalls;
+    using locus::metrics::ExpertCalls;
     if (!locus::backend::vulkan_backend_usable()) {
         SKIP("no usable Vulkan device / kernels not built");
     }

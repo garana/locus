@@ -28,9 +28,9 @@
 #include "locus/backend/vulkan/weight_pool.hpp"
 #include "locus/backend/vulkan_forward.hpp"
 #include "locus/backend/vulkan_seq.hpp"
-#include "locus/model/expert_metrics.hpp"
-#include "locus/model/moe_stats.hpp"
-#include "locus/model/stage_metrics.hpp"
+#include "locus/metrics/expert_metrics.hpp"
+#include "locus/metrics/moe_stats.hpp"
+#include "locus/metrics/stage_metrics.hpp"
 #include "locus/sys/env.hpp"
 #include "locus/sys/meminfo.hpp"
 #include "locus/sys/mmap_file.hpp"
@@ -2668,11 +2668,11 @@ const char* vulkan_api_name() {
 
 namespace {
 
-static_assert(static_cast<std::size_t>(model::Stage::kCount) <=
+static_assert(static_cast<std::size_t>(metrics::Stage::kCount) <=
               GpuMetrics::kStageSlots);
 
 /** Ends stage st of the open batch (its device time, i#391). */
-void mark(State& s, model::Stage st) {
+void mark(State& s, metrics::Stage st) {
     s.ctx.mark_stage(static_cast<std::uint32_t>(st));
 }
 
@@ -2718,7 +2718,7 @@ bool gpu_route_ok(State& s, const model::TransformerModel& m,
                   const model::TransformerModel::Layer& lay) {
     const auto& hp = m.hparams();
     static const bool forced_cpu = sys::env_flag("LOCUS_VK_CPU_ROUTE", false);
-    if (forced_cpu || model::MoeStats::enabled()) {
+    if (forced_cpu || metrics::MoeStats::enabled()) {
         return false;
     }
     if (s.pool.budget_ == 0) {
@@ -3271,7 +3271,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
         const std::uint32_t window = swa_l ? hp.swa_window : 0;
 
         norm(lay.attn_norm, s.x, s.xb, hp.n_embd, 0);
-        mark(s, model::Stage::kNorm);
+        mark(s, metrics::Stage::kNorm);
         if (!mla) {
             const VulkanContext::Buffer divisors =
                 s.rope_divisors(m.rope_factors(),
@@ -3642,10 +3642,10 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
             rec_matvec(s, lay.wo, s.attout, s.res, 0, false);
             norm_res(lay.post_attn_norm, s.res, s.x);
         }
-        mark(s, model::Stage::kAttention);
+        mark(s, metrics::Stage::kAttention);
 
         norm(lay.ffn_norm, s.x, s.xb, hp.n_embd, 0);
-        mark(s, model::Stage::kNorm);
+        mark(s, metrics::Stage::kNorm);
         // kolibri1's post-FFN norm: with the FFN input normed into xb,
         // the branch accumulates into a cleared x, then x = saved +
         // rmsnorm(branch) * post_ffw_norm.
@@ -3657,7 +3657,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
         if (!lay.is_moe()) {
             swiglu(lay.w_gate, lay.w_up, lay.w_down, hp.n_ff,
                    1.0f, 0, 0, 0, nullptr, nullptr, nullptr);
-            mark(s, model::Stage::kFfn);
+            mark(s, metrics::Stage::kFfn);
         } else if (gpu_route_ok(s, m, lay)) {
             // Router, top-k and the routed experts all on the GPU
             // in the open batch: moe_route writes the picked ids
@@ -3800,7 +3800,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                        lay.gate_inp_shexp.rows > 0 ? &lay.gate_inp_shexp
                                                    : nullptr);
             }
-            mark(s, model::Stage::kMoe);
+            mark(s, metrics::Stage::kMoe);
         } else {
             // Router runs on the CPU: sync the batch, read the
             // normed activations, gate, then keep recording.
@@ -3816,10 +3816,10 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                    {xb_host.data(), hp.n_embd}, router);
             const auto picked =
                 model::moe_select(hp, lay, router);
-            if (model::MoeStats::enabled()) {
+            if (metrics::MoeStats::enabled()) {
                 for (const auto& [e, wgt] : picked) {
-                    model::MoeStats::record(l, e, hp.n_layers,
-                                            hp.n_expert);
+                    metrics::MoeStats::record(l, e, hp.n_layers,
+                                              hp.n_expert);
                 }
             }
             // The experts do not fit the device (i#1174): compute the
@@ -3832,8 +3832,8 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                 const std::string_view api = cpu_experts
                                                  ? host_cpu_backend().name
                                                  : vulkan_api_name();
-                model::ExpertCalls::record(l, e, hp.n_layers, hp.n_expert,
-                                           !cpu_experts, api);
+                metrics::ExpertCalls::record(l, e, hp.n_layers, hp.n_expert,
+                                             !cpu_experts, api);
                 // Its bytes not in RAM, before it runs (i#1219).
                 m.record_expert_disk(l, e, !cpu_experts, api);
             }
@@ -3849,7 +3849,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                     // One run of one token on the host CPU (i#1219).
                     const auto t0 = std::chrono::steady_clock::now();
                     m.expert_out_on(cpu, l, e, xb, g, u, d);
-                    model::ExpertCalls::record_run(
+                    metrics::ExpertCalls::record_run(
                         l, e, hp.n_layers, hp.n_expert, false, cpu.name, 1,
                         static_cast<std::uint64_t>(
                             std::chrono::duration_cast<
@@ -3899,7 +3899,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                        lay.gate_inp_shexp.rows > 0 ? &lay.gate_inp_shexp
                                                    : nullptr);
             }
-            mark(s, model::Stage::kMoe);
+            mark(s, metrics::Stage::kMoe);
         }
         if (post_ffw) {
             norm_res(lay.post_ffw_norm, s.x, s.res);
@@ -3920,7 +3920,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
         return true;
     }
     norm(m.output_norm(), s.x, s.xb, hp.n_embd, 0);
-    mark(s, model::Stage::kNorm);
+    mark(s, metrics::Stage::kNorm);
     const Mat& out_w = m.output_weight();
     if (row_end == 0 || (row_begin == 0 && row_end == out_w.rows)) {
         rec_matvec(s, out_w, s.xb, s.logits, 0, false);
@@ -3935,7 +3935,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                    std::uint64_t{row_begin} * mat_row_bytes(out_w), 0, 1.0f,
                    &whole);
     }
-    mark(s, model::Stage::kHead);
+    mark(s, metrics::Stage::kHead);
     s.end_batch();
 
     s.ctx.read_buffer(s.logits, std::as_writable_bytes(out));
@@ -4305,7 +4305,7 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
         const auto& lay = m.layers()[l];
         const std::uint32_t rel = l - geom.layer_base;  // cache's index
         norm_rows(lay.attn_norm, bx, bxb);
-        mark(s, model::Stage::kNorm);
+        mark(s, metrics::Stage::kNorm);
         if (qkv_cat) {
             const Mat* qkv[] = {&lay.wq, &lay.wk, &lay.wv};
             const VulkanContext::Buffer bufs[] = {s.upload_cat(qkv), bxb,
@@ -4410,10 +4410,10 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
             }
         }
         proj(lay.wo, batt, q_dim, bx, 0, E, true);
-        mark(s, model::Stage::kAttention);
+        mark(s, metrics::Stage::kAttention);
 
         norm_rows(lay.ffn_norm, bx, bxb);
-        mark(s, model::Stage::kNorm);
+        mark(s, metrics::Stage::kNorm);
         // SwiGLU of width f on the normed rows, added into bx: the dense
         // FFN, or an MoE layer's shared expert.
         auto dense_ffn = [&](const Mat& wg0, const Mat& wu0, const Mat& wd0,
@@ -4454,7 +4454,7 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
         };
         if (!lay.is_moe()) {
             dense_ffn(lay.w_gate, lay.w_up, lay.w_down, ff);
-            mark(s, model::Stage::kFfn);
+            mark(s, metrics::Stage::kFfn);
             continue;
         }
         // MoE (i#623): every sequence's row through the routed experts,
@@ -4464,7 +4464,7 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
             dense_ffn(lay.gate_shexp, lay.up_shexp, lay.down_shexp,
                       shexp_ff(hp));
         }
-        mark(s, model::Stage::kMoe);
+        mark(s, metrics::Stage::kMoe);
     }
     if (!last) {
         // A stage before the last hands each residual stream on: no
@@ -4486,14 +4486,14 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
         return true;
     }
     norm_rows(m.output_norm(), bx, bxb);
-    mark(s, model::Stage::kNorm);
+    mark(s, metrics::Stage::kNorm);
     // Head rows [row_begin, row_end) of every sequence: a row view of
     // the uploaded head, as vulkan_forward's partial head.
     const Mat& out_w = m.output_weight();
     rec_matmul(s, mat_rows(out_w, row_begin, n_rows), s.upload_w(out_w),
                bxb, blog, MatmulRows{n, 0, E, 0, n_rows}, false,
                std::uint64_t{row_begin} * mat_row_bytes(out_w));
-    mark(s, model::Stage::kHead);
+    mark(s, metrics::Stage::kHead);
     s.end_batch();
 
     std::vector<float> logits_host(std::size_t{n} * n_rows);
@@ -4839,7 +4839,7 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
         const std::uint32_t window = swa_l ? hp.swa_window : 0;
 
         norm_rows(lay.attn_norm, bx, bxb, E, 0, E, E, n);
-        mark(s, model::Stage::kNorm);
+        mark(s, metrics::Stage::kNorm);
         if (!mla) {
             const std::uint32_t hd = hp.head_dim;
             const auto divisors =
@@ -5010,10 +5010,10 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
                        MatmulRows{n, 0, att_dim, 0, E}, false);
             norm_res_rows(lay.post_attn_norm, bres, bx);
         }
-        mark(s, model::Stage::kAttention);
+        mark(s, metrics::Stage::kAttention);
 
         norm_rows(lay.ffn_norm, bx, bxb, E, 0, E, E, n);
-        mark(s, model::Stage::kNorm);
+        mark(s, metrics::Stage::kNorm);
         // kolibri1's post-FFN norm, as decode: the branch accumulates
         // into cleared rows, then x = saved + rmsnorm(branch) * w.
         const bool post_ffw = !lay.post_ffw_norm.empty();
@@ -5026,7 +5026,7 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
             if (post_ffw) {
                 norm_res_rows(lay.post_ffw_norm, bx, bres);
             }
-            mark(s, model::Stage::kFfn);
+            mark(s, metrics::Stage::kFfn);
             continue;
         }
         // MoE: route every token on the GPU, run the picked experts
@@ -5041,7 +5041,7 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
         if (post_ffw) {
             norm_res_rows(lay.post_ffw_norm, bx, bres);
         }
-        mark(s, model::Stage::kMoe);
+        mark(s, metrics::Stage::kMoe);
     }
 
     // Prefill needs only the last row's logits; speculative verify
@@ -5049,15 +5049,15 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
     const Mat& out_w = m.output_weight();
     if (all_logits) {
         norm_rows(m.output_norm(), bx, bxb, E, 0, E, E, n);
-        mark(s, model::Stage::kNorm);
+        mark(s, metrics::Stage::kNorm);
         rec_matmul(s, out_w, s.upload_w(out_w), bxb,
                    blogits, MatmulRows{n, 0, E, 0, hp.n_vocab}, false);
     } else {
         norm_rows(m.output_norm(), bx, bxb, E, (n - 1) * E, 0, 0, 1);
-        mark(s, model::Stage::kNorm);
+        mark(s, metrics::Stage::kNorm);
         rec_matvec(s, out_w, bxb, blogits, 0, false);
     }
-    mark(s, model::Stage::kHead);
+    mark(s, metrics::Stage::kHead);
     s.end_batch();
 
     s.ctx.read_buffer(blogits, std::as_writable_bytes(logits));

@@ -11,7 +11,7 @@
 #include "locus/backend/registry.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/kv/paged_cache.hpp"
-#include "locus/model/stage_metrics.hpp"
+#include "locus/metrics/stage_metrics.hpp"
 #include "locus/tok/tokenizer.hpp"
 
 namespace locus::model {
@@ -370,7 +370,9 @@ class TransformerModel {
      *     forward steps (i#285), shared by copies of the model; null for
      *     a model not built by load().
      */
-    StageMetrics* stage_metrics() const { return stage_metrics_.get(); }
+    metrics::StageMetrics* stage_metrics() const {
+        return stage_metrics_.get();
+    }
 
     /**
      * The ggml-parity mode (DESIGN.md R16): QK_K weight matmuls
@@ -1217,7 +1219,8 @@ class TransformerModel {
     void attend_one(const backend::Ops& op, const Layer& lay,
                     std::uint32_t l, kv::PagedKvCache& cache,
                     kv::PagedKvCache::Seq& seq, std::uint32_t pos,
-                    std::span<float> x, Workspace& ws, StageLap& lap) const;
+                    std::span<float> x, Workspace& ws,
+                    metrics::StageLap& lap) const;
 
     /**
      * Plain llama attention over n sequences, F32 cache: q, k, v and wo
@@ -1228,19 +1231,19 @@ class TransformerModel {
                             std::uint32_t l, kv::PagedKvCache& cache,
                             std::span<kv::PagedKvCache::Seq* const> seqs,
                             std::span<const std::uint32_t> pos,
-                            BatchBufs& b, StageLap& lap) const;
+                            BatchBufs& b, metrics::StageLap& lap) const;
 
     /** The FFN step of one token on ws.x: the norm, then the dense FFN
      * or the MoE, and the residual add. */
     void ffn_one(const backend::Ops& op, const Layer& lay, std::uint32_t l,
-                 Workspace& ws, StageLap& lap) const;
+                 Workspace& ws, metrics::StageLap& lap) const;
 
     /** The FFN step of n tokens on b.x: the norms, then the dense FFN
      * as batched matvecs or moe_ffn_batch, and the residual add.
      * Byte-identical to n ffn_one calls. */
     void ffn_batch(const backend::Ops& op, const Layer& lay,
                    std::uint32_t l, BatchBufs& b, std::uint32_t n,
-                   Workspace& ws, StageLap& lap) const;
+                   Workspace& ws, metrics::StageLap& lap) const;
 
     /** Layer readahead before layer l runs: pages in layer l+1's
      * static weights, or the output head after a final stage's last
@@ -1261,7 +1264,7 @@ class TransformerModel {
     Hparams hp_;
     const struct ArchSpec* spec_ = nullptr;
     const backend::Backend* backend_ = nullptr;
-    std::shared_ptr<StageMetrics> stage_metrics_;
+    std::shared_ptr<metrics::StageMetrics> stage_metrics_;
     /** LOCUS_MOE_HYBRID state, set up on the first MoE layer. */
     std::shared_ptr<struct MoeHybrid> moe_hybrid_;
     /** The Metal forward's weight buffers (i#866), uploaded on its

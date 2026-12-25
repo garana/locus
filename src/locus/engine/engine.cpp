@@ -9,7 +9,7 @@
 #include <thread>
 
 #include "locus/backend/variants.hpp"
-#include "locus/model/expert_metrics.hpp"
+#include "locus/metrics/expert_metrics.hpp"
 #include "locus/model/speculative.hpp"
 
 namespace locus::engine {
@@ -18,15 +18,15 @@ namespace {
 
 /** Runs one forward call `f` and records it in the step histograms
  *  (i#1220): its phase, the tokens it computed and its wall time. The
- *  call's expert runs see the phase (model::run_phase(), i#1219). */
+ *  call's expert runs see the phase (metrics::run_phase(), i#1219). */
 template <typename F>
 void timed_step(EngineMetrics& m, EngineMetrics::Phase p,
                 std::uint32_t tokens, F&& f) {
     static_assert(static_cast<int>(EngineMetrics::Phase::kVerify) ==
-                  static_cast<int>(model::RunPhase::kVerify));
+                  static_cast<int>(metrics::RunPhase::kVerify));
     const auto t0 = std::chrono::steady_clock::now();
     {
-        const model::RunPhaseScope scope(static_cast<model::RunPhase>(p));
+        const metrics::RunPhaseScope scope(static_cast<metrics::RunPhase>(p));
         f();
     }
     m.observe_step(
@@ -1139,7 +1139,7 @@ const Request* Engine::get(std::uint64_t id) const {
 void Engine::sample_from(Request& r, std::span<float> logits) {
     // Picking the token (with the logprobs snapshot and any grammar
     // constraint) is the sample stage (i#285).
-    model::StageLap lap(model_.stage_metrics());
+    metrics::StageLap lap(model_.stage_metrics());
     // sample() mutates logits (penalties/temperature); snapshot the
     // raw logits first so logprobs reflect the natural distribution.
     std::vector<float> raw;
@@ -1151,7 +1151,7 @@ void Engine::sample_from(Request& r, std::span<float> logits) {
     if (r.constraint) {
         r.constraint->commit(next);
     }
-    lap.lap(model::StageMetrics::kNoLayer, model::Stage::kSample);
+    lap.lap(metrics::StageMetrics::kNoLayer, metrics::Stage::kSample);
     r.generated.push_back(next);
     if (r.generated.size() == 1) {
         r.t_first = std::chrono::steady_clock::now();

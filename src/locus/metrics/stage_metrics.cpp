@@ -1,6 +1,6 @@
-#include "locus/model/stage_metrics.hpp"
+#include "locus/metrics/stage_metrics.hpp"
 
-namespace locus::model {
+namespace locus::metrics {
 
 namespace {
 
@@ -54,4 +54,4 @@ std::uint64_t StageMetrics::stage_ns(Stage s) const {
     return total;
 }
 
-}  // namespace locus::model
+}  // namespace locus::metrics

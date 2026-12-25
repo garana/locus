@@ -6,12 +6,12 @@
 #include <vector>
 
 #include "catch_amalgamated.hpp"
-#include "locus/model/expert_metrics.hpp"
+#include "locus/metrics/expert_metrics.hpp"
 #include "locus/sys/meminfo.hpp"
 #include "locus/sys/mmap_file.hpp"
 
-using locus::model::ExpertCalls;
-using locus::model::expert_api;
+using locus::metrics::ExpertCalls;
+using locus::metrics::expert_api;
 
 namespace {
 
@@ -57,19 +57,19 @@ TEST_CASE("expert calls count per layer, expert and api", "[metrics]") {
 // is one run; Vulkan and Metal runs are not timed; disk bytes sum over
 // the apis that picked the expert.
 TEST_CASE("expert runs, time, tokens and disk bytes", "[metrics]") {
-    using locus::model::RunPhase;
-    using locus::model::RunPhaseScope;
+    using locus::metrics::RunPhase;
+    using locus::metrics::RunPhaseScope;
     ExpertCalls::reset();
-    REQUIRE(locus::model::run_phase() == RunPhase::kPrefill);
+    REQUIRE(locus::metrics::run_phase() == RunPhase::kPrefill);
     ExpertCalls::record_run(1, 3, 4, 8, false, "neon", 5, 1000);
     {
         const RunPhaseScope ph(RunPhase::kDecode);
-        REQUIRE(locus::model::run_phase() == RunPhase::kDecode);
+        REQUIRE(locus::metrics::run_phase() == RunPhase::kDecode);
         ExpertCalls::record_run(1, 3, 4, 8, false, "neon", 1, 300);
         ExpertCalls::record_run(1, 3, 4, 8, true, "vulkan", 1, 300);
         ExpertCalls::record_run(1, 3, 4, 8, false, "metal", 1, 300);
     }
-    REQUIRE(locus::model::run_phase() == RunPhase::kPrefill);
+    REQUIRE(locus::metrics::run_phase() == RunPhase::kPrefill);
     const auto runs = ExpertCalls::run_snapshot();
     REQUIRE(runs.size() == 1);
     REQUIRE(runs[0].layer == 1);

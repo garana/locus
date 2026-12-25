@@ -608,7 +608,7 @@ TEST_CASE("cuda forward runs qwen2 on the GPU path, prefill equal to decode",
     if (!std::filesystem::exists(path)) {
         SKIP(path + " absent");
     }
-    using locus::model::Stage;
+    using locus::metrics::Stage;
     auto g = locus::gguf::GgufFile::open(path);
     REQUIRE(g.get_string("general.architecture") == "qwen2");
     auto model = locus::model::TransformerModel::load(g);
@@ -722,7 +722,7 @@ TEST_CASE("cuda forward with a head row range keeps the GPU path and the "
     if (!std::filesystem::exists(path)) {
         SKIP(path + " absent");
     }
-    using locus::model::Stage;
+    using locus::metrics::Stage;
     auto g = locus::gguf::GgufFile::open(path);
     auto model = locus::model::TransformerModel::load(g);
     model.use_backend(*cuda);

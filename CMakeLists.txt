@@ -157,9 +157,9 @@ add_library(locus
     src/locus/model/transformer_cuda.cpp
     src/locus/model/transformer_metal.cpp
     src/locus/model/expert_cache.cpp
-    src/locus/model/expert_metrics.cpp
-    src/locus/model/moe_stats.cpp
-    src/locus/model/stage_metrics.cpp
+    src/locus/metrics/expert_metrics.cpp
+    src/locus/metrics/moe_stats.cpp
+    src/locus/metrics/stage_metrics.cpp
     src/locus/model/sampling.cpp
     src/locus/model/speculative.cpp
     src/locus/pipeline/driver.cpp
