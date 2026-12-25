@@ -3473,11 +3473,12 @@ class WeightPool {
     /**
      * @returns The device copy of `bytes` from `host`, its page pinned,
      *     or nullptr if it cannot be cached. The page is the exact one
-     *     ({host, bytes}) when resident; else a resident page of the
+     *     ({host, bytes}) when resident; else a pinned page of the
      *     same pointer with more bytes, whose first `bytes` are the
      *     same data (a row view of a weight is a prefix of it: pages
      *     are byte copies, see cover_locked); else a new page uploaded
-     *     now.
+     *     now, after the unpinned pages of that pointer at other sizes
+     *     are dropped (drop_others_locked).
      * @param pinned Takes the key of the page that was pinned; pass it
      *     to release() (i#1769).
      */
@@ -3495,7 +3496,16 @@ class WeightPool {
             // then a bigger page of the same pointer (i#1769).
             PageKey k = want;
             if (!table_.contains(k) && !cover_locked(host, bytes, k)) {
-                break;  // a miss: upload below
+                // A miss: an unpinned page of this pointer at another
+                // size may be a freed buffer's (a heap vector's address
+                // reused), so it goes, as before i#1769; then upload.
+                Retire stale;
+                drop_others_locked(want, stale);
+                if (stale.empty()) {
+                    break;
+                }
+                retire_unlocked(lk, stale);
+                continue;  // mu_ was released: look again
             }
             Page& pg = table_.at(k);
             if (pg.loading) {
@@ -3599,6 +3609,11 @@ class WeightPool {
             table_.at(k).last_use = now;
             return;
         }
+        // A miss: drop a possible freed buffer's pages first, as acquire
+        // does (the checks after alloc look at the table again).
+        Retire stale;
+        drop_others_locked(want, stale);
+        retire_unlocked(lk, stale);
         ensure_stream();
         void* dptr = alloc(lk, bytes);  // may release mu_ for a while
         PageKey other = want;
@@ -4267,12 +4282,15 @@ class WeightPool {
     }
 
     /**
-     * Finds a page of `host` with more than `bytes`, to serve a row view
-     * of that weight: the smallest such (i#1769). Right because a page
-     * is a byte copy of its host buffer (upload() is one cudaMemcpy, no
-     * repack), and a weight's rows are contiguous, so its first `bytes`
-     * are the view's rows. A type repacked at upload must not be served
-     * here.
+     * Finds a pinned page of `host` with more than `bytes`, to serve a
+     * row view of that weight: the smallest such (i#1769). Right
+     * because a page is a byte copy of its host buffer (upload() is one
+     * cudaMemcpy, no repack), and a weight's rows are contiguous, so
+     * its first `bytes` are the view's rows. Only a pinned page: a pin
+     * means its weight is in use now, so its buffer is live and the
+     * view is of it; an unpinned one may be a freed buffer's whose
+     * address now holds a smaller, unrelated tensor. A type repacked
+     * at upload must not be served here.
      * @param k Takes the page's key when one is found.
      * @returns Whether one was found.
      */
@@ -4283,7 +4301,8 @@ class WeightPool {
         }
         std::size_t best = 0;
         for (const std::size_t b : h->second) {
-            if (b > bytes && (best == 0 || b < best)) {
+            if (b > bytes && (best == 0 || b < best) &&
+                table_.at(PageKey{host, b}).pins > 0) {
                 best = b;
             }
         }
@@ -4292,6 +4311,34 @@ class WeightPool {
         }
         k = PageKey{host, best};
         return true;
+    }
+
+    /**
+     * Takes out every unpinned, settled page of `want.host` whose size
+     * is not `want.bytes`: on a miss such a page may be a freed buffer's
+     * copy (a heap vector's address reused for another tensor), so it
+     * is dropped, as the pool did before i#1769 keyed pages by size.
+     * A pinned page stays (its buffer is in use, so live).
+     * @param freed Takes the pages' memory, to free with mu_ released.
+     */
+    void drop_others_locked(const PageKey& want, Retire& freed) {
+        const auto h = by_host_.find(want.host);
+        if (h == by_host_.end()) {
+            return;
+        }
+        const std::vector<std::size_t> sizes = h->second;  // erase edits it
+        for (const std::size_t b : sizes) {
+            const auto it = table_.find(PageKey{want.host, b});
+            if (b == want.bytes || it == table_.end() ||
+                it->second.pins != 0 || it->second.loading) {
+                continue;
+            }
+            freed.add(it->second);
+            used_ -= it->second.bytes;
+            drops_++;
+            erase_locked(it);
+        }
+        note_used();
     }
     cudaStream_t stream_ = nullptr;
     int device_ = -1;  // device the pool bound to (i#24, bind_check_locked)

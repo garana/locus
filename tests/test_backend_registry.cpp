@@ -1966,18 +1966,18 @@ TEST_CASE("cuda pool shares one upload among first users",
 }
 
 // i#1769: pages are keyed by (pointer, bytes). A row view (the same
-// pointer, fewer bytes) is served by a resident bigger page of that
-// pointer with no upload; with only the view resident, the whole weight
-// gets a page of its own. Alternating the two (Janus's one-row forward
-// beside the chat head) uploads nothing after the first round, and
-// cuda_evict frees every page of the pointer.
+// pointer, fewer bytes) is served by a pinned bigger page of that
+// pointer with no upload (Janus's one-row forward while the chat head
+// is in use). An unpinned page of another size may be a freed heap
+// buffer's whose address now holds a smaller tensor, so a miss drops
+// it and uploads the new bytes. cuda_evict frees every size.
 TEST_CASE("cuda pool serves a row view from the whole weight's page",
           "[backend][cuda]") {
     if (!cuda_backend_usable()) {
         SKIP("no CUDA device or non-CUDA build");
     }
     const std::uint32_t rows = 256, cols = 2048;
-    const auto w = random_q8(rows, cols, 17690);
+    auto w = random_q8(rows, cols, 17690);
     const std::size_t row_bytes = std::size_t{cols / 32} * 34;
     const std::vector<float> x(cols, 0.5f);
     const Mat full{locus::gguf::TensorType::kQ8_0, w.data(), rows, cols};
@@ -1993,31 +1993,48 @@ TEST_CASE("cuda pool serves a row view from the whole weight's page",
     cuda_pool_reset();
     const auto want = dev_matvec_once(full, dx, dfull);
     REQUIRE(want.size() == rows);
-    SECTION("the whole weight first: the view takes its page") {
+    SECTION("the whole weight pinned: the view takes its page") {
         const std::uint64_t up = cuda_pool_uploaded();
+        std::vector<float> got(rows), one(1);
         for (int round = 0; round < 3; ++round) {
-            const auto one = dev_matvec_once(view, dx, dview);
-            REQUIRE(one.size() == 1);
+            // No finish between the two: the whole page stays pinned.
+            REQUIRE(cuda_dev_matvec(full, dx, dfull));
+            REQUIRE(cuda_dev_matvec(view, dx, dview));
+            REQUIRE(cuda_dev_finish());
+            REQUIRE(cuda_dev_download(got.data(), dfull, rows));
+            REQUIRE(cuda_dev_download(one.data(), dview, 1));
+            CHECK(got == want);
             CHECK(one[0] == want[0]);
-            CHECK(dev_matvec_once(full, dx, dfull) == want);
         }
         CHECK(cuda_pool_resident().first == 1);  // one page serves both
         CHECK(cuda_pool_uploaded() == up);       // the view uploaded none
     }
-    SECTION("the view first: each gets its page, uploaded once") {
-        cuda_pool_reset();
+    SECTION("unpinned: a smaller tensor at the address gets its bytes") {
+        // The whole weight's page is resident and unpinned. A freed
+        // buffer's address reused for a one-row tensor of other bytes:
+        // the view must read the new row, not the old page's.
+        const auto fresh = random_q8(1, cols, 17693);
+        std::memcpy(w.data(), fresh.data(), row_bytes);
+        const Mat elsewhere{locus::gguf::TensorType::kQ8_0, fresh.data(), 1,
+                            cols};
+        const auto ref = dev_matvec_once(elsewhere, dx, dview);
+        REQUIRE(ref.size() == 1);
+        REQUIRE(ref[0] != want[0]);  // the old row would show
+        cuda_evict(elsewhere);
         const std::uint64_t up = cuda_pool_uploaded();
-        for (int round = 0; round < 3; ++round) {
-            const auto one = dev_matvec_once(view, dx, dview);
-            REQUIRE(one.size() == 1);
-            CHECK(one[0] == want[0]);
-            CHECK(dev_matvec_once(full, dx, dfull) == want);
-        }
-        // Round 1: the view's page (one row), then the whole weight's;
-        // later rounds find the whole page for both.
+        const auto one = dev_matvec_once(view, dx, dview);
+        REQUIRE(one.size() == 1);
+        CHECK(one[0] == ref[0]);
+        CHECK(cuda_pool_uploaded() - up == row_bytes);
+        CHECK(cuda_pool_resident().first == 1);  // the old page dropped
+    }
+    SECTION("cuda_evict frees the pages of every size") {
+        cuda_pool_reset();
+        // The view pinned while the whole weight misses: two pages.
+        REQUIRE(cuda_dev_matvec(view, dx, dview));
+        REQUIRE(cuda_dev_matvec(full, dx, dfull));
+        REQUIRE(cuda_dev_finish());
         CHECK(cuda_pool_resident().first == 2);
-        CHECK(cuda_pool_uploaded() - up == row_bytes + w.size());
-        // cuda_evict frees every page of the pointer, both sizes.
         cuda_evict(full);
         CHECK(cuda_pool_resident() ==
               std::pair<std::size_t, std::size_t>{0, 0});
@@ -2058,8 +2075,10 @@ TEST_CASE("cuda pool frees a file's pages of every size when it unmaps",
         const std::byte* base = mf.bytes().data();
         const Mat view{locus::gguf::TensorType::kQ8_0, base, 1, cols};
         const Mat full{locus::gguf::TensorType::kQ8_0, base, rows, cols};
-        REQUIRE(!dev_matvec_once(view, dx, dy).empty());  // its own page
-        REQUIRE(!dev_matvec_once(full, dx, dy).empty());  // and the whole
+        // The view pinned while the whole misses: a page of each size.
+        REQUIRE(cuda_dev_matvec(view, dx, dy));
+        REQUIRE(cuda_dev_matvec(full, dx, dy));
+        REQUIRE(cuda_dev_finish());
         CHECK(cuda_pool_resident().first == 3);
     }  // unmapped here: the hook frees the file's two pages
     CHECK(cuda_pool_resident().first == 1);  // the heap weight's page
