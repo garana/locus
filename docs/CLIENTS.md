@@ -131,7 +131,10 @@ output yet (each is a 400).
 `/v1/images/generations` returns one PNG as `b64_json`, from either
 model the server loaded. A request whose `model` names a model (the
 prefixes below) runs on it, or gets a 400 when that model is not
-loaded; it never runs on another one. "Every request" below means
+loaded; it never runs on another one. The most specific name matches
+first, so `flux` names FLUX.1 and `qwen-image` names Qwen-Image: with
+only FLUX.2 or only Qwen-Image 2.1 loaded they get a 400; send
+`flux2-...` or `qwen-image-2.1`. "Every request" below means
 every request that names no model (or an unknown one, such as
 `dall-e-3`); the same holds for `/v1/images/edits`.
 
