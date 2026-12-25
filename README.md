@@ -386,7 +386,10 @@ Network:
 - `--event-loop` serves every connection from one I/O thread with the
   handlers on a job pool, so idle and slow clients hold no thread (a
   thread a connection otherwise), and nor does a generation waiting on
-  the engine.
+  the engine. It holds at most 4 x the workers + the backlog open
+  connections (`/health` included): at that cap it closes its oldest
+  idle keep-alive connection, or new clients wait in the kernel
+  backlog; out of fds it stops accepting for 100 ms, not spinning.
 - Client sockets have TCP keepalive on (`--tcp-keepalive 30,10,3` by
   default), so a client whose host died is found in about a minute and
   its generation stops; on Linux the same bound applies to

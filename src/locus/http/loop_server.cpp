@@ -97,6 +97,13 @@ int LoopServer::start() {
     // The pool bounds the requests being computed, as Server's workers
     // bound its connections.
     const int n = ServerConfig::resolve_workers(cfg_.worker_threads);
+    // i#1677: the connection cap; at it the loop stops accepting.
+    if (cfg_.max_connections < 0) {
+        max_conns_ = static_cast<std::size_t>(
+            4 * n + (cfg_.listen_backlog > 0 ? cfg_.listen_backlog : 128));
+    } else {
+        max_conns_ = static_cast<std::size_t>(cfg_.max_connections);
+    }
     workers_.reserve(static_cast<std::size_t>(n));
     for (int i = 0; i < n; ++i) {
         workers_.emplace_back([this] { worker_loop(); });
@@ -155,8 +162,22 @@ void LoopServer::io_loop() {
     std::vector<sys::Poller::Event> events;
     std::vector<int> fds;
     while (!stopping_.load()) {
-        // Sleep to the nearest connection deadline (at most a second).
-        if (poller.wait(events, next_timeout_ms()) < 0) {
+        // Sleep to the nearest connection deadline (at most a second), or
+        // to when a listen fd paused for lack of fds is watched again.
+        int timeout = next_timeout_ms();
+        if (listen_paused_ && listen_resume_ != Clock::time_point::max()) {
+            const auto left =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    listen_resume_ - Clock::now())
+                    .count();
+            timeout = static_cast<int>(
+                std::clamp<long long>(left, 0, timeout));
+        }
+        const int got = poller.wait(events, timeout);
+        if (listen_paused_ && Clock::now() >= listen_resume_) {
+            resume_listen(poller);
+        }
+        if (got < 0) {
             continue;
         }
         bool woke = false;
@@ -200,9 +221,25 @@ void LoopServer::io_loop() {
 
 void LoopServer::accept_ready(sys::Poller& poller) {
     for (;;) {
+        // i#1677: at the cap, an idle keep-alive connection makes room;
+        // else stop accepting, and the client waits in the backlog until
+        // a connection closes (a level-triggered listen fd left in the
+        // poller would report it again at once).
+        if (max_conns_ > 0 && conns_.size() >= max_conns_ &&
+            !close_oldest_idle(poller)) {
+            pause_listen(poller, Clock::time_point::max());
+            return;
+        }
         std::string peer_ip;
         const int fd = locus::sys::accept_one(listen_fd_, &peer_ip, 0);
         if (fd < 0) {
+            // No fd left for it (EMFILE): the connection stays queued and
+            // the listen fd stays readable, so pause, or the loop spins.
+            if (sys::accept_out_of_room(errno)) {
+                pause_listen(poller,
+                             Clock::now() + std::chrono::milliseconds(
+                                                sys::kAcceptPauseMs));
+            }
             return;  // none left (EAGAIN), or transient
         }
         if (!locus::sys::ip_allowed(peer_ip, cfg_.allow)) {
@@ -245,8 +282,8 @@ void LoopServer::accept_ready(sys::Poller& poller) {
         auto conn = std::make_unique<LoopConnection>(
             fd, lc,
             AsyncLoopHandler(
-                [this](const Request& req, std::shared_ptr<LoopReply> r) {
-                    dispatch(req, std::move(r));
+                [this](Request&& req, std::shared_ptr<LoopReply> r) {
+                    dispatch(std::move(req), std::move(r));
                 }));
         poller.add(fd);
         Conn c;
@@ -369,10 +406,44 @@ void LoopServer::close_conn(sys::Poller& poller, int fd) {
     if (p != per_ip_.end() && --p->second == 0) {
         per_ip_.erase(p);
     }
+    resume_listen(poller);  // a slot, and an fd, are free again
 }
 
-void LoopServer::dispatch(const Request& req,
-                          std::shared_ptr<LoopReply> reply) {
+bool LoopServer::close_oldest_idle(sys::Poller& poller) {
+    int oldest = -1;
+    Clock::time_point when = Clock::time_point::max();
+    for (const auto& [fd, c] : conns_) {
+        Clock::time_point since;
+        if (c.conn->idle_keepalive(since) && since < when) {
+            when = since;
+            oldest = fd;
+        }
+    }
+    if (oldest < 0) {
+        return false;
+    }
+    close_conn(poller, oldest);
+    return true;
+}
+
+void LoopServer::pause_listen(sys::Poller& poller, Clock::time_point until) {
+    if (!listen_paused_) {
+        poller.remove(listen_fd_);
+        listen_paused_ = true;
+        listen_pauses_.fetch_add(1, std::memory_order_relaxed);
+    }
+    listen_resume_ = until;
+}
+
+void LoopServer::resume_listen(sys::Poller& poller) {
+    if (listen_paused_ && !stopping_.load()) {
+        poller.add(listen_fd_);
+        listen_paused_ = false;
+        listen_resume_ = Clock::time_point::max();
+    }
+}
+
+void LoopServer::dispatch(Request&& req, std::shared_ptr<LoopReply> reply) {
     // The cheap control routes answer on the I/O thread, so they do not
     // queue behind the pool (as Server's acceptor fast path).
     if (cfg_.fast_path && cfg_.fast_path(req.method, req.target)) {
@@ -381,7 +452,7 @@ void LoopServer::dispatch(const Request& req,
     }
     {
         std::lock_guard<std::mutex> lk(jobs_mu_);
-        jobs_.push_back(Job{req, std::move(reply)});
+        jobs_.push_back(Job{std::move(req), std::move(reply)});
     }
     jobs_cv_.notify_one();
 }

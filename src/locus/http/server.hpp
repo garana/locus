@@ -241,6 +241,13 @@ struct ServerConfig {
      * past it is closed at accept (i#625 F21). 0 (default) = no cap: a
      * router in front reaches an instance from one address. */
     std::size_t max_conns_per_ip = 0;
+    /** Open connections LoopServer holds at once (i#1677); /health
+     * shares the cap. At the cap it closes its oldest idle keep-alive
+     * connection for a new one, or else stops accepting, so new clients
+     * wait in the kernel backlog until a connection closes. -1 (default)
+     * = 4 x the worker count + listen_backlog; 0 = no cap. http::Server
+     * is bounded by its workers and handoff queue instead. */
+    int max_connections = -1;
     /** TCP keepalive on each accepted socket (i#994;
      * sys::set_keepalive): probes after this many idle seconds,
      * then every keepalive_intvl_s, and the kernel fails the socket

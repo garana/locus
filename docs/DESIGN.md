@@ -205,7 +205,10 @@ the write deadline, while the socket lags); each call wakes the loop
 through a pipe, and a client that leaves cancels the reply.
 `http::LoopServer` (#931; `locus-server --event-loop`) serves the
 server's routes that way: one I/O thread owns every connection (the
-`allow` list and the per-address cap at accept, `/health` answered on
+`allow` list, the per-address cap and the total cap
+`max_connections` at accept (#1677: at the total cap or on EMFILE the
+listen fd leaves the poller until a close, so a level-triggered
+readable backlog does not spin the loop), `/health` answered on
 the loop; `/metrics` waits up to an engine step for its gauges, which
 would stall every connection there), and a job pool runs the head
 stage and the handler, a stream through a `Sink` that blocks at the

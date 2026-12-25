@@ -388,6 +388,11 @@ int listen_on(const std::string& host, int port, int* out_port) {
     return fd;
 }
 
+bool accept_out_of_room(int err) {
+    return err == EMFILE || err == ENFILE || err == ENOBUFS ||
+           err == ENOMEM;
+}
+
 int accept_one(int listen_fd, std::string* peer_ip, int timeout_ms) {
     // Bound the wait for a peer with poll() against a shared deadline
     // (retrying EINTR with the remaining budget), so a peer that never

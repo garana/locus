@@ -1,10 +1,14 @@
 #include <netinet/in.h>
+#include <fcntl.h>
 #include <netinet/tcp.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <cerrno>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -260,6 +264,143 @@ TEST_CASE("loop server caps the connections of one address",
     for (const int f : {a, b}) ::close(f);
 }
 
+// i#1677: at max_connections the loop stops accepting (the client
+// waits in the kernel backlog, no reply), and accepts again once a
+// connection closes.
+TEST_CASE("loop server stops accepting at max_connections",
+          "[http][loop_server]") {
+    ServerConfig cfg;
+    cfg.max_connections = 2;
+    Running r(cfg, routes);
+    const int a = dial(r.port), b = dial(r.port);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const int c = dial(r.port);  // TCP connects: the backlog holds it
+    send_all(c, get("/hello"));
+    timeval quick{0, 300000};
+    ::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &quick, sizeof(quick));
+    char buf[64];
+    CHECK(::recv(c, buf, sizeof(buf), 0) < 0);  // not served: waits
+    CHECK(r.server.listen_pauses() >= 1);
+    ::close(a);  // a slot frees: c is accepted and served
+    timeval slow{5, 0};
+    ::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &slow, sizeof(slow));
+    CHECK(read_to_close(c).find("hello\n") != std::string::npos);
+    for (const int f : {b, c}) ::close(f);
+}
+
+// i#1677: idle keep-alive connections do not fill the cap; at the cap
+// the oldest idle one is closed for the new client.
+TEST_CASE("loop server closes its oldest idle connection at the cap",
+          "[http][loop_server]") {
+    ServerConfig cfg;
+    cfg.max_connections = 1;
+    Running r(cfg, routes);
+    const int a = dial(r.port);
+    send_all(a, get("/hello", false));  // keep-alive: a stays open
+    std::string got;
+    char buf[4096];
+    while (got.find("hello\n") == std::string::npos) {
+        const ssize_t n = ::recv(a, buf, sizeof(buf), 0);
+        REQUIRE(n > 0);
+        got.append(buf, static_cast<std::size_t>(n));
+    }
+    const int b = dial(r.port);
+    send_all(b, get("/hello"));
+    CHECK(read_to_close(b).find("hello\n") != std::string::npos);
+    CHECK(read_to_close(a).empty());  // closed for b, with no response
+    for (const int f : {a, b}) ::close(f);
+}
+
+// i#1677: out of fds, accept() fails with EMFILE and the connection
+// stays queued, so a level-triggered listen fd stays readable. The loop
+// must stop watching it, not spin, and accept again after a close. The
+// fd limit is lowered so that the third socket of two clients fits but
+// the server's accept of the second one does not.
+TEST_CASE("loop server does not spin when accept runs out of fds",
+          "[http][loop_server]") {
+    ServerConfig cfg;
+    cfg.max_connections = 0;  // no cap: only the fd limit stops it
+    Running r(cfg, routes);
+    rlimit old{};
+    REQUIRE(::getrlimit(RLIMIT_NOFILE, &old) == 0);
+    // Both client sockets are made now (a connect by name may open more
+    // fds), and connected by address after the limit drops.
+    const int a = ::socket(AF_INET, SOCK_STREAM, 0);
+    const int b = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(a >= 0);
+    REQUIRE(b >= 0);
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(static_cast<std::uint16_t>(r.port));
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    timeval tv{5, 0};
+    ::setsockopt(b, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    // Fill every free fd number below the highest open one, so the next
+    // new fd is numbered highest + 1.
+    int highest = 0;
+    const int scan = static_cast<int>(
+        std::min<rlim_t>(old.rlim_cur, static_cast<rlim_t>(65536)));
+    for (int fd = 0; fd < scan; ++fd) {
+        if (::fcntl(fd, F_GETFD) != -1) highest = fd;
+    }
+    std::vector<int> fill;
+    for (;;) {
+        const int d = ::dup(STDERR_FILENO);
+        if (d < 0) break;
+        if (d > highest) {
+            ::close(d);
+            break;
+        }
+        fill.push_back(d);
+    }
+    struct Restore {
+        rlimit old;
+        std::vector<int>& fill;
+        ~Restore() {
+            ::setrlimit(RLIMIT_NOFILE, &old);
+            for (const int f : fill) ::close(f);
+        }
+    } restore{old, fill};
+    rlimit low = old;
+    // One fd left: the server side of a takes it; b's accept has none.
+    low.rlim_cur = static_cast<rlim_t>(highest + 1 + 1);
+    REQUIRE(::setrlimit(RLIMIT_NOFILE, &low) == 0);
+
+    const auto* addr = reinterpret_cast<const sockaddr*>(&to);
+    REQUIRE(::connect(a, addr, sizeof(to)) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    REQUIRE(::connect(b, addr, sizeof(to)) == 0);  // the backlog takes it
+    send_all(b, get("/hello"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const auto cpu_ms = [] {
+        rusage u{};
+        ::getrusage(RUSAGE_SELF, &u);
+        return (u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1000.0 +
+               (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1000.0;
+    };
+    const double c0 = cpu_ms();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const double used = cpu_ms() - c0;
+    INFO("CPU in 300 ms with an unaccepted client: " << used << " ms");
+    CHECK(used < 60.0);
+    CHECK(r.server.listen_pauses() >= 1);
+    ::close(a);  // the server sees EOF and closes its side: an fd frees
+    // Linux keeps b queued, so it is accepted now and served; macOS
+    // resets a connection whose accept failed (and so never spins).
+    errno = 0;
+    const std::string got = read_to_close(b);
+    const int err = errno;
+    INFO("b got " << got.size() << " bytes, errno " << err);
+    CHECK((got.find("hello\n") != std::string::npos || err == ECONNRESET));
+    ::close(b);
+    // Accepting again: a new client is served.
+    ::setrlimit(RLIMIT_NOFILE, &old);
+    const int c = dial(r.port);
+    send_all(c, get("/hello"));
+    CHECK(read_to_close(c).find("hello\n") != std::string::npos);
+    ::close(c);
+}
+
 TEST_CASE("loop server stops with a stream producer blocked on its client",
           "[http][loop_server]") {
     std::atomic<bool> returned{false};
@@ -307,6 +448,7 @@ TEST_CASE("loop server: a stream's chunks cost the same with idle clients",
     const auto visits_per_stream = [&](int idle) {
         ServerConfig cfg;
         cfg.idle_timeout_ms = 60000;
+        cfg.max_connections = 0;  // 200 idle clients: past the default cap
         Running r(cfg, slow);
         std::vector<int> idle_fds;
         for (int i = 0; i < idle; ++i) {

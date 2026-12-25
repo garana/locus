@@ -120,10 +120,26 @@ int listen_on(const std::string& host, int port, int* out_port);
  *
  * @param peer_ip If non-null, receives the peer's numeric address.
  * @param timeout_ms 0 blocks; otherwise give up after this many ms.
- * @returns The connection fd (>= 0), or -1 on failure/timeout.
+ * @returns The connection fd (>= 0), or -1 on failure/timeout; on an
+ *   accept() failure errno is accept()'s.
  */
 int accept_one(int listen_fd, std::string* peer_ip = nullptr,
                int timeout_ms = 0);
+
+/**
+ * Tells if an accept() error means the process or the host has no room
+ * for another socket (EMFILE, ENFILE, ENOBUFS, ENOMEM; i#1677). The
+ * pending connection stays in the backlog, so a level-triggered poller
+ * keeps reporting the listen fd: the caller stops watching it until a
+ * connection closes, or for kAcceptPauseMs when it owns no connection
+ * that could close.
+ *
+ * @param err The errno of the failed accept.
+ */
+bool accept_out_of_room(int err);
+
+/** How long to stop watching a listen fd after accept_out_of_room. */
+inline constexpr int kAcceptPauseMs = 100;
 
 /**
  * Connects to host:port. With timeout_ms > 0 the connect uses a

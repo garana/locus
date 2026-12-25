@@ -25,7 +25,12 @@ namespace locus::http {
  * buffer, not a thread; the pool bounds only the requests being
  * computed. Same ServerConfig, Handler and HeadHandler as Server:
  *
- * - accept: the `allow` list and `max_conns_per_ip`, as Server;
+ * - accept: the `allow` list and `max_conns_per_ip`, as Server, and
+ *   `max_connections` (i#1677): at the cap the oldest idle keep-alive
+ *   connection is closed for the new one, or else the loop stops
+ *   watching the listen fd until a connection closes; out of fds
+ *   (EMFILE) it stops watching it for sys::kAcceptPauseMs too, so a
+ *   level-triggered listen fd cannot spin the loop;
  * - a `fast_path` request runs its head stage and handler on the I/O
  *   thread, so it answers while every job is busy; it must answer at
  *   once and never stream, as a wait there stalls every connection
@@ -62,6 +67,9 @@ class LoopServer : public Service {
      *  connection for a wake or a deadline (tests: the work per chunk
      *  must not grow with the connection count, i#990). */
     std::uint64_t visits() const { return visits_.load(); }
+    /** @returns How many times the loop stopped watching the listen fd
+     *  (at the connection cap, or out of fds; tests, i#1677). */
+    std::uint64_t listen_pauses() const { return listen_pauses_.load(); }
 
  private:
     /** One request for the pool. */
@@ -87,6 +95,14 @@ class LoopServer : public Service {
     /** Applies a LoopConnection's Next to fd (and closes it on kClose). */
     void apply(sys::Poller& poller, int fd, LoopConnection::Next next);
     void close_conn(sys::Poller& poller, int fd);
+    /** Closes the idle keep-alive connection that has been idle longest
+     *  (i#1677). @returns false when there is none. */
+    bool close_oldest_idle(sys::Poller& poller);
+    /** Stops watching the listen fd until a connection closes, or
+     *  until `until` (time_point::max(): only a close). */
+    void pause_listen(sys::Poller& poller, Clock::time_point until);
+    /** Watches the listen fd again, if paused. */
+    void resume_listen(sys::Poller& poller);
     /** Queues c's deadline when it moved earlier than its live entry (a
      *  later move is found when the entry pops). */
     void arm(Conn& c);
@@ -96,7 +112,7 @@ class LoopServer : public Service {
     /** Calls on_timeout on each connection whose deadline has passed. */
     void run_timers(sys::Poller& poller);
     /** LoopConnection's handler: a fast path inline, else a pool job. */
-    void dispatch(const Request& req, std::shared_ptr<LoopReply> reply);
+    void dispatch(Request&& req, std::shared_ptr<LoopReply> reply);
     void worker_loop();
     /** The head stage, the handler and the reply for one request. */
     void serve(const Request& req, const std::shared_ptr<LoopReply>& reply);
@@ -126,7 +142,14 @@ class LoopServer : public Service {
     std::priority_queue<Timer, std::vector<Timer>, std::greater<Timer>>
         timers_;
     std::unordered_map<std::string, std::size_t> per_ip_;
+    /** ServerConfig::max_connections, resolved at start (0: no cap). */
+    std::size_t max_conns_ = 0;
+    /** The listen fd is out of the poller (at the cap, or no fd left). */
+    bool listen_paused_ = false;
+    /** When a paused listen fd is watched again without a close. */
+    Clock::time_point listen_resume_ = Clock::time_point::max();
     std::atomic<std::uint64_t> visits_{0};
+    std::atomic<std::uint64_t> listen_pauses_{0};
 
     std::mutex jobs_mu_;
     std::condition_variable jobs_cv_;
