@@ -76,11 +76,7 @@ std::span<const float> JanusImageGen::t(const std::string& name,
 JanusImageGen JanusImageGen::load(const gguf::GgufFile& g,
                                   std::uint32_t n_embd) {
     JanusImageGen j;
-    auto u = [&](std::string_view k) -> std::uint32_t {
-        auto v = g.get_uint(k);
-        if (!v) throw gguf::Error("janus: missing " + std::string(k));
-        return static_cast<std::uint32_t>(*v);
-    };
+    auto u = [&](std::string_view k) { return g.need_u32(k); };
     j.n_embd_ = n_embd;
     j.codes_ = u("janus.image_tokens");
     j.grid_ = u("janus.image_grid");

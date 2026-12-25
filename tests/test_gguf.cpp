@@ -66,6 +66,32 @@ TEST_CASE("metadata accessors are type-safe", "[gguf]") {
     REQUIRE((*arr)[1].f == -2.5);
 }
 
+// i#1717: the loaders' required 32-bit keys. A uint64 of 2^32 + 8 was
+// cast down to 8 by their own readers; need_u32 refuses it, and a
+// missing key, a value outside [lo, hi] or a negative int all throw an
+// Error that names the key.
+TEST_CASE("need_u32 reads a required key in range or names it",
+          "[gguf]") {
+    GgufBuilder b;
+    b.header(0, 5)
+        .kv_u32("n", 7)
+        .kv_u32("zero", 0)
+        .kv_string("text", "7");
+    b.str("wide").u32(10 /* kUint64 */).u64((std::uint64_t{1} << 32) + 8);
+    b.str("neg").u32(5 /* kInt32 */).u32(static_cast<std::uint32_t>(-3));
+    const auto g = GgufFile::parse(b.bytes());
+    using Catch::Matchers::ContainsSubstring;
+    CHECK(g.need_u32("n") == 7);
+    CHECK(g.need_u32("n", 7, 7) == 7);
+    CHECK(g.need_u32("zero") == 0);
+    CHECK_THROWS_WITH(g.need_u32("missing"), ContainsSubstring("missing"));
+    CHECK_THROWS_WITH(g.need_u32("zero", 1), ContainsSubstring("zero"));
+    CHECK_THROWS_WITH(g.need_u32("n", 1, 6), ContainsSubstring("n is 7"));
+    CHECK_THROWS_WITH(g.need_u32("wide"), ContainsSubstring("4294967304"));
+    CHECK_THROWS_AS(g.need_u32("neg"), Error);
+    CHECK_THROWS_AS(g.need_u32("text"), Error);
+}
+
 TEST_CASE("oversized metadata array is rejected, not amplified",
           "[gguf]") {
     // #60-4: each array element is materialized as a heavyweight

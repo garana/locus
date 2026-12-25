@@ -342,6 +342,20 @@ std::optional<std::uint64_t> GgufFile::get_uint(std::string_view key) const {
     }
 }
 
+std::uint32_t GgufFile::need_u32(std::string_view key, std::uint32_t lo,
+                                 std::uint32_t hi) const {
+    const auto v = get_uint(key);
+    if (!v) {
+        throw Error("missing metadata: " + std::string(key));
+    }
+    if (*v < lo || *v > hi) {
+        throw Error("metadata " + std::string(key) + " is " +
+                    std::to_string(*v) + ", outside [" + std::to_string(lo) +
+                    ", " + std::to_string(hi) + "]");
+    }
+    return static_cast<std::uint32_t>(*v);
+}
+
 std::optional<bool> GgufFile::get_bool(std::string_view key) const {
     const Value* v = find(key);
     if (v == nullptr || v->type != ValueType::kBool) {

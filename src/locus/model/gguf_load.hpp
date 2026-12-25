@@ -8,13 +8,11 @@
 /** Shared loader helpers for arch hooks and the model loader. */
 namespace locus::model::load_util {
 
+/** A required key as 32 bits: GgufFile::need_u32, which refuses a value
+ *  past UINT32_MAX instead of dropping its high bits (i#1717). */
 inline std::uint32_t need_uint(const gguf::GgufFile& g,
                                const std::string& key) {
-    auto v = g.get_uint(key);
-    if (!v) {
-        throw gguf::Error("missing metadata: " + key);
-    }
-    return static_cast<std::uint32_t>(*v);
+    return g.need_u32(key);
 }
 
 inline float get_float(const gguf::GgufFile& g,

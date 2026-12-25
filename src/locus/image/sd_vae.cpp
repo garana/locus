@@ -42,13 +42,7 @@ SdVaeDecoder SdVaeDecoder::load(const gguf::GgufFile& g) {
     }
     SdVaeDecoder d;
     d.g_ = &g;
-    auto u = [&](std::string_view k) -> std::uint32_t {
-        auto x = g.get_uint(k);
-        if (!x || *x == 0 || *x > 4096) {
-            throw gguf::Error("vae: missing or bad " + std::string(k));
-        }
-        return static_cast<std::uint32_t>(*x);
-    };
+    auto u = [&](std::string_view k) { return g.need_u32(k, 1, 4096); };
     auto f = [&](std::string_view k) {
         const gguf::Value* v = g.find(k);
         if (v == nullptr || v->type != gguf::ValueType::kFloat32) {

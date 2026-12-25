@@ -239,6 +239,20 @@ class GgufFile {
     /** @returns Any unsigned/positive integer value for key. */
     std::optional<std::uint64_t> get_uint(std::string_view key) const;
 
+    /**
+     * A required integer key as 32 bits, for the loaders (i#1717: their
+     * own readers cast get_uint's 64 bits down, so 2^32 + 8 read as 8).
+     *
+     * @param key The metadata key.
+     * @param lo The smallest accepted value.
+     * @param hi The largest accepted value.
+     * @returns The value, in [lo, hi].
+     * @throws Error naming the key when it is missing, not a
+     *     non-negative integer, or outside [lo, hi].
+     */
+    std::uint32_t need_u32(std::string_view key, std::uint32_t lo = 0,
+                           std::uint32_t hi = UINT32_MAX) const;
+
     /** @returns Bool value for key, if present and a bool. */
     std::optional<bool> get_bool(std::string_view key) const;
 
