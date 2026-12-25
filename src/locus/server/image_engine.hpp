@@ -49,6 +49,10 @@ struct ImageEngineHost {
     bool vulkan_usable = false;
     /** A usable CUDA device. */
     bool cuda_usable = false;
+    /** Whether the CUDA prefill GEMM takes a weight type: the backend's
+     *  own answer (backend::cuda_gemm_takes), so a type it adds counts
+     *  here with no edit; null: none. */
+    bool (*gemm_takes)(gguf::TensorType) = nullptr;
 };
 
 /** An engine and why it was picked, for the startup engine line. */
@@ -59,40 +63,6 @@ struct ImageEnginePick {
     bool forced = false;
 };
 
-/**
- * Whether the CUDA GEMM's 16-bit weights (BF16, F16) are in: PR#1834
- * (i#1642) adds them. TODO(PR#1834): set true when it lands, so a BF16
- * or F16 DiT takes CUDA automatically too. F32 has no CUDA GEMM.
- */
-inline constexpr bool kCudaGemm16Bit = false;
-
-/**
- * Whether the CUDA prefill GEMM takes a weight type: the types
- * has_gemm_dequant takes in cuda_matvec.cu (Q4_K, Q5_K, Q6_K, Q8_0,
- * IQ4_XS), and BF16 and F16 with `sixteen_bit`. Without the GEMM a DiT's
- * linears run the batch kernel, slower than the CPU on a small card
- * (PixArt F32 on a GTX 750 Ti: 6071 s against 1204 s).
- *
- * @param t The DiT's main weight type (main_weight_type).
- * @param sixteen_bit Whether BF16 and F16 count (kCudaGemm16Bit).
- */
-inline bool cuda_gemm_takes(gguf::TensorType t,
-                            bool sixteen_bit = kCudaGemm16Bit) {
-    using T = gguf::TensorType;
-    switch (t) {
-        case T::kQ4_K:
-        case T::kQ5_K:
-        case T::kQ6_K:
-        case T::kQ8_0:
-        case T::kIQ4_XS:
-            return true;
-        case T::kBF16:
-        case T::kF16:
-            return sixteen_bit;
-        default:
-            return false;
-    }
-}
 
 /** @returns Whether a GGUF's general.architecture is a diffusion DiT's:
  *  flux, flux2, ideogram46, pixart, qwen_image, qwen_image_21. */
@@ -185,7 +155,10 @@ inline ImageEnginePick pick_image_engine(
                     "LOCUS_IMAGE_ENGINE=cuda uses the CUDA device"};
         }
         const std::string type(gguf::tensor_type_name(*dit_type));
-        if (cuda_gemm_takes(*dit_type)) {
+        // Without the GEMM a DiT's linears run the batch kernel, slower
+        // than the CPU on a small card (PixArt F32 on a GTX 750 Ti:
+        // 6071 s against 1204 s).
+        if (host.gemm_takes != nullptr && host.gemm_takes(*dit_type)) {
             return {ImageEngine::kCuda,
                     "a CUDA device, whose GEMM takes the DiT's " + type +
                         " weights"};

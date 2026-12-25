@@ -6,10 +6,23 @@
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "locus/backend/variants.hpp"
 
 using locus::server::ImageEngine;
 using locus::server::ImageEngineHost;
 using locus::server::pick_image_engine;
+
+namespace {
+
+/** A CUDA GEMM that takes the quantized tile types and IQ4_XS, as the
+ *  backend's does today (the picker asks it, i#1660). */
+bool fake_gemm_takes(locus::gguf::TensorType t) {
+    using T = locus::gguf::TensorType;
+    return t == T::kQ4_K || t == T::kQ5_K || t == T::kQ6_K ||
+           t == T::kQ8_0 || t == T::kIQ4_XS;
+}
+
+}  // namespace
 
 // i#1617: with LOCUS_IMAGE_ENGINE unset, unified-memory Vulkan, else the
 // CPU; a discrete Vulkan device is not taken, nor a CUDA device while
@@ -116,13 +129,13 @@ TEST_CASE("a forced LOCUS_IMAGE_ENGINE wins over the Metal DiT picks",
 }
 
 // i#1660: on a host with a CUDA device and no unified-memory Vulkan one,
-// a DiT whose weights the CUDA GEMM takes (quantized) runs on CUDA; any
-// other (F32, and BF16 / F16 until PR#1834) stays on the CPU, and the
-// reason says which.
+// a DiT whose weights the CUDA GEMM takes runs on CUDA; any other stays
+// on the CPU, and the reason says which. The GEMM's types come from the
+// host (the backend's own answer); here a fake one.
 TEST_CASE("CUDA is the automatic image engine for a quantized DiT",
           "[server]") {
     using locus::gguf::TensorType;
-    const ImageEngineHost cuda{false, false, true};
+    const ImageEngineHost cuda{false, false, true, &fake_gemm_takes};
     for (const TensorType t : {TensorType::kQ8_0, TensorType::kQ4_K,
                                TensorType::kQ5_K, TensorType::kQ6_K,
                                TensorType::kIQ4_XS}) {
@@ -138,10 +151,19 @@ TEST_CASE("CUDA is the automatic image engine for a quantized DiT",
     CHECK(f32.engine == ImageEngine::kCpu);
     CHECK(f32.why.find("f32") != std::string::npos);
     CHECK(f32.why.find("LOCUS_IMAGE_ENGINE=cuda") != std::string::npos);
-    // BF16 and F16 wait for PR#1834's switch.
+    // A type the GEMM does not take (BF16 for the fake) stays on the
+    // CPU; one it adds (BF16 in a GEMM that takes it) moves to CUDA with
+    // no change here.
     CHECK(pick_image_engine(cuda, nullptr, TensorType::kBF16).engine ==
-          (locus::server::kCudaGemm16Bit ? ImageEngine::kCuda
-                                         : ImageEngine::kCpu));
+          ImageEngine::kCpu);
+    const ImageEngineHost all{false, false, true,
+                              [](TensorType) { return true; }};
+    CHECK(pick_image_engine(all, nullptr, TensorType::kBF16).engine ==
+          ImageEngine::kCuda);
+    // No answer from the backend: the CPU.
+    CHECK(pick_image_engine(ImageEngineHost{false, false, true}, nullptr,
+                            TensorType::kQ8_0)
+              .engine == ImageEngine::kCpu);
     // A type with no GEMM dequant (Q4_0) stays on the CPU.
     CHECK(pick_image_engine(cuda, nullptr, TensorType::kQ4_0).engine ==
           ImageEngine::kCpu);
@@ -156,18 +178,21 @@ TEST_CASE("CUDA is the automatic image engine for a quantized DiT",
     CHECK(cpu.forced);
 }
 
-// The GEMM's types, and PR#1834's 16-bit switch.
-TEST_CASE("cuda_gemm_takes follows the CUDA GEMM's types", "[server]") {
+// The backend's answer the server passes to the picker: the GEMM types
+// on a CUDA build, none on any other.
+TEST_CASE("backend cuda_gemm_takes names the CUDA GEMM's types",
+          "[server]") {
     using locus::gguf::TensorType;
-    using locus::server::cuda_gemm_takes;
-    CHECK(cuda_gemm_takes(TensorType::kQ8_0, false));
-    CHECK(cuda_gemm_takes(TensorType::kIQ4_XS, false));
-    CHECK_FALSE(cuda_gemm_takes(TensorType::kBF16, false));
-    CHECK_FALSE(cuda_gemm_takes(TensorType::kF16, false));
-    CHECK(cuda_gemm_takes(TensorType::kBF16, true));
-    CHECK(cuda_gemm_takes(TensorType::kF16, true));
-    CHECK_FALSE(cuda_gemm_takes(TensorType::kF32, true));
-    CHECK_FALSE(cuda_gemm_takes(TensorType::kQ4_0, true));
+    using locus::backend::cuda_gemm_takes;
+    if (!locus::backend::cuda_backend_usable()) {
+        CHECK_FALSE(cuda_gemm_takes(TensorType::kQ8_0));
+        return;
+    }
+    CHECK(cuda_gemm_takes(TensorType::kQ8_0));
+    CHECK(cuda_gemm_takes(TensorType::kQ4_K));
+    CHECK(cuda_gemm_takes(TensorType::kIQ4_XS));
+    CHECK_FALSE(cuda_gemm_takes(TensorType::kF32));
+    CHECK_FALSE(cuda_gemm_takes(TensorType::kQ4_0));
 }
 
 // i#1660 with i#1661: a DiT on CUDA by the automatic rule puts the VAE
@@ -176,7 +201,7 @@ TEST_CASE("cuda_gemm_takes follows the CUDA GEMM's types", "[server]") {
 TEST_CASE("an automatic CUDA DiT keeps the VAE on the CPU", "[server]") {
     using locus::gguf::TensorType;
     using locus::server::pick_image_vae_engine;
-    const ImageEngineHost cuda{false, false, true};
+    const ImageEngineHost cuda{false, false, true, &fake_gemm_takes};
     const auto dit = pick_image_engine(cuda, nullptr, TensorType::kQ8_0);
     REQUIRE(dit.engine == ImageEngine::kCuda);
     const auto vae = pick_image_vae_engine(cuda, dit, nullptr);
