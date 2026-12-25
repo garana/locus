@@ -4936,10 +4936,43 @@ bool has_tile_kernel(gguf::TensorType type) {
            type == gguf::TensorType::kQ6_K || type == gguf::TensorType::kQ8_0;
 }
 
-/** @returns Whether launch_gemm can dequantize `type`: the tile types and
- *  IQ4_XS (i#1422), whose short chunks keep the batch kernel. */
+/** @returns Whether `type` is a 16-bit float weight (BF16 or F16). */
+bool is_w16(gguf::TensorType type) {
+    return type == gguf::TensorType::kBF16 || type == gguf::TensorType::kF16;
+}
+
+/** @returns Whether launch_gemm can dequantize `type`: the tile types,
+ *  IQ4_XS (i#1422), whose short chunks keep the batch kernel, and BF16
+ *  and F16 (i#1642), whose batch kernel reads the weight once per 32
+ *  tokens. */
 bool has_gemm_dequant(gguf::TensorType type) {
-    return has_tile_kernel(type) || type == gguf::TensorType::kIQ4_XS;
+    return has_tile_kernel(type) || type == gguf::TensorType::kIQ4_XS ||
+           is_w16(type);
+}
+
+/** A BF16 or F16 weight widened to f32 (i#1642): no scales, so four
+ *  values a thread, two 32-bit loads and one float4 store; the last
+ *  thread of an n % 4 == 2 weight writes its pair alone. n is even (an
+ *  odd-width row stays on the host). Launch with 256 threads a block. */
+template <bool kBF>
+__global__ void dequant_w16_kernel(const std::uint8_t* w, float* dst,
+                                   std::size_t n) {
+    const std::size_t i =
+        (std::size_t{blockIdx.x} * blockDim.x + threadIdx.x) * 4;
+    if (i >= n) {
+        return;
+    }
+    const auto* p = reinterpret_cast<const std::uint32_t*>(w) + i / 2;
+    const std::uint32_t a = __ldg(p);
+    if (i + 4 <= n) {
+        const std::uint32_t b = __ldg(p + 1);
+        *reinterpret_cast<float4*>(dst + i) = make_float4(
+            w16_to_f32<kBF>(a & 0xffffu), w16_to_f32<kBF>(a >> 16),
+            w16_to_f32<kBF>(b & 0xffffu), w16_to_f32<kBF>(b >> 16));
+    } else {
+        dst[i] = w16_to_f32<kBF>(a & 0xffffu);
+        dst[i + 1] = w16_to_f32<kBF>(a >> 16);
+    }
 }
 
 /** An IQ4_XS weight dequantized to f32, row-major (i#1422): one warp per
@@ -5091,7 +5124,7 @@ bool launch_gemm(gguf::TensorType type, const std::uint8_t* w,
     if (!cuda_prefill_gemm_on() ||
         g_gemm_tight.load(std::memory_order_relaxed) || n < kGemmMinTokens ||
         bytes > kGemmMaxBytes ||
-        !has_gemm_dequant(type)) {
+        !has_gemm_dequant(type) || (is_w16(type) && cols % 2 != 0)) {
         return false;
     }
     const std::int8_t* kvalues = nullptr;
@@ -5142,6 +5175,18 @@ bool launch_gemm(gguf::TensorType type, const std::uint8_t* w,
             dequant_iq4_xs_kernel<<<static_cast<unsigned>((sbs + 3) / 4),
                                     128>>>(w, kvalues, deq, rows, nsb);
             break;
+        case gguf::TensorType::kBF16:
+        case gguf::TensorType::kF16: {
+            const std::size_t vals = std::size_t{rows} * cols;
+            const auto grid =
+                static_cast<unsigned>(((vals + 3) / 4 + 255) / 256);
+            if (type == gguf::TensorType::kBF16) {
+                dequant_w16_kernel<true><<<grid, 256>>>(w, deq, vals);
+            } else {
+                dequant_w16_kernel<false><<<grid, 256>>>(w, deq, vals);
+            }
+            break;
+        }
         default: {  // kQ8_0
             const std::size_t vals = std::size_t{rows} * cols;
             dequant_q8_0_kernel<<<static_cast<unsigned>((vals / 8 + 255) /
@@ -5339,6 +5384,15 @@ bool run_batch_sliced(const Mat& w, std::span<const float> x_batch,
                       std::uint32_t n) {
     if (has_tile_kernel(w.type)) {
         return run_tile(w, x_batch, out_batch, w_bytes, n);
+    }
+    // BF16 / F16 from kGemmMinTokens tokens: the GEMM through run_tile
+    // (launch_tile tries launch_gemm first), as the device path does
+    // (i#1642). A weight the GEMM does not take (past kGemmMaxBytes,
+    // LOCUS_CUDA_GEMM=0, no cuBLAS) makes run_tile return false, and
+    // the batch kernel below writes all of out_batch.
+    if (is_w16(w.type) && n >= kGemmMinTokens &&
+        run_tile(w, x_batch, out_batch, w_bytes, n)) {
+        return true;
     }
     if (n <= kMaxBatch) {
         return run_batch(w, x_batch, out_batch, w_bytes, n);
