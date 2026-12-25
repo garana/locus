@@ -3862,7 +3862,7 @@ class WeightPool {
         if (budget_ == 0) {
             init_budget();
         }
-        if (std::getenv("LOCUS_GPU_POOL_MB") != nullptr ||
+        if (sys::env_str("LOCUS_GPU_POOL_MB").has_value() ||
             weight_bytes <= budget_) {
             return false;
         }
@@ -4078,9 +4078,9 @@ class WeightPool {
     }
 
     void init_budget() {
-        if (const char* mb = std::getenv("LOCUS_GPU_POOL_MB")) {
+        if (sys::env_str("LOCUS_GPU_POOL_MB")) {
             budget_ = static_cast<std::size_t>(
-                          std::strtoull(mb, nullptr, 10))
+                          sys::env_u64("LOCUS_GPU_POOL_MB", 0))
                       << 20;
         }
         if (budget_ == 0) {
@@ -4524,8 +4524,7 @@ bool q8_int8_on() {
         return false;
     }
     static const bool on = [] {
-        const char* e = std::getenv("LOCUS_CUDA_Q8_INT8");
-        return e == nullptr || std::string_view(e) != "0";
+        return sys::env_flag("LOCUS_CUDA_Q8_INT8", true);
     }();
     return on;
 }
@@ -5022,8 +5021,7 @@ __global__ void dequant_q8_0_kernel(const std::uint8_t* w, float* dst,
 bool cuda_prefill_gemm_on() {
 #ifdef LOCUS_HAS_CUBLAS
     static const bool on = [] {
-        const char* e = std::getenv("LOCUS_CUDA_GEMM");
-        return e == nullptr || std::string(e) != "0";
+        return sys::env_flag("LOCUS_CUDA_GEMM", true);
     }();
     return on;
 #else

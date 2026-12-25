@@ -6,6 +6,7 @@
 #include <string>
 
 #include "locus/sys/features.hpp"
+#include "locus/sys/env.hpp"
 #include "locus/sys/perf_counters.hpp"
 #include "locus/sys/thread_name.hpp"
 
@@ -80,9 +81,10 @@ ThreadPool::ThreadPool(std::size_t n_workers)
     // LOCUS_POOL_SPIN=N sets the spinner count instead (i#1198: to
     // measure the sleepers' wake-up cost, and to try spinners on a host
     // whose tiers are not reported).
-    if (const char* e = std::getenv("LOCUS_POOL_SPIN")) {
-        spin_workers_ = std::min<std::size_t>(
-            n_workers_, static_cast<std::size_t>(std::strtoul(e, nullptr, 10)));
+    if (env_str("LOCUS_POOL_SPIN")) {
+        // Set but not a number: no spinners, as before.
+        spin_workers_ = static_cast<std::size_t>(std::min<std::uint64_t>(
+            n_workers_, env_u64("LOCUS_POOL_SPIN", 0)));
     }
     workers_.reserve(n_workers_);
     for (std::size_t i = 0; i < n_workers_; ++i) {

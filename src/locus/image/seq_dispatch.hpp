@@ -9,17 +9,18 @@
 #include "locus/backend/metal/seq.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/backend/vulkan_seq.hpp"
+#include "locus/sys/env.hpp"
 
 namespace locus::image {
 
 /**
  * @param env A model's GPU switch (LOCUS_FLUX_GPU, ...), or nullptr
  *     for a model that has none.
- * @returns false when that variable is set to "0".
+ * @returns false when that variable is set to an off value (0, false,
+ *     off, no, empty; sys::env_flag).
  */
 inline bool gpu_switch_on(const char* env) {
-    const char* v = env != nullptr ? std::getenv(env) : nullptr;
-    return v == nullptr || std::string_view(v) != "0";
+    return env == nullptr || sys::env_flag(env, true);
 }
 
 /**

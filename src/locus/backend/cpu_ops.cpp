@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "locus/sys/env.hpp"
 #include "locus/sys/thread_pool.hpp"
 
 #if defined(__x86_64__) && defined(__SSE2__)
@@ -1654,10 +1655,7 @@ void layernorm(std::span<const float> x, std::span<const float> w,
 }
 
 bool cpu_fast() {
-    static const bool on = [] {
-        const char* v = std::getenv("LOCUS_CPU_FAST");
-        return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
-    }();
+    static const bool on = sys::env_flag("LOCUS_CPU_FAST", false);
     return on;
 }
 

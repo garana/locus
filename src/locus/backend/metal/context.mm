@@ -26,6 +26,7 @@
 // kKernelParts: kernels.metal, embedded by CMake in pieces.
 #include "locus/backend/metal/kernels_src.hpp"
 #include "locus/metrics/expert_metrics.hpp"
+#include "locus/sys/env.hpp"
 
 namespace locus::backend::metal {
 
@@ -52,15 +53,8 @@ constexpr std::size_t kEarlyCommit = 16;
  * keeps one command buffer a batch. Read when the context is made.
  */
 std::size_t metal_early_commit() {
-    const char* e = std::getenv("LOCUS_METAL_EARLY_COMMIT");
-    if (e != nullptr) {
-        char* end = nullptr;
-        const unsigned long long v = std::strtoull(e, &end, 10);
-        if (end != e && *end == '\0') {
-            return static_cast<std::size_t>(v);
-        }
-    }
-    return kEarlyCommit;
+    return static_cast<std::size_t>(
+        sys::env_u64("LOCUS_METAL_EARLY_COMMIT", kEarlyCommit));
 }
 
 }  // namespace
@@ -192,15 +186,8 @@ std::size_t phase_slot() {
  */
 std::uint64_t timed_every() {
     static const std::uint64_t n = [] {
-        const char* e = std::getenv("LOCUS_GPU_PROFILE_EVERY");
-        if (e != nullptr) {
-            char* end = nullptr;
-            const unsigned long long v = std::strtoull(e, &end, 10);
-            if (end != e && *end == '\0' && v > 0) {
-                return static_cast<std::uint64_t>(v);
-            }
-        }
-        return std::uint64_t{16};
+        const std::uint64_t v = sys::env_u64("LOCUS_GPU_PROFILE_EVERY", 16);
+        return v > 0 ? v : std::uint64_t{16};
     }();
     return n;
 }
@@ -298,8 +285,7 @@ struct Profile {
 
     static Profile* get() {
         static Profile* p = [] () -> Profile* {
-            const char* e = std::getenv("LOCUS_METAL_PROFILE");
-            if (e == nullptr || std::string_view(e) != "1") {
+            if (!sys::env_flag("LOCUS_METAL_PROFILE", false)) {
                 return nullptr;
             }
             auto* q = new Profile;

@@ -10,6 +10,7 @@
 #include "locus/backend/cuda/cuda_profile.cuh"
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
+#include "locus/sys/env.hpp"
 
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -78,10 +79,7 @@ bool cu_ok(CUresult r) { return r == CUDA_SUCCESS; }
  * is not 0 (0: one cudaMalloc of the whole pool, as before i#1411).
  */
 bool grow_on(int dev, CUmemAllocationProp& prop, std::size_t& gran) {
-    static const bool off = [] {
-        const char* e = std::getenv("LOCUS_CUDA_KV_GROW");
-        return e != nullptr && std::string_view(e) == "0";
-    }();
+    static const bool off = !sys::env_flag("LOCUS_CUDA_KV_GROW", true);
     CUdevice cu = 0;
     int vmm = 0;
     if (off || !cu_ok(cuDeviceGet(&cu, dev)) ||
@@ -1029,10 +1027,7 @@ bool cuda_kv_attend(const KvAttend& a) {
     // A prefill chunk of one sequence (several queries, one block table)
     // takes the flash kernel (i#1254); decode and a batch of sequences
     // keep the two passes below. LOCUS_CUDA_FLASH=0 keeps them for all.
-    static const bool flash_on = [] {
-        const char* e = std::getenv("LOCUS_CUDA_FLASH");
-        return e == nullptr || std::string_view(e) != "0";
-    }();
+    static const bool flash_on = sys::env_flag("LOCUS_CUDA_FLASH", true);
     bool one_seq = a.n_q > 1;
     for (std::uint32_t i = 1; one_seq && i < a.n_q; ++i) {
         one_seq = meta[a.n_q + i] == meta[a.n_q];

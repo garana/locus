@@ -22,6 +22,7 @@
 #include "locus/backend/metal/matvec.hpp"
 #include "locus/model/arch.hpp"
 #include "locus/model/transformer.hpp"
+#include "locus/sys/env.hpp"
 
 namespace locus::model {
 
@@ -228,8 +229,10 @@ std::string kv_kernel(std::string_view name, bool half) {
  */
 std::string_view attn_split_kernel(const Context& ctx) {
     static const int forced = [] {
-        const char* e = std::getenv("LOCUS_METAL_ATTN_ROWS");
-        return e == nullptr || *e == '\0' ? -1 : (e[0] == '0' ? 0 : 1);
+        const auto e = sys::env_str("LOCUS_METAL_ATTN_ROWS");
+        return !e || e->empty()
+                   ? -1
+                   : (sys::env_flag("LOCUS_METAL_ATTN_ROWS", true) ? 1 : 0);
     }();
     const bool rows = forced >= 0 ? forced == 1 : ctx.apple_family() < 9;
     return rows ? "attn_split_rows" : "attn_split";
@@ -676,10 +679,8 @@ struct BatchRec : MetalRec {
         // block once for all of them, where the matmul computes a
         // whole 32-token tile (i#1074; Q8_0, and Q6_K from 4 rows).
         // LOCUS_METAL_PREFILL_COLS=0 keeps the matmul (tests, benches).
-        static const bool cols_on = [] {
-            const char* e = std::getenv("LOCUS_METAL_PREFILL_COLS");
-            return e == nullptr || std::string_view(e) != "0";
-        }();
+        static const bool cols_on =
+            sys::env_flag("LOCUS_METAL_PREFILL_COLS", true);
         if (cols_on && m <= 8 &&
             metal::record_matvec_cols(ctx, wt.type, wt.rows, wt.cols, *r.buf,
                                       r.off, in, 0, in_stride, out, out_off,
@@ -691,11 +692,9 @@ struct BatchRec : MetalRec {
         // matvec each than as a 32-token tile (M4 Max, Llama 1B Q4_K_M:
         // 3 tokens 14.1 to 9.1 ms; at 4 to 7 it is about level).
         // LOCUS_METAL_PREFILL_MV_ROWS=N moves the cut (benches).
-        static const std::uint32_t mv_rows = [] {
-            const char* e = std::getenv("LOCUS_METAL_PREFILL_MV_ROWS");
-            return e != nullptr ? static_cast<std::uint32_t>(std::atoi(e))
-                                : 3u;
-        }();
+        static const auto mv_rows = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(
+                sys::env_u64("LOCUS_METAL_PREFILL_MV_ROWS", 3), UINT32_MAX));
         if (!(cols_on && m <= mv_rows) &&
             metal::record_matmul(ctx, wt.type, wt.rows, wt.cols, m, *r.buf,
                                  r.off, in, 0, in_stride, out, out_off,
@@ -802,10 +801,7 @@ struct BatchRec : MetalRec {
 
 std::string TransformerModel::metal_forward_why_not() const {
     using namespace backend;
-    static const bool off = [] {
-        const char* e = std::getenv("LOCUS_METAL_FORWARD");
-        return e != nullptr && std::string_view(e) == "0";
-    }();
+    static const bool off = !sys::env_flag("LOCUS_METAL_FORWARD", true);
     // The plain llama attention, qwen2's (q / k / v biases, NEOX RoPE;
     // not qwen2vl's M-RoPE, whose text positions are not the
     // sequence's), or Qwen3's (per-head q / k norm, NEOX RoPE): qwen3moe
@@ -932,19 +928,16 @@ bool TransformerModel::metal_forward(tok::TokenId token, const float* embd,
     // Short contexts take the one-kernel attention: its scores fit in
     // threadgroup memory and the group splits evenly over head_dim.
     // LOCUS_METAL_ATTN_PASSES=3 keeps the three passes (tests).
-    const char* passes = std::getenv("LOCUS_METAL_ATTN_PASSES");
-    const bool fused_attn =
-        n_pos <= kAttnMaxPos && hd <= kAttnGroup && kAttnGroup % hd == 0 &&
-        (passes == nullptr || std::string_view(passes) != "3");
+    const bool three_passes = sys::env_str("LOCUS_METAL_ATTN_PASSES") == "3";
+    const bool fused_attn = n_pos <= kAttnMaxPos && hd <= kAttnGroup &&
+                            kAttnGroup % hd == 0 && !three_passes;
     // Past 512 positions, split-K: a threadgroup a (head, 256
     // positions), so a long context fills the GPU, not one threadgroup
     // a head (LOCUS_METAL_ATTN_SPLIT=0: off, for tests).
-    const char* split_env = std::getenv("LOCUS_METAL_ATTN_SPLIT");
     const bool split_attn =
         n_pos > 2 * kAttnGroup && hd <= kAttnGroup &&
-        kAttnGroup % hd == 0 &&
-        (passes == nullptr || std::string_view(passes) != "3") &&
-        (split_env == nullptr || std::string_view(split_env) != "0");
+        kAttnGroup % hd == 0 && !three_passes &&
+        sys::env_flag("LOCUS_METAL_ATTN_SPLIT", true);
     const std::uint32_t n_parts = (n_pos + kAttnGroup - 1) / kAttnGroup;
 
     std::lock_guard lk(metal::device_mutex());
@@ -1019,15 +1012,14 @@ bool TransformerModel::metal_forward(tok::TokenId token, const float* embd,
         // Routing on the GPU (moe_route) when the kernel covers the
         // arch's selection: no group-limited routing, at most 1024
         // experts. LOCUS_METAL_MOE_ROUTE=cpu keeps the host pick (tests).
-        const char* route_env = std::getenv("LOCUS_METAL_MOE_ROUTE");
+        const bool host_route =
+            sys::env_str("LOCUS_METAL_MOE_ROUTE") == "cpu";
         const DecodeRec r{
             {ctx, weights_of(metal_weights_, file_backed_), hp_, hd,
              metal_neox()},
             s,
             E,
-            hp_.n_group <= 1 && hp_.n_expert <= 1024 &&
-                (route_env == nullptr ||
-                 std::string_view(route_env) != "cpu"),
+            hp_.n_group <= 1 && hp_.n_expert <= 1024 && !host_route,
             std::max(32u, (hp_.n_expert + 31) / 32 * 32)};
         // A matvec with the steps of f in it (i#1064): false when its
         // type lacks one.
@@ -1055,10 +1047,10 @@ bool TransformerModel::metal_forward(tok::TokenId token, const float* embd,
         // where it gains; family 8 (the M2) decodes Q8_0 12 to 24%
         // slower with it (i#1081). LOCUS_METAL_NORM_FOLD=1 or 0 forces
         // it on or off (0: rmsnorm_f32 first).
-        const char* nf_env = std::getenv("LOCUS_METAL_NORM_FOLD");
         const bool norm_fold =
-            nf_env != nullptr ? std::string_view(nf_env) != "0"
-                              : ctx.apple_family() >= 9;
+            sys::env_str("LOCUS_METAL_NORM_FOLD")
+                ? sys::env_flag("LOCUS_METAL_NORM_FOLD", true)
+                : ctx.apple_family() >= 9;
         const auto fold_ok = [&](std::initializer_list<const Mat*> ms) {
             return norm_fold &&
                    std::all_of(ms.begin(), ms.end(), [](const Mat* m) {
@@ -1067,15 +1059,11 @@ bool TransformerModel::metal_forward(tok::TokenId token, const float* embd,
         };
         // LOCUS_METAL_ROPE_EPILOGUE=0: always the separate rope_norm
         // (tests, benches).
-        const char* re_env = std::getenv("LOCUS_METAL_ROPE_EPILOGUE");
         const bool rope_epilogue =
-            r.neox == 0 &&
-            (re_env == nullptr || std::string_view(re_env) != "0");
+            r.neox == 0 && sys::env_flag("LOCUS_METAL_ROPE_EPILOGUE", true);
         // head_rmsnorm then rope_norm as one dispatch (i#1064);
         // LOCUS_METAL_NORM_ROPE=0 keeps the two (tests, benches).
-        const char* nr_env = std::getenv("LOCUS_METAL_NORM_ROPE");
-        const bool norm_rope =
-            nr_env == nullptr || std::string_view(nr_env) != "0";
+        const bool norm_rope = sys::env_flag("LOCUS_METAL_NORM_ROPE", true);
         const auto head_norm_rope = [&](const Context::Buffer& v,
                                         std::uint64_t off,
                                         std::uint32_t heads,
@@ -1282,8 +1270,7 @@ bool TransformerModel::metal_forward_multi(
     const std::uint32_t E = hp_.n_embd, hd = hp_.head_dim, H = hp_.n_heads,
                         KV = hp_.n_kv_heads, ff = hp_.n_ff, V = hp_.n_vocab,
                         L = hp_.n_layers;
-    const char* multi_env = std::getenv("LOCUS_METAL_MULTI");
-    if ((multi_env != nullptr && std::string_view(multi_env) == "0") ||
+    if (!sys::env_flag("LOCUS_METAL_MULTI", true) ||
         n == 0 || n > kMultiMax || seqs.size() != n ||
         !metal_forward_supported() || !kv_type_ok(cache) ||
         logits.size() < std::size_t{n} * V ||
@@ -1311,12 +1298,9 @@ bool TransformerModel::metal_forward_multi(
     }
     const std::size_t qd = std::size_t{H} * hd, kvd = std::size_t{KV} * hd;
     const std::uint32_t bt = cache.geometry().block_tokens;
-    const char* passes = std::getenv("LOCUS_METAL_ATTN_PASSES");
-    const bool three = passes != nullptr && std::string_view(passes) == "3";
+    const bool three = sys::env_str("LOCUS_METAL_ATTN_PASSES") == "3";
     const bool head_fits = hd <= kAttnGroup && kAttnGroup % hd == 0;
-    const char* split_env = std::getenv("LOCUS_METAL_ATTN_SPLIT");
-    const bool split_ok =
-        split_env == nullptr || std::string_view(split_env) != "0";
+    const bool split_ok = sys::env_flag("LOCUS_METAL_ATTN_SPLIT", true);
     const std::uint32_t max_parts = (most + kAttnGroup - 1) / kAttnGroup;
     // Each sequence's block table, back to back.
     std::vector<std::uint32_t> blk_at(n);
@@ -1426,10 +1410,7 @@ bool TransformerModel::metal_forward_multi(
             // 4 rows on tall matrices and 6 on the others. Its bits
             // differ from the matvec's, so not in the batch-invariant
             // mode. LOCUS_METAL_MM8=0 keeps the matvecs (benches).
-            static const bool mm8_on = [] {
-                const char* e = std::getenv("LOCUS_METAL_MM8");
-                return e == nullptr || std::string_view(e) != "0";
-            }();
+            static const bool mm8_on = sys::env_flag("LOCUS_METAL_MM8", true);
             const std::uint32_t mm8_from = wt.rows >= 4096 ? 4 : 6;
             if (mm8_on && kquant && norm == nullptr && n >= mm8_from &&
                 (wt.type == gguf::TensorType::kQ4_K ||
@@ -1464,10 +1445,10 @@ bool TransformerModel::metal_forward_multi(
         // them is Q8_0 (the columns kernel's prologue), for any n, so
         // the choice and the bits do not depend on n. metal_forward's
         // gate otherwise (it folds F32 too).
-        const char* nf_env = std::getenv("LOCUS_METAL_NORM_FOLD");
         const bool norm_fold =
-            nf_env != nullptr ? std::string_view(nf_env) != "0"
-                              : ctx.apple_family() >= 9;
+            sys::env_str("LOCUS_METAL_NORM_FOLD")
+                ? sys::env_flag("LOCUS_METAL_NORM_FOLD", true)
+                : ctx.apple_family() >= 9;
         const auto fold_ok = [&](std::initializer_list<const Mat*> ms) {
             return norm_fold &&
                    std::all_of(ms.begin(), ms.end(), [](const Mat* m) {
@@ -1666,10 +1647,8 @@ bool TransformerModel::metal_forward_batch(
     const bool any_moe = std::any_of(
         layers_.begin(), layers_.end(),
         [](const Layer& lay) { return lay.is_moe(); });
-    const char* route_env = std::getenv("LOCUS_METAL_MOE_ROUTE");
-    const bool gpu_route =
-        hp_.n_group <= 1 && hp_.n_expert <= 1024 &&
-        (route_env == nullptr || std::string_view(route_env) != "cpu");
+    const bool gpu_route = hp_.n_group <= 1 && hp_.n_expert <= 1024 &&
+                           sys::env_str("LOCUS_METAL_MOE_ROUTE") != "cpu";
     // moe_route's threadgroup: a thread an expert, whole simdgroups.
     const std::uint32_t route_group =
         std::max(32u, (hp_.n_expert + 31) / 32 * 32);
@@ -1692,16 +1671,12 @@ bool TransformerModel::metal_forward_batch(
     const std::size_t qd = std::size_t{H} * hd, kvd = std::size_t{KV} * hd;
     // The tiled attention takes head widths of 32 to 128 in steps of 32
     // (LOCUS_METAL_ATTN_TILED=0: attn_rows, for tests).
-    const char* tiled_env = std::getenv("LOCUS_METAL_ATTN_TILED");
-    const bool tiled_attn =
-        hd % 32 == 0 && hd <= 128 &&
-        (tiled_env == nullptr || std::string_view(tiled_env) != "0");
+    const bool tiled_attn = hd % 32 == 0 && hd <= 128 &&
+                            sys::env_flag("LOCUS_METAL_ATTN_TILED", true);
     // Where the tiled attention runs, its simdgroup-matrix form
     // (LOCUS_METAL_ATTN_MMA=0: the tiled one, for tests).
-    const char* mma_env = std::getenv("LOCUS_METAL_ATTN_MMA");
     const bool mma_attn =
-        tiled_attn &&
-        (mma_env == nullptr || std::string_view(mma_env) != "0");
+        tiled_attn && sys::env_flag("LOCUS_METAL_ATTN_MMA", true);
     const std::uint32_t bt = cache.geometry().block_tokens;
 
     std::lock_guard lk(metal::device_mutex());
@@ -1727,7 +1702,7 @@ bool TransformerModel::metal_forward_batch(
                     static_cast<std::uint32_t*>(s.blocks.data));
         // The experts as grouped matmuls (LOCUS_METAL_MOE_MM=0: a matvec
         // slot each, for tests).
-        const char* mm_env = std::getenv("LOCUS_METAL_MOE_MM");
+        const bool moe_mm = sys::env_flag("LOCUS_METAL_MOE_MM", true);
         const std::uint32_t neox = metal_neox();
         const BatchRec r{
             {ctx, weights_of(metal_weights_, file_backed_), hp_, hd, neox},
@@ -1735,7 +1710,7 @@ bool TransformerModel::metal_forward_batch(
             E,
             NR,
             route_group,
-            mm_env == nullptr || std::string_view(mm_env) != "0"};
+            moe_mm};
 
         for (std::uint32_t c0 = 0; c0 < n; c0 += chunk) {
             const std::uint32_t m = std::min(chunk, n - c0);
@@ -1826,10 +1801,8 @@ bool TransformerModel::metal_forward_batch(
                         // size must be a multiple of 8.
                         // LOCUS_METAL_ATTN_FA=0 takes the one below
                         // (tests, benches).
-                        static const bool fa = [] {
-                            const char* e = std::getenv("LOCUS_METAL_ATTN_FA");
-                            return e == nullptr || e[0] != '0';
-                        }();
+                        static const bool fa =
+                            sys::env_flag("LOCUS_METAL_ATTN_FA", true);
                         if (fa && (hd == 64 || hd == 128) && bt % 8 == 0) {
                             ctx.dispatch(
                                 kv_kernel("attn_fa_h" + std::to_string(hd),

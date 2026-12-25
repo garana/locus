@@ -4,6 +4,8 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace locus::metrics {
@@ -23,8 +25,9 @@ State& state() {
 }
 
 const char* trace_path() {
-    static const char* p = std::getenv("LOCUS_MOE_TRACE");
-    return p;
+    static const std::optional<std::string> p =
+        sys::env_str("LOCUS_MOE_TRACE");
+    return p ? p->c_str() : nullptr;
 }
 
 }  // namespace

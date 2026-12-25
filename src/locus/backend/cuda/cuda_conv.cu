@@ -8,6 +8,7 @@
 #include "locus/backend/cuda/cuda_profile.cuh"
 #include "locus/backend/fallbacks.hpp"
 #include "locus/backend/variants.hpp"
+#include "locus/sys/env.hpp"
 
 #include <cuda_runtime.h>
 
@@ -350,8 +351,9 @@ bool run_conv2d_dev(std::span<const float> in, std::uint32_t in_ch,
                                 std::size_t{out_ch} * r * out_w);
     };
     std::size_t room = 0;
-    if (const char* e = std::getenv("LOCUS_CUDA_CONV_TILE_BYTES")) {
-        room = std::strtoull(e, nullptr, 10);  // tests force small tiles
+    if (sys::env_str("LOCUS_CUDA_CONV_TILE_BYTES")) {
+        // Tests force small tiles; set but not a number is no room.
+        room = sys::env_u64("LOCUS_CUDA_CONV_TILE_BYTES", 0);
     } else if (cuda_make_room(tile_bytes(out_h) +
                               (dw == nullptr ? weight.size_bytes() : 0))) {
         room = tile_bytes(out_h);

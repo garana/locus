@@ -13,6 +13,7 @@
 
 #include "locus/backend/metal/context.hpp"
 #include "locus/backend/registry.hpp"
+#include "locus/sys/env.hpp"
 #include "locus/sys/mmap_file.hpp"
 
 #include <atomic>
@@ -69,8 +70,7 @@ Kind kind_of(TensorType t) {
  * (tests, benches).
  */
 std::uint32_t mm_tile_rows(const Context& ctx) {
-    if (const char* e = std::getenv("LOCUS_METAL_MM_TILE")) {
-        const std::string_view v(e);
+    if (const auto v = sys::env_str("LOCUS_METAL_MM_TILE")) {
         if (v == "64") {
             return 64;
         }
@@ -89,8 +89,7 @@ std::uint32_t mm_tile_rows(const Context& ctx) {
  * M4). LOCUS_METAL_Q6K=halves or units picks one (tests).
  */
 const char* q6k_kernel(const Context& ctx) {
-    if (const char* e = std::getenv("LOCUS_METAL_Q6K")) {
-        const std::string_view v(e);
+    if (const auto v = sys::env_str("LOCUS_METAL_Q6K")) {
         if (v == "halves") {
             return "mv_q6_k_halves";
         }
@@ -407,11 +406,10 @@ int batch_invariant_setting() {
     if (v >= 0) {
         return v;
     }
-    const char* e = std::getenv("LOCUS_METAL_BATCH_INVARIANT");
-    if (e == nullptr) {
+    if (!sys::env_str("LOCUS_METAL_BATCH_INVARIANT")) {
         return -1;
     }
-    return std::string_view(e) != "0" ? 1 : 0;
+    return sys::env_flag("LOCUS_METAL_BATCH_INVARIANT", true) ? 1 : 0;
 }
 
 bool matvec_prenorm_ok(gguf::TensorType t) {
@@ -530,13 +528,10 @@ bool record_matmul(Context& ctx, gguf::TensorType t, std::uint32_t rows,
     // Q8_0 prefill 10.2% faster than the float tile). LOCUS_METAL_MM_TILE
     // keeps the float tile (tests, benches; read each call, so a test
     // can switch). It does not scale.
-    const bool tile_set = std::getenv("LOCUS_METAL_MM_TILE") != nullptr;
+    const bool tile_set = sys::env_str("LOCUS_METAL_MM_TILE").has_value();
     // Q4_K, Q6_K, Q4_0 and Q5_0 too, through their mm_tile loaders
     // (i#1379). LOCUS_METAL_MM_HALF_K=0 keeps their float tile.
-    static const bool half_k = [] {
-        const char* e = std::getenv("LOCUS_METAL_MM_HALF_K");
-        return e == nullptr || e[0] != '0';
-    }();
+    static const bool half_k = sys::env_flag("LOCUS_METAL_MM_HALF_K", true);
     using TT = gguf::TensorType;
     const char* half = t == TT::kQ8_0 ? "mm_q8_0_half"
                        : !half_k      ? nullptr

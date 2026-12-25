@@ -1,6 +1,11 @@
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <optional>
+#include <regex>
+#include <set>
 #include <string>
 
 #include "catch_amalgamated.hpp"
@@ -78,6 +83,53 @@ TEST_CASE("env_u64: whole decimal numbers only", "[env]") {
         CAPTURE(c.v);
         SetEnv e(c.v);
         CHECK(env_u64(kName, 7) == c.want);
+    }
+}
+
+TEST_CASE("docs/ENV.md lists every LOCUS_ variable the code names",
+          "[env]") {
+    namespace fs = std::filesystem;
+    const fs::path root(LOCUS_SOURCE_DIR);
+    // Every "LOCUS_..." string literal in src/ and tools/: the names the
+    // helpers read, and the lists that pass a name on.
+    const std::regex lit("\"(LOCUS_[A-Z0-9_]+)\"");
+    std::set<std::string> in_code;
+    for (const char* sub : {"src", "tools"}) {
+        for (const auto& e : fs::recursive_directory_iterator(root / sub)) {
+            const std::string ext = e.path().extension().string();
+            if (!e.is_regular_file() ||
+                (ext != ".cpp" && ext != ".hpp" && ext != ".mm" &&
+                 ext != ".cu" && ext != ".cuh" && ext != ".h")) {
+                continue;
+            }
+            std::ifstream in(e.path());
+            const std::string text((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+            for (std::sregex_iterator m(text.begin(), text.end(), lit), end;
+                 m != end; ++m) {
+                in_code.insert((*m)[1].str());
+            }
+        }
+    }
+    // The table's rows: "| LOCUS_NAME ...".
+    std::ifstream doc(root / "docs" / "ENV.md");
+    REQUIRE(doc.good());
+    const std::regex row("^\\| (LOCUS_[A-Z0-9_]+) ");
+    std::set<std::string> in_doc;
+    for (std::string line; std::getline(doc, line);) {
+        std::smatch m;
+        if (std::regex_search(line, m, row)) {
+            in_doc.insert(m[1].str());
+        }
+    }
+    REQUIRE(in_code.size() > 50);
+    for (const auto& name : in_code) {
+        CAPTURE(name);
+        CHECK(in_doc.count(name) == 1);
+    }
+    for (const auto& name : in_doc) {
+        CAPTURE(name);
+        CHECK(in_code.count(name) == 1);  // no row for a gone variable
     }
 }
 

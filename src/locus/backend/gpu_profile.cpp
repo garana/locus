@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "locus/sys/env.hpp"
 #include "locus/sys/pprof.hpp"
 
 namespace locus::backend {
@@ -198,9 +199,8 @@ namespace {
 
 std::atomic<GpuProfile*>& current_profile() {
     static std::atomic<GpuProfile*> p{[] {
-        const char* e = std::getenv("LOCUS_GPU_PROFILE");
-        return e != nullptr && std::strcmp(e, "1") == 0 ? new GpuProfile()
-                                                        : nullptr;
+        return sys::env_flag("LOCUS_GPU_PROFILE", false) ? new GpuProfile()
+                                                         : nullptr;
     }()};
     return p;
 }

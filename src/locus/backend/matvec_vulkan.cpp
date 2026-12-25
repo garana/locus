@@ -301,10 +301,10 @@ State::State(int d) : ctx(d), device(d) {
         };
         pool.spill_cap_ =
             static_cast<std::size_t>(sys::total_ram_bytes() / 4);
-        if (const char* mb = std::getenv("LOCUS_GPU_SPILL_MB")) {
-            pool.spill_cap_ =
-                static_cast<std::size_t>(std::strtoull(mb, nullptr, 10))
-                << 20;
+        if (sys::env_str("LOCUS_GPU_SPILL_MB")) {
+            pool.spill_cap_ = static_cast<std::size_t>(sys::env_u64(
+                                  "LOCUS_GPU_SPILL_MB", 0))
+                              << 20;
         }
     }
     // A model file unmapped drops the buffers over its pages.
@@ -886,8 +886,7 @@ Kernel q8n_variant(const VulkanContext& ctx, Kernel k, std::uint32_t n) {
         if (ctx.device_name().find("V3D") == std::string::npos) {
             return false;
         }
-        const char* e = std::getenv("LOCUS_VK_Q8N1");
-        return e == nullptr || std::string(e) != "0";
+        return sys::env_flag("LOCUS_VK_Q8N1", true);
     }();
     if (n == 1 && n1) {
         if (k == Kernel::kMatvecQ8_0N) {
@@ -913,8 +912,8 @@ Kernel q8n_variant(const VulkanContext& ctx, Kernel k, std::uint32_t n) {
         }
     }
     static const bool guards = [&] {
-        if (const char* e = std::getenv("LOCUS_VK_Q8N_GUARDS")) {
-            return std::string(e) != "0";
+        if (sys::env_str("LOCUS_VK_Q8N_GUARDS")) {
+            return sys::env_flag("LOCUS_VK_Q8N_GUARDS", true);
         }
         const std::string& n = ctx.device_name();
         return n.find("Apple M1") == std::string::npos &&
@@ -1728,9 +1727,9 @@ std::atomic<int> g_batch_invariant{-1};
 int batch_invariant_state() {
     int v = g_batch_invariant.load();
     if (v < 0) {
-        const char* e = std::getenv("LOCUS_VK_BATCH_INVARIANT");
-        if (e != nullptr && *e != '\0') {
-            v = std::string(e) == "0" ? 0 : 1;
+        const auto e = sys::env_str("LOCUS_VK_BATCH_INVARIANT");
+        if (e && !e->empty()) {
+            v = sys::env_flag("LOCUS_VK_BATCH_INVARIANT", true) ? 1 : 0;
         } else {
             // On by default where a lone sequence was measured to cost
             // little in this mode: Apple GPUs (M2 Pro level, M4 Max
@@ -2328,10 +2327,7 @@ bool experts_fit(State& s, const model::TransformerModel& m) {
  *  it: a pool budget, no batched kernel, a bias the GPU router lacks,
  *  i#1178), and LOCUS_VK_HOST_EXPERTS is not "0". */
 bool host_experts(State& s, const model::TransformerModel& m) {
-    static const bool off = [] {
-        const char* e = std::getenv("LOCUS_VK_HOST_EXPERTS");
-        return e != nullptr && std::string_view(e) == "0";
-    }();
+    static const bool off = !sys::env_flag("LOCUS_VK_HOST_EXPERTS", true);
     return !off && !experts_fit(s, m);
 }
 
@@ -4781,8 +4777,7 @@ bool flash_fits(VulkanSeq::Rows q, VulkanSeq::Rows k, VulkanSeq::Rows v,
 /** @returns false when LOCUS_VK_FLASH=0 keeps the score-matrix path
  *  (matmul, softmax, matmul), for comparison. */
 bool flash_enabled() {
-    const char* e = std::getenv("LOCUS_VK_FLASH");
-    return e == nullptr || std::string_view(e) != "0";
+    return sys::env_flag("LOCUS_VK_FLASH", true);
 }
 
 }  // namespace

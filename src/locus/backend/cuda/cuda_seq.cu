@@ -8,6 +8,7 @@
 #include "locus/backend/cuda_seq.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
+#include "locus/sys/env.hpp"
 #include "locus/sys/thread_pool.hpp"
 
 #include <cuda_runtime.h>
@@ -267,15 +268,13 @@ __global__ void seq_attn_warp_kernel(
 /** @returns false when LOCUS_CUDA_ATTN_GEMM=0 asks for the warp
  *  kernel (tests compare the two). */
 bool attn_gemm_enabled() {
-    const char* e = std::getenv("LOCUS_CUDA_ATTN_GEMM");
-    return e == nullptr || std::string(e) != "0";
+    return sys::env_flag("LOCUS_CUDA_ATTN_GEMM", true);
 }
 
 /** @returns The score floats one block of queries may use: 64 MB, or
  *  LOCUS_CUDA_ATTN_SCORE_FLOATS (tests split the queries with it). */
 std::size_t score_floats() {
-    const char* e = std::getenv("LOCUS_CUDA_ATTN_SCORE_FLOATS");
-    const std::size_t v = e != nullptr ? std::strtoull(e, nullptr, 10) : 0;
+    const std::size_t v = sys::env_u64("LOCUS_CUDA_ATTN_SCORE_FLOATS", 0);
     return v != 0 ? v : std::size_t{1} << 24;
 }
 
