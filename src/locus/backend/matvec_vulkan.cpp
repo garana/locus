@@ -111,38 +111,6 @@ std::size_t weight_bytes(const Mat& w) {
     return b;
 }
 
-/** The smallest maxStorageBufferRange of the devices in use (a State
- *  sets it); 0 until the first State exists. */
-std::atomic<std::uint64_t> g_bind_limit{0};
-
-/** Lowers g_bind_limit to `bytes` if it is smaller (or unset). */
-void note_bind_limit(std::uint64_t bytes) {
-    std::uint64_t cur = g_bind_limit.load(std::memory_order_relaxed);
-    while ((cur == 0 || bytes < cur) &&
-           !g_bind_limit.compare_exchange_weak(cur, bytes)) {
-    }
-}
-
-/**
- * @returns Whether w's GPU buffer, bound whole, stays within the
- *     storage-buffer limit (i#1818). A weight past it (a 0.5 to 1B
- *     model's output head on llvmpipe's 128 MiB) runs on the CPU: the
- *     per-op entries fall back and the GPU forwards decline the model.
- *     The limit is the smallest of the devices in use, so on a host with
- *     two devices a weight that fits only the larger one runs on the CPU
- *     (slower, never bound past a device's range).
- */
-bool gpu_bytes_fit(std::uint64_t bytes) {
-    const std::uint64_t lim = g_bind_limit.load(std::memory_order_relaxed);
-    return lim == 0 ||
-           VulkanContext::bound_bytes(vk::gpu_alloc_bytes(
-               static_cast<std::size_t>(bytes))) <= lim;
-}
-
-bool gpu_weight_fits(const Mat& w) {
-    return w.rows == 0 || gpu_bytes_fit(weight_bytes(w));
-}
-
 /** @returns The matvec kernel for w, or kCount_ if unsupported. */
 Kernel matvec_kernel(const Mat& w) {
     switch (w.type) {
@@ -240,6 +208,32 @@ int current_device() {
  *  and not torn down. */
 bool state_alive() { return g_state_alive[current_device()].load(); }
 
+/** Each device's maxStorageBufferRange (its State sets it, as does the
+ *  test seam); 0 until that device's State exists. One per device: a
+ *  State made on another device (a thread bound to it) must not change
+ *  what this one may bind. */
+std::atomic<std::uint64_t> g_bind_limit[kMaxDevices] = {};
+
+/**
+ * @returns Whether a buffer of `bytes`, bound whole, stays within the
+ *     calling thread's device's storage-buffer limit (i#1818). A weight
+ *     past it (a 0.5 to 1B model's output head on llvmpipe's 128 MiB)
+ *     runs on the CPU: the per-op entries fall back and the GPU forwards
+ *     decline the model.
+ */
+bool gpu_bytes_fit(std::uint64_t bytes) {
+    const std::uint64_t lim =
+        g_bind_limit[current_device()].load(std::memory_order_relaxed);
+    return lim == 0 ||
+           VulkanContext::bound_bytes(vk::gpu_alloc_bytes(
+               static_cast<std::size_t>(bytes))) <= lim;
+}
+
+/** @returns gpu_bytes_fit for w's whole buffer (true for no weight). */
+bool gpu_weight_fits(const Mat& w) {
+    return w.rows == 0 || gpu_bytes_fit(weight_bytes(w));
+}
+
 /** Which device each KV pool (by host pointer) was allocated on, under
  *  its own lock: a cache may be freed, or used, from a thread bound to
  *  another device, and must not take that device's state lock to ask. */
@@ -299,7 +293,7 @@ struct State {
     bool moe_misfit_for_test = false;
 
     explicit State(int d) : ctx(d), device(d) {
-        note_bind_limit(ctx.max_storage_range());
+        g_bind_limit[d].store(ctx.max_storage_range());
         pool.create = [this](std::size_t n) {
             return ctx.create_buffer(n, MemKind::kWeights);
         };
@@ -2296,17 +2290,9 @@ void vulkan_set_max_groups_for_test(std::uint32_t x, std::uint32_t y,
 
 void vulkan_set_max_storage_range_for_test(std::uint64_t bytes) {
     std::lock_guard lk(state_mu());
-    state().ctx.set_max_storage_range_for_test(bytes);
-    // The weight check follows: the smallest limit of the live States
-    // again (a store, not note_bind_limit, so a reset to 0 can raise it).
-    std::uint64_t lim = 0;
-    for (int d = 0; d < kMaxDevices; ++d) {
-        if (const auto& st = states()[d]) {
-            const std::uint64_t r = st->ctx.max_storage_range();
-            lim = lim == 0 ? r : std::min(lim, r);
-        }
-    }
-    g_bind_limit.store(lim);
+    State& s = state();
+    s.ctx.set_max_storage_range_for_test(bytes);
+    g_bind_limit[s.device].store(s.ctx.max_storage_range());  // the weights
 }
 
 void vulkan_rebuild_state_for_test(std::uint32_t row_groups_z) {
