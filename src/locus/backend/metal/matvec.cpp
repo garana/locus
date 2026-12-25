@@ -734,7 +734,8 @@ const Ops& image_ops() {
                          .evict = nullptr,
                          .pool_budget = nullptr,
                          .pool_expect = nullptr,
-                         .mt_safe = false};
+                         .mt_safe = false,
+                         .seq = SeqKind::kMetal};
     return ops;
 }
 

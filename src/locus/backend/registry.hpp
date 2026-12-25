@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <span>
 #include <string>
 #include <string_view>
@@ -50,6 +51,9 @@ struct KvAttend {
     const void* dev_blocks = nullptr;
     const void* dev_meta = nullptr;
 };
+
+/** The whole-step GPU object (a Seq) an image ops table runs on. */
+enum class SeqKind : std::uint8_t { kNone, kVulkan, kMetal, kCuda };
 
 /** Op table a backend provides to the model runtime. Ops not in
  * the table (rmsnorm, rope, ...) are negligible on CPU backends;
@@ -262,6 +266,11 @@ struct Ops {
      * for the GPU backends (vulkan, cuda) and the image ops.
      */
     bool cpu = false;
+    /**
+     * The GPU that runs an image model's whole step for these ops
+     * (image/seq_dispatch.hpp): set only on the three image ops tables.
+     */
+    SeqKind seq = SeqKind::kNone;
 };
 
 /**

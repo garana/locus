@@ -15,6 +15,7 @@
 #include "locus/backend/vulkan_seq.hpp"
 #include "locus/image/dense.hpp"
 #include "locus/image/mmdit_cpu.hpp"
+#include "locus/image/seq_dispatch.hpp"
 #include "locus/image/tensor_read.hpp"
 
 namespace locus::image {
@@ -272,26 +273,11 @@ std::vector<float> QwenImageDit::forward(std::span<const float> x,
 
     std::vector<float> tn(text.begin(), text.end());
     rms_norm(tn, txt_norm_, eps_, n_txt, joint_, tn);
-    const bool vk = &op == &backend::vulkan_image_ops() &&
-                    backend::VulkanSeq::available();
-    const bool mt = &op == &backend::metal::image_ops() &&
-                    backend::metal::Seq::available();
-    const bool cu = &op == &backend::cuda_image_ops() &&
-                    backend::CudaSeq::available();
-    if (vk || mt || cu) {
-        const char* env = std::getenv("LOCUS_QWEN_IMAGE_GPU");
-        if (env == nullptr || std::string(env) != "0") {
-            if (vk) {
-                return forward_gpu<backend::VulkanSeq>(
-                    x, n_img, tn, n_txt, st, n_ref, cosv, sinv, trace);
-            }
-            if (cu) {  // i#1613
-                return forward_gpu<backend::CudaSeq>(
-                    x, n_img, tn, n_txt, st, n_ref, cosv, sinv, trace);
-            }
-            return forward_gpu<backend::metal::Seq>(x, n_img, tn, n_txt, st,
-                                                    n_ref, cosv, sinv, trace);
-        }
+    if (auto y = with_gpu_seq(op, "LOCUS_QWEN_IMAGE_GPU", [&]<class Seq>() {
+            return forward_gpu<Seq>(x, n_img, tn, n_txt, st, n_ref, cosv,
+                                    sinv, trace);
+        })) {
+        return std::move(*y);
     }
 
     std::vector<float> img(std::size_t{n_img} * w), txt(std::size_t{n_txt} * w);

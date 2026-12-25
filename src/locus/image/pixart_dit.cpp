@@ -14,6 +14,7 @@
 #include "locus/backend/variants.hpp"
 #include "locus/backend/vulkan_seq.hpp"
 #include "locus/image/dense.hpp"
+#include "locus/image/seq_dispatch.hpp"
 #include "locus/image/tensor_read.hpp"
 #include "locus/sys/thread_pool.hpp"
 
@@ -234,15 +235,7 @@ std::vector<float> PixArtDit::forward(std::span<const float> latent, float t,
     }
 
     std::vector<float> y;
-    const bool vk = &op == &backend::vulkan_image_ops() &&
-                    backend::VulkanSeq::available();
-    const bool mt = &op == &backend::metal::image_ops() &&
-                    backend::metal::Seq::available();
-    const bool cu = &op == &backend::cuda_image_ops() &&
-                    backend::CudaSeq::available();
-    if (vk || mt || cu) {
-        const char* env = std::getenv("LOCUS_PIXART_GPU");
-        if (env == nullptr || std::string(env) != "0") {
+    if (auto g = with_gpu_seq(op, "LOCUS_PIXART_GPU", [&]<class Seq>() {
             // Each block's table plus m, then the final shift and scale.
             const std::size_t bw = std::size_t{6} * w;
             std::vector<float> mods(blocks_.size() * bw + 2 * w);
@@ -255,13 +248,9 @@ std::vector<float> PixArtDit::forward(std::span<const float> latent, float t,
                       mods.end() - 2 * std::ptrdiff_t{w});
             std::copy(scale.begin(), scale.end(),
                       mods.end() - std::ptrdiff_t{w});
-            y = vk   ? forward_gpu<backend::VulkanSeq>(patches, text, n_text,
-                                                       mods)
-                : cu ? forward_gpu<backend::CudaSeq>(patches, text, n_text,
-                                                     mods)  // i#1614
-                     : forward_gpu<backend::metal::Seq>(patches, text,
-                                                        n_text, mods);
-        }
+            return forward_gpu<Seq>(patches, text, n_text, mods);
+        })) {
+        y = std::move(*g);
     }
     if (y.empty()) {
         y = forward_cpu(patches, text, n_text, m, shift, scale, op);

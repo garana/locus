@@ -343,7 +343,8 @@ const Ops& cuda_image_ops() {
                          .prefetch = nullptr,
                          .evict = nullptr,
                          .pool_budget = nullptr,
-                         .pool_expect = nullptr};
+                         .pool_expect = nullptr,
+                         .seq = SeqKind::kCuda};
     return ops;
 }
 
