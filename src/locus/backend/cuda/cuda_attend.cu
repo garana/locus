@@ -938,6 +938,12 @@ AttendScratch& attend_scratch() {
 
 }  // namespace
 
+std::size_t cuda_attend_part_bytes() {
+    AttendScratch& s = attend_scratch();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.part_bytes;
+}
+
 bool cuda_kv_attend(const KvAttend& a) {
     if (a.mirror == nullptr || a.n_q == 0 || a.n_kv_heads == 0 ||
         a.head_dim == 0 || a.block_tokens == 0 ||
@@ -975,6 +981,12 @@ bool cuda_kv_attend(const KvAttend& a) {
         return false;  // q heads too wide for one block
     }
     const std::uint32_t chunks = (max_pos + kAttendChunk - 1) / kAttendChunk;
+    if (a.n_q > 65535 || chunks > 65535) {
+        // The kernels launch with gridDim.y = n_q and gridDim.z =
+        // chunks, each at most 65535; a larger prefill budget (n_q is
+        // not capped by code) attends on the host.
+        return false;
+    }
     ensure_device();
     AttendScratch& s = attend_scratch();
     std::lock_guard<std::mutex> lk(s.mu);
@@ -985,9 +997,6 @@ bool cuda_kv_attend(const KvAttend& a) {
         !AttendScratch::grow(s.out, s.out_bytes, q_bytes) ||
         !AttendScratch::grow(s.blocks, s.blocks_bytes,
                              a.n_blocks * sizeof(std::uint32_t)) ||
-        !AttendScratch::grow(s.part, s.part_bytes,
-                             std::size_t{a.n_q} * a.n_heads * chunks *
-                                 (a.head_dim + 2) * sizeof(float)) ||
         !AttendScratch::grow(s.meta, s.meta_bytes,
                              meta.size() * sizeof(std::uint32_t))) {
         return false;
@@ -1061,6 +1070,18 @@ bool cuda_kv_attend(const KvAttend& a) {
             if (a.head_dim == 128 && flash(gqa_attend_flash<T, 128>, 128)) {
                 return true;
             }
+        }
+        // The two passes' partial sums: grown here, not up front, as
+        // the flash kernel never reads them (i#1750: a 512-token
+        // prefill chunk at 32k asked for about 1.1 GB). Decode and a
+        // batch of sequences size it when they run; a prefill whose
+        // flash launch declines (another head_dim, shared memory past
+        // 48 KB, LOCUS_CUDA_FLASH=0) still asks for its full size here.
+        // A failed grow sends the call to the host path, as before.
+        if (!AttendScratch::grow(s.part, s.part_bytes,
+                                 std::size_t{a.n_q} * a.n_heads * chunks *
+                                     (a.head_dim + 2) * sizeof(float))) {
+            return false;
         }
         const auto partial = [&](auto kernel) {
             kernel<<<dim3(a.n_kv_heads, a.n_q, chunks), kAttendThreads,

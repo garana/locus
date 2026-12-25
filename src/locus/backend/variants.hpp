@@ -833,6 +833,10 @@ void cuda_kv_mirror_free(void* dev);
  */
 bool cuda_kv_attend(const KvAttend& a);
 
+/** @returns The bytes cuda_kv_attend's two-pass partials scratch holds
+ *  (grow-only, one per process); 0 on non-CUDA builds. For tests. */
+std::size_t cuda_attend_part_bytes();
+
 // ---- Device primitives for a CUDA forward (i#517). Each takes and
 // returns device buffers and does not wait: the work is queued in order
 // and cuda_dev_finish waits for it and unpins every weight the calls

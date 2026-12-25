@@ -4,11 +4,13 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <random>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "catch_amalgamated.hpp"
@@ -412,6 +414,119 @@ TEST_CASE("cuda flash prefill attention tracks the host",
             }
         }
     }
+}
+
+// i#1750: the two-pass partials scratch grows only on the two-pass path.
+// A one-sequence prefill chunk deep in the sequence takes the flash
+// kernel and leaves it as it was (it used to grow to n_q x heads x
+// chunks x (head_dim + 2) floats first: 69 MB here, 1.1 GB for 512
+// queries at 32k with 32 heads); a decode step then grows it to its own
+// size. The scratch is one per process, so the check is "unchanged",
+// not "0".
+TEST_CASE("cuda flash prefill leaves the two-pass partials alone",
+          "[cuda][attention][mirror]") {
+    if (!locus::backend::cuda_backend_usable()) {
+        SKIP("no usable CUDA device");
+    }
+    std::mt19937 rng(1750);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    // hd 64: the flash kernel's shared memory fits 48 KB on every card.
+    constexpr std::uint32_t hd = 64, n_kv = 2, grp = 4, layer = 0;
+    constexpr std::uint32_t n_pos = 8192, n_q = 512, base = n_pos - n_q;
+    PagedKvCache::Geometry g;
+    g.n_layers = 1;
+    g.kv_dim = n_kv * hd;
+    g.block_tokens = 16;
+    g.n_blocks = n_pos / 16;  // 8 MB of K and V: fits a 2 GB card
+    PagedKvCache cache(g);
+    void* dev = locus::backend::cuda_kv_mirror_alloc(
+        PagedKvCache::pool_floats(g), sizeof(float));
+    REQUIRE(dev != nullptr);
+    cache.attach_mirror({dev, &locus::backend::cuda_kv_mirror_store,
+                         &locus::backend::cuda_kv_mirror_free,
+                         &locus::backend::cuda_kv_mirror_commit});
+    Seq seq;
+    REQUIRE(cache.ensure_capacity(seq, n_pos));
+    for (std::uint32_t t = 0; t < n_pos; ++t) {
+        for (std::uint32_t i = 0; i < g.kv_dim; ++i) {
+            cache.k(seq, layer, t)[i] = ud(rng);
+            cache.v(seq, layer, t)[i] = ud(rng);
+        }
+    }
+    cache.sync_rows(seq, layer, 0, n_pos);
+    const std::uint32_t n_heads = n_kv * grp;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    const std::size_t w = std::size_t{n_heads} * hd;
+    std::vector<std::uint32_t> blocks(seq.blocks.begin(), seq.blocks.end());
+    const auto attend = [&](std::uint32_t nq, std::uint32_t first,
+                            std::vector<float>& q, std::vector<float>& out) {
+        std::vector<std::uint32_t> pos(nq), tab(nq, 0);
+        for (std::uint32_t i = 0; i < nq; ++i) {
+            pos[i] = first + i;
+        }
+        locus::backend::KvAttend a;
+        a.mirror = cache.mirror_data();
+        a.blocks = blocks.data();
+        a.n_blocks = static_cast<std::uint32_t>(blocks.size());
+        a.block_stride = cache.block_floats();
+        a.layer_off = cache.layer_offset(layer);
+        a.v_off = cache.layer_floats() / 2;
+        a.block_tokens = g.block_tokens;
+        a.n_heads = n_heads;
+        a.n_kv_heads = n_kv;
+        a.head_dim = hd;
+        a.kq_scale = scale;
+        a.n_q = nq;
+        a.q_pos = pos.data();
+        a.q_table = tab.data();
+        a.q = q.data();
+        a.out = out.data();
+        a.q_stride = w;
+        return locus::backend::cuda_kv_attend(a);
+    };
+    const auto check = [&](const std::vector<float>& q,
+                           const std::vector<float>& out, std::uint32_t i,
+                           std::uint32_t p) {
+        std::vector<float> ref(w);
+        locus::model::gqa_attend(
+            q.data() + i * w, ref.data(), n_heads, hd, grp, p, scale,
+            [&](std::uint32_t t) -> const float* {
+                return cache.k(seq, layer, t);
+            },
+            [&](std::uint32_t t) -> const float* {
+                return cache.v(seq, layer, t);
+            });
+        for (std::size_t j = 0; j < w; ++j) {
+            REQUIRE(out[i * w + j] ==
+                    Catch::Approx(ref[j]).epsilon(1e-4).margin(1e-5));
+        }
+    };
+    const std::size_t chunks = n_pos / 128;  // kAttendChunk positions
+    const std::size_t prefill_part =
+        std::size_t{n_q} * n_heads * chunks * (hd + 2) * sizeof(float);
+    std::vector<float> q(n_q * w), out(n_q * w);
+    for (auto& v : q) v = ud(rng);
+    const std::size_t before = locus::backend::cuda_attend_part_bytes();
+    REQUIRE(attend(n_q, base, q, out));
+    for (const std::uint32_t i : {0u, 255u, n_q - 1}) {
+        check(q, out, i, base + i);
+    }
+    const char* flash = std::getenv("LOCUS_CUDA_FLASH");
+    if (flash != nullptr && std::string_view(flash) == "0") {
+        SKIP("LOCUS_CUDA_FLASH=0: the prefill takes the two passes");
+    }
+    // The old code would have grown it (unless an earlier case in the
+    // process left it larger: then the check says nothing).
+    CHECK(before < prefill_part);
+    CHECK(locus::backend::cuda_attend_part_bytes() == before);
+    // One decode query at the last position: the two passes, so the
+    // scratch holds at least that call's partials.
+    std::vector<float> q1(w), out1(w);
+    for (auto& v : q1) v = ud(rng);
+    REQUIRE(attend(1, n_pos - 1, q1, out1));
+    check(q1, out1, 0, n_pos - 1);
+    CHECK(locus::backend::cuda_attend_part_bytes() >=
+          std::size_t{n_heads} * chunks * (hd + 2) * sizeof(float));
 }
 
 TEST_CASE("cuda attention: prefill and decode give the same logits",
