@@ -5,26 +5,16 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 #include "locus/image/flux2_text.hpp"
 #include "locus/image/flux_sampler.hpp"
+#include "locus/image/part_dir.hpp"
 #include "locus/image/pixart_pipeline.hpp"
 
 namespace locus::image {
-
-namespace {
-
-double ms_since(std::chrono::steady_clock::time_point t0) {
-    return std::chrono::duration<double, std::milli>(
-               std::chrono::steady_clock::now() - t0)
-        .count();
-}
-
-}  // namespace
 
 std::unique_ptr<Flux2Pipeline> Flux2Pipeline::from_parts(
     const gguf::GgufFile& text, const gguf::GgufFile& dit,
@@ -67,58 +57,18 @@ std::unique_ptr<Flux2Pipeline> Flux2Pipeline::from_parts(
 
 std::unique_ptr<Flux2Pipeline> Flux2Pipeline::load_dir(
     const std::string& dir, std::unique_ptr<Flux2TextEncoder> encoder) {
-    namespace fs = std::filesystem;
-    std::vector<fs::path> paths;
-    std::error_code ec;
-    for (const auto& e : fs::directory_iterator(dir, ec)) {
-        if (e.is_regular_file() && e.path().extension() == ".gguf") {
-            paths.push_back(e.path());
-        }
-    }
-    if (ec) {
-        throw gguf::Error("flux2: cannot list " + dir + ": " + ec.message());
-    }
-    std::sort(paths.begin(), paths.end());
-    std::vector<std::unique_ptr<gguf::GgufFile>> files;
-    std::vector<std::string> used;
-    const gguf::GgufFile *text = nullptr, *dit = nullptr, *vae = nullptr;
-    for (const auto& path : paths) {
-        auto g = std::make_unique<gguf::GgufFile>(
-            gguf::GgufFile::open(path.string()));
-        const auto arch = g->get_string("general.architecture");
-        const gguf::GgufFile** slot = nullptr;
-        if (arch == "qwen3" || arch == "llama") {
-            if (encoder) {
-                continue;  // the remote encoder's; g closes here
-            }
-            slot = &text;
-        } else if (arch == "flux2") {
-            slot = &dit;
-        } else if (arch == "autoencoder_kl") {
-            slot = &vae;
-        } else {
-            continue;  // not a part of the pipeline
-        }
-        if (*slot != nullptr) {
-            throw gguf::Error("flux2: two " + std::string(*arch) +
-                              " GGUFs in " + dir);
-        }
-        *slot = g.get();
-        files.push_back(std::move(g));
-        used.push_back(path.string());
-    }
-    if ((text == nullptr && !encoder) || dit == nullptr || vae == nullptr) {
-        throw gguf::Error(
-            "flux2: " + dir +
-            (encoder ? " needs a flux2 and an autoencoder_kl GGUF"
-                     : " needs a qwen3 or llama, a flux2 and an "
-                       "autoencoder_kl GGUF") +
-            " (scripts/image/convert-flux2.py)");
-    }
+    const PartSpec specs[] = {
+        {.arch = "qwen3", .alt = "llama", .skip = encoder != nullptr},
+        {.arch = "flux2"},
+        {.arch = "autoencoder_kl"}};
+    Parts parts =
+        find_parts(dir, specs, "flux2", " (scripts/image/convert-flux2.py)");
+    const gguf::GgufFile *text = parts.slot[0], *dit = parts.slot[1],
+                         *vae = parts.slot[2];
     auto p = encoder ? from_parts(std::move(encoder), *dit, *vae)
                      : from_parts(*text, *dit, *vae);
-    p->files_ = std::move(files);
-    p->paths_ = std::move(used);
+    p->files_ = std::move(parts.files);
+    p->paths_ = std::move(parts.paths);
     return p;
 }
 

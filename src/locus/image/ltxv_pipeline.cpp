@@ -3,9 +3,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <filesystem>
 #include <stdexcept>
 
+#include "locus/image/part_dir.hpp"
 #include "locus/image/pixart_pipeline.hpp"
 #include "locus/image/sd_vae.hpp"
 
@@ -14,15 +14,6 @@ namespace locus::image {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-
-double ms(Clock::time_point a, Clock::time_point b) {
-    return std::chrono::duration<double, std::milli>(b - a).count();
-}
-
-bool is_space(char c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' ||
-           c == '\f';
-}
 
 constexpr std::uint32_t kSteps = 8;
 constexpr float kDecodeTimestep = 0.05f, kDecodeNoise = 0.025f;
@@ -200,46 +191,14 @@ std::vector<float> LtxvPipeline::encode_image(std::span<const float> image,
 }
 
 std::unique_ptr<LtxvPipeline> LtxvPipeline::load_dir(const std::string& dir) {
-    namespace fs = std::filesystem;
-    std::vector<fs::path> paths;
-    std::error_code ec;
-    for (const auto& e : fs::directory_iterator(dir, ec)) {
-        if (e.is_regular_file() && e.path().extension() == ".gguf") {
-            paths.push_back(e.path());
-        }
-    }
-    if (ec) {
-        throw gguf::Error("ltxv: cannot list " + dir + ": " + ec.message());
-    }
-    std::sort(paths.begin(), paths.end());
+    const PartSpec specs[] = {
+        {.arch = "t5encoder"}, {.arch = "ltxv"}, {.arch = "ltxv_vae"}};
+    Parts parts = find_parts(dir, specs, "ltxv");
+    const gguf::GgufFile *t5 = parts.slot[0], *dit = parts.slot[1],
+                         *vae = parts.slot[2];
     auto p = std::unique_ptr<LtxvPipeline>(new LtxvPipeline());
-    const gguf::GgufFile *t5 = nullptr, *dit = nullptr, *vae = nullptr;
-    for (const auto& path : paths) {
-        auto g = std::make_unique<gguf::GgufFile>(
-            gguf::GgufFile::open(path.string()));
-        const auto arch = g->get_string("general.architecture");
-        const gguf::GgufFile** slot = nullptr;
-        if (arch == "t5encoder") {
-            slot = &t5;
-        } else if (arch == "ltxv") {
-            slot = &dit;
-        } else if (arch == "ltxv_vae") {
-            slot = &vae;
-        } else {
-            continue;  // not a part of the pipeline
-        }
-        if (*slot != nullptr) {
-            throw gguf::Error("ltxv: two " + std::string(*arch) +
-                              " GGUFs in " + dir);
-        }
-        *slot = g.get();
-        p->files_.push_back(std::move(g));
-        p->paths_.push_back(path.string());
-    }
-    if (t5 == nullptr || dit == nullptr || vae == nullptr) {
-        throw gguf::Error("ltxv: " + dir +
-                          " needs a t5encoder, an ltxv and an ltxv_vae GGUF");
-    }
+    p->files_ = std::move(parts.files);
+    p->paths_ = std::move(parts.paths);
     p->tok_ = std::make_unique<tok::UgmTokenizer>(
         tok::UgmTokenizer::from_gguf(*t5));
     p->t5_ = std::make_unique<T5Encoder>(T5Encoder::load(*t5));

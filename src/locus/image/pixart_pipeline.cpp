@@ -3,10 +3,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <filesystem>
 #include <random>
 #include <stdexcept>
 
+#include "locus/image/part_dir.hpp"
 #include "locus/image/pixart_sampler.hpp"
 
 namespace locus::image {
@@ -15,65 +15,20 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-double ms(Clock::time_point a, Clock::time_point b) {
-    return std::chrono::duration<double, std::milli>(b - a).count();
-}
-
-bool is_space(char c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' ||
-           c == '\f';
-}
-
 }  // namespace
 
 std::unique_ptr<PixArtPipeline> PixArtPipeline::load_dir(
     const std::string& dir, std::unique_ptr<T5TextEncoder> remote_t5) {
-    namespace fs = std::filesystem;
-    std::vector<fs::path> paths;
-    std::error_code ec;
-    for (const auto& e : fs::directory_iterator(dir, ec)) {
-        if (e.is_regular_file() && e.path().extension() == ".gguf") {
-            paths.push_back(e.path());
-        }
-    }
-    if (ec) {
-        throw gguf::Error("pixart: cannot list " + dir + ": " + ec.message());
-    }
-    std::sort(paths.begin(), paths.end());
+    const PartSpec specs[] = {
+        {.arch = "t5encoder", .skip = remote_t5 != nullptr},
+        {.arch = "pixart"},
+        {.arch = "autoencoder_kl"}};
+    Parts parts = find_parts(dir, specs, "pixart");
+    const gguf::GgufFile *t5 = parts.slot[0], *dit = parts.slot[1],
+                         *vae = parts.slot[2];
     auto p = std::unique_ptr<PixArtPipeline>(new PixArtPipeline());
-    const gguf::GgufFile *t5 = nullptr, *dit = nullptr, *vae = nullptr;
-    for (const auto& path : paths) {
-        auto g = std::make_unique<gguf::GgufFile>(
-            gguf::GgufFile::open(path.string()));
-        const auto arch = g->get_string("general.architecture");
-        const gguf::GgufFile** slot = nullptr;
-        if (arch == "t5encoder") {
-            if (remote_t5) {
-                continue;  // the remote encoder's; g closes here
-            }
-            slot = &t5;
-        } else if (arch == "pixart") {
-            slot = &dit;
-        } else if (arch == "autoencoder_kl") {
-            slot = &vae;
-        } else {
-            continue;  // not a part of the pipeline
-        }
-        if (*slot != nullptr) {
-            throw gguf::Error("pixart: two " + std::string(*arch) +
-                              " GGUFs in " + dir);
-        }
-        *slot = g.get();
-        p->files_.push_back(std::move(g));
-        p->paths_.push_back(path.string());
-    }
-    if ((t5 == nullptr && !remote_t5) || dit == nullptr || vae == nullptr) {
-        throw gguf::Error("pixart: " + dir +
-                          (remote_t5 ? " needs a pixart and an "
-                                       "autoencoder_kl GGUF"
-                                     : " needs a t5encoder, a pixart and an "
-                                       "autoencoder_kl GGUF"));
-    }
+    p->files_ = std::move(parts.files);
+    p->paths_ = std::move(parts.paths);
     if (remote_t5) {
         p->t5_ = std::move(remote_t5);
     } else {
