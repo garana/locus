@@ -946,6 +946,68 @@ TEST_CASE("router: discovery with forwarded client keys warns",
     }
 }
 
+// i#1695: the router listened on every interface by default with no
+// client check, and with --upstream-auth key sent any client on with its
+// own instance keys. It now binds loopback unless asked, warns off
+// loopback with no auth helper, and refuses key mode there.
+TEST_CASE("router: loopback by default; exposed without a helper warns",
+          "[router]") {
+    using UA = RouterConfig::UpstreamAuth;
+    const auto parse = [](std::vector<std::string> args, RouterConfig& cfg) {
+        args.push_back("127.0.0.1:9");  // an instance, required
+        std::vector<char*> argv;
+        for (auto& a : args) argv.push_back(a.data());
+        bool help = false;
+        return locus_tools::parse_router_args(static_cast<int>(argv.size()),
+                                              argv.data(), 0, cfg, help);
+    };
+    {
+        RouterConfig cfg;
+        CHECK(parse({}, cfg).empty());
+        CHECK(cfg.host == "127.0.0.1");
+        CHECK(cfg.port == 8080);
+        CHECK(locus::router::exposure_warning(cfg).empty());
+    }
+    for (const char* every : {":8081", "*:8081"}) {
+        INFO(every);
+        RouterConfig cfg;
+        CHECK(parse({"--listen", every}, cfg).empty());
+        CHECK(cfg.host.empty());
+        CHECK(cfg.port == 8081);
+    }
+    {
+        RouterConfig cfg;
+        CHECK(parse({"--listen", "[::1]:8082"}, cfg).empty());
+        CHECK(cfg.host == "::1");
+        CHECK(locus::router::exposure_warning(cfg).empty());
+        CHECK_FALSE(parse({"--listen", "8080"}, cfg).empty());
+    }
+    for (const char* host : {"", "0.0.0.0", "10.0.0.5"}) {
+        INFO("host '" << host << "'");
+        RouterConfig cfg;
+        cfg.host = host;
+        CHECK(locus::router::exposure_warning(cfg).find(
+                  "no --auth-helper") != std::string::npos);
+        CHECK(locus::router::exposure_error(cfg).empty());  // kClient
+        cfg.upstream_auth = UA::kKey;
+        CHECK(locus::router::exposure_error(cfg).find(
+                  "--upstream-auth key") != std::string::npos);
+        cfg.upstream_auth = UA::kNone;
+        CHECK(locus::router::exposure_error(cfg).empty());
+        cfg.upstream_auth = UA::kKey;
+        cfg.auth_helper_argv = {"/bin/helper"};
+        CHECK(locus::router::exposure_warning(cfg).empty());
+        CHECK(locus::router::exposure_error(cfg).empty());
+    }
+    for (const char* lo : {"127.0.0.1", "127.0.0.2", "::1", "localhost"}) {
+        RouterConfig cfg;
+        cfg.host = lo;
+        cfg.upstream_auth = UA::kKey;
+        CHECK(locus::router::exposure_warning(cfg).empty());
+        CHECK(locus::router::exposure_error(cfg).empty());
+    }
+}
+
 TEST_CASE("router: an mdns service lists the instances that answer",
           "[router]") {
     using locus::pipeline::SrvTarget;
@@ -997,11 +1059,11 @@ TEST_CASE("router: an mdns service lists the instances that answer",
 
 // i#443: the router's default host, "", serves IPv6 and IPv4 clients on
 // one socket, as locus-server does (i#139).
-TEST_CASE("router: the default host serves IPv4 and IPv6 clients",
+TEST_CASE("router: the every-interface host serves IPv4 and IPv6 clients",
           "[router]") {
     FakeInstance a("A", {"text"}, "m");
     RouterConfig cfg;
-    REQUIRE(cfg.host.empty());  // the default
+    cfg.host = "";  // every interface (--listen :PORT or '*:PORT')
     cfg.port = 0;
     cfg.instances = {a.addr()};
     cfg.refresh_ms = 60000;

@@ -143,9 +143,10 @@ inline constexpr std::size_t kMaxInstances = 1024;
 
 /** Router settings. */
 struct RouterConfig {
-    /** "" (the default): every interface, IPv6 and IPv4 on one socket,
-     *  as locus-server; "0.0.0.0": IPv4 only. */
-    std::string host;
+    /** "127.0.0.1" (the default, as locus-server, i#1695): loopback
+     *  only; "::1": IPv6 loopback; "": every interface, IPv6 and IPv4
+     *  on one socket; "0.0.0.0": IPv4 only. */
+    std::string host = "127.0.0.1";
     int port = 8080;
     /** Instances as host:port (a name is resolved on each connect), or
      * "srv:NAME": the targets of NAME's DNS SRV records (the lowest
@@ -247,6 +248,21 @@ struct RouterConfig {
  *     whatever host answers on the network; "" otherwise.
  */
 std::string discovery_auth_warning(const RouterConfig& cfg);
+
+/**
+ * @returns The startup warning for a router that is not on loopback
+ *     (pipeline::is_loopback_host) and has no auth helper (i#1695):
+ *     anyone who reaches it can use it; "" otherwise.
+ */
+std::string exposure_warning(const RouterConfig& cfg);
+
+/**
+ * @returns Why the router must not start, or "" (i#1695): with
+ *     UpstreamAuth::kKey, off loopback and no auth helper, any client
+ *     that reaches it would be forwarded with the router's own instance
+ *     keys.
+ */
+std::string exposure_error(const RouterConfig& cfg);
 
 /**
  * Parses an instance-keys file: one "host:port key" (or "* key") per

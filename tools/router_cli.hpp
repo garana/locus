@@ -38,9 +38,12 @@ inline constexpr const char* kRouterUsage =
     "network whose hosts you trust.\n"
     "\n"
     "options:\n"
-    "  --listen HOST:PORT  address to serve on (default :8080: every\n"
-    "                      interface, IPv6 and IPv4; 0.0.0.0:PORT for\n"
-    "                      IPv4 only)\n"
+    "  --listen HOST:PORT  address to serve on (default 127.0.0.1:8080,\n"
+    "                      loopback only; [::1]:PORT for IPv6 loopback;\n"
+    "                      :PORT or '*:PORT' for every interface, IPv6\n"
+    "                      and IPv4; 0.0.0.0:PORT for IPv4 only). Off\n"
+    "                      loopback with no --auth-helper it warns, and\n"
+    "                      --upstream-auth key refuses to start\n"
     "  --refresh-ms N      how often each instance's /v1/models is\n"
     "                      read again (default 10000)\n"
     "  --media-timeout S   longest silence from an instance on an image,\n"
@@ -108,6 +111,7 @@ inline std::string parse_router_args(int argc, char** argv, int first,
                                                  cfg.port)) {
                 return std::string("bad --listen address: ") + argv[i];
             }
+            if (cfg.host == "*") cfg.host.clear();  // every interface
         } else if (a == "--refresh-ms" && i + 1 < argc) {
             int n = 0;
             if (!parse_nonneg_int(argv[++i], n) || n == 0) {
@@ -239,9 +243,13 @@ inline int run_router(int argc, char** argv, int first) {
                      kRouterUsage);
         return 2;
     }
-    if (const auto w = locus::router::discovery_auth_warning(cfg);
-        !w.empty()) {
-        std::fprintf(stderr, "locus-router: %s\n", w.c_str());
+    if (const auto e = locus::router::exposure_error(cfg); !e.empty()) {
+        std::fprintf(stderr, "locus-router: %s\n", e.c_str());
+        return 2;
+    }
+    for (const auto& w : {locus::router::discovery_auth_warning(cfg),
+                          locus::router::exposure_warning(cfg)}) {
+        if (!w.empty()) std::fprintf(stderr, "locus-router: %s\n", w.c_str());
     }
     try {
         locus::router::Router r(cfg);
