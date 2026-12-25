@@ -2183,6 +2183,39 @@ bool OpenAiServer::authorize(const http::Request& req,
         return false;
     }
     identity = std::move(r.identity);
+    // A trusted caller (a locus-router's key) names the real caller in
+    // X-Locus-Caller, base64 of its identity (i#1791). From anyone else
+    // the header is ignored. A bad value from a trusted caller is a
+    // 400, never a fallback to the router's own identity, which would
+    // merge every client into one cache scope without notice.
+    if (req.has_header("X-Locus-Caller") &&
+        std::find(opt_.trust_caller_from.begin(),
+                  opt_.trust_caller_from.end(),
+                  identity) != opt_.trust_caller_from.end()) {
+        constexpr std::size_t kMaxCaller = 256;
+        std::string caller;
+        try {
+            const auto raw = http::base64_decode(
+                req.get_header_value("X-Locus-Caller"), kMaxCaller);
+            caller.assign(reinterpret_cast<const char*>(raw.data()),
+                          raw.size());
+        } catch (const std::exception&) {
+            caller.clear();
+        }
+        if (caller.empty()) {
+            res.status = 400;
+            res.set_content(
+                json{{"error",
+                      {{"type", "invalid_request_error"},
+                       {"message",
+                        "X-Locus-Caller must be base64 of 1 to 256 "
+                        "bytes"}}}}
+                    .dump(-1, ' ', false, kLossy),
+                "application/json");
+            return false;
+        }
+        identity = std::move(caller);
+    }
     return true;
 }
 

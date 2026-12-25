@@ -2628,6 +2628,81 @@ TEST_CASE("the prompt cache is scoped by the caller's identity",
     }
 }
 
+// i#1791: behind locus-router in key mode every request carries the
+// router's key; with --trust-caller-from naming that key's identity,
+// X-Locus-Caller (base64 of the client's identity) is the caller, so
+// each client keeps its own cache scope. From another key the header is
+// ignored; a bad header from the router is a 400 (never a silent merge
+// into the router's scope); an identity holding CR / LF travels as one
+// opaque identity, no header split.
+TEST_CASE("a trusted router names the caller in X-Locus-Caller",
+          "[server][e2e]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    std::string prompt;
+    for (int i = 0; i < 40; ++i) {
+        prompt += "the quick brown fox jumps over the lazy dog. ";
+    }
+    const std::string body =
+        json{{"prompt", prompt}, {"max_tokens", 2}}.dump();
+    locus::server::OpenAiServer::Options opt;
+    // sk-router resolves to user:1, sk-other to user:2.
+    opt.auth_helper_argv = {LOCUS_AUTH_HELPER_BIN, "sk-router", "sk-other"};
+    opt.trust_caller_from = {"user:1"};
+    locus::server::OpenAiServer server(model, tok, opt);
+    const int port = server.bind_any_port("127.0.0.1");
+    REQUIRE(port > 0);
+    std::jthread th([&] { server.listen_after_bind(); });
+    httplib::Client client("127.0.0.1", port);
+    const auto b64 = [](const std::string& s) {
+        return locus::http::base64_encode(
+            std::as_bytes(std::span(s.data(), s.size())));
+    };
+    const auto post = [&](const char* key, const std::string& caller) {
+        httplib::Headers h{{"Authorization", std::string("Bearer ") + key}};
+        if (!caller.empty()) h.emplace("X-Locus-Caller", caller);
+        auto r = client.Post("/v1/completions", h, body, "application/json");
+        REQUIRE(r);
+        return std::pair{r->status, json::parse(r->body)};
+    };
+    const auto cached = [](const json& j) {
+        return j["usage"]["prompt_tokens_details"]["cached_tokens"]
+            .get<int>();
+    };
+    // Two clients behind the router: each its own scope.
+    auto [s1, j1] = post("sk-router", b64("alice"));
+    REQUIRE(s1 == 200);
+    CHECK(cached(j1) == 0);
+    auto [s2, j2] = post("sk-router", b64("alice"));
+    REQUIRE(s2 == 200);
+    CHECK(cached(j2) > 0);  // the same client hits
+    auto [s3, j3] = post("sk-router", b64("bob"));
+    REQUIRE(s3 == 200);
+    CHECK(cached(j3) == 0);  // another client does not
+    // An untrusted key's header is ignored: it is user:2, a new scope.
+    auto [s4, j4] = post("sk-other", b64("alice"));
+    REQUIRE(s4 == 200);
+    CHECK(cached(j4) == 0);
+    // A bad header from the trusted key is a 400.
+    auto [s5, j5] = post("sk-router", "not base64!");
+    CHECK(s5 == 400);
+    CHECK(j5["error"]["type"] == "invalid_request_error");
+    // CR / LF inside an identity: base64 keeps it in one header, and it
+    // is one identity of its own (a new scope, not alice's or bob's).
+    auto [s6, j6] = post("sk-router", b64("user:7\r\nX-Evil: 1"));
+    REQUIRE(s6 == 200);
+    CHECK(cached(j6) == 0);
+    // Past the 256-byte cap: a 400.
+    auto [s7, j7] = post("sk-router", b64(std::string(300, 'x')));
+    CHECK(s7 == 400);
+    server.stop();
+    th.join();
+}
+
 namespace {
 
 /** Minimal HTTP/1.1 POST with a JSON body and Connection: close, so the

@@ -1303,6 +1303,53 @@ TEST_CASE("router: client keys checked by the auth helper", "[router]") {
           401);
 }
 
+// i#1791: the router sends each client's resolved identity on, base64
+// in X-Locus-Caller (never the key), so a backend that trusts the
+// router's key keeps a cache scope per client; a client's own copy of
+// the header never goes on, in any mode, and with auth off there is no
+// identity and no header.
+TEST_CASE("router: X-Locus-Caller carries the client's identity",
+          "[router]") {
+    using UA = RouterConfig::UpstreamAuth;
+    FakeInstance a("A", {"text"}, "m");
+    const std::pair<std::string, std::string> forged{"X-Locus-Caller",
+                                                     "dXNlcjo5"};
+    SECTION("key mode, auth on: each client's own identity") {
+        RouterConfig cfg;
+        cfg.auth_helper_argv = {LOCUS_AUTH_HELPER_BIN, "sk-a", "sk-b"};
+        cfg.upstream_auth = UA::kKey;
+        cfg.instance_keys = {{"*", "sk-router"}};
+        RouterFixture rf({a.addr()}, cfg);
+        REQUIRE(rf.post("/v1/completions", {{"prompt", "x"}},
+                        {{"Authorization", "Bearer sk-a"}, forged})
+                    .head.status == 200);
+        CHECK(a.header("X-Locus-Caller") == "dXNlcjox");  // "user:1"
+        CHECK(a.header("Authorization") == "Bearer sk-router");
+        REQUIRE(rf.post("/v1/completions", {{"prompt", "x"}},
+                        {{"Authorization", "Bearer sk-b"}})
+                    .head.status == 200);
+        CHECK(a.header("X-Locus-Caller") == "dXNlcjoy");  // "user:2"
+    }
+    SECTION("auth off: no identity, and a client's header is dropped") {
+        RouterConfig cfg;
+        cfg.upstream_auth = UA::kKey;
+        cfg.instance_keys = {{"*", "sk-router"}};
+        RouterFixture rf({a.addr()}, cfg);
+        REQUIRE(rf.post("/v1/completions", {{"prompt", "x"}}, {forged})
+                    .head.status == 200);
+        CHECK(a.header("X-Locus-Caller").empty());
+    }
+    SECTION("client mode: a client's header is dropped too") {
+        RouterConfig cfg;
+        cfg.upstream_auth = UA::kClient;
+        RouterFixture rf({a.addr()}, cfg);
+        REQUIRE(rf.post("/v1/completions", {{"prompt", "x"}},
+                        {{"Authorization", "Bearer c"}, forged})
+                    .head.status == 200);
+        CHECK(a.header("X-Locus-Caller").empty());
+    }
+}
+
 TEST_CASE("router: the credential sent to the instances", "[router]") {
     FakeInstance a("A", {"text"}, "m"), b("B", {"text"}, "n");
     using UA = RouterConfig::UpstreamAuth;

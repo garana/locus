@@ -366,6 +366,12 @@ inline constexpr const char* kCommonHelp =
     "                   auth off every caller shares one scope); a long\n"
     "                   system prompt is then cached once per caller.\n"
     "                   global: one cache for all callers (one tenant)\n"
+    "  --trust-caller-from ID  locus-server: requests whose key resolves\n"
+    "                   to identity ID (a locus-router's key) name their\n"
+    "                   caller in X-Locus-Caller, so the cache scope and\n"
+    "                   the logs are per client behind the router;\n"
+    "                   repeatable; other callers' X-Locus-Caller is\n"
+    "                   ignored\n"
     "  --no-prompt-cache  turn the RAM prompt-prefix cache off\n"
     "  --batch-decode   enable R10 cross-sequence batched decode\n"
     "  --no-batch-prefill  force per-token prompt ingestion\n"
@@ -522,6 +528,9 @@ struct BackendArgs {
     std::vector<std::string> guard_categories;
     /** From each --guard SPEC, in order (parsed by locus-server). */
     std::vector<std::string> guards;
+    /** From each --trust-caller-from IDENTITY: callers (a router's key)
+     * whose X-Locus-Caller header names the real caller (i#1791). */
+    std::vector<std::string> trust_caller_from;
     /** From --image-classifier P: path to a CNN GGUF for locus-server's
      * /v1/classify; empty = the endpoint answers 503. */
     std::string image_classifier;
@@ -852,6 +861,8 @@ inline const ValueFlag* find_value_flag(std::string_view name) {
         {"--embedding-model", [](A& o, S v) { o.embedding_model = v; }},
         {"--rerank-model", [](A& o, S v) { o.rerank_model = v; }},
         {"--guard", [](A& o, S v) { o.guards.push_back(v); }},
+        {"--trust-caller-from",
+         [](A& o, S v) { o.trust_caller_from.push_back(v); }},
         {"--guard-model", [](A& o, S v) { o.guard_model = v; }},
         {"--guard-categories",
          [](A& o, S v) {
