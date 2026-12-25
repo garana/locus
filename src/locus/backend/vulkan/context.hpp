@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -293,6 +294,22 @@ class VulkanContext {
      * @returns The X group count to pass to dispatch().
      */
     static std::uint32_t matvec_groups(Kernel k, std::uint32_t rows);
+
+    /**
+     * The device's maxComputeWorkGroupCount on x, y and z (65535 each
+     * on V3D and llvmpipe; x is 2^31 - 1 on NVIDIA), or the lower test
+     * limits of set_max_groups_for_test. dispatch() refuses a grid past
+     * them (i#1685).
+     * @returns {x, y, z}.
+     */
+    std::array<std::uint32_t, 3> max_groups() const;
+
+    /**
+     * Lowers the group limits for tests, each to at most the device's;
+     * {0, 0, 0} restores the device's.
+     * @param lim The limits on x, y and z.
+     */
+    void set_max_groups_for_test(std::array<std::uint32_t, 3> lim);
 
     /**
      * The most workgroups one V3D job of kernel `name` may run: on V3D a

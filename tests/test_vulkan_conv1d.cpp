@@ -237,7 +237,8 @@ TEST_CASE("vulkan conv2d matches the CPU reference", "[vulkan][conv2d]") {
             const std::uint32_t push[] = {c.in_ch,  c.in_h,    c.in_w,
                                           c.out_ch, oh,        ow,
                                           c.k,      c.k,       c.stride,
-                                          c.pad,    c.groups,  c.has_bias};
+                                          c.pad,    c.groups,  c.has_bias,
+                                          0u};  // tile0
             // x tiles one output plane in 64s; y is the out channel.
             ctx.dispatch(Kernel::kConv2d, bufs, push, (oh * ow + 63) / 64,
                          c.out_ch);
@@ -298,7 +299,8 @@ TEST_CASE("vulkan conv2d_gemm matches the CPU reference",
             const std::uint32_t push[] = {c.in_ch,  c.in_h, c.in_w,
                                           c.out_ch, oh,     ow,
                                           c.k,      c.k,    c.stride,
-                                          c.pad,    1,      c.has_bias};
+                                          c.pad,    1,      c.has_bias,
+                                          0u};  // tile0
             // x tiles the output plane in 64 pixels, y the output
             // channels in 128.
             ctx.dispatch(Kernel::kConv2dGemm, bufs, push,
@@ -312,6 +314,68 @@ TEST_CASE("vulkan conv2d_gemm matches the CPU reference",
             for (auto b : {ib, wb, bb, ob}) ctx.destroy_buffer(b);
         }
     }
+}
+
+// i#1685: a plane of more 64-pixel tiles than the device's x limit
+// (65535 on V3D and llvmpipe; a 2048 x 2048 plane is 65536) goes as
+// several dispatches, each with its first tile in tile0. With the limits
+// lowered to 7, a 35 x 36 plane (20 tiles) runs as 7, 7 and 6 tiles; both
+// kernels match the CPU. A grid past a lowered limit with no split (the
+// grouped conv's y, its out_ch; a raw dispatch) is refused.
+TEST_CASE("vulkan conv2d splits a plane past the group limit",
+          "[vulkan][conv2d]") {
+    if (!VulkanContext::available()) {
+        SKIP("no usable Vulkan device / kernels not built");
+    }
+    struct Restore {
+        ~Restore() { locus::backend::vulkan_set_max_groups_for_test(0, 0, 0); }
+    } restore;
+    locus::backend::vulkan_set_max_groups_for_test(7, 7, 7);
+    std::mt19937 rng(1685);
+    const std::uint32_t in_h = 35, in_w = 36, k = 3;
+    REQUIRE((in_h * in_w + 63) / 64 == 20);
+    struct Case {
+        const char* name;
+        std::uint32_t in_ch, out_ch, groups;
+    };
+    for (const Case c : {Case{"gemm", 5, 12, 1}, Case{"grouped", 6, 6, 3}}) {
+        INFO(c.name);
+        const auto in = randvec(std::size_t{c.in_ch} * in_h * in_w, rng);
+        const auto w =
+            randvec(std::size_t{c.out_ch} * (c.in_ch / c.groups) * k * k, rng);
+        const auto bias = randvec(c.out_ch, rng);
+        std::vector<float> want(std::size_t{c.out_ch} * in_h * in_w),
+            got(want.size(), -7.0f);
+        locus::backend::conv2d(in, c.in_ch, in_h, in_w, w, c.out_ch, k, k,
+                               bias, 1, 1, c.groups, want);
+        locus::backend::conv2d_vulkan(in, c.in_ch, in_h, in_w, w, c.out_ch,
+                                      k, k, bias, 1, 1, c.groups, got);
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            INFO("element " << i);
+            REQUIRE(got[i] == Catch::Approx(want[i]).margin(1e-4));
+        }
+    }
+    // The grouped conv's y is out_ch: 8 channels pass a y limit of 7.
+    {
+        const auto in = randvec(std::size_t{8} * in_h * in_w, rng);
+        const auto w = randvec(std::size_t{8} * k * k, rng);
+        std::vector<float> out(std::size_t{8} * in_h * in_w);
+        CHECK_THROWS_WITH(
+            locus::backend::conv2d_vulkan(in, 8, in_h, in_w, w, 8, k, k, {},
+                                          1, 1, 8, out),
+            Catch::Matchers::ContainsSubstring("past the device's limit"));
+    }
+    // A raw dispatch past the x limit, on a context of its own.
+    VulkanContext ctx;
+    ctx.set_max_groups_for_test({7, 7, 7});
+    auto b = upload(ctx, std::vector<float>(64, 0.0f));
+    const VulkanContext::Buffer bufs[] = {b, b, b, b};
+    const std::uint32_t push[13] = {1, 8, 8, 1, 8, 8, 1, 1, 1, 0, 1, 0, 0};
+    ctx.begin_batch();
+    CHECK_THROWS_WITH(ctx.dispatch(Kernel::kConv2d, bufs, push, 8, 1),
+                      Catch::Matchers::ContainsSubstring("on x"));
+    ctx.abandon_batch();
+    ctx.destroy_buffer(b);
 }
 
 namespace {
@@ -409,7 +473,7 @@ TEST_CASE("vulkan split dispatches give the bits of a whole one",
         ctx.begin_batch();
         const VulkanContext::Buffer bufs[] = {ib, wb, bb, ob};
         const std::uint32_t push[] = {in_ch, hw, hw, out_ch, o, o, k,
-                                      k,     1,  0,  1,      1};
+                                      k,     1,  0,  1,      1, 0u};
         // 100 output pixels in 64s and 200 channels in 128s: 2 x 2.
         ctx.dispatch(Kernel::kConv2dGemm, bufs, push, (o * o + 63) / 64,
                      (out_ch + 127) / 128);

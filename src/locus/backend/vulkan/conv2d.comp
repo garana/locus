@@ -7,9 +7,9 @@
 // binding is always present; has_bias gates the read.
 //
 // Grid: workgroup y is the output channel and x tiles its output plane
-// in 64s, so the x count stays well under Vulkan's guaranteed 65535 at
-// image-decoder sizes (384 x 384 is 2304 groups) where a flat grid
-// over every output would not be.
+// in 64s. A plane of more tiles than the device's x limit (65535 on
+// V3D: a 2048 x 2048 plane is 65536) goes as several dispatches, each
+// with tile0, its first tile (i#1685).
 
 layout(local_size_x = 64) in;
 
@@ -31,10 +31,12 @@ layout(push_constant) uniform PC {
     uint pad;
     uint groups;
     uint has_bias;
+    uint tile0;  // this dispatch's first 64-wide tile of the plane
 } pc;
 
 void main() {
-    uint p = gl_GlobalInvocationID.x;  // position in the output plane
+    // Position in the output plane.
+    uint p = (gl_WorkGroupID.x + pc.tile0) * 64u + gl_LocalInvocationID.x;
     uint plane_out = pc.out_h * pc.out_w;
     uint oc = gl_WorkGroupID.y;
     if (p >= plane_out || oc >= pc.out_ch) {

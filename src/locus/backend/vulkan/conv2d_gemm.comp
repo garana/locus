@@ -14,7 +14,8 @@
 // cpu_ops conv2d) by f32 rounding.
 //
 // Grid: x tiles the output plane in BN pixels, y the output channels
-// in BM.
+// in BM. A plane of more tiles than the device's x limit goes as
+// several dispatches, each with tile0, its first tile (i#1685).
 
 #define TM 8u
 #define TN 4u
@@ -46,6 +47,7 @@ layout(push_constant) uniform PC {
     uint pad;
     uint groups;  // 1 (grouped convs use conv2d.comp)
     uint has_bias;
+    uint tile0;  // this dispatch's first BN-wide tile of the plane
 } pc;
 
 shared vec4 ws[BK][BM / 4u];
@@ -57,7 +59,7 @@ void main() {
     uint plane_in = pc.in_h * pc.in_w;
     uint taps = pc.kh * pc.kw;
     uint cols = pc.in_ch * taps;
-    uint p0 = gl_WorkGroupID.x * BN;
+    uint p0 = (gl_WorkGroupID.x + pc.tile0) * BN;
     uint r0 = gl_WorkGroupID.y * BM;
 
     // Compute layout: thread (tx, ty) owns channels ty * TM .. + TM and

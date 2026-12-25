@@ -106,9 +106,14 @@ TEST_CASE("vulkan stage marks split the device time", "[metrics][vulkan]") {
     const VulkanContext::Buffer bufs[] = {a, b, a};
     const auto silu = [&](std::uint32_t n, int times) {
         const std::uint32_t push[] = {n};
+        // silu_mul strides over the grid, so the x count may stop at the
+        // device's limit (2^22 / 64 is 65536, one past V3D's and
+        // llvmpipe's; dispatch() refuses it, i#1685).
+        const std::uint32_t gx =
+            std::min((n + 63) / 64, ctx.max_groups()[0]);
         for (int i = 0; i < times; ++i) {
             ctx.dispatch(locus::backend::vk::Kernel::kSiluMul, bufs, push,
-                         (n + 63) / 64);
+                         gx);
         }
     };
     const auto split = [&] {
