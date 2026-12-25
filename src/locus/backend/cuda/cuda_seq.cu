@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -731,6 +732,8 @@ bool cuda_attention(std::span<const float> q, std::uint32_t nq,
         seq.read(3, 0, out.first(nq * w));
     } catch (const std::runtime_error&) {
         return false;
+    } catch (const std::bad_alloc&) {
+        return false;  // host memory for a slot: the CPU path too
     }
     return true;
 }

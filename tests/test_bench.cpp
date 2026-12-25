@@ -1017,10 +1017,6 @@ TEST_CASE("bench: metal decode matvecs at the orpheus shapes",
     SUCCEED();
 }
 
-// Per-type CUDA matvec time for the IQ quants on a 4096 x 4096 weight
-// (fully resident). The wall time includes the per-call copies and
-// sync; run it under nsys for kernel-only times. Random bytes with a
-// small f16 at offset 0: values are meaningless, only the time counts.
 // i#1643: dense::attention on the CPU backend against the CUDA image
 // ops (cuda_attention: slots made, written, read back and freed each
 // call), best of 5, at encoder and per-op DiT shapes: CLIP's 77 tokens
@@ -1064,6 +1060,10 @@ TEST_CASE("bench: dense attention cpu vs cuda", "[.][bench][cuda]") {
     SUCCEED();
 }
 
+// Per-type CUDA matvec time for the IQ quants on a 4096 x 4096 weight
+// (fully resident). The wall time includes the per-call copies and
+// sync; run it under nsys for kernel-only times. Random bytes with a
+// small f16 at offset 0: values are meaningless, only the time counts.
 TEST_CASE("bench: cuda iq matvec", "[.][bench][cuda]") {
     if (!cuda_backend_usable()) {
         SKIP("no CUDA device or non-CUDA build");
