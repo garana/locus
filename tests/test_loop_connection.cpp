@@ -485,7 +485,8 @@ struct Keep {
     std::vector<std::shared_ptr<LoopReply>> replies;
     std::vector<std::string> paths;
     AsyncLoopHandler handler() {
-        return [this](const Request& req, std::shared_ptr<LoopReply> r) {
+        return [this](const Request& req, std::shared_ptr<LoopReply> r,
+                      std::shared_ptr<locus::http::RequestContext>) {
             paths.push_back(req.path);
             replies.push_back(std::move(r));
         };
@@ -688,7 +689,8 @@ TEST_CASE("loop connection turns an async handler's throw into a 500",
     Wake w;
     std::shared_ptr<LoopReply> kept;
     LoopConnection c(p.fd[0], with_wake(w),
-                     [&](const Request&, std::shared_ptr<LoopReply> r) {
+                     [&](const Request&, std::shared_ptr<LoopReply> r,
+                         std::shared_ptr<locus::http::RequestContext>) {
                          kept = r;
                          throw std::runtime_error("boom");
                      });

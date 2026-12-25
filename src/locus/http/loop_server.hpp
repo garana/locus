@@ -35,11 +35,18 @@ namespace locus::http {
  *   thread, so it answers while every job is busy; it must answer at
  *   once and never stream, as a wait there stalls every connection
  *   (locus-server keeps only /health on it);
+ * - a request whose body is still to come runs its head stage first,
+ *   as a job at the front of the pool, before its body is read (i#1677):
+ *   a reject is written, then a lingering close (our side shut down,
+ *   up to 64 KiB or 1 s of its body read and dropped); an accept sends
+ *   100-continue if asked and reads the body, the handler then getting
+ *   the head stage's RequestContext. Its deadline stops while the
+ *   check waits for a worker;
  * - any other request goes to the pool: the head stage (on the whole
- *   request: LoopConnection has read the body, within limits), then the
- *   handler with a RequestContext whose client_alive is the reply's
- *   cancel flag. A buffered response goes out as is; a streamed one
- *   through a Sink whose write blocks at the reply's queue bound (the
+ *   request, its body already in), then the handler with a
+ *   RequestContext whose client_alive is the reply's cancel flag. A
+ *   buffered response goes out as is; a streamed one through a Sink
+ *   whose write blocks at the reply's queue bound (the
  *   same backpressure as Server's blocking writes); a provider that
  *   throws ends the transfer truncated, as on Server;
  * - every answered request is recorded in `metrics`;
@@ -73,8 +80,11 @@ class LoopServer : public Service {
  private:
     /** One request for the pool. */
     struct Job {
-        Request req;
+        Request req;  ///< the request, or the head for a head stage
         std::shared_ptr<LoopReply> reply;
+        /** The head stage's context for this request, or null. */
+        std::shared_ptr<RequestContext> head_ctx;
+        bool head_stage = false;  ///< run the head check only (i#1677)
     };
     using Clock = std::chrono::steady_clock;
     struct Conn {
@@ -111,10 +121,19 @@ class LoopServer : public Service {
     /** Calls on_timeout on each connection whose deadline has passed. */
     void run_timers(sys::Poller& poller);
     /** LoopConnection's handler: a fast path inline, else a pool job. */
-    void dispatch(Request&& req, std::shared_ptr<LoopReply> reply);
+    void dispatch(Request&& req, std::shared_ptr<LoopReply> reply,
+                  std::shared_ptr<RequestContext> head_ctx);
+    /** Queues a head check at the front of the pool (i#1677). */
+    void queue_head_stage(Request&& head, std::shared_ptr<LoopReply> reply);
+    /** Runs head_handler_ on `head`: send() to reject, else proceed()
+     *  with the context it filled. */
+    void run_head_stage(const Request& head,
+                        const std::shared_ptr<LoopReply>& reply);
     void worker_loop();
-    /** The head stage, the handler and the reply for one request. */
-    void serve(const Request& req, const std::shared_ptr<LoopReply>& reply);
+    /** The head stage (unless head_ctx says it passed already), the
+     *  handler and the reply for one request. */
+    void serve(const Request& req, const std::shared_ptr<LoopReply>& reply,
+               std::shared_ptr<RequestContext> head_ctx = nullptr);
     void record(std::string_view path, int status, std::uint64_t req_bytes,
                 std::uint64_t resp_bytes,
                 std::chrono::steady_clock::time_point start);
