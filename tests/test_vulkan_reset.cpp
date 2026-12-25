@@ -1,12 +1,16 @@
 #include <filesystem>
+#include <random>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "catch_amalgamated.hpp"
 
+#include "locus/backend/fallbacks.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
 #include "locus/backend/vulkan/context.hpp"
+#include "locus/backend/vulkan_forward.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/model/transformer.hpp"
 
@@ -133,4 +137,71 @@ TEST_CASE("vulkan_alloc_kv refuses a pool past the storage-buffer limit",
         REQUIRE(locus::backend::vulkan_kv_pool_count() == base + 1);
     }
     REQUIRE(locus::backend::vulkan_kv_pool_count() == base);
+}
+
+// i#1818: a weight whose buffer, bound whole, passes the storage-buffer
+// limit is never bound: matvec_vulkan runs it on the CPU (a fallback
+// counted), a smaller one stays on the GPU, and the GPU forwards
+// decline a model holding such a weight (it then runs per op).
+TEST_CASE("a weight past the storage-buffer limit runs on the CPU",
+          "[vulkan]") {
+    if (!locus::backend::vulkan_backend_usable()) {
+        SKIP("no usable Vulkan device");
+    }
+    using locus::backend::Mat;
+    struct Restore {
+        ~Restore() { locus::backend::vulkan_set_max_storage_range_for_test(0); }
+    } restore;
+    const auto past_limit = [] {
+        std::uint64_t n = 0;
+        locus::backend::for_each_fallback(
+            [&](const locus::backend::Fallback& f) {
+                if (f.from == "vulkan" &&
+                    f.reason == "weight past the storage-buffer limit") {
+                    n += f.n.load();
+                }
+            });
+        return n;
+    };
+    constexpr std::uint64_t kLimit = std::uint64_t{1} << 20;  // 1 MiB
+    locus::backend::vulkan_set_max_storage_range_for_test(kLimit);
+    constexpr std::uint32_t cols = 512;
+    std::mt19937 rng(1818);
+    std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+    std::vector<float> x(cols);
+    for (auto& v : x) {
+        v = d(rng);
+    }
+    // 600 F32 rows (1.2 MB) are past the limit; 200 (400 KB) are not.
+    for (const std::uint32_t rows : {600u, 200u}) {
+        std::vector<float> w(std::size_t{rows} * cols);
+        for (auto& v : w) {
+            v = d(rng);
+        }
+        const Mat m{locus::gguf::TensorType::kF32,
+                    reinterpret_cast<const std::byte*>(w.data()), rows, cols};
+        std::vector<float> want(rows), got(rows);
+        locus::backend::matvec(m, x, want);
+        const std::uint64_t before = past_limit();
+        locus::backend::matvec_vulkan(m, x, got);
+        INFO("rows " << rows);
+        CHECK(past_limit() - before == (rows == 600u ? 1u : 0u));
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            REQUIRE(got[r] == Catch::Approx(want[r]).margin(1e-4));
+        }
+    }
+
+    // stories260K: its largest GPU weight (output.weight, 512 x 64 F32,
+    // 128 KiB) fits 1 MiB, not 64 KiB.
+    const std::string path =
+        std::string(LOCUS_SOURCE_DIR) + "/tests/models/stories260K.gguf";
+    if (!std::filesystem::exists(path)) {
+        return;
+    }
+    auto g = locus::gguf::GgufFile::open(path);
+    auto model = locus::model::TransformerModel::load(g);
+    model.use_backend(locus::backend::resolve_backend("vulkan"));
+    CHECK(locus::backend::vulkan_forward_supported(model));
+    locus::backend::vulkan_set_max_storage_range_for_test(64 << 10);
+    CHECK_FALSE(locus::backend::vulkan_forward_supported(model));
 }

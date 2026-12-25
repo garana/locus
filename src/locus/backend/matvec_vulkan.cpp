@@ -111,6 +111,35 @@ std::size_t weight_bytes(const Mat& w) {
     return b;
 }
 
+/** The smallest maxStorageBufferRange of the devices in use (a State
+ *  sets it); 0 until the first State exists. */
+std::atomic<std::uint64_t> g_bind_limit{0};
+
+/** Lowers g_bind_limit to `bytes` if it is smaller (or unset). */
+void note_bind_limit(std::uint64_t bytes) {
+    std::uint64_t cur = g_bind_limit.load(std::memory_order_relaxed);
+    while ((cur == 0 || bytes < cur) &&
+           !g_bind_limit.compare_exchange_weak(cur, bytes)) {
+    }
+}
+
+/**
+ * @returns Whether w's GPU buffer, bound whole, stays within the
+ *     storage-buffer limit (i#1818). A weight past it (a 0.5 to 1B
+ *     model's output head on llvmpipe's 128 MiB) runs on the CPU: the
+ *     per-op entries fall back and the GPU forwards decline the model.
+ */
+bool gpu_bytes_fit(std::uint64_t bytes) {
+    const std::uint64_t lim = g_bind_limit.load(std::memory_order_relaxed);
+    return lim == 0 ||
+           VulkanContext::bound_bytes(vk::gpu_alloc_bytes(
+               static_cast<std::size_t>(bytes))) <= lim;
+}
+
+bool gpu_weight_fits(const Mat& w) {
+    return w.rows == 0 || gpu_bytes_fit(weight_bytes(w));
+}
+
 /** @returns The matvec kernel for w, or kCount_ if unsupported. */
 Kernel matvec_kernel(const Mat& w) {
     switch (w.type) {
@@ -267,6 +296,7 @@ struct State {
     bool moe_misfit_for_test = false;
 
     explicit State(int d) : ctx(d), device(d) {
+        note_bind_limit(ctx.max_storage_range());
         pool.create = [this](std::size_t n) {
             return ctx.create_buffer(n, MemKind::kWeights);
         };
@@ -986,16 +1016,19 @@ void rec_matvec(State& s, const Mat& w, VulkanContext::Buffer x,
 
 /**
  * @returns Whether ms (2 or 3 matrices) can run as one
- * rec_matvec_seg dispatch: all Q8_0 of one width.
+ * rec_matvec_seg dispatch: all Q8_0 of one width, their stacked buffer
+ * (upload_cat) within the binding limit (i#1818).
  */
 bool seg_ok(std::span<const Mat* const> ms) {
+    std::uint64_t total = 0;
     for (const Mat* w : ms) {
         if (w->type != gguf::TensorType::kQ8_0 ||
             w->cols != ms[0]->cols) {
             return false;
         }
+        total += weight_bytes(*w);
     }
-    return ms.size() == 2 || ms.size() == 3;
+    return (ms.size() == 2 || ms.size() == 3) && gpu_bytes_fit(total);
 }
 
 /**
@@ -2261,6 +2294,8 @@ void vulkan_set_max_groups_for_test(std::uint32_t x, std::uint32_t y,
 void vulkan_set_max_storage_range_for_test(std::uint64_t bytes) {
     std::lock_guard lk(state_mu());
     state().ctx.set_max_storage_range_for_test(bytes);
+    // The weight check follows (this device's limit; tests use one).
+    g_bind_limit.store(state().ctx.max_storage_range());
 }
 
 void vulkan_rebuild_state_for_test(std::uint32_t row_groups_z) {
@@ -2334,6 +2369,13 @@ void matvec_vulkan(const Mat& w, std::span<const float> x,
         matvec(w, x, out);  // no shader for this weight type
         return;
     }
+    if (!gpu_weight_fits(w)) {
+        static Fallback& f = fallback("vulkan", "cpu",
+                                      "weight past the storage-buffer limit");
+        f.add();
+        matvec(w, x, out);
+        return;
+    }
     run_matvec(w, x, out, 1);
 }
 
@@ -2354,9 +2396,11 @@ void matvec_batch_vulkan(const Mat& w, std::span<const float> x,
     if (n == 0) {
         return;
     }
-    if (matmul_kernel(w) == Kernel::kCount_ &&
-        matvec_kernel(w) == Kernel::kCount_) {
-        matvec_batch_scalar(w, x, out, n);  // no shader for this type
+    if ((matmul_kernel(w) == Kernel::kCount_ &&
+         matvec_kernel(w) == Kernel::kCount_) ||
+        !gpu_weight_fits(w)) {
+        // No shader for this type, or a weight past the binding limit.
+        matvec_batch_scalar(w, x, out, n);
         return;
     }
     const std::size_t rows = w.rows;
@@ -2380,9 +2424,11 @@ void vulkan_linear_tokens(const Mat& w, std::span<const float> x,
     if (x.size() < cols * n || out.size() < rows * n) {
         throw std::invalid_argument("vulkan_linear_tokens: short spans");
     }
-    if (matmul_kernel(w) == Kernel::kCount_ &&
-        matvec_kernel(w) == Kernel::kCount_) {
-        for (std::size_t t = 0; t < n; ++t) {  // no shader for this type
+    if ((matmul_kernel(w) == Kernel::kCount_ &&
+         matvec_kernel(w) == Kernel::kCount_) ||
+        !gpu_weight_fits(w)) {
+        // No shader for this type, or a weight past the binding limit.
+        for (std::size_t t = 0; t < n; ++t) {
             matvec(w, x.subspan(t * cols, cols), out.subspan(t * rows, rows));
         }
         return;
@@ -2680,8 +2726,9 @@ bool gpu_route_ok(State& s, const model::TransformerModel& m,
     for (const auto* em : {&lay.gate_exps, &lay.up_exps, &lay.down_exps}) {
         if (batched_kernel(em->base) == Kernel::kCount_ ||
             em->expert_bytes * hp.n_expert >
-                std::numeric_limits<std::uint32_t>::max()) {
-            return false;
+                std::numeric_limits<std::uint32_t>::max() ||
+            !gpu_bytes_fit(em->expert_bytes * hp.n_expert)) {
+            return false;  // the stack is one buffer (i#1818)
         }
     }
     return experts_fit(s, m);
@@ -2783,13 +2830,24 @@ bool gpu_weights_ok(const model::TransformerModel& m) {
         if (!mla && !l.has_separate_qkv(hp)) {
             return false;
         }
-        if (matvec_kernel(l.wo) == Kernel::kCount_) {
+        if (matvec_kernel(l.wo) == Kernel::kCount_ ||
+            !gpu_weight_fits(l.wo)) {
             return false;
         }
+        // A kernel for the type, and a buffer within the binding limit
+        // (i#1818). The routed experts of a tensor are one stacked
+        // buffer (upload_experts: expert_bytes x n_expert).
         auto ok = [](const Mat& w) {
             return w.rows == 0 ||
-                   matvec_kernel(w) != Kernel::kCount_;
+                   (matvec_kernel(w) != Kernel::kCount_ &&
+                    gpu_weight_fits(w));
         };
+        for (const auto* em : {&l.gate_exps, &l.up_exps, &l.down_exps}) {
+            if (em->base.rows != 0 &&
+                !gpu_bytes_fit(em->expert_bytes * hp.n_expert)) {
+                return false;
+            }
+        }
         if (!ok(l.wq) || !ok(l.wq_a) || !ok(l.wq_b) ||
             !ok(l.wk) || !ok(l.wv) || !ok(l.w_gate) ||
             !ok(l.w_up) || !ok(l.w_down) || !ok(l.gate_inp) ||
@@ -2801,7 +2859,8 @@ bool gpu_weights_ok(const model::TransformerModel& m) {
         }
     }
     return m.layer_end() != hp.n_layers ||
-           matvec_kernel(m.output_weight()) != Kernel::kCount_;
+           (matvec_kernel(m.output_weight()) != Kernel::kCount_ &&
+            gpu_weight_fits(m.output_weight()));
 }
 
 }  // namespace
