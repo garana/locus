@@ -312,6 +312,23 @@ class VulkanContext {
     void set_max_groups_for_test(std::array<std::uint32_t, 3> lim);
 
     /**
+     * The device's maxStorageBufferRange: the most bytes one storage
+     * buffer binding may cover (1 GiB on V3D, 128 MiB on llvmpipe), or
+     * the lower test limit of set_max_storage_range_for_test. A
+     * uint32_t in Vulkan, so a buffer within it also keeps every byte
+     * offset under 2^32 (i#1673).
+     * @returns The limit in bytes.
+     */
+    std::uint64_t max_storage_range() const;
+
+    /**
+     * Lowers max_storage_range() for tests, to at most the device's; 0
+     * restores the device's.
+     * @param bytes The limit.
+     */
+    void set_max_storage_range_for_test(std::uint64_t bytes);
+
+    /**
      * The most workgroups one V3D job of kernel `name` may run: on V3D a
      * larger grid is recorded as several dispatches (i#682: the kernel's
      * v3d driver can reset a long job and drop its last workgroups).
