@@ -154,7 +154,7 @@ TEST_CASE("loop connection gives a partial head a 408 at its deadline",
           "[http][loop]") {
     Pair p;
     LoopConfig cfg;
-    cfg.request_deadline_ms = 1000;  // wide, so "not due" holds on a busy box
+    cfg.head_deadline_ms = 1000;  // wide, so "not due" holds on a busy box
     LoopConnection c(p.fd[0], cfg, echo_path);
     p.send("GET /metrics HTTP/1.1\r\nHost:");
     REQUIRE(c.on_event(readable(p.fd[0])) == Next::kRead);
@@ -169,6 +169,57 @@ TEST_CASE("loop connection gives a partial head a 408 at its deadline",
     // The API's JSON error envelope, as http::Server writes it.
     CHECK(got.find("Content-Type: application/json") != std::string::npos);
     CHECK(got.ends_with(locus::http::status_error_body(408)));
+}
+
+// i#1677: the body earns time as it arrives (http::Server's credit), in
+// place of one flat deadline sized for the largest body.
+using Clock = LoopConnection::Clock;
+
+TEST_CASE("loop connection gives a body dribble a 408 at its credit",
+          "[http][loop]") {
+    using std::chrono::milliseconds;
+    Pair p;
+    LoopConfig cfg;
+    cfg.head_deadline_ms = 300;
+    cfg.min_ingest_bytes_per_sec = 1000;  // 1 byte buys 1 ms
+    LoopConnection c(p.fd[0], cfg, echo_path);
+    p.send("POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n");
+    const auto t0 = Clock::now();
+    REQUIRE(c.on_event(readable(p.fd[0])) == Next::kRead);
+    std::this_thread::sleep_for(milliseconds(200));
+    p.send(std::string(10, 'a'));  // 10 ms of credit
+    REQUIRE(c.on_event(readable(p.fd[0])) == Next::kRead);
+    // Head end + 300 ms + 10 ms: about 100 ms away, not the read + 300.
+    CHECK(c.deadline() < t0 + milliseconds(330));
+    CHECK(c.deadline() > t0 + milliseconds(250));
+    std::this_thread::sleep_until(c.deadline() + milliseconds(5));
+    REQUIRE(c.on_timeout() == Next::kClose);
+    CHECK(p.recv_all().rfind("HTTP/1.1 408", 0) == 0);
+}
+
+TEST_CASE("loop connection keeps a steady upload above the floor",
+          "[http][loop]") {
+    using std::chrono::milliseconds;
+    Pair p;
+    LoopConfig cfg;
+    cfg.head_deadline_ms = 300;
+    cfg.min_ingest_bytes_per_sec = 1000;
+    LoopConnection c(p.fd[0], cfg, echo_path);
+    p.send("POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n");
+    REQUIRE(c.on_event(readable(p.fd[0])) == Next::kRead);
+    // 100 bytes each 50 ms (2000 B/s, twice the floor), for 450 ms: past
+    // the 300 ms grace, which a flat head-end bound would have missed.
+    for (int i = 0; i < 9; ++i) {
+        std::this_thread::sleep_for(milliseconds(50));
+        p.send(std::string(100, 'a'));
+        REQUIRE(c.on_event(readable(p.fd[0])) == Next::kRead);
+        REQUIRE(c.on_timeout() == Next::kRead);  // never due
+        // No banked time: at most the last read + the grace.
+        CHECK(c.deadline() <= Clock::now() + milliseconds(300));
+    }
+    p.send(std::string(100, 'a'));  // the last 100 of 1000
+    c.on_event(readable(p.fd[0]));
+    CHECK(p.recv_all().find("path=/up\n") != std::string::npos);
 }
 
 TEST_CASE("loop connection closes an idle keep-alive connection",

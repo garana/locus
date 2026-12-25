@@ -223,6 +223,7 @@ bool LoopConnection::fill() {
             if (was_empty && got == static_cast<std::size_t>(n)) {
                 request_start_ = last_progress_;  // a request began
             }
+            track_input(last_progress_);
             continue;
         }
         if (n == 0) return false;  // EOF: the peer will send no more
@@ -230,6 +231,36 @@ bool LoopConnection::fill() {
         return errno == EAGAIN || errno == EWOULDBLOCK;
     }
     return true;  // the rest waits for the next readable event
+}
+
+void LoopConnection::track_input(Clock::time_point now) {
+    using std::chrono::milliseconds;
+    if (head_end_ == std::string::npos) {
+        // Resume 3 bytes back: the blank line may straddle two reads.
+        const std::size_t from = head_scan_ > 3 ? head_scan_ - 3 : 0;
+        const std::size_t at = in_.find("\r\n\r\n", from);
+        head_scan_ = in_.size();
+        if (at == std::string::npos) return;
+        head_end_ = at + 4;
+        body_start_ = now;
+    }
+    // http::Server's token bucket: credit from the cumulative body bytes
+    // (one truncation over the body, not one per read), never past now +
+    // the grace, so a burst banks no time.
+    const milliseconds grace(cfg_.head_deadline_ms);
+    body_deadline_ = body_start_ + grace;
+    if (cfg_.min_ingest_bytes_per_sec > 0) {
+        const auto body = static_cast<long long>(in_.size() - head_end_);
+        body_deadline_ +=
+            milliseconds(body * 1000 / cfg_.min_ingest_bytes_per_sec);
+        if (body_deadline_ > now + grace) body_deadline_ = now + grace;
+    }
+}
+
+void LoopConnection::restart_tracking() {
+    head_end_ = std::string::npos;
+    head_scan_ = 0;
+    if (!in_.empty()) track_input(Clock::now());  // a pipelined request
 }
 
 void LoopConnection::queue_status(int status, bool head_request) {
@@ -250,16 +281,19 @@ void LoopConnection::answer() {
         // waiting would spin on a socket that stays readable.
         if (in_.size() >= input_cap(cfg_.limits)) {
             in_.clear();
+            restart_tracking();
             queue_status(413, false);
         }
         return;
     }
     if (pr.state == ParseState::kError) {
         in_.clear();
+        restart_tracking();
         queue_status(pr.suggested_status, false);
         return;
     }
     in_.erase(0, pr.consumed);
+    restart_tracking();
     ++served_;
     // A peer that half-closed still gets every request it sent before
     // its EOF; next() closes once none is left.
@@ -475,7 +509,10 @@ LoopConnection::Clock::time_point LoopConnection::deadline() const {
     if (in_.empty()) {  // idle: before the first request or between two
         return last_progress_ + milliseconds(cfg_.idle_timeout_ms);
     }
-    return request_start_ + milliseconds(cfg_.request_deadline_ms);
+    if (head_end_ == std::string::npos) {
+        return request_start_ + milliseconds(cfg_.head_deadline_ms);
+    }
+    return body_deadline_;  // credited as the body arrives (i#1677)
 }
 
 LoopConnection::Next LoopConnection::on_timeout() {
@@ -484,6 +521,7 @@ LoopConnection::Next LoopConnection::on_timeout() {
     if (in_.empty()) return Next::kClose;          // idle: no response
     // A request that began did not finish in time.
     in_.clear();
+    restart_tracking();
     queue_status(408, false);
     if (!flush()) return Next::kClose;
     return next();

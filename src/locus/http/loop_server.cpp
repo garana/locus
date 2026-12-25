@@ -262,17 +262,9 @@ void LoopServer::accept_ready(sys::Poller& poller) {
         LoopConfig lc;
         lc.limits = cfg_.limits;
         lc.max_requests_per_conn = cfg_.max_requests_per_conn;
-        // A flat bound for head and body: the head deadline plus the
-        // largest body at the minimum ingest rate (Server credits the
-        // rate as the body arrives; the loop keeps one deadline).
-        const long long rate =
-            cfg_.min_ingest_bytes_per_sec > 0 ? cfg_.min_ingest_bytes_per_sec
-                                              : 32 * 1024;
-        lc.request_deadline_ms = static_cast<int>(std::min<long long>(
-            cfg_.head_deadline_ms +
-                static_cast<long long>(cfg_.limits.max_body_bytes) * 1000 /
-                    rate,
-            24LL * 3600 * 1000));
+        // The head deadline, then Server's body-rate credit (i#1677).
+        lc.head_deadline_ms = cfg_.head_deadline_ms;
+        lc.min_ingest_bytes_per_sec = cfg_.min_ingest_bytes_per_sec;
         lc.idle_timeout_ms = cfg_.idle_timeout_ms;
         lc.write_deadline_ms = cfg_.write_deadline_ms;
         lc.wake_fd = wake_w_;

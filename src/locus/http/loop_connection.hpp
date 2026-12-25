@@ -46,11 +46,16 @@ class WakeList {
 struct LoopConfig {
     Limits limits;                    /**< parser caps. */
     int max_requests_per_conn = 100;  /**< then close (keep-alive). */
-    /** Flat deadline for a whole request, head and body, from its first
-     * byte; a miss is a 408 and a close. A flat bound suits the small
-     * GETs a loop serves; http::Server's body-rate credit is not needed
-     * for them. */
-    int request_deadline_ms = 10000;
+    /** The head must end this long after the request's first byte; the
+     * body then has this long plus its credit (below). A miss is a 408
+     * and a close. */
+    int head_deadline_ms = 10000;
+    /** Body credit, as http::Server's (i#1677): once the head ends the
+     * deadline is head end + head_deadline_ms + body bytes * 1000 / this,
+     * never past the last read + head_deadline_ms, so a steady upload at
+     * this rate lives and a staller or dribbler trips. 0: no credit (the
+     * body must arrive within head_deadline_ms of the head's end). */
+    long long min_ingest_bytes_per_sec = 0;
     /** A connection with no request under way (before the first, or
      * between two) closes silently after this. */
     int idle_timeout_ms = 5000;
@@ -271,6 +276,12 @@ class LoopConnection {
     /** Reads until the socket would block. @returns false once the peer
      *  has gone (EOF or a hard error). */
     bool fill();
+    /** Finds the current request's head end in the new input and moves
+     *  its body deadline by the body bytes read so far (i#1677).
+     *  @param now The time of the read. */
+    void track_input(Clock::time_point now);
+    /** Starts head tracking over for the request at the front of in_. */
+    void restart_tracking();
     /** Answers the next complete request in the buffer, if any. */
     void answer();
     /** Queues a status-only response (reason + "\n") and a close. */
@@ -301,6 +312,13 @@ class LoopConnection {
     int served_ = 0;
     Clock::time_point request_start_;  /**< first byte (or accept). */
     Clock::time_point last_progress_;  /**< last read or write. */
+    /** The current request's head end in in_ (just past its blank
+     *  line), or npos while the head is still coming. */
+    std::size_t head_end_ = std::string::npos;
+    /** in_ is searched for the head end from here (less 3) on. */
+    std::size_t head_scan_ = 0;
+    Clock::time_point body_start_;     /**< when the head ended. */
+    Clock::time_point body_deadline_;  /**< the credited body deadline. */
 };
 
 }  // namespace locus::http
