@@ -264,6 +264,190 @@ TEST_CASE("loop server caps the connections of one address",
     for (const int f : {a, b}) ::close(f);
 }
 
+namespace {
+
+/** A head handler that wants "Authorization: Bearer <key>" and names
+ *  the caller by its key; counts its calls; /slowhead waits first. */
+struct KeyCheck {
+    std::atomic<int> heads{0};
+    locus::http::HeadHandler fn() {
+        return [this](const Request& req, ServerResponse& res,
+                      RequestContext& ctx) {
+            ++heads;
+            if (req.path == "/slowhead") {
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            }
+            const std::string auth = req.get_header_value("Authorization");
+            if (!auth.starts_with("Bearer ")) {
+                res.status = 401;
+                res.set_content("denied\n", "text/plain");
+                return true;
+            }
+            ctx.identity = auth.substr(7);
+            return false;
+        };
+    }
+};
+
+/** Echoes the caller's identity and the body; /slow waits 600 ms. */
+void echo_id(const Request& req, ServerResponse& res,
+             const RequestContext& ctx) {
+    if (req.path == "/slow") {
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    }
+    res.set_content("id=" + ctx.identity + " body=" + req.body + "\n",
+                    "text/plain");
+}
+
+std::string post_head(const std::string& path, const std::string& key,
+                      std::size_t length, const std::string& extra = "") {
+    return "POST " + path + " HTTP/1.1\r\nHost: x\r\n" +
+           (key.empty() ? "" : "Authorization: Bearer " + key + "\r\n") +
+           "Content-Length: " + std::to_string(length) + "\r\n" + extra +
+           "\r\n";
+}
+
+/** @returns What arrives until `want` is in it (or the receive
+ *  timeout). */
+std::string read_until(int fd, const std::string& want) {
+    std::string got;
+    char buf[4096];
+    while (got.find(want) == std::string::npos) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        got.append(buf, static_cast<std::size_t>(n));
+    }
+    return got;
+}
+
+}  // namespace
+
+// i#1677 acceptance: a bad key is refused on its head, before its 8 MiB
+// body is sent (the client sends none), and the 401 is counted.
+TEST_CASE("loop server refuses a bad key before reading the body",
+          "[http][loop_server]") {
+    ServerConfig cfg;
+    cfg.metrics = std::make_shared<locus::http::HttpMetrics>(
+        std::vector<std::string>{"/up"});
+    const auto m = cfg.metrics;
+    KeyCheck keys;
+    Running r(cfg, echo_id, keys.fn());
+    const int fd = dial(r.port);
+    send_all(fd, post_head("/up", "", 8u << 20));
+    const auto t0 = Clock::now();
+    const std::string got = read_to_close(fd);  // our side's EOF ends it
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        Clock::now() - t0)
+                        .count();
+    ::close(fd);
+    CHECK(got.rfind("HTTP/1.1 401", 0) == 0);
+    CHECK(got.find("denied\n") != std::string::npos);
+    CHECK(ms < 2000);
+    CHECK(keys.heads.load() == 1);
+    const auto& route = m->at(m->route("/up"));
+    CHECK(route.codes[401 - locus::http::HttpMetrics::kMinCode].load() == 1);
+}
+
+// i#1677: a client that sends its body with the head still reads the
+// 401, not a reset from its unread bytes (lingering close).
+TEST_CASE("loop server lingers so a rejected upload reads its 401",
+          "[http][loop_server]") {
+    KeyCheck keys;
+    Running r({}, echo_id, keys.fn());
+    for (int i = 0; i < 5; ++i) {
+        const int fd = dial(r.port);
+        send_all(fd, post_head("/up", "", 48 * 1024) +
+                         std::string(48 * 1024, 'x'));
+        const std::string got = read_to_close(fd);
+        ::close(fd);
+        CHECK(got.rfind("HTTP/1.1 401", 0) == 0);
+    }
+}
+
+// i#1677: 100-continue comes after the head check accepts; the handler
+// sees the identity the check set, and the check runs once.
+TEST_CASE("loop server sends 100-continue after the head check",
+          "[http][loop_server]") {
+    KeyCheck keys;
+    Running r({}, echo_id, keys.fn());
+    const int fd = dial(r.port);
+    send_all(fd, post_head("/up", "alice", 5,
+                           "Expect: 100-continue\r\nConnection: close\r\n"));
+    const std::string first = read_until(fd, "\r\n\r\n");
+    CHECK(first == "HTTP/1.1 100 Continue\r\n\r\n");
+    send_all(fd, "hello");
+    const std::string got = read_to_close(fd);
+    ::close(fd);
+    CHECK(got.rfind("HTTP/1.1 200", 0) == 0);
+    CHECK(got.find("id=alice body=hello\n") != std::string::npos);
+    CHECK(keys.heads.load() == 1);
+}
+
+// i#1677: a head check's context belongs to its own request; a pipelined
+// next request (its body all in at once) is checked on its own.
+TEST_CASE("loop server checks each pipelined request with its own key",
+          "[http][loop_server]") {
+    KeyCheck keys;
+    Running r({}, echo_id, keys.fn());
+    const int fd = dial(r.port);
+    send_all(fd, post_head("/a", "alice", 5));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    send_all(fd, "11111" +
+                     post_head("/b", "bob", 5, "Connection: close\r\n") +
+                     "22222");
+    const std::string got = read_to_close(fd);
+    ::close(fd);
+    const std::size_t a = got.find("id=alice body=11111\n");
+    const std::size_t b = got.find("id=bob body=22222\n");
+    CHECK(a != std::string::npos);
+    CHECK(b != std::string::npos);
+    CHECK(a < b);
+    CHECK(keys.heads.load() == 2);
+}
+
+// i#1677: while the head check waits for a worker, the client's head
+// deadline does not run: the wait is the server's.
+TEST_CASE("loop server does not time out a head check queued behind work",
+          "[http][loop_server]") {
+    ServerConfig cfg;
+    cfg.worker_threads = 1;
+    cfg.head_deadline_ms = 200;
+    KeyCheck keys;
+    Running r(cfg, echo_id, keys.fn());
+    const int busy = dial(r.port);
+    send_all(busy, "GET /slow HTTP/1.1\r\nHost: x\r\n"
+                   "Authorization: Bearer x\r\nConnection: close\r\n\r\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const int fd = dial(r.port);
+    send_all(fd, post_head("/up", "carol", 5, "Connection: close\r\n"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    send_all(fd, "hello");  // past the head deadline, before the check
+    const std::string got = read_to_close(fd);
+    CHECK(got.rfind("HTTP/1.1 200", 0) == 0);
+    CHECK(got.find("id=carol body=hello\n") != std::string::npos);
+    CHECK(read_to_close(busy).rfind("HTTP/1.1 200", 0) == 0);
+    for (const int f : {fd, busy}) ::close(f);
+}
+
+// i#1677: a client that leaves while its head check runs frees its slot
+// once the check answers (no crash, no leak).
+TEST_CASE("loop server frees a connection whose client left during the check",
+          "[http][loop_server]") {
+    ServerConfig cfg;
+    cfg.max_connections = 1;
+    KeyCheck keys;
+    Running r(cfg, echo_id, keys.fn());
+    int fd = dial(r.port);
+    send_all(fd, post_head("/slowhead", "dave", 5));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ::close(fd);  // gone while the 300 ms check runs
+    fd = dial(r.port);  // at the cap: waits for that slot
+    send_all(fd, "GET /x HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer e\r\n"
+                 "Connection: close\r\n\r\n");
+    CHECK(read_to_close(fd).find("id=e body=\n") != std::string::npos);
+    ::close(fd);
+}
+
 // i#1677: at max_connections the loop stops accepting (the client
 // waits in the kernel backlog, no reply), and accepts again once a
 // connection closes.

@@ -16,6 +16,8 @@
 
 namespace locus::http {
 
+struct RequestContext;  // server.hpp: what the head stage hands on
+
 /**
  * The connections whose replies have news for the loop (i#990), so a
  * wake visits only those: a reply pushes its connection's id, and the
@@ -102,6 +104,13 @@ class LoopReply {
     /** Answers with a buffered response. Ignored after any other call. */
     void send(Response res);
     /**
+     * The head stage's accept (i#1677): the connection reads the body
+     * and hands `ctx` (what the head handler set, such as the caller's
+     * identity) on with the request. Ignored after any other call; on
+     * a head-stage reply, send() is the reject.
+     */
+    void proceed(std::shared_ptr<RequestContext> ctx);
+    /**
      * Starts a chunked response with head's status and headers (its body
      * is ignored).
      * @returns false when cancelled or already answered.
@@ -147,7 +156,14 @@ class LoopReply {
 
   private:
     friend class LoopConnection;
-    enum class State { kPending, kBuffered, kStreaming, kEnded, kFailed };
+    enum class State {
+        kPending,
+        kBuffered,
+        kStreaming,
+        kEnded,
+        kFailed,
+        kProceed  ///< a head-stage accept (proceed)
+    };
     /** Wakes the loop. Call with mu_ released. */
     void wake() const;
     /** Marks the reply cancelled and wakes any waiting producer. */
@@ -166,6 +182,7 @@ class LoopReply {
     std::function<void()> notify_;  /**< set_notify; called under mu_. */
     bool head_taken_ = false;  /**< the loop wrote the stream's head. */
     Response res_;             /**< the buffered response, or the head. */
+    std::shared_ptr<RequestContext> ctx_;  /**< proceed()'s context. */
     std::string chunks_;       /**< encoded chunks the loop has not taken. */
 };
 
@@ -173,10 +190,24 @@ class LoopReply {
  * Runs on the loop thread for each request, as LoopHandler, but answers
  * through `reply`, now or later from another thread. It must not block;
  * an exception before it answers becomes a 500. The request is moved
- * in, so a handler that queues it keeps it with no copy.
+ * in, so a handler that queues it keeps it with no copy. `head_ctx` is
+ * the context the head stage accepted the request with (i#1677), or
+ * null when no head stage ran for it.
  */
-using AsyncLoopHandler =
-    std::function<void(Request&& req, std::shared_ptr<LoopReply> reply)>;
+using AsyncLoopHandler = std::function<void(
+    Request&& req, std::shared_ptr<LoopReply> reply,
+    std::shared_ptr<RequestContext> head_ctx)>;
+
+/**
+ * The head stage (i#1677): runs on the loop thread when a request's
+ * head is in and its body is still to come. It must not block: it
+ * answers through `reply` later, with send() to reject (the response
+ * is written, then a lingering close) or proceed() to read the body.
+ * The connection reads nothing more and its deadline stops until then.
+ * `head` is a head-only parse (empty body).
+ */
+using LoopHeadStage =
+    std::function<void(Request&& head, std::shared_ptr<LoopReply> reply)>;
 
 /**
  * One HTTP/1.1 connection driven by an event loop it does not own
@@ -222,6 +253,11 @@ class LoopConnection {
     LoopConnection(int fd, LoopConfig cfg, AsyncLoopHandler handler);
     /** Cancels a reply still pending, so its producer stops. */
     ~LoopConnection();
+
+    /** Sets the head stage (async connections only; i#1677). A request
+     *  whose body is all in at once skips it: the handler's side runs
+     *  the head check then, in one trip. */
+    void set_head_stage(LoopHeadStage stage) { head_stage_ = std::move(stage); }
 
     LoopConnection(const LoopConnection&) = delete;
     LoopConnection& operator=(const LoopConnection&) = delete;
@@ -284,6 +320,16 @@ class LoopConnection {
     void restart_tracking();
     /** Answers the next complete request in the buffer, if any. */
     void answer();
+    /** Starts the head stage for the request at the front of in_ (head
+     *  in, body still to come). @returns false when it does not apply. */
+    bool start_head_stage();
+    /** Acts on the head stage's answer, if it came. */
+    void take_head_reply();
+    /** Reads and drops input while lingering. @returns false at EOF, a
+     *  hard error, or the byte cap. */
+    bool drain_linger();
+    /** Shuts down our side once a reject is written (lingering close). */
+    void shut_after_reject();
     /** Queues a status-only response (reason + "\n") and a close. */
     void queue_status(int status, bool head_request);
     /** Writes until done or the socket would block. @returns false on a
@@ -319,6 +365,22 @@ class LoopConnection {
     std::size_t head_scan_ = 0;
     Clock::time_point body_start_;     /**< when the head ended. */
     Clock::time_point body_deadline_;  /**< the credited body deadline. */
+
+    // The head stage (i#1677).
+    LoopHeadStage head_stage_;
+    /** The head stage's answer, while it is out: no reads, no deadline. */
+    std::shared_ptr<LoopReply> head_reply_;
+    bool head_done_ = false;  /**< this request passed its head stage. */
+    /** What the head stage accepted this request with. */
+    std::shared_ptr<RequestContext> head_ctx_;
+    /** The head asked for 100-continue (HTTP/1.1, Expect). */
+    bool head_expect_ = false;
+    /** Lingering close after a reject: shut down our side, then read and
+     *  drop up to kLingerBytes, or until linger_until_, then close. */
+    bool linger_ = false;
+    bool linger_shut_ = false;
+    std::size_t linger_bytes_ = 0;
+    Clock::time_point linger_until_;
 };
 
 }  // namespace locus::http

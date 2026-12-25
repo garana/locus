@@ -212,9 +212,12 @@ readable backlog does not spin the loop), `/health` answered on
 the loop; `/metrics` waits up to an engine step for its gauges, which
 would stall every connection there), and a job pool runs the head
 stage and the handler, a stream through a `Sink` that blocks at the
-reply's queue bound. An idle or slow client then holds a buffer, not a
-thread. A reply names its connection when it wakes the loop
-(`http::WakeList`) and deadlines sit in a min-heap (#990), so the I/O
+reply's queue bound. A request whose body is still to come gets its
+head stage first, before the body is read (#1677): a reject is
+written with a lingering close, an accept sends 100-continue if asked.
+An idle or slow client then holds a buffer, not a thread. A reply
+names its connection when it wakes the loop (`http::WakeList`) and
+deadlines sit in a min-heap (#990), so the I/O
 thread's work per chunk does not grow with the connections it holds.
 A generation (completions, chat, messages, responses; #932)
 gives its job thread back after submit (`RequestContext::defer`): one

@@ -273,10 +273,18 @@ void LoopServer::accept_ready(sys::Poller& poller) {
         lc.wake_id = id;
         auto conn = std::make_unique<LoopConnection>(
             fd, lc,
-            AsyncLoopHandler(
-                [this](Request&& req, std::shared_ptr<LoopReply> r) {
-                    dispatch(std::move(req), std::move(r));
-                }));
+            AsyncLoopHandler([this](Request&& req,
+                                    std::shared_ptr<LoopReply> r,
+                                    std::shared_ptr<RequestContext> hctx) {
+                dispatch(std::move(req), std::move(r), std::move(hctx));
+            }));
+        if (head_handler_) {
+            // i#1677: the head check runs before the body is read.
+            conn->set_head_stage(
+                [this](Request&& head, std::shared_ptr<LoopReply> r) {
+                    queue_head_stage(std::move(head), std::move(r));
+                });
+        }
         poller.add(fd);
         Conn c;
         c.conn = std::move(conn);
@@ -445,18 +453,58 @@ void LoopServer::resume_listen(sys::Poller& poller) {
     }
 }
 
-void LoopServer::dispatch(Request&& req, std::shared_ptr<LoopReply> reply) {
+void LoopServer::dispatch(Request&& req, std::shared_ptr<LoopReply> reply,
+                          std::shared_ptr<RequestContext> head_ctx) {
     // The cheap control routes answer on the I/O thread, so they do not
     // queue behind the pool (as Server's acceptor fast path).
     if (cfg_.fast_path && cfg_.fast_path(req.method, req.target)) {
-        serve(req, reply);
+        serve(req, reply, std::move(head_ctx));
         return;
     }
     {
         std::lock_guard<std::mutex> lk(jobs_mu_);
-        jobs_.push_back(Job{std::move(req), std::move(reply)});
+        jobs_.push_back(
+            Job{std::move(req), std::move(reply), std::move(head_ctx)});
     }
     jobs_cv_.notify_one();
+}
+
+void LoopServer::queue_head_stage(Request&& head,
+                                  std::shared_ptr<LoopReply> reply) {
+    {
+        std::lock_guard<std::mutex> lk(jobs_mu_);
+        // At the front: one helper call, and its client waits on it
+        // before it can send the body (i#1677).
+        Job job{std::move(head), std::move(reply), nullptr};
+        job.head_stage = true;
+        jobs_.push_front(std::move(job));
+    }
+    jobs_cv_.notify_one();
+}
+
+void LoopServer::run_head_stage(const Request& head,
+                                const std::shared_ptr<LoopReply>& reply) {
+    const auto start = Clock::now();
+    auto ctx = std::make_shared<RequestContext>();
+    ctx->client_alive = [reply] { return !reply->client_gone(); };
+    ServerResponse hres;
+    bool reject = false;
+    try {
+        reject = head_handler_(head, hres, *ctx);
+    } catch (...) {
+        reply->fail();  // a 500, then a lingering close (i#243)
+        record(head.path, 500, 0, 0, start);
+        return;
+    }
+    if (reject) {
+        const int status = hres.status;
+        const std::uint64_t n = head.is_head ? 0 : hres.body.size();
+        reply->send(to_response(hres));
+        record(head.path, status, 0, n, start);
+        return;
+    }
+    ctx->client_alive = nullptr;  // serve() sets the request's own
+    reply->proceed(std::move(ctx));
 }
 
 void LoopServer::worker_loop() {
@@ -474,14 +522,20 @@ void LoopServer::worker_loop() {
             job = std::move(jobs_.front());
             jobs_.pop_front();
         }
-        if (!job.reply->cancelled()) {
-            serve(job.req, job.reply);
+        if (job.reply->cancelled()) {
+            continue;
+        }
+        if (job.head_stage) {
+            run_head_stage(job.req, job.reply);
+        } else {
+            serve(job.req, job.reply, std::move(job.head_ctx));
         }
     }
 }
 
 void LoopServer::serve(const Request& req,
-                       const std::shared_ptr<LoopReply>& reply) {
+                       const std::shared_ptr<LoopReply>& reply,
+                       std::shared_ptr<RequestContext> head_ctx) {
     const auto start = Clock::now();
     HttpMetrics* m = cfg_.metrics.get();
     if (m != nullptr) m->in_flight.fetch_add(1, std::memory_order_relaxed);
@@ -495,7 +549,8 @@ void LoopServer::serve(const Request& req,
         }
     } done{m};
     const std::uint64_t req_bytes = req.body.size();
-    RequestContext ctx;
+    // What the head stage accepted it with (i#1677), else a fresh one.
+    RequestContext ctx = head_ctx ? std::move(*head_ctx) : RequestContext{};
     ctx.client_alive = [reply] { return !reply->client_gone(); };
     if (!req.is_head) {
         ctx.defer = [this, &done, reply, m, req_bytes, start,
@@ -521,7 +576,9 @@ void LoopServer::serve(const Request& req,
                 }};
         };
     }
-    if (head_handler_) {
+    // A request that passed the head stage is not checked again (the
+    // head handler may count or log each call).
+    if (head_handler_ && !head_ctx) {
         ServerResponse hres;
         bool reject = false;
         try {
