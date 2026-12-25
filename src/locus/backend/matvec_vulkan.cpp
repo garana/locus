@@ -214,18 +214,27 @@ bool state_alive() { return g_state_alive[current_device()].load(); }
  *  what this one may bind. */
 std::atomic<std::uint64_t> g_bind_limit[kMaxDevices] = {};
 
+/** Makes the calling thread's device's State, so its g_bind_limit slot
+ *  is set (defined after state()). */
+void make_state();
+
 /**
  * @returns Whether a buffer of `bytes`, bound whole, stays within the
  *     calling thread's device's storage-buffer limit (i#1818). A weight
  *     past it (a 0.5 to 1B model's output head on llvmpipe's 128 MiB)
  *     runs on the CPU: the per-op entries fall back and the GPU forwards
- *     decline the model.
+ *     decline the model. Before that device's State exists (the first
+ *     matvec on a thread, a check at load), the State is made here: the
+ *     caller is about to use it anyway, and the limit must be known.
  */
 bool gpu_bytes_fit(std::uint64_t bytes) {
-    const std::uint64_t lim =
-        g_bind_limit[current_device()].load(std::memory_order_relaxed);
-    return lim == 0 ||
-           VulkanContext::bound_bytes(vk::gpu_alloc_bytes(
+    const int d = current_device();
+    std::uint64_t lim = g_bind_limit[d].load(std::memory_order_relaxed);
+    if (lim == 0) {
+        make_state();
+        lim = g_bind_limit[d].load(std::memory_order_relaxed);
+    }
+    return VulkanContext::bound_bytes(vk::gpu_alloc_bytes(
                static_cast<std::size_t>(bytes))) <= lim;
 }
 
@@ -971,6 +980,11 @@ void on_unmap(const void* p, std::size_t n) {
 DeviceMutex& state_mu() {
     const int d = current_device();
     return device_mu(d < kMaxDevices ? d : 0);
+}
+
+void make_state() {
+    std::lock_guard lk(state_mu());  // recursive: a forward may hold it
+    state();
 }
 
 /**
