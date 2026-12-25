@@ -150,30 +150,32 @@ EngineChoice video_engine() {
  *  the rest runs its linears through the CUDA batched matvec. */
 const backend::Ops& cuda_diffusion_ops() { return backend::cuda_image_ops(); }
 
-/** The diffusion models' engine (PixArt, FLUX, Qwen-Image and its
- *  edits, Qwen-Image 2.1, Ideogram 4.6): pick_image_engine (i#1617), so
- *  unified-memory Vulkan, else the CPU backend, whatever --backend
- *  picked for the LLM; LOCUS_IMAGE_ENGINE=cpu, vulkan or cuda forces
- *  one. Picked once; an engine the host cannot run throws, and the
- *  server calls this when it loads an image model, so that fails at
- *  start. */
-EngineChoice diffusion_engine() {
-    static const ImageEnginePick pick = [] {
-        const auto forced_env = sys::env_str("LOCUS_IMAGE_ENGINE");
-        const char* forced = forced_env ? forced_env->c_str() : nullptr;
-        ImageEngineHost host;
-        host.unified_vulkan = backend::vulkan_imports_host_memory();
+/** What the host offers the image models, probed once. */
+const ImageEngineHost& image_engine_host() {
+    static const ImageEngineHost host = [] {
+        ImageEngineHost h;
+        h.unified_vulkan = backend::vulkan_imports_host_memory();
         const backend::Backend* cuda = backend::find_backend("cuda");
-        host.cuda_usable = cuda != nullptr && cuda->available;
+        h.cuda_usable = cuda != nullptr && cuda->available;
         // Probed only when asked for: a discrete device is never the
         // automatic pick, and the probe builds its kernels.
-        host.vulkan_usable =
-            host.unified_vulkan ||
-            (forced != nullptr && std::string_view(forced) == "vulkan" &&
+        const auto wants_vulkan = [](const char* var) {
+            const char* e = std::getenv(var);
+            return e != nullptr && std::string_view(e) == "vulkan";
+        };
+        h.vulkan_usable =
+            h.unified_vulkan ||
+            ((wants_vulkan("LOCUS_IMAGE_ENGINE") ||
+              wants_vulkan("LOCUS_IMAGE_VAE_ENGINE")) &&
              backend::vulkan_backend_usable() &&
              backend::vulkan_kernels_build());
-        return pick_image_engine(host, forced);
+        return h;
     }();
+    return host;
+}
+
+/** @returns The ops and the name of a picked image engine. */
+EngineChoice image_engine_choice(const ImageEnginePick& pick) {
     switch (pick.engine) {
         case ImageEngine::kVulkan:
             return {"vulkan", &backend::vulkan_image_ops(), pick.why};
@@ -184,6 +186,35 @@ EngineChoice diffusion_engine() {
     }
     const backend::Backend& cpu = backend::best_backend();
     return {cpu.name, &cpu.ops, pick.why};
+}
+
+/** The diffusion models' DiT engine (PixArt, FLUX, Qwen-Image and its
+ *  edits, Qwen-Image 2.1, Ideogram 4.6; the VAE stage takes
+ *  vae_engine()): pick_image_engine (i#1617), so unified-memory Vulkan,
+ *  else the CPU backend, whatever --backend picked for the LLM;
+ *  LOCUS_IMAGE_ENGINE=cpu, vulkan or cuda forces one. Picked once; an
+ *  engine the host cannot run throws, and the server calls this when it
+ *  loads an image model, so that fails at start. */
+const ImageEnginePick& diffusion_pick() {
+    static const ImageEnginePick pick = pick_image_engine(
+        image_engine_host(), std::getenv("LOCUS_IMAGE_ENGINE"));
+    return pick;
+}
+
+EngineChoice diffusion_engine() {
+    return image_engine_choice(diffusion_pick());
+}
+
+/** The diffusion models' VAE stage (i#1661): the VAE, and the text
+ *  encoders and vision towers that take ops. pick_image_vae_engine:
+ *  LOCUS_IMAGE_VAE_ENGINE=cpu, vulkan or cuda forces one, else
+ *  diffusion_engine()'s. Picked once; an engine the host cannot run
+ *  throws at start, as diffusion_engine(). */
+EngineChoice vae_engine() {
+    static const ImageEnginePick pick =
+        pick_image_vae_engine(image_engine_host(), diffusion_pick(),
+                              std::getenv("LOCUS_IMAGE_VAE_ENGINE"));
+    return image_engine_choice(pick);
 }
 
 /** FLUX.1's engine (schnell, dev, Kontext): the Metal image ops where a
@@ -206,7 +237,7 @@ EngineChoice flux_engine() {
 
 /** PixArt's DiT engine: as flux_engine (i#1057), the Metal image ops
  *  where a Metal device is usable; T5 and the VAE stay on
- *  diffusion_engine(). LOCUS_PIXART_METAL=0 or a set LOCUS_IMAGE_ENGINE
+ *  vae_engine(). LOCUS_PIXART_METAL=0 or a set LOCUS_IMAGE_ENGINE
  *  keeps diffusion_engine() for the DiT too. */
 EngineChoice pixart_engine() {
     static const bool on =
@@ -220,7 +251,7 @@ EngineChoice pixart_engine() {
 
 /** Ideogram 4.6's DiT engine (i#1638): as pixart_engine, the Metal image
  *  ops where a Metal device is usable; the VAE stays on
- *  diffusion_engine() and the text encoder on the CPU. M4 Max, one DiT
+ *  vae_engine() and the text encoder on the CPU. M4 Max, one DiT
  *  step, Metal against Vulkan: Q8_0 512 px 2.54 s against 4.03 s,
  *  1024 px 15.2 s against 16.3 s; the VAE decode at 1024 px is faster
  *  on Vulkan (4.27 s against 5.25 s). LOCUS_IDEOGRAM_METAL=0 or a set
@@ -1967,16 +1998,22 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
     } else if (be == "cuda") {
         devices_.push_back({"cuda", backend::cuda_device_name()});
     }
-    // The diffusion models' engine, picked here so a LOCUS_IMAGE_ENGINE
-    // the host cannot run fails at start (i#1617). FLUX on Metal still
-    // runs CLIP, T5 and the VAE on it.
+    // The diffusion models' engines (the DiT's and the VAE stage's),
+    // picked here so a LOCUS_IMAGE_ENGINE or LOCUS_IMAGE_VAE_ENGINE the
+    // host cannot run fails at start (i#1617, i#1661). FLUX on Metal
+    // still runs CLIP, T5 and the VAE on the VAE stage's.
     if (pixart_ || flux_ || flux2_ || ideogram46_ || qwen21_ || qwen_edit_ ||
         qwen_image_) {
-        const std::string_view img = diffusion_engine().name;
-        if (img == "vulkan" && be != "vulkan") {
-            devices_.push_back({"vulkan", backend::vulkan_device_name()});
-        } else if (img == "cuda" && be != "cuda") {
-            devices_.push_back({"cuda", backend::cuda_device_name()});
+        bool vk = be == "vulkan", cu = be == "cuda";
+        for (const std::string_view img :
+             {diffusion_engine().name, vae_engine().name}) {
+            if (img == "vulkan" && !vk) {
+                devices_.push_back({"vulkan", backend::vulkan_device_name()});
+                vk = true;
+            } else if (img == "cuda" && !cu) {
+                devices_.push_back({"cuda", backend::cuda_device_name()});
+                cu = true;
+            }
         }
     }
     install_routes();
@@ -2067,7 +2104,16 @@ void OpenAiServer::set_model_headers(http::ServerResponse& res,
 std::vector<std::pair<std::string, std::string>> OpenAiServer::engines()
     const {
     const backend::Backend& active = model_.active_backend();
-    const std::string diffusion = engine_label(diffusion_engine().name);
+    // A DiT's engine, and the VAE stage's (i#1661) when it differs:
+    // "<dit>; <rest> on <vae>".
+    const auto staged = [](std::string_view dit, std::string_view rest) {
+        const std::string_view vae = vae_engine().name;
+        std::string s = engine_label(dit);
+        if (vae != dit) {
+            s += "; " + std::string(rest) + " on " + engine_label(vae);
+        }
+        return s;
+    };
     std::vector<std::pair<std::string, std::string>> out;
     out.emplace_back("text", engine_label(active.name));
     if (vision_) {
@@ -2079,51 +2125,47 @@ std::vector<std::pair<std::string, std::string>> OpenAiServer::engines()
                          engine_label(active.name));
     }
     const std::string flux =
-        flux_engine().name == diffusion_engine().name
-            ? diffusion
-            : engine_label(flux_engine().name) +
-                  "; CLIP, T5 and the VAE on " + diffusion;
+        staged(flux_engine().name, "CLIP, T5 and the VAE");
     if (flux_) {
         out.emplace_back("images (FLUX.1)", flux);
     } else if (pixart_) {
-        out.emplace_back(
-            "images (PixArt)",
-            pixart_engine().name == diffusion_engine().name
-                ? diffusion
-                : engine_label(pixart_engine().name) +
-                      "; T5 and the VAE on " + diffusion);
+        out.emplace_back("images (PixArt)",
+                         staged(pixart_engine().name, "T5 and the VAE"));
     }
     if (qwen_image_) {
         out.emplace_back("images (Qwen-Image)",
-                         diffusion + "; its language model on the CPU");
+                         staged(diffusion_engine().name, "the VAE") +
+                             "; its language model on the CPU");
     }
     if (ideogram46_) {
-        out.emplace_back(
-            "images (Ideogram 4.6)",
-            (ideogram_engine().name == diffusion_engine().name
-                 ? diffusion
-                 : engine_label(ideogram_engine().name) + "; the VAE on " +
-                       diffusion) +
-                "; its text encoder on the CPU");
+        out.emplace_back("images (Ideogram 4.6)",
+                         staged(ideogram_engine().name, "the VAE") +
+                             "; its text encoder on the CPU");
     }
     if (flux2_) {
-        out.emplace_back("images (FLUX.2)", diffusion);
+        out.emplace_back("images (FLUX.2)",
+                         staged(diffusion_engine().name, "the VAE"));
     }
     if (qwen21_) {
-        out.emplace_back("images (Qwen-Image 2.1)", diffusion);
+        out.emplace_back(
+            "images (Qwen-Image 2.1)",
+            staged(diffusion_engine().name, "the VAE and the vision tower"));
     }
     if (qwen_edit_) {
-        out.emplace_back("image edits (Qwen-Image-Edit)",
-                         diffusion + "; its language model on the CPU");
+        out.emplace_back(
+            "image edits (Qwen-Image-Edit)",
+            staged(diffusion_engine().name, "the VAE and the vision tower") +
+                "; its language model on the CPU");
     } else if (flux_ && flux_->may_edit()) {
         out.emplace_back("image edits (FLUX.1 Kontext)", flux);
     }
-    // Why the image models run where they do (i#1617), so a wrong pick
-    // shows in the start log.
+    // Why the image models run where they do (i#1617, i#1661), so a
+    // wrong pick shows in the start log.
     if (pixart_ || flux_ || flux2_ || ideogram46_ || qwen21_ || qwen_edit_ ||
         qwen_image_) {
         out.emplace_back("image engine pick",
-                         std::string(diffusion_engine().why));
+                         std::string(diffusion_engine().why) +
+                             "; the VAE: " + std::string(vae_engine().why));
     }
     if (ltxv_) {
         out.emplace_back("video (LTX-Video)",
@@ -4824,7 +4866,7 @@ void OpenAiServer::install_routes() {
                     const auto lk = try_image_lock(image_mu_, res, 60);
                     if (!lk.owns_lock()) return;
                     rgb = pixart_->generate(p, op, ctx.client_alive, &took,
-                                            diffusion_engine().ops);
+                                            vae_engine().ops);
                 }
                 if (rgb.empty()) {
                     res.status = 499;  // the client went away
@@ -4923,7 +4965,7 @@ void OpenAiServer::install_routes() {
                 // On Metal (flux_engine) or with Vulkan host-memory
                 // import, the DiT runs each step on the GPU, activations
                 // resident; CLIP, T5 and the VAE run per op on
-                // diffusion_engine()'s ops. Else the CPU backend. A
+                // vae_engine()'s ops. Else the CPU backend. A
                 // Vulkan step holds the Vulkan lock for its whole
                 // length, so text generation on the same GPU waits for
                 // it; a Metal step gives the lock up between batches.
@@ -4947,7 +4989,7 @@ void OpenAiServer::install_routes() {
                     const auto lk = try_image_lock(image_mu_, res, 60);
                     if (!lk.owns_lock()) return;
                     rgb = flux_->generate(p, op, ctx.client_alive, &took,
-                                          diffusion_engine().ops);
+                                          vae_engine().ops);
                 }
                 if (rgb.empty()) {
                     res.status = 499;  // the client went away
@@ -5013,8 +5055,9 @@ void OpenAiServer::install_routes() {
                 p.true_cfg_scale = static_cast<float>(g.get<double>());
             }
             p.seed = read_seed(body);
-            // The MMDiT and the VAE run on diffusion_engine()'s pick
-            // (i#1617); the language model always on the CPU.
+            // The MMDiT on diffusion_engine()'s pick (i#1617), the VAE on
+            // vae_engine()'s (i#1661); the language model always on the
+            // CPU.
             const auto& op = *diffusion_engine().ops;
             image::QwenImagePipeline::Timing took;
             std::vector<std::uint8_t> rgb;
@@ -5023,7 +5066,7 @@ void OpenAiServer::install_routes() {
                 const auto lk = try_image_lock(image_mu_, res, 60);
                 if (!lk.owns_lock()) return;
                 rgb = qwen_image_->generate(p, op, ctx.client_alive, w, h,
-                                            &took);
+                                            &took, vae_engine().ops);
             }
             if (rgb.empty()) {
                 res.status = 499;  // the client went away
@@ -5107,7 +5150,7 @@ void OpenAiServer::install_routes() {
             p.seed = read_seed(body);
             image::Ideogram46Pipeline::validate(p);
             // The DiT on ideogram_engine() (Metal where usable), the VAE
-            // on diffusion_engine(), the text encoder on the CPU.
+            // on vae_engine(), the text encoder on the CPU.
             const auto& op = *ideogram_engine().ops;
             image::Ideogram46Pipeline::Timing took;
             std::vector<std::uint8_t> rgb;
@@ -5115,7 +5158,7 @@ void OpenAiServer::install_routes() {
                 const auto lk = try_image_lock(image_mu_, res, 60);
                 if (!lk.owns_lock()) return;
                 rgb = ideogram46_->generate(p, op, ctx.client_alive, &took,
-                                            diffusion_engine().ops);
+                                            vae_engine().ops);
             }
             if (rgb.empty()) {
                 res.status = 499;  // the client went away
@@ -5141,17 +5184,18 @@ void OpenAiServer::install_routes() {
             read_steps(body, 1, 50, p.steps);
             p.seed = read_seed(body);
             read_guidance(body, p.guidance);  // dev's; klein ignores it
-            // The DiT and the VAE run on the diffusion engine's ops (the
-            // DiT a whole step on the GPU there, i#1517); the text
-            // encoder on the CPU. M4 Max, BF16, 1024 x 1024, 4 steps:
-            // Vulkan denoises in 27.7 s, Metal in 49.0 s.
+            // The DiT runs on the diffusion engine's ops (a whole step on
+            // the GPU there, i#1517), the VAE on vae_engine()'s (i#1661);
+            // the text encoder on the CPU. M4 Max, BF16, 1024 x 1024, 4
+            // steps: Vulkan denoises in 27.7 s, Metal in 49.0 s.
             const auto& op = *diffusion_engine().ops;
             image::Flux2Pipeline::Timing took;
             std::vector<std::uint8_t> rgb;
             {
                 const auto lk = try_image_lock(image_mu_, res, 60);
                 if (!lk.owns_lock()) return;
-                rgb = flux2_->generate(p, op, ctx.client_alive, &took);
+                rgb = flux2_->generate(p, op, ctx.client_alive, &took,
+                                       vae_engine().ops);
             }
             if (rgb.empty()) {
                 res.status = 499;  // the client went away
@@ -5240,8 +5284,9 @@ void OpenAiServer::install_routes() {
             read_steps(body, 2, 100, p.steps);
             p.seed = read_seed(body);
             image::QwenImage21Pipeline::validate(p);
-            // The transformer and the VAE on diffusion_engine()'s pick
-            // (i#1617); the text encoder on the CPU.
+            // The transformer on diffusion_engine()'s pick (i#1617), the
+            // VAE on vae_engine()'s (i#1661); the text encoder on the
+            // CPU.
             const auto& op = *diffusion_engine().ops;
             using Clock = std::chrono::steady_clock;
             std::vector<std::uint8_t> rgb;
@@ -5251,7 +5296,8 @@ void OpenAiServer::install_routes() {
                 const auto lk = try_image_lock(image_mu_, res, 60);
                 if (!lk.owns_lock()) return;
                 t0 = Clock::now();
-                rgb = qwen21_->generate(p, op, ctx.client_alive, &took);
+                rgb = qwen21_->generate(p, op, ctx.client_alive, &took,
+                                        vae_engine().ops);
                 t1 = Clock::now();
             }
             if (rgb.empty()) {
@@ -5645,8 +5691,9 @@ void OpenAiServer::install_routes() {
                 p.true_cfg_scale = static_cast<float>(g.get<double>());
             }
             p.seed = read_seed(body);
-            // The MMDiT and the VAE run on diffusion_engine()'s pick
-            // (i#1617); the language model always on the CPU.
+            // The MMDiT on diffusion_engine()'s pick (i#1617), the VAE
+            // and the vision tower on vae_engine()'s (i#1661); the
+            // language model always on the CPU.
             const auto& op = *diffusion_engine().ops;
             image::QwenEditPipeline::Timing took;
             std::vector<std::uint8_t> rgb;
@@ -5654,7 +5701,8 @@ void OpenAiServer::install_routes() {
             {
                 const auto lk = try_image_lock(image_mu_, res, 60);
                 if (!lk.owns_lock()) return;
-                rgb = qwen_edit_->edit(p, op, ctx.client_alive, w, h, &took);
+                rgb = qwen_edit_->edit(p, op, ctx.client_alive, w, h, &took,
+                                       vae_engine().ops);
             }
             if (rgb.empty()) {
                 res.status = 499;  // the client went away
@@ -5732,7 +5780,7 @@ void OpenAiServer::install_routes() {
             {
                 t0 = Clock::now();
                 rgb = qwen21_->edit(p, refs, resolution, op,
-                                    ctx.client_alive);
+                                    ctx.client_alive, vae_engine().ops);
                 t1 = Clock::now();
                 lk.unlock();
             }
@@ -5791,7 +5839,8 @@ void OpenAiServer::install_routes() {
             image::Flux2Pipeline::Timing took;
             std::vector<std::uint8_t> rgb;
             {
-                rgb = flux2_->edit(p, refs, op, ctx.client_alive, &took);
+                rgb = flux2_->edit(p, refs, op, ctx.client_alive, &took,
+                                   vae_engine().ops);
                 lk.unlock();
             }
             if (rgb.empty()) {
@@ -5862,7 +5911,7 @@ void OpenAiServer::install_routes() {
             std::vector<std::uint8_t> rgb;
             {
                 rgb = ideogram46_->edit(p, refs, op, ctx.client_alive, &took,
-                                        diffusion_engine().ops);
+                                        vae_engine().ops);
                 lk.unlock();
             }
             if (rgb.empty()) {

@@ -68,6 +68,39 @@ TEST_CASE("LOCUS_IMAGE_ENGINE refuses what the host cannot run",
     CHECK_THROWS_AS(pick_image_engine(none, ""), std::invalid_argument);
 }
 
+// i#1661: the VAE stage follows the DiT's pick unless
+// LOCUS_IMAGE_VAE_ENGINE names one, which must be usable as the DiT's.
+TEST_CASE("LOCUS_IMAGE_VAE_ENGINE picks the VAE stage's engine",
+          "[server]") {
+    using locus::server::pick_image_vae_engine;
+    const ImageEngineHost cuda{false, false, true};
+    // Unset: the DiT's engine, whatever it is.
+    const auto dit_cpu = pick_image_engine(cuda, nullptr);
+    CHECK(pick_image_vae_engine(cuda, dit_cpu, nullptr).engine ==
+          ImageEngine::kCpu);
+    const auto dit_cuda = pick_image_engine(cuda, "cuda");
+    const auto same = pick_image_vae_engine(cuda, dit_cuda, nullptr);
+    CHECK(same.engine == ImageEngine::kCuda);
+    CHECK(same.why == "as the DiT");
+    const ImageEngineHost unified{true, true, false};
+    CHECK(pick_image_vae_engine(unified, pick_image_engine(unified, nullptr),
+                                nullptr)
+              .engine == ImageEngine::kVulkan);
+    // Set: the DiT on CUDA, the VAE on the CPU (the small-card split).
+    const auto split = pick_image_vae_engine(cuda, dit_cuda, "cpu");
+    CHECK(split.engine == ImageEngine::kCpu);
+    CHECK(split.why == "LOCUS_IMAGE_VAE_ENGINE=cpu");
+    CHECK(pick_image_vae_engine(cuda, dit_cpu, "cuda").engine ==
+          ImageEngine::kCuda);
+    // What the host cannot run fails, naming the variable.
+    CHECK_THROWS_WITH(pick_image_vae_engine(cuda, dit_cpu, "vulkan"),
+                      "LOCUS_IMAGE_VAE_ENGINE=vulkan: no usable vulkan "
+                      "device");
+    CHECK_THROWS_WITH(pick_image_vae_engine(cuda, dit_cpu, "metal"),
+                      "LOCUS_IMAGE_VAE_ENGINE=metal: not one of cpu, "
+                      "vulkan, cuda");
+}
+
 // i#1665: a DiT with a Metal path (FLUX.1, PixArt, Ideogram 4.6) asks
 // for Metal only when its own switch is on and LOCUS_IMAGE_ENGINE is
 // unset; a forced engine wins, so `cpu` keeps every stage off Metal.

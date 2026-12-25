@@ -92,7 +92,8 @@ std::pair<std::uint32_t, std::uint32_t> QwenEditPipeline::output_size(
 std::vector<float> QwenEditPipeline::edit_from(
     std::span<const float> noise, const Request& req,
     const backend::Ops& op, const std::function<bool()>& alive,
-    Timing* timing) const {
+    Timing* timing, const backend::Ops* vae_op) const {
+    const backend::Ops& vop = vae_op != nullptr ? *vae_op : op;
     if (!std::isfinite(req.true_cfg_scale) || req.steps > 1000) {
         throw std::invalid_argument(
             "qwen edit: steps must be at most 1000 and true_cfg_scale "
@@ -124,9 +125,9 @@ std::vector<float> QwenEditPipeline::edit_from(
     const auto text = enc_->encode_edit(
         req.prompt,
         req.true_cfg_scale > 1.0f ? req.negative_prompt : std::nullopt,
-        r.text_image, plus_, op);
+        r.text_image, plus_, vop);
     const auto lat = qwen_edit_reference_latents(
-        *vae_, r.vae_input, r.vae_image.h, r.vae_image.w, op);
+        *vae_, r.vae_input, r.vae_image.h, r.vae_image.w, vop);
     if (timing != nullptr) timing->encode = ms_since(t0);
     t0 = std::chrono::steady_clock::now();
     const auto out = qwen_edit_denoise(
@@ -137,7 +138,7 @@ std::vector<float> QwenEditPipeline::edit_from(
     if (timing != nullptr) timing->denoise = ms_since(t0);
     if (out.empty()) return {};
     t0 = std::chrono::steady_clock::now();
-    auto img = qwen_edit_decode(*vae_, out, h, w, op);
+    auto img = qwen_edit_decode(*vae_, out, h, w, vop);
     if (timing != nullptr) timing->decode = ms_since(t0);
     return img;
 }
@@ -145,14 +146,15 @@ std::vector<float> QwenEditPipeline::edit_from(
 std::vector<std::uint8_t> QwenEditPipeline::edit(
     const Request& req, const backend::Ops& op,
     const std::function<bool()>& alive, std::uint32_t& out_w,
-    std::uint32_t& out_h, Timing* timing) const {
+    std::uint32_t& out_h, Timing* timing,
+    const backend::Ops* vae_op) const {
     const auto [w, h] = output_size(req);
     const std::uint32_t s = vae_->scale(), c = vae_->z_dim();
     // prepare_latents: randn of [c][h / s][w / s], then packed.
     const auto z = PixArtPipeline::normal_latent(
         req.seed, std::size_t{c} * (h / s) * (w / s));
     const auto noise = FluxSampler::pack(z, c, h / s, w / s);
-    const auto img = edit_from(noise, req, op, alive, timing);
+    const auto img = edit_from(noise, req, op, alive, timing, vae_op);
     if (img.empty()) return {};
     out_w = w;
     out_h = h;
