@@ -2636,6 +2636,26 @@ namespace {
  * work to amortize the item setup, small enough to stay in L1. */
 constexpr std::uint32_t kConvTile = 1024;
 
+/** A half-open range of output positions [lo, hi); empty when lo >= hi. */
+struct TapRange {
+    std::int64_t lo, hi;
+};
+
+/**
+ * The output positions ox in [x0, x1) whose input index ox * s + shift
+ * lies in [0, n), for one tap of a conv with stride s (i#1683). The
+ * floors are real ones on signed values: a tap wholly in the right pad
+ * (n - 1 - shift < 0) reads nothing, where a truncating division would
+ * give ox = 0.
+ */
+TapRange tap_range(std::int64_t x0, std::int64_t x1, std::int64_t shift,
+                   std::int64_t s, std::int64_t n) {
+    const std::int64_t first = shift >= 0 ? 0 : (-shift + s - 1) / s;
+    const std::int64_t last = n - 1 - shift;  // the largest ox * s allowed
+    const std::int64_t end = last < 0 ? 0 : last / s + 1;
+    return {std::max(x0, first), std::min(x1, end)};
+}
+
 }  // namespace
 
 void conv1d_mt(std::span<const float> in, std::uint32_t in_ch,
@@ -2644,11 +2664,6 @@ void conv1d_mt(std::span<const float> in, std::uint32_t in_ch,
                std::span<const float> bias, std::uint32_t stride,
                std::uint32_t dilation, std::uint32_t pad,
                std::uint32_t groups, std::span<float> out) {
-    if (stride != 1) {
-        conv1d(in, in_ch, in_len, weight, out_ch, k, bias, stride,
-               dilation, pad, groups, out);
-        return;
-    }
     assert(groups != 0 && in_ch % groups == 0 && out_ch % groups == 0);
     const std::uint32_t icg = in_ch / groups;
     const std::uint32_t ocg = out_ch / groups;
@@ -2659,9 +2674,9 @@ void conv1d_mt(std::span<const float> in, std::uint32_t in_ch,
     assert(bias.empty() || bias.size() == out_ch);
     assert(out.size() == std::size_t{out_ch} * out_len);
     const std::uint32_t tiles = (out_len + kConvTile - 1) / kConvTile;
-    // One (out channel, output tile) per item. Per output the terms
-    // add in conv1d's order (bias, then ci, then t), so the vector loop
-    // over ox changes nothing but speed.
+    // One (out channel, output tile) per item, any stride. Per output
+    // the terms add in conv1d's order (bias, then ci, then t, with the
+    // same skips), so the loop over ox changes nothing but speed.
     sys::ThreadPool::instance().parallel_for(
         std::size_t{out_ch} * tiles, [&](std::size_t item) {
             const auto oc = static_cast<std::uint32_t>(item / tiles);
@@ -2679,14 +2694,19 @@ void conv1d_mt(std::span<const float> in, std::uint32_t in_ch,
                     &weight[(std::size_t{oc} * icg + ci) * k];
                 for (std::uint32_t t = 0; t < k; ++t) {
                     const float w = wrow[t];
-                    // Input index ix = ox + shift, valid in [0, in_len).
+                    // Input index ix = ox * stride + shift.
                     const std::int64_t shift =
                         static_cast<std::int64_t>(t) * dilation - pad;
-                    const std::int64_t lo = std::max(x0, -shift);
-                    const std::int64_t hi = std::min(
-                        x1, static_cast<std::int64_t>(in_len) - shift);
-                    for (std::int64_t ox = lo; ox < hi; ++ox) {
-                        o[ox] += w * inrow[ox + shift];
+                    const TapRange r =
+                        tap_range(x0, x1, shift, stride, in_len);
+                    if (stride == 1) {
+                        for (std::int64_t ox = r.lo; ox < r.hi; ++ox) {
+                            o[ox] += w * inrow[ox + shift];
+                        }
+                    } else {
+                        for (std::int64_t ox = r.lo; ox < r.hi; ++ox) {
+                            o[ox] += w * inrow[ox * stride + shift];
+                        }
                     }
                 }
             }
@@ -2873,24 +2893,20 @@ void conv2d_mt(std::span<const float> in, std::uint32_t in_ch,
                std::span<const float> bias, std::uint32_t stride,
                std::uint32_t pad, std::uint32_t groups,
                std::span<float> out) {
-    if (stride != 1) {
-        conv2d(in, in_ch, in_h, in_w, weight, out_ch, kh, kw, bias, stride,
-               pad, groups, out);
-        return;
-    }
     assert(groups != 0 && in_ch % groups == 0 && out_ch % groups == 0);
     const std::uint32_t icg = in_ch / groups;
     const std::uint32_t ocg = out_ch / groups;
-    const std::uint32_t out_h = conv1d_out_len(in_h, kh, 1, 1, pad);
-    const std::uint32_t out_w = conv1d_out_len(in_w, kw, 1, 1, pad);
+    const std::uint32_t out_h = conv1d_out_len(in_h, kh, stride, 1, pad);
+    const std::uint32_t out_w = conv1d_out_len(in_w, kw, stride, 1, pad);
     assert(in.size() == std::size_t{in_ch} * in_h * in_w);
     assert(weight.size() == std::size_t{out_ch} * icg * kh * kw);
     assert(bias.empty() || bias.size() == out_ch);
     assert(out.size() == std::size_t{out_ch} * out_h * out_w);
     const std::size_t plane = std::size_t{in_h} * in_w;
-    // One (out channel, output row) per item. Per output the terms add
-    // in conv2d's order (bias, then ci, ky, kx, with the same skips), so
-    // the vector loop over ox changes nothing but speed.
+    // One (out channel, output row) per item, any stride (i#1683: a
+    // stride-2 downsampler ran on one core). Per output the terms add in
+    // conv2d's order (bias, then ci, ky, kx, with the same skips), so
+    // the loop over ox changes nothing but speed.
     sys::ThreadPool::instance().parallel_for(
         std::size_t{out_ch} * out_h, [&](std::size_t item) {
             const auto oc = static_cast<std::uint32_t>(item / out_h);
@@ -2904,21 +2920,25 @@ void conv2d_mt(std::span<const float> in, std::uint32_t in_ch,
                 const float* wp =
                     &weight[(std::size_t{oc} * icg + ci) * kh * kw];
                 for (std::uint32_t ky = 0; ky < kh; ++ky) {
-                    const std::int64_t iy = oy - pad + ky;
+                    const std::int64_t iy =
+                        oy * std::int64_t{stride} - pad + ky;
                     if (iy < 0 || iy >= in_h) continue;
                     const float* irow = ip + iy * in_w;
                     for (std::uint32_t kx = 0; kx < kw; ++kx) {
                         const float w = wp[ky * kw + kx];
-                        // Input column ix = ox + shift, valid in
-                        // [0, in_w).
+                        // Input column ix = ox * stride + shift.
                         const std::int64_t shift =
                             static_cast<std::int64_t>(kx) - pad;
-                        const std::int64_t lo = std::max<std::int64_t>(
-                            0, -shift);
-                        const std::int64_t hi = std::min<std::int64_t>(
-                            out_w, static_cast<std::int64_t>(in_w) - shift);
-                        for (std::int64_t ox = lo; ox < hi; ++ox) {
-                            o[ox] += w * irow[ox + shift];
+                        const TapRange r =
+                            tap_range(0, out_w, shift, stride, in_w);
+                        if (stride == 1) {
+                            for (std::int64_t ox = r.lo; ox < r.hi; ++ox) {
+                                o[ox] += w * irow[ox + shift];
+                            }
+                        } else {
+                            for (std::int64_t ox = r.lo; ox < r.hi; ++ox) {
+                                o[ox] += w * irow[ox * stride + shift];
+                            }
                         }
                     }
                 }

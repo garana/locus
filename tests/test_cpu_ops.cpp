@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <cstring>
@@ -3279,7 +3281,14 @@ TEST_CASE("conv1d_mt and conv1d_transpose_mt are bit-identical to the "
         {false, 16, 3000, 24, 1, 1, 1, 0, 1, true},
         {false, 64, 1100, 1, 7, 1, 1, 3, 1, true},
         {false, 6, 40, 4, 3, 1, 1, 1, 2, false},
+        // Strided (i#1683: the threaded path, no scalar fallback): s 2
+        // and 4, pad 0 to 2, grouped, dilated, odd lengths, and a tap
+        // wholly in the right pad (in_len 2, k 5, pad 2).
         {false, 4, 300, 4, 3, 2, 1, 1, 1, true},
+        {false, 6, 2501, 4, 4, 4, 1, 0, 2, false},
+        {false, 4, 1033, 6, 5, 2, 2, 2, 2, true},
+        {false, 3, 2, 2, 5, 2, 1, 2, 1, true},
+        {false, 2, 1, 2, 3, 2, 1, 2, 1, false},
         // conv1d_transpose: k = 2s, pad = s/2 for s = 2/4/8, grouped,
         // no bias, and a dilated one (scalar fallback).
         {true, 6, 700, 4, 4, 2, 1, 1, 1, true},
@@ -3383,8 +3392,9 @@ TEST_CASE("conv2d matches a hand-computed 3x3 same-padded case",
 
 // The threaded conv2d sums each output in the reference's order, so it
 // must match bit for bit: memcmp, over decoder-shaped cases (3x3 and
-// 1x1, padding on every edge, odd sizes, groups, no bias) and the
-// stride-2 fallback.
+// 1x1, padding on every edge, odd sizes, groups, no bias) and strided
+// ones (i#1683: VAE downsamplers, patch embeds, and taps wholly in the
+// pad on a tiny input).
 TEST_CASE("conv2d_mt is bit-identical to conv2d", "[ops][conv2d]") {
     std::mt19937 rng(23);
     std::uniform_real_distribution<float> d(-1.0f, 1.0f);
@@ -3403,7 +3413,13 @@ TEST_CASE("conv2d_mt is bit-identical to conv2d", "[ops][conv2d]") {
         {6, 12, 12, 6, 3, 1, 1, 3, false},   // grouped, no bias
         {4, 5, 7, 4, 3, 1, 0, 1, true},      // valid (no padding)
         {3, 40, 40, 5, 3, 1, 2, 1, true},    // padding wider than 1
-        {4, 11, 13, 6, 3, 2, 1, 1, true},    // stride 2 (fallback)
+        {4, 11, 13, 6, 3, 2, 1, 1, true},    // stride 2
+        {8, 33, 31, 8, 3, 2, 0, 1, true},    // the VAE downsampler
+        {6, 17, 19, 4, 3, 2, 2, 2, false},   // stride 2, pad 2, grouped
+        {3, 32, 36, 5, 4, 4, 0, 1, true},    // a 4x4 patch embed
+        {3, 13, 9, 4, 5, 4, 2, 1, true},     // stride 4, padded
+        {2, 1, 1, 3, 3, 2, 2, 1, true},      // 1x1 input, k 3, pad 2
+        {2, 2, 2, 2, 5, 2, 2, 2, false},     // a tap wholly in the pad
     };
     for (const auto& c : cases) {
         INFO("in " << c.in_ch << "x" << c.in_h << "x" << c.in_w
@@ -3429,6 +3445,47 @@ TEST_CASE("conv2d_mt is bit-identical to conv2d", "[ops][conv2d]") {
         REQUIRE(std::memcmp(ref.data(), got.data(),
                             ref.size() * sizeof(float)) == 0);
     }
+}
+
+// i#1683: a VAE encoder downsampler (3x3, stride 2, 128 channels at
+// 256 x 256, about 2.4 GFLOP): the scalar conv2d (the old strided path
+// of conv2d_mt) against the threaded one, best of 3 each.
+TEST_CASE("bench: strided conv2d scalar against threaded",
+          "[.][bench][conv2d]") {
+    constexpr std::uint32_t c = 128, h = 256, w = 256, k = 3;
+    std::mt19937 rng(1683);
+    std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+    std::vector<float> in(std::size_t{c} * h * w),
+        wt(std::size_t{c} * c * k * k), bias(c);
+    for (auto* v : {&in, &wt, &bias}) {
+        for (auto& x : *v) x = d(rng);
+    }
+    const std::uint32_t oh = locus::backend::conv1d_out_len(h, k, 2, 1, 0);
+    const std::uint32_t ow = locus::backend::conv1d_out_len(w, k, 2, 1, 0);
+    std::vector<float> ref(std::size_t{c} * oh * ow), got(ref.size());
+    const auto best = [](auto&& f) {
+        double s = 1e30;
+        for (int rep = 0; rep < 3; ++rep) {
+            const auto t0 = std::chrono::steady_clock::now();
+            f();
+            s = std::min(s, std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count());
+        }
+        return s;
+    };
+    const double scalar = best([&] {
+        locus::backend::conv2d(in, c, h, w, wt, c, k, k, bias, 2, 0, 1, ref);
+    });
+    const double threaded = best([&] {
+        locus::backend::conv2d_mt(in, c, h, w, wt, c, k, k, bias, 2, 0, 1,
+                                  got);
+    });
+    WARN("3x3 s2 conv " << c << " ch " << h << "x" << w << ": scalar "
+                        << scalar << " s, threaded " << threaded << " s, "
+                        << scalar / threaded << "x");
+    REQUIRE(std::memcmp(ref.data(), got.data(),
+                        ref.size() * sizeof(float)) == 0);
 }
 
 TEST_CASE("conv1d_cuda matches the scalar reference", "[conv1d][cuda]") {
