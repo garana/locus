@@ -296,6 +296,34 @@ class VulkanContext {
     static std::uint32_t matvec_groups(Kernel k, std::uint32_t rows);
 
     /**
+     * The x and z group counts covering `rows` rows of a matvec kernel
+     * (i#1770). Within the device's x limit it is {matvec_groups, 1},
+     * the grid as before; past it the row groups run as z slices of
+     * row_groups_z() groups each (a 262,144-token head needs 65536
+     * groups, one past V3D's and llvmpipe's limit).
+     *
+     * @returns {x, z} for dispatch(); the kernel's y stays the caller's.
+     */
+    std::array<std::uint32_t, 2> matvec_grid(Kernel k,
+                                             std::uint32_t rows) const;
+
+    /**
+     * The row groups of one z slice: the matvec shaders' specialization
+     * constant ROW_GROUPS_Z, min(32768, the device's x limit), set when
+     * the pipelines are built.
+     * @returns The groups per slice.
+     */
+    std::uint32_t row_groups_z() const;
+
+    /**
+     * Sets row_groups_z() for every context built after the call, so a
+     * test reaches the z slices with a small head; 0 restores the
+     * default.
+     * @param n The groups per slice (at most the device's x limit).
+     */
+    static void set_row_groups_z_for_test(std::uint32_t n);
+
+    /**
      * The device's maxComputeWorkGroupCount on x, y and z (65535 each
      * on V3D and llvmpipe; x is 2^31 - 1 on NVIDIA), or the lower test
      * limits of set_max_groups_for_test. dispatch() refuses a grid past

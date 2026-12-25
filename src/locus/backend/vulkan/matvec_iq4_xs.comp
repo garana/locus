@@ -8,6 +8,9 @@
 // dequant_block_iq4_xs; the dot against x is fused.
 
 layout(local_size_x = 64) in;
+// Row groups per z slice (i#1770): a head with more row groups than
+// the device's x limit runs as z slices; the host sets the value.
+layout(constant_id = 1) const uint ROW_GROUPS_Z = 32768u;
 
 layout(std430, binding = 0) readonly buffer W { uint w[]; };
 layout(std430, binding = 1) readonly buffer X { float x[]; };
@@ -36,7 +39,8 @@ float f16_at(uint i) {
 }
 
 void main() {
-    uint r = gl_GlobalInvocationID.x;
+    uint r = gl_GlobalInvocationID.x +
+             gl_WorkGroupID.z * ROW_GROUPS_Z * gl_WorkGroupSize.x;
     if (r >= pc.rows) {
         return;
     }
