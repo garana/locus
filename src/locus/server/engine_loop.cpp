@@ -55,7 +55,11 @@ EngineLoop::EngineLoop(const model::TransformerModel& m,
       pool_(setup.threads > 0
                 ? std::make_unique<sys::ThreadPool>(setup.threads - 1)
                 : nullptr),
-      worker_([this] { run(); }) {}
+      worker_([this] { run(); }) {
+    // So a snapshot read before the worker's first turn has the pool.
+    auto lk = lock_turn();
+    refresh_stats_locked();
+}
 
 EngineLoop::~EngineLoop() {
     {
@@ -82,6 +86,7 @@ std::unique_lock<std::mutex> EngineLoop::lock_turn() {
 }
 
 void EngineLoop::publish_locked() {
+    refresh_stats_locked();
     bool changed = false;
     queued_ids_.clear();
     {
@@ -442,6 +447,17 @@ EngineLoop::View EngineLoop::wait_progress(
 
 EngineLoop::Stats EngineLoop::stats() {
     auto lk = lock_turn();
+    refresh_stats_locked();
+    std::lock_guard<std::mutex> pk(pmu_);
+    return stats_;
+}
+
+EngineLoop::Stats EngineLoop::stats_snapshot() {
+    std::lock_guard<std::mutex> pk(pmu_);
+    return stats_;
+}
+
+void EngineLoop::refresh_stats_locked() {
     Stats s;
     s.free_blocks = engine_.free_blocks();
     s.total_blocks = engine_.total_blocks();
@@ -454,7 +470,8 @@ EngineLoop::Stats EngineLoop::stats() {
     s.disk_loaded_tokens = engine_.disk_prefix_loaded_tokens();
     s.disk_swapped_tokens = engine_.disk_prefix_swapped_tokens();
     s.disk_refused_tokens = engine_.disk_prefix_refused_tokens();
-    return s;
+    std::lock_guard<std::mutex> pk(pmu_);
+    stats_ = std::move(s);
 }
 
 EngineLoop::View EngineLoop::wait_done(std::uint64_t id) {
@@ -492,7 +509,10 @@ EngineLoop::View EngineLoop::wait_done_or_cancel(
 
 bool EngineLoop::release(std::uint64_t id) {
     auto lk = lock_turn();
-    return release_locked(id);
+    const bool gone = release_locked(id);
+    // The worker may be parked: the freed blocks reach the snapshot now.
+    refresh_stats_locked();
+    return gone;
 }
 
 bool EngineLoop::release_locked(std::uint64_t id) {

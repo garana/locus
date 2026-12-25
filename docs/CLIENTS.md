@@ -25,6 +25,14 @@ own docs.
 | GET  /health                  |           | liveness                                    |
 | GET  /metrics                 |           | Prometheus text; HTTP, stage, layer, GPU    |
 
+`/health` and `/metrics` answer while every worker is busy in a
+generation: the thread that accepts connections serves them (with
+`--event-loop`, `/health` only). With auth
+on, `/metrics` gets that only for a credential in the auth cache (after
+its first scrape); a new credential goes to the worker pool, so it
+waits for a free worker. The KV gauges are those of the last engine
+step.
+
 Every reply from a model (text, embeddings, rerank, classify, speech,
 images, video) says which model ran, in two headers. `X-Model` is
 one token: the GGUF's architecture for a single model (`llama`,

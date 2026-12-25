@@ -462,3 +462,60 @@ TEST_CASE("EngineLoop follow: a cancel reaches take()",
     CHECK(acc4.generated.size() == 4);
     loop.release(id4);
 }
+
+// i#1679: /metrics reads stats_snapshot(), which must not wait for a
+// step (it may run on the HTTP acceptor). With each step held 400 ms
+// under the engine mutex, the snapshot answers at once while stats()
+// waits for the step; it shows the KV a running request holds, and once
+// idle the two agree.
+TEST_CASE("EngineLoop stats_snapshot does not wait for a step",
+          "[e2e][engine_loop]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("stories260K model not present");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    locus::engine::Engine::Config cfg;
+    const locus::tok::TokenId never_eos = model.hparams().n_vocab;
+    locus::server::EngineLoop loop(model, never_eos, cfg);
+    const std::uint32_t total = loop.stats_snapshot().total_blocks;
+    REQUIRE(total > 0);  // set before the worker's first turn
+    CHECK(loop.stats_snapshot().free_blocks == total);
+
+    const auto prompt = tok.encode("Once upon a time", true);
+    loop.set_step_delay_for_test(std::chrono::milliseconds(400));
+    const std::uint64_t id = loop.submit(prompt, 4);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    using Clock = std::chrono::steady_clock;
+    const auto ms_since = [](Clock::time_point t) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   Clock::now() - t)
+            .count();
+    };
+    auto t0 = Clock::now();
+    (void)loop.stats_snapshot();
+    const auto snap_ms = ms_since(t0);
+    t0 = Clock::now();
+    (void)loop.stats();
+    const auto exact_ms = ms_since(t0);
+    INFO("snapshot " << snap_ms << " ms, stats " << exact_ms << " ms");
+    CHECK(snap_ms < 50);
+    CHECK(exact_ms >= 100);  // it waited for the step under the mutex
+    // A step published the running request's KV (4 tokens at 400 ms a
+    // step: it runs for over a second).
+    bool in_use = false;
+    for (int i = 0; i < 300 && !in_use; ++i) {
+        in_use = loop.stats_snapshot().free_blocks < total;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(in_use);
+    loop.set_step_delay_for_test(std::chrono::milliseconds(0));
+
+    REQUIRE(loop.wait_done(id).status == locus::engine::Status::kDone);
+    loop.release(id);
+    const auto s = loop.stats_snapshot();
+    CHECK(s.free_blocks == total);
+    CHECK(s.free_blocks == loop.stats().free_blocks);
+    CHECK(s.total_blocks == total);
+}

@@ -227,10 +227,11 @@ void EngineGroup::post(std::uint64_t id, bool cancel, bool release) {
     loop_of(id).post(local_id(id), cancel, release);
 }
 
-EngineLoop::Stats EngineGroup::stats() {
+template <typename F>
+EngineLoop::Stats EngineGroup::sum_stats(F read) {
     EngineLoop::Stats sum;
     for (const auto& l : loops_) {
-        const EngineLoop::Stats s = l->stats();
+        const EngineLoop::Stats s = read(*l);
         sum.free_blocks += s.free_blocks;
         sum.total_blocks += s.total_blocks;
         sum.prefix_reused_tokens += s.prefix_reused_tokens;
@@ -249,6 +250,14 @@ EngineLoop::Stats EngineGroup::stats() {
         sum.disk_refused_tokens += s.disk_refused_tokens;
     }
     return sum;
+}
+
+EngineLoop::Stats EngineGroup::stats() {
+    return sum_stats([](EngineLoop& l) { return l.stats(); });
+}
+
+EngineLoop::Stats EngineGroup::stats_snapshot() {
+    return sum_stats([](EngineLoop& l) { return l.stats_snapshot(); });
 }
 
 }  // namespace locus::server

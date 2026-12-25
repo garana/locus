@@ -141,6 +141,31 @@ TEST_CASE("auth resolves allow/deny and caches", "[auth]") {
     REQUIRE(f.helper->count("bad") == 1);
 }
 
+// i#1679: cached() tells the acceptor if resolve() would do helper I/O.
+// It never asks the helper itself, and an expired entry is a miss.
+TEST_CASE("auth cached() is a lookup that never calls the helper",
+          "[auth]") {
+    AuthConfig cfg;
+    cfg.positive_ttl_ns = 1'000'000'000;  // 1 s
+    cfg.negative_ttl_ns = 1'000'000'000;
+    Fixture f(cfg);
+    CHECK_FALSE(f.client->cached("alice"));
+    CHECK_FALSE(f.client->cached(""));
+    CHECK(f.helper->count("alice") == 0);  // a miss asks nobody
+    REQUIRE(f.client->resolve("alice").ok);
+    REQUIRE_FALSE(f.client->resolve("bad").ok);
+    CHECK(f.client->cached("alice"));  // an allow
+    CHECK(f.client->cached("bad"));    // a deny: also no I/O
+    CHECK_FALSE(f.client->cached("carol"));
+    CHECK(f.helper->count("alice") == 1);
+    // Past the TTL: a miss, so a revoked token goes back to the helper.
+    f.clock.advance(2'000'000'000);
+    CHECK_FALSE(f.client->cached("alice"));
+    CHECK_FALSE(f.client->cached("bad"));
+    REQUIRE(f.client->resolve("alice").ok);
+    CHECK(f.helper->count("alice") == 2);
+}
+
 TEST_CASE("auth coalesces concurrent resolves of one credential",
           "[auth]") {
     Fixture f;

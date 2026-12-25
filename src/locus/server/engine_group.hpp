@@ -123,8 +123,11 @@ class EngineGroup {
         loops_.front()->run_on_worker(std::move(fn));
     }
 
-    /** The engines' gauges, summed. */
+    /** The engines' gauges, summed (waits up to one step per engine). */
     EngineLoop::Stats stats();
+    /** The engines' last published gauges, summed; never waits for a
+     *  step (EngineLoop::stats_snapshot). */
+    EngineLoop::Stats stats_snapshot();
     /** Engine e's timing metrics (lock-free, as EngineLoop::metrics). */
     const engine::EngineMetrics& metrics(std::size_t e) const {
         return loops_[e]->metrics();
@@ -143,6 +146,9 @@ class EngineGroup {
     }
     /** Takes a released group id off its engine's load (idempotent). */
     void drop_live(std::uint64_t id);
+    /** Sums each loop's gauges as `read(loop)` returns them. */
+    template <typename F>
+    EngineLoop::Stats sum_stats(F read);
 
     /** The prompt tokens a prefix key covers: one KV block at the
      *  default geometry. */

@@ -102,6 +102,15 @@ class TokenCache {
      */
     const std::string* lookup(const std::string& key);
 
+    /**
+     * Tells if a live entry is resident, with no side effect: no
+     * promotion, and an expired entry stays (lookup or a purge drops
+     * it) but counts as a miss.
+     *
+     * @returns true when `key` has an entry that has not expired.
+     */
+    bool contains(const std::string& key) const;
+
     /** @returns Resident entry count. */
     std::size_t size() const { return index_.size(); }
     /** @returns Total resident payload bytes (key+value sums). */
