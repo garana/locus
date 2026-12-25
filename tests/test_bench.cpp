@@ -1021,6 +1021,57 @@ TEST_CASE("bench: metal decode matvecs at the orpheus shapes",
 // (fully resident). The wall time includes the per-call copies and
 // sync; run it under nsys for kernel-only times. Random bytes with a
 // small f16 at offset 0: values are meaningless, only the time counts.
+TEST_CASE("bench: cuda iq matvec", "[.][bench][cuda]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    using TT = locus::gguf::TensorType;
+    struct Q {
+        TT type;
+        const char* name;
+        std::uint32_t block;  // weights per block
+        std::size_t bytes;    // bytes per block
+    };
+    const std::uint32_t rows = 4096, cols = 4096;
+    std::mt19937 rng(13);
+    std::uniform_int_distribution<int> byte_d(0, 255);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> x(cols), out(rows);
+    for (auto& v : x) {
+        v = dist(rng);
+    }
+    const int iters = 50;
+    for (const Q& q : {Q{TT::kQ8_0, "Q8_0", 32, 34},
+                       Q{TT::kQ4_K, "Q4_K", 256, 144},
+                       Q{TT::kIQ4_XS, "IQ4_XS", 256, 136},
+                       Q{TT::kIQ4_NL, "IQ4_NL", 32, 18},
+                       Q{TT::kIQ3_XXS, "IQ3_XXS", 256, 98},
+                       Q{TT::kIQ3_S, "IQ3_S", 256, 110},
+                       Q{TT::kIQ2_XXS, "IQ2_XXS", 256, 66},
+                       Q{TT::kIQ2_XS, "IQ2_XS", 256, 74},
+                       Q{TT::kIQ2_S, "IQ2_S", 256, 82},
+                       Q{TT::kIQ1_S, "IQ1_S", 256, 50},
+                       Q{TT::kIQ1_M, "IQ1_M", 256, 56}}) {
+        const std::size_t nblk =
+            static_cast<std::size_t>(rows) * (cols / q.block);
+        std::vector<std::byte> w(nblk * q.bytes);
+        for (auto& b : w) {
+            b = static_cast<std::byte>(byte_d(rng));
+        }
+        for (std::size_t bl = 0; bl < nblk; ++bl) {
+            const std::uint16_t d = f32_to_f16(0.01f);
+            std::memcpy(w.data() + bl * q.bytes, &d, 2);
+        }
+        Mat m{q.type, w.data(), rows, cols};
+        cuda_pool_reset();
+        const double ns = time_matvec(&matvec_cuda, m, x, out, iters);
+        WARN("cuda " << q.name << " 4096x4096: " << ns / 1000.0
+                     << " us per matvec, "
+                     << static_cast<double>(w.size()) / ns << " GB/s");
+    }
+    SUCCEED();
+}
+
 // i#1642: BF16 and F16 image-DiT linears (FLUX.2's width 3072) at DiT
 // token counts through cuda_linear_tokens, best of 5. Run once as is
 // (the GEMM from 32 tokens) and once with LOCUS_CUDA_GEMM=0 (the batch
@@ -1073,57 +1124,6 @@ TEST_CASE("bench: cuda bf16 / f16 linear tokens at DiT shapes",
         }
     }
     cuda_pool_reset();
-    SUCCEED();
-}
-
-TEST_CASE("bench: cuda iq matvec", "[.][bench][cuda]") {
-    if (!cuda_backend_usable()) {
-        SKIP("no CUDA device or non-CUDA build");
-    }
-    using TT = locus::gguf::TensorType;
-    struct Q {
-        TT type;
-        const char* name;
-        std::uint32_t block;  // weights per block
-        std::size_t bytes;    // bytes per block
-    };
-    const std::uint32_t rows = 4096, cols = 4096;
-    std::mt19937 rng(13);
-    std::uniform_int_distribution<int> byte_d(0, 255);
-    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-    std::vector<float> x(cols), out(rows);
-    for (auto& v : x) {
-        v = dist(rng);
-    }
-    const int iters = 50;
-    for (const Q& q : {Q{TT::kQ8_0, "Q8_0", 32, 34},
-                       Q{TT::kQ4_K, "Q4_K", 256, 144},
-                       Q{TT::kIQ4_XS, "IQ4_XS", 256, 136},
-                       Q{TT::kIQ4_NL, "IQ4_NL", 32, 18},
-                       Q{TT::kIQ3_XXS, "IQ3_XXS", 256, 98},
-                       Q{TT::kIQ3_S, "IQ3_S", 256, 110},
-                       Q{TT::kIQ2_XXS, "IQ2_XXS", 256, 66},
-                       Q{TT::kIQ2_XS, "IQ2_XS", 256, 74},
-                       Q{TT::kIQ2_S, "IQ2_S", 256, 82},
-                       Q{TT::kIQ1_S, "IQ1_S", 256, 50},
-                       Q{TT::kIQ1_M, "IQ1_M", 256, 56}}) {
-        const std::size_t nblk =
-            static_cast<std::size_t>(rows) * (cols / q.block);
-        std::vector<std::byte> w(nblk * q.bytes);
-        for (auto& b : w) {
-            b = static_cast<std::byte>(byte_d(rng));
-        }
-        for (std::size_t bl = 0; bl < nblk; ++bl) {
-            const std::uint16_t d = f32_to_f16(0.01f);
-            std::memcpy(w.data() + bl * q.bytes, &d, 2);
-        }
-        Mat m{q.type, w.data(), rows, cols};
-        cuda_pool_reset();
-        const double ns = time_matvec(&matvec_cuda, m, x, out, iters);
-        WARN("cuda " << q.name << " 4096x4096: " << ns / 1000.0
-                     << " us per matvec, "
-                     << static_cast<double>(w.size()) / ns << " GB/s");
-    }
     SUCCEED();
 }
 
