@@ -187,10 +187,31 @@ EngineChoice image_engine_choice(const ImageEnginePick& pick) {
     return {cpu.name, &cpu.ops, pick.why};
 }
 
+/** The loaded DiT's main weight type (i#1660), which the server sets
+ *  before the first pick; nullopt: unknown. */
+std::optional<gguf::TensorType>& image_dit_type() {
+    static std::optional<gguf::TensorType> type;
+    return type;
+}
+
+/** @returns main_weight_type of the DiT GGUF among a pipeline's files
+ *  (is_dit_arch), or nullopt when none is one. */
+std::optional<gguf::TensorType> dit_weight_type(
+    const std::vector<std::string>& paths) {
+    for (const std::string& p : paths) {
+        const auto g = gguf::GgufFile::open(p);
+        if (is_dit_arch(g.get_string("general.architecture").value_or(""))) {
+            return main_weight_type(g.tensors());
+        }
+    }
+    return std::nullopt;
+}
+
 /** The diffusion models' DiT engine (PixArt, FLUX, Qwen-Image and its
  *  edits, Qwen-Image 2.1, Ideogram 4.6; the VAE stage takes
  *  vae_engine()): pick_image_engine (i#1617), so unified-memory Vulkan,
- *  else the CPU backend, whatever --backend picked for the LLM;
+ *  else CUDA when its GEMM takes the DiT's weights (i#1660), else the
+ *  CPU backend, whatever --backend picked for the LLM;
  *  LOCUS_IMAGE_ENGINE=cpu, vulkan or cuda forces one. Picked once; an
  *  engine the host cannot run throws, and the server calls this when it
  *  loads an image model, so that fails at start. */
@@ -198,7 +219,8 @@ const ImageEnginePick& diffusion_pick() {
     static const ImageEnginePick pick = [] {
         const auto forced = sys::env_str("LOCUS_IMAGE_ENGINE");
         return pick_image_engine(image_engine_host(),
-                                 forced ? forced->c_str() : nullptr);
+                                 forced ? forced->c_str() : nullptr,
+                                 image_dit_type());
     }();
     return pick;
 }
@@ -2008,6 +2030,17 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
     // still runs CLIP, T5 and the VAE on the VAE stage's.
     if (pixart_ || flux_ || flux2_ || ideogram46_ || qwen21_ || qwen_edit_ ||
         qwen_image_) {
+        // The DiT's weight type, which the automatic CUDA pick reads
+        // (i#1660); one image model per server.
+        const std::vector<std::string> paths =
+            qwen_edit_    ? qwen_edit_->file_paths()
+            : qwen_image_ ? qwen_image_->file_paths()
+            : flux_       ? flux_->file_paths()
+            : flux2_      ? flux2_->file_paths()
+            : ideogram46_ ? ideogram46_->file_paths()
+            : qwen21_     ? qwen21_->file_paths()
+                          : pixart_->file_paths();
+        image_dit_type() = dit_weight_type(paths);
         bool vk = be == "vulkan", cu = be == "cuda";
         for (const std::string_view img :
              {diffusion_engine().name, vae_engine().name}) {
