@@ -623,6 +623,10 @@ struct BackendArgs {
      * when all parsed. bad_number_value keeps the value for the error. */
     std::string bad_number_flag;
     std::string bad_number_value;
+    /** The first argument the parser refused (an unknown "--" flag, a
+     * value flag with no value, a value on a switch), as a message;
+     * empty when none was (i#1694). */
+    std::string error;
 };
 
 /**
@@ -725,230 +729,236 @@ inline bool parse_remote_experts(const std::string& s,
     return true;
 }
 
+namespace detail {
+
+/**
+ * Sets `dst` from `v` through parse_nonneg_int, so "-1" is an error
+ * instead of wrapping to 4294967295 on the cast to uint32_t (i#176).
+ * The first bad value is kept for the error.
+ */
+inline void set_number(BackendArgs& o, std::string_view flag,
+                       const std::string& v, std::uint32_t& dst) {
+    int n = 0;
+    if (parse_nonneg_int(v, n)) {
+        dst = static_cast<std::uint32_t>(n);
+    } else if (o.bad_number_flag.empty()) {
+        o.bad_number_flag = std::string(flag);
+        o.bad_number_value = v;
+    }
+}
+
+/** A flag that takes a value, as "--name VALUE" or "--name=VALUE". */
+struct ValueFlag {
+    std::string_view name;
+    void (*set)(BackendArgs&, const std::string&);
+    /** The value goes to a helper as is, so the space form may take a
+     *  value that starts with "--" (--auth-helper-arg --verbose). */
+    bool raw = false;
+};
+
+/** A flag that takes no value. */
+struct SwitchFlag {
+    std::string_view name;
+    bool BackendArgs::*field;
+};
+
+/** @returns the switch named `name`, or nullptr. */
+inline const SwitchFlag* find_switch_flag(std::string_view name) {
+    static constexpr SwitchFlag kFlags[] = {
+        {"--backends", &BackendArgs::list},
+        {"--archs", &BackendArgs::list_archs},
+        {"--quants", &BackendArgs::list_quants},
+        {"--tokenizers", &BackendArgs::list_tokenizers},
+        {"--capabilities", &BackendArgs::list_capabilities},
+        {"--help", &BackendArgs::help},
+        {"--prefill-f16", &BackendArgs::prefill_f16},
+        {"--speculative", &BackendArgs::speculative},
+        {"--event-loop", &BackendArgs::event_loop},
+        {"--spec-fixed", &BackendArgs::spec_fixed},
+        {"--batch-decode", &BackendArgs::batch_decode},
+        {"--no-batch-prefill", &BackendArgs::no_batch_prefill},
+        {"--timing", &BackendArgs::timing},
+        {"--warmup", &BackendArgs::warmup},
+    };
+    for (const SwitchFlag& f : kFlags) {
+        if (f.name == name) return &f;
+    }
+    return nullptr;
+}
+
+/** @returns the value flag named `name`, or nullptr. */
+inline const ValueFlag* find_value_flag(std::string_view name) {
+    using A = BackendArgs;
+    using S = const std::string&;
+    static constexpr ValueFlag kFlags[] = {
+        {"--backend", [](A& o, S v) { o.choice = v; }},
+        {"--ctx", [](A& o, S v) { set_number(o, "--ctx", v, o.ctx); }},
+        {"--metrics-path", [](A& o, S v) { o.metrics_path = v; }},
+        {"--host",
+         [](A& o, S v) {
+             // "*" binds every interface (kAnyHost).
+             o.host = v == "*" ? std::string() : v;
+         }},
+        {"--auth-helper", [](A& o, S v) { o.auth_helper = {v}; }},
+        {"--auth-helper-arg",
+         [](A& o, S v) { o.auth_helper_args.push_back(v); }, true},
+        {"--max-conns-per-ip",
+         [](A& o, S v) {
+             set_number(o, "--max-conns-per-ip", v, o.max_conns_per_ip);
+         }},
+        {"--tcp-keepalive",
+         [](A& o, S v) {
+             if (!parse_tcp_keepalive(v, o.tcp_keepalive_idle,
+                                      o.tcp_keepalive_intvl,
+                                      o.tcp_keepalive_count) &&
+                 o.bad_number_flag.empty()) {
+                 o.bad_number_flag = "--tcp-keepalive";
+                 o.bad_number_value = v;
+             }
+         }},
+        {"--sse-keepalive",
+         [](A& o, S v) {
+             set_number(o, "--sse-keepalive", v, o.sse_keepalive);
+         }},
+        {"--audio-decoder", [](A& o, S v) { o.audio_decoder = v; }},
+        {"--embedding-model", [](A& o, S v) { o.embedding_model = v; }},
+        {"--rerank-model", [](A& o, S v) { o.rerank_model = v; }},
+        {"--guard", [](A& o, S v) { o.guards.push_back(v); }},
+        {"--guard-model", [](A& o, S v) { o.guard_model = v; }},
+        {"--guard-categories",
+         [](A& o, S v) {
+             o.guard_categories.clear();
+             std::size_t at = 0;
+             while (at <= v.size()) {
+                 const std::size_t comma = v.find(',', at);
+                 const std::string c = v.substr(
+                     at, comma == std::string::npos ? std::string::npos
+                                                    : comma - at);
+                 if (!c.empty()) o.guard_categories.push_back(c);
+                 if (comma == std::string::npos) break;
+                 at = comma + 1;
+             }
+         }},
+        {"--image-classifier", [](A& o, S v) { o.image_classifier = v; }},
+        {"--mmproj", [](A& o, S v) { o.mmproj = v; }},
+        {"--chat-template", [](A& o, S v) { o.chat_template = v; }},
+        {"--max-tokens",
+         [](A& o, S v) { set_number(o, "--max-tokens", v, o.max_tokens); }},
+        {"--audio-max-tokens",
+         [](A& o, S v) {
+             set_number(o, "--audio-max-tokens", v, o.audio_max_tokens);
+         }},
+        {"--image-decoder", [](A& o, S v) { o.image_decoder = v; }},
+        {"--image-model", [](A& o, S v) { o.image_model = v; }},
+        {"--text-encoder", [](A& o, S v) { o.text_encoder = v; }},
+        {"--text-encoder-key-file",
+         [](A& o, S v) { o.text_encoder_key_file = v; }},
+        {"--lora-dir", [](A& o, S v) { o.lora_dir = v; }},
+        {"--register", [](A& o, S v) { o.register_url = v; }},
+        {"--register-as", [](A& o, S v) { o.register_as = v; }},
+        {"--register-key-file", [](A& o, S v) { o.register_key_file = v; }},
+        {"--video-model", [](A& o, S v) { o.video_model = v; }},
+        {"--ffmpeg", [](A& o, S v) { o.ffmpeg = v; }},
+        {"--concurrent",
+         [](A& o, S v) { set_number(o, "--concurrent", v, o.concurrent); }},
+        {"--spec-draft",
+         [](A& o, S v) { set_number(o, "--spec-draft", v, o.spec_draft); }},
+        {"--kv-type",
+         [](A& o, S v) {
+             o.kv_type_name = v;
+             o.kv_type_ok = parse_kv_type(v, o.kv_type);
+             o.kv_type_set = true;
+         }},
+        {"--prefix-cache-dir", [](A& o, S v) { o.prefix_cache_dir = v; }},
+        {"--prefix-cache-helper",
+         [](A& o, S v) { o.prefix_cache_helper = {v}; }},
+        {"--prefix-cache-helper-arg",
+         [](A& o, S v) { o.prefix_cache_helper_args.push_back(v); }, true},
+        {"--prefix-cache-key-file",
+         [](A& o, S v) { o.prefix_cache_key_file = v; }},
+        {"--prefix-cache-disk-mib",
+         [](A& o, S v) {
+             set_number(o, "--prefix-cache-disk-mib", v,
+                        o.prefix_cache_disk_mib);
+         }},
+        {"--device",
+         [](A& o, S v) {
+             set_number(o, "--device", v, o.device);
+             o.device_set = true;
+             o.devices.push_back(o.device);
+         }},
+        {"--engines",
+         [](A& o, S v) { set_number(o, "--engines", v, o.engines); }},
+        {"--remote-experts",
+         [](A& o, S v) { o.remote_experts.push_back(v); }},
+        {"--remote-experts-key-file",
+         [](A& o, S v) { o.remote_experts_key_file = v; }},
+    };
+    for (const ValueFlag& f : kFlags) {
+        if (f.name == name) return &f;
+    }
+    return nullptr;
+}
+
+}  // namespace detail
+
+/**
+ * Parses the flags locus-server and locus-run share (i#1694: strict).
+ * Every value flag takes "--name VALUE" and "--name=VALUE". An argument
+ * that does not start with "--" is positional (so a locus-run prompt
+ * may start with "-"), as is every argument after "--". Refused, with
+ * the first one kept in BackendArgs::error: a "--" flag that names no
+ * flag, a value flag with no value (the space form takes no value that
+ * starts with "--", except for the *-arg flags), and "=VALUE" on a
+ * switch.
+ *
+ * @param argc As main's.
+ * @param argv As main's.
+ * @returns The parsed flags; check `error` and `bad_number_flag` first.
+ */
 inline BackendArgs parse_backend_args(int argc, char** argv) {
     BackendArgs out;
-    // Through parse_nonneg_int, so "-1" is an error instead of wrapping
-    // to 4294967295 on the cast to uint32_t (i#176).
-    const auto number = [&out](std::string_view flag,
-                               const std::string& v, std::uint32_t& dst) {
-        int n = 0;
-        if (parse_nonneg_int(v, n)) {
-            dst = static_cast<std::uint32_t>(n);
-        } else if (out.bad_number_flag.empty()) {
-            out.bad_number_flag = std::string(flag);
-            out.bad_number_value = v;
-        }
+    const auto fail = [&out](std::string msg) {
+        if (out.error.empty()) out.error = std::move(msg);
     };
+    bool options = true;
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
-        if (a == "--backends") {
-            out.list = true;
-        } else if (a == "--archs") {
-            out.list_archs = true;
-        } else if (a == "--quants") {
-            out.list_quants = true;
-        } else if (a == "--tokenizers") {
-            out.list_tokenizers = true;
-        } else if (a == "--capabilities") {
-            out.list_capabilities = true;
-        } else if (a == "--help" || a == "-h") {
-            out.help = true;
-        } else if (a == "--backend" && i + 1 < argc) {
-            out.choice = argv[++i];
-        } else if (a.rfind("--backend=", 0) == 0) {
-            out.choice = std::string(a.substr(10));
-        } else if (a == "--ctx" && i + 1 < argc) {
-            number("--ctx", argv[++i], out.ctx);
-        } else if (a.rfind("--ctx=", 0) == 0) {
-            number("--ctx", std::string(a.substr(6)), out.ctx);
-        } else if (a == "--metrics-path" && i + 1 < argc) {
-            out.metrics_path = argv[++i];
-        } else if (a.rfind("--metrics-path=", 0) == 0) {
-            out.metrics_path = std::string(a.substr(15));
-        } else if (a == "--host" && i + 1 < argc) {
-            out.host = argv[++i];
-            if (out.host == "*") out.host.clear();
-        } else if (a.rfind("--host=", 0) == 0) {
-            out.host = std::string(a.substr(7));
-            if (out.host == "*") out.host.clear();
-        } else if (a == "--auth-helper" && i + 1 < argc) {
-            out.auth_helper = {argv[++i]};
-        } else if (a == "--auth-helper-arg" && i + 1 < argc) {
-            out.auth_helper_args.emplace_back(argv[++i]);
-        } else if (a == "--max-conns-per-ip" && i + 1 < argc) {
-            number("--max-conns-per-ip", argv[++i], out.max_conns_per_ip);
-        } else if (a == "--tcp-keepalive" && i + 1 < argc) {
-            const std::string v = argv[++i];
-            if (!parse_tcp_keepalive(v, out.tcp_keepalive_idle,
-                                     out.tcp_keepalive_intvl,
-                                     out.tcp_keepalive_count) &&
-                out.bad_number_flag.empty()) {
-                out.bad_number_flag = "--tcp-keepalive";
-                out.bad_number_value = v;
+        if (!options || a.rfind("--", 0) != 0) {
+            if (options && a == "-h") {
+                out.help = true;
+            } else {
+                out.positional.emplace_back(a);
             }
-        } else if (a == "--sse-keepalive" && i + 1 < argc) {
-            number("--sse-keepalive", argv[++i], out.sse_keepalive);
-        } else if (a.rfind("--sse-keepalive=", 0) == 0) {
-            number("--sse-keepalive", std::string(a.substr(16)),
-                   out.sse_keepalive);
-        } else if (a == "--audio-decoder" && i + 1 < argc) {
-            out.audio_decoder = argv[++i];
-        } else if (a.rfind("--audio-decoder=", 0) == 0) {
-            out.audio_decoder = std::string(a.substr(16));
-        } else if (a == "--embedding-model" && i + 1 < argc) {
-            out.embedding_model = argv[++i];
-        } else if (a.rfind("--embedding-model=", 0) == 0) {
-            out.embedding_model = std::string(a.substr(18));
-        } else if (a == "--rerank-model" && i + 1 < argc) {
-            out.rerank_model = argv[++i];
-        } else if (a.rfind("--rerank-model=", 0) == 0) {
-            out.rerank_model = std::string(a.substr(15));
-        } else if (a == "--guard" && i + 1 < argc) {
-            out.guards.emplace_back(argv[++i]);
-        } else if (a.rfind("--guard=", 0) == 0) {
-            out.guards.emplace_back(a.substr(8));
-        } else if (a == "--guard-model" && i + 1 < argc) {
-            out.guard_model = argv[++i];
-        } else if (a.rfind("--guard-model=", 0) == 0) {
-            out.guard_model = std::string(a.substr(14));
-        } else if ((a == "--guard-categories" && i + 1 < argc) ||
-                   a.rfind("--guard-categories=", 0) == 0) {
-            const std::string list = a == "--guard-categories"
-                                         ? std::string(argv[++i])
-                                         : std::string(a.substr(19));
-            out.guard_categories.clear();
-            std::size_t at = 0;
-            while (at <= list.size()) {
-                const std::size_t comma = list.find(',', at);
-                const std::string c = list.substr(
-                    at, comma == std::string::npos ? std::string::npos
-                                                   : comma - at);
-                if (!c.empty()) out.guard_categories.push_back(c);
-                if (comma == std::string::npos) break;
-                at = comma + 1;
+            continue;
+        }
+        if (a == "--") {
+            options = false;  // the rest is positional
+            continue;
+        }
+        const std::size_t eq = a.find('=');
+        const std::string_view name = a.substr(0, eq);
+        if (const detail::SwitchFlag* s = detail::find_switch_flag(name)) {
+            if (eq != std::string_view::npos) {
+                fail(std::string(name) + " takes no value");
+            } else {
+                out.*(s->field) = true;
             }
-        } else if (a == "--image-classifier" && i + 1 < argc) {
-            out.image_classifier = argv[++i];
-        } else if (a.rfind("--image-classifier=", 0) == 0) {
-            out.image_classifier = std::string(a.substr(19));
-        } else if (a == "--mmproj" && i + 1 < argc) {
-            out.mmproj = argv[++i];
-        } else if (a.rfind("--mmproj=", 0) == 0) {
-            out.mmproj = std::string(a.substr(9));
-        } else if (a == "--chat-template" && i + 1 < argc) {
-            out.chat_template = argv[++i];
-        } else if (a.rfind("--chat-template=", 0) == 0) {
-            out.chat_template = std::string(a.substr(16));
-        } else if (a == "--max-tokens" && i + 1 < argc) {
-            number("--max-tokens", argv[++i], out.max_tokens);
-        } else if (a.rfind("--max-tokens=", 0) == 0) {
-            number("--max-tokens", std::string(a.substr(13)),
-                   out.max_tokens);
-        } else if (a == "--audio-max-tokens" && i + 1 < argc) {
-            number("--audio-max-tokens", argv[++i], out.audio_max_tokens);
-        } else if (a.rfind("--audio-max-tokens=", 0) == 0) {
-            number("--audio-max-tokens", std::string(a.substr(19)),
-                   out.audio_max_tokens);
-        } else if (a == "--image-decoder" && i + 1 < argc) {
-            out.image_decoder = argv[++i];
-        } else if (a.rfind("--image-decoder=", 0) == 0) {
-            out.image_decoder = std::string(a.substr(16));
-        } else if (a == "--image-model" && i + 1 < argc) {
-            out.image_model = argv[++i];
-        } else if (a.rfind("--image-model=", 0) == 0) {
-            out.image_model = std::string(a.substr(14));
-        } else if (a == "--text-encoder" && i + 1 < argc) {
-            out.text_encoder = argv[++i];
-        } else if (a.rfind("--text-encoder=", 0) == 0) {
-            out.text_encoder = std::string(a.substr(15));
-        } else if (a == "--text-encoder-key-file" && i + 1 < argc) {
-            out.text_encoder_key_file = argv[++i];
-        } else if (a.rfind("--text-encoder-key-file=", 0) == 0) {
-            out.text_encoder_key_file = std::string(a.substr(24));
-        } else if (a == "--lora-dir" && i + 1 < argc) {
-            out.lora_dir = argv[++i];
-        } else if (a.rfind("--lora-dir=", 0) == 0) {
-            out.lora_dir = std::string(a.substr(11));
-        } else if (a == "--register" && i + 1 < argc) {
-            out.register_url = argv[++i];
-        } else if (a == "--register-as" && i + 1 < argc) {
-            out.register_as = argv[++i];
-        } else if (a == "--register-key-file" && i + 1 < argc) {
-            out.register_key_file = argv[++i];
-        } else if (a == "--video-model" && i + 1 < argc) {
-            out.video_model = argv[++i];
-        } else if (a.rfind("--video-model=", 0) == 0) {
-            out.video_model = std::string(a.substr(14));
-        } else if (a == "--ffmpeg" && i + 1 < argc) {
-            out.ffmpeg = argv[++i];
-        } else if (a.rfind("--ffmpeg=", 0) == 0) {
-            out.ffmpeg = std::string(a.substr(9));
-        } else if (a == "--concurrent" && i + 1 < argc) {
-            number("--concurrent", argv[++i], out.concurrent);
-        } else if (a.rfind("--concurrent=", 0) == 0) {
-            number("--concurrent", std::string(a.substr(13)),
-                   out.concurrent);
-        } else if (a == "--prefill-f16") {
-            out.prefill_f16 = true;
-        } else if (a == "--speculative") {
-            out.speculative = true;
-        } else if (a == "--event-loop") {
-            out.event_loop = true;
-        } else if (a == "--spec-draft" && i + 1 < argc) {
-            number("--spec-draft", argv[++i], out.spec_draft);
-        } else if (a.rfind("--spec-draft=", 0) == 0) {
-            number("--spec-draft", std::string(a.substr(13)),
-                   out.spec_draft);
-        } else if (a == "--spec-fixed") {
-            out.spec_fixed = true;
-        } else if ((a == "--kv-type" && i + 1 < argc) ||
-                   a.rfind("--kv-type=", 0) == 0) {
-            out.kv_type_name =
-                a == "--kv-type" ? argv[++i] : std::string(a.substr(10));
-            out.kv_type_ok = parse_kv_type(out.kv_type_name, out.kv_type);
-            out.kv_type_set = true;
-        } else if (a == "--prefix-cache-dir" && i + 1 < argc) {
-            out.prefix_cache_dir = argv[++i];
-        } else if (a.rfind("--prefix-cache-dir=", 0) == 0) {
-            out.prefix_cache_dir = std::string(a.substr(19));
-        } else if (a == "--prefix-cache-helper" && i + 1 < argc) {
-            out.prefix_cache_helper = {argv[++i]};
-        } else if (a == "--prefix-cache-helper-arg" && i + 1 < argc) {
-            out.prefix_cache_helper_args.emplace_back(argv[++i]);
-        } else if (a == "--prefix-cache-key-file" && i + 1 < argc) {
-            out.prefix_cache_key_file = argv[++i];
-        } else if (a == "--prefix-cache-disk-mib" && i + 1 < argc) {
-            number("--prefix-cache-disk-mib", argv[++i],
-                   out.prefix_cache_disk_mib);
-        } else if (a.rfind("--prefix-cache-disk-mib=", 0) == 0) {
-            number("--prefix-cache-disk-mib", std::string(a.substr(24)),
-                   out.prefix_cache_disk_mib);
-        } else if (a == "--device" && i + 1 < argc) {
-            number("--device", argv[++i], out.device);
-            out.device_set = true;
-            out.devices.push_back(out.device);
-        } else if (a.rfind("--device=", 0) == 0) {
-            number("--device", std::string(a.substr(9)), out.device);
-            out.device_set = true;
-            out.devices.push_back(out.device);
-        } else if (a == "--engines" && i + 1 < argc) {
-            number("--engines", argv[++i], out.engines);
-        } else if (a.rfind("--engines=", 0) == 0) {
-            number("--engines", std::string(a.substr(10)), out.engines);
-        } else if (a == "--batch-decode") {
-            out.batch_decode = true;
-        } else if (a == "--no-batch-prefill") {
-            out.no_batch_prefill = true;
-        } else if (a == "--remote-experts" && i + 1 < argc) {
-            out.remote_experts.emplace_back(argv[++i]);
-        } else if (a == "--remote-experts-key-file" && i + 1 < argc) {
-            out.remote_experts_key_file = argv[++i];
-        } else if (a == "--timing") {
-            out.timing = true;
-        } else if (a == "--warmup") {
-            out.warmup = true;
+            continue;
+        }
+        const detail::ValueFlag* f = detail::find_value_flag(name);
+        if (f == nullptr) {
+            fail("unknown flag " + std::string(name));
+            continue;
+        }
+        if (eq != std::string_view::npos) {
+            f->set(out, std::string(a.substr(eq + 1)));
+        } else if (i + 1 < argc &&
+                   (f->raw ||
+                    std::string_view(argv[i + 1]).rfind("--", 0) != 0)) {
+            f->set(out, argv[++i]);
         } else {
-            out.positional.emplace_back(a);
+            fail(std::string(name) + " needs a value");
         }
     }
     if (!out.prefix_cache_helper.empty()) {
@@ -962,6 +972,19 @@ inline BackendArgs parse_backend_args(int argc, char** argv) {
                                out.auth_helper_args.end());
     }
     return out;
+}
+
+/**
+ * @param a The parsed flags.
+ * @param max The positional arguments the tool takes (2 for
+ *     locus-server, 3 for locus-run).
+ * @returns An error naming the first positional argument past `max`,
+ *     or an empty string when there is none (i#1694).
+ */
+inline std::string positional_error(const BackendArgs& a, std::size_t max) {
+    if (a.positional.size() <= max) return {};
+    return "unexpected argument '" + a.positional[max] + "' (at most " +
+           std::to_string(max) + " arguments besides the flags)";
 }
 
 /** @returns what is wrong with the disk prefix tier flags, or an
