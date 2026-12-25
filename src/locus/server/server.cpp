@@ -1115,6 +1115,18 @@ struct VisionChat {
 
 namespace {
 
+/** Releases a sequence's KV blocks when the scope ends, however it
+ *  ends (a forward can throw on a backend fault; i#1743). */
+struct SeqRelease {
+    kv::PagedKvCache& cache;
+    kv::PagedKvCache::Seq& seq;
+    SeqRelease(kv::PagedKvCache& c, kv::PagedKvCache::Seq& s)
+        : cache(c), seq(s) {}
+    SeqRelease(const SeqRelease&) = delete;
+    SeqRelease& operator=(const SeqRelease&) = delete;
+    ~SeqRelease() { cache.release(seq); }
+};
+
 /** An image chat's text turns, for the guard model (the images are
  *  not judged). */
 std::vector<chat::Message> vision_turns(const VisionChat& v) {
@@ -2066,19 +2078,52 @@ void OpenAiServer::auth_event(const char* event,
     auth_->report_event(std::move(ev));
 }
 
+std::pair<std::uint32_t, std::uint32_t> OpenAiServer::embed_cache_usage() {
+    std::lock_guard<std::mutex> lk(embed_mu_);
+    if (!embed_cache_) {
+        return {0, 0};
+    }
+    return {embed_cache_->free_blocks(), embed_cache_->geometry().n_blocks};
+}
+
 std::vector<float> OpenAiServer::embed_text(const std::string& text) {
     std::call_once(embed_once_, [this] {
-        embed_cache_ = std::make_unique<kv::PagedKvCache>(
-            model_.make_cache());
+        auto cache = std::make_unique<kv::PagedKvCache>(
+            model_.make_cache(opt_.embed_cache_blocks));
+        std::lock_guard<std::mutex> lk(embed_mu_);
+        embed_cache_ = std::move(cache);
         embed_ws_ = model_.make_workspace();
     });
     const auto ids = tok_.encode(text, true);
+    const auto n = ids.size();
+    if (n == 0) {
+        throw std::invalid_argument("embedding input is empty");
+    }
+    const std::uint32_t n_ctx = model_.hparams().n_ctx;
+    if (n > n_ctx) {
+        throw std::invalid_argument(
+            "embedding input is " + std::to_string(n) +
+            " tokens; the model takes at most " + std::to_string(n_ctx));
+    }
     std::vector<float> emb(model_.hparams().n_embd);
     {
         std::lock_guard<std::mutex> lk(embed_mu_);
         kv::PagedKvCache::Seq seq;
+        // The guard is the fix (a forward can throw on a backend fault);
+        // the up-front reserve only turns a long input into a clear 400
+        // that takes no block (ensure_capacity is all or nothing). With
+        // the whole input reserved, embed's per-token ensure_capacity(1)
+        // finds the room there and takes no block.
+        const SeqRelease release(*embed_cache_, seq);
+        if (!embed_cache_->ensure_capacity(seq,
+                                           static_cast<std::uint32_t>(n))) {
+            const auto& g = embed_cache_->geometry();
+            throw std::invalid_argument(
+                "embedding input is " + std::to_string(n) +
+                " tokens; the embedding cache holds " +
+                std::to_string(std::size_t{g.n_blocks} * g.block_tokens));
+        }
         model_.embed(ids, *embed_cache_, seq, embed_ws_, emb);
-        embed_cache_->release(seq);
     }
     double norm = 0.0;
     for (float v : emb) {
@@ -2185,11 +2230,7 @@ void OpenAiServer::qwen_vision_chat(bool anthropic, const VisionChat& chat,
             vision_ws_ = model_.make_workspace();
         }
         kv::PagedKvCache::Seq seq;
-        struct Release {
-            kv::PagedKvCache& c;
-            kv::PagedKvCache::Seq& s;
-            ~Release() { c.release(s); }
-        } release{*vision_cache_, seq};
+        const SeqRelease release(*vision_cache_, seq);
         const auto need =
             static_cast<std::uint32_t>(p.ids.size() + chat.max_tokens);
         if (!vision_cache_->ensure_capacity(seq, need)) {
@@ -2315,11 +2356,7 @@ void OpenAiServer::vision_chat(bool anthropic, const VisionChat& chat,
             vision_ws_ = model_.make_workspace();
         }
         kv::PagedKvCache::Seq seq;
-        struct Release {
-            kv::PagedKvCache& c;
-            kv::PagedKvCache::Seq& s;
-            ~Release() { c.release(s); }
-        } release{*vision_cache_, seq};
+        const SeqRelease release(*vision_cache_, seq);
         const auto need =
             static_cast<std::uint32_t>(ids.size() + chat.max_tokens);
         if (!vision_cache_->ensure_capacity(seq, need)) {
@@ -4138,6 +4175,7 @@ void OpenAiServer::install_routes() {
                     }
                     std::vector<float> logits(n_vocab_);
                     kv::PagedKvCache::Seq seq;
+                    const SeqRelease release(*audio_cache_, seq);
                     bool ok = true;
                     // Prompt in chunks through the batched forward where
                     // the backend has one (one token at a time otherwise),
@@ -4194,7 +4232,6 @@ void OpenAiServer::install_routes() {
                         model_.forward(next, *audio_cache_, seq, audio_ws_,
                                        logits, audio_rows_);
                     }
-                    audio_cache_->release(seq);
                     r.t2 = Clock::now();
                     return r;
                 };

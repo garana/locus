@@ -117,6 +117,10 @@ class OpenAiServer {
          * each runs a serialized model forward, so an unbounded array
          * is a CPU-exhaustion vector. Over this gets 400. */
         std::size_t max_embeddings_inputs = 256;
+        /** KV blocks of the chat model's private embedding cache; 0 =
+         * the model default, min(n_ctx, 4096) tokens. A longer input
+         * gets 400. */
+        std::uint32_t embed_cache_blocks = 0;
         /** Path to a dedicated embedding model GGUF (arch "bert",
          * --embedding-model). /v1/models lists it by its file name,
          * and /v1/embeddings uses it unless the
@@ -269,6 +273,14 @@ class OpenAiServer {
 
     /** Stops a running listen loop (thread-safe). */
     void stop();
+
+    /**
+     * Free and total blocks of the chat model's embedding cache (for
+     * tests: a failed embedding must give its blocks back).
+     *
+     * @returns {free, total}, or {0, 0} before the first embedding.
+     */
+    std::pair<std::uint32_t, std::uint32_t> embed_cache_usage();
 
     /**
      * The engine each loaded kind of request runs on, by the same rules
