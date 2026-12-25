@@ -501,8 +501,8 @@ or `cuda` forces the diffusion models' engine (LTX-Video stays on the
 CPU); the start log names the engine and why. `cuda` runs them on the
 CUDA image ops, but it is not the default yet: on a GT 1030 the
 Qwen-Image 2.1 DiT ran 4.6x faster there, yet the whole image ran
-slower, as the VAE's convs fall back to one thread on a full 2 GB card
-(#1659).
+slower, before a full card's VAE convs ran in row tiles (#1659, #1663).
+What runs where on a 2 GB card, with times: docs/HOSTS.md.
 
 Without `--backend` or `LOCUS_BACKEND`, a Mac runs a model on metal
 when metal's whole-token forward takes it (an f32 or f16 KV cache),
