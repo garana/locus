@@ -69,10 +69,11 @@ class HelperConnection {
     };
 
     void reader_loop();
-    /** Writes all bytes, giving up (and marking the connection
-     * broken) if the peer stops draining for longer than `timeout` --
-     * a blocking write would otherwise wedge every caller under
-     * write_mu_ when a helper stalls. */
+    /** Writes all bytes, giving up if the peer stops draining for
+     * longer than `timeout` -- a blocking write would otherwise wedge
+     * every caller under write_mu_ when a helper stalls. The give-up
+     * marks the connection broken only once part of the frame went out
+     * (i#1678). */
     bool write_all(const std::string& bytes,
                    std::chrono::milliseconds timeout);
     void fail_all();

@@ -587,8 +587,12 @@ calling. Reliable agent use therefore needs a capable instruct model.
   allows. `locus-router` takes the same flag, and listens on
   127.0.0.1 unless `--listen` says otherwise. Without a helper,
   anything exposed on a network is unauthenticated; `locus-router`
-  then refuses `--upstream-auth key` off loopback. Give the reference helper
-  its keys in `LOCUS_AUTH_TOKENS` (comma-separated), not as arguments
+  then refuses `--upstream-auth key` off loopback. A helper that exits
+  or breaks is started again (at most once per 100 ms, doubling to 5 s
+  while it keeps failing; each break is logged), and while no helper
+  answers a request gets 503 with `Retry-After: 1`, not 401. A key
+  over 8 KiB is refused without asking the helper. Give the reference
+  helper its keys in `LOCUS_AUTH_TOKENS` (comma-separated), not as arguments
   (`--auth-helper-arg`), which every local user can read in `ps`; it
   names each key's caller `user:N`, N the key's place among the
   distinct keys of that list, so add new keys at the end (removing or

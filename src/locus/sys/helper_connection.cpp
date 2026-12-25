@@ -119,10 +119,15 @@ bool HelperConnection::write_all(const std::string& bytes,
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             // Pipe full: the helper is not draining. Wait (bounded)
             // for it to make room instead of blocking forever under
-            // write_mu_; on timeout fail closed.
+            // write_mu_; on timeout fail closed. A timeout before any
+            // byte of this frame went out fails only this write (the
+            // stream is intact, i#1678); a partial frame would leave
+            // the helper mid-message, so that breaks the connection.
             const auto now = std::chrono::steady_clock::now();
             if (now >= deadline) {
-                fail_all();  // wake any other in-flight waiters too
+                if (off > 0) {
+                    fail_all();  // wake any other in-flight waiters too
+                }
                 return false;
             }
             const auto ms = std::chrono::duration_cast<
@@ -130,9 +135,18 @@ bool HelperConnection::write_all(const std::string& bytes,
                                 .count();
             pollfd pfd{write_fd_, POLLOUT, 0};
             const int pr = ::poll(&pfd, 1, static_cast<int>(ms));
-            if (pr <= 0 ||
+            if (pr < 0 && errno == EINTR) {
+                continue;
+            }
+            if (pr < 0 ||
                 (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-                fail_all();  // timeout or peer gone; wake waiters
+                fail_all();  // peer gone; wake waiters
+                return false;
+            }
+            if (pr == 0) {
+                if (off > 0) {
+                    fail_all();  // a partial frame breaks the stream
+                }
                 return false;
             }
             continue;
