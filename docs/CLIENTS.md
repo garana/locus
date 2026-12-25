@@ -53,6 +53,9 @@ The chat endpoints and `/v1/responses` accept a `tools` list and
 return structured tool calls (OpenAI `tool_calls`, Anthropic
 `tool_use`, Responses `function_call` items), streamed or not.
 The OpenAI paths also support `logprobs` and `usage` accounting.
+A stream that fails part way (a lost device, a full KV pool) ends with
+an error event, not a finish reason: OpenAI `data: {"error": ...}` and
+`[DONE]`, Anthropic `event: error`, Responses `response.failed`.
 Prompt tokens served from the prefix cache, in RAM or (with
 `--prefix-cache-dir DIR`, capped by `--prefix-cache-disk-mib`) on
 disk, count as `usage.prompt_tokens_details.cached_tokens` (Anthropic:

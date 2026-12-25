@@ -2830,6 +2830,10 @@ void OpenAiServer::install_routes() {
             counter("locus_requests_total",
                     "Completion requests accepted.",
                     requests_total_.load());
+            counter("locus_generations_failed_total",
+                    "Generations that ended in an engine failure, "
+                    "streamed or not.",
+                    generations_failed_total_.load());
             if (!guards_.empty()) {
                 const auto per_guard = [&](const char* name,
                                            const char* help, auto get) {
@@ -3215,6 +3219,8 @@ void OpenAiServer::install_routes() {
                 return;
             }
             if (v.status == engine::Status::kFailed) {
+                generations_failed_total_.fetch_add(
+                    1, std::memory_order_relaxed);
                 res.status = 500;
                 res.set_content(
                     make_error(v.error).dump(-1, ' ', false, kLossy),
@@ -3360,6 +3366,21 @@ void OpenAiServer::install_routes() {
                     completion_tokens_total_.fetch_add(
                         v.generated.size(),
                         std::memory_order_relaxed);
+                    if (v.status == engine::Status::kFailed) {
+                        // An error chunk and no finish_reason, so a
+                        // client cannot take the cut reply for a whole
+                        // one (i#1753). Buffered tool text is dropped.
+                        generations_failed_total_.fetch_add(
+                            1, std::memory_order_relaxed);
+                        json err{{"error",
+                                  {{"message", v.error},
+                                   {"type", "server_error"},
+                                   {"code", "server_error"}}}};
+                        payload += "data: " +
+                                   err.dump(-1, ' ', false, kLossy) +
+                                   "\n\ndata: [DONE]\n\n";
+                        return terminal;
+                    }
                     if (buffer_tools) {
                         // Emit the final chat chunk: a tool_calls
                         // delta if the buffered completion parsed as
@@ -3548,6 +3569,8 @@ void OpenAiServer::install_routes() {
                 return;
             }
             if (v.status == engine::Status::kFailed) {
+                generations_failed_total_.fetch_add(
+                    1, std::memory_order_relaxed);
                 res.status = 500;
                 res.set_content(
                     json{{"type", "error"},
@@ -3670,6 +3693,22 @@ void OpenAiServer::install_routes() {
                 const bool terminal =
                     v.status == engine::Status::kDone ||
                     v.status == engine::Status::kFailed;
+                if (terminal && v.status == engine::Status::kFailed) {
+                    // Anthropic ends a failed stream with an error event
+                    // and no message_delta / message_stop (i#1753).
+                    generations_failed_total_.fetch_add(
+                        1, std::memory_order_relaxed);
+                    completion_tokens_total_.fetch_add(
+                        st->emitted, std::memory_order_relaxed);
+                    payload += "event: error\ndata: " +
+                               json{{"type", "error"},
+                                    {"error",
+                                     {{"type", "api_error"},
+                                      {"message", v.error}}}}
+                                   .dump(-1, ' ', false, kLossy) +
+                               "\n\n";
+                    return terminal;
+                }
                 if (terminal) {
                     const bool hit_eos =
                         !v.generated.empty() &&
@@ -5315,8 +5354,8 @@ void OpenAiServer::install_routes() {
         // (cancelling when the client disconnects) and releases first.
         GenReply gr;
         gr.stream = rq_sp->stream;
-        gr.finish = [r, rq_sp, settle](const EngineLoop::View& v,
-                                       http::ServerResponse& res) {
+        gr.finish = [this, r, rq_sp, settle](const EngineLoop::View& v,
+                                             http::ServerResponse& res) {
             if (v.status == engine::Status::kCancelled) {
                 res.status = 499;
                 res.set_content(
@@ -5328,6 +5367,8 @@ void OpenAiServer::install_routes() {
                 return;
             }
             if (v.status == engine::Status::kFailed) {
+                generations_failed_total_.fetch_add(
+                    1, std::memory_order_relaxed);
                 res.status = 500;
                 res.set_content(make_error(v.error).dump(-1, ' ', false, kLossy),
                                 "application/json");
@@ -5373,6 +5414,8 @@ void OpenAiServer::install_routes() {
                                   v.status == engine::Status::kFailed;
             if (terminal) {
                 if (v.status == engine::Status::kFailed) {
+                    generations_failed_total_.fetch_add(
+                        1, std::memory_order_relaxed);
                     payload += st->sse.event(
                         {{"type", "response.failed"},
                          {"response",

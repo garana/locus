@@ -438,6 +438,8 @@ class OpenAiServer {
     std::vector<std::pair<std::string, std::string>> devices_;
     std::atomic<std::uint64_t> prompt_tokens_total_{0};
     std::atomic<std::uint64_t> completion_tokens_total_{0};
+    // Generations that ended kFailed, streamed or not (i#1753).
+    std::atomic<std::uint64_t> generations_failed_total_{0};
 
     // Optional auth (built from Options.auth_helper_argv; null=off).
     auth::WallClock auth_clock_;
