@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "locus/backend/variants.hpp"
 #include "locus/image/dense.hpp"
 #include "locus/image/tensor_read.hpp"
 
@@ -20,6 +21,15 @@ using dense::parallel;
 using dense::rms_norm;
 
 }  // namespace
+
+QwenVision::~QwenVision() {
+    // A moved-from tower has an empty patch_w_ (its buffer moved on).
+    // encode() unpins its weights before it returns, so the page is
+    // free to drop here.
+    if (!patch_w_.empty()) {
+        backend::cuda_evict(patch_mat_);
+    }
+}
 
 QwenVision QwenVision::load(const gguf::GgufFile& g) {
     QwenVision v;
