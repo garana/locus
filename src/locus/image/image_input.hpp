@@ -35,6 +35,25 @@ struct DecodeLimits {
 Rgb8 decode_image(std::span<const std::byte> data,
                   const DecodeLimits& lim = {});
 
+/** A request's decoded pixels, all images together (i#1691): 64 M
+ *  pixels, 192 MB of RGB (four 4096 x 4096 images, five 12 MP photos).
+ *  The models use about 1 M pixels of a reference. */
+inline constexpr std::uint64_t kRequestPixels = 64ull << 20;
+
+/**
+ * Decodes a request's images in order, each under lim, and all of them
+ * under total_pixels: each header is checked against what is left
+ * before its pixel buffer is allocated.
+ *
+ * @param files The encoded files.
+ * @param lim The per-image caps.
+ * @param total_pixels The request's budget of width x height.
+ * @throws std::invalid_argument as decode_image, or past the budget.
+ */
+std::vector<Rgb8> decode_images(
+    std::span<const std::vector<std::byte>> files, const DecodeLimits& lim,
+    std::uint64_t total_pixels = kRequestPixels);
+
 /**
  * The Pillow version whose resize a call matches (i#1553). Pillow 12
  * and earlier run the horizontal pass first; Pillow 13 runs the

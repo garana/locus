@@ -40,7 +40,9 @@ namespace locus::http {
  * Worst-case buffered request memory is worker_threads x
  * limits.max_body_bytes (only a serving worker holds a body; queued
  * connections sit in the kernel). Budget it against the same RAM the
- * KV-cache guard reasons about.
+ * KV-cache guard reasons about. Decoded images add to it: a request
+ * decodes at most image::kRequestPixels (192 MB of RGB), and the
+ * multi-image edit routes decode under the image lock, one at a time.
  *
  * The cost of the pool shape: these bounds stop STALLED clients, not
  * SLOW ones. A client that keeps making progress just above the minimum
