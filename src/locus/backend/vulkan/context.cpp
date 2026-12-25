@@ -3,6 +3,7 @@
 #include "locus/backend/vulkan/mem_fit.hpp"
 #include "locus/backend/gpu_profile.hpp"
 #include "locus/model/expert_metrics.hpp"
+#include "locus/sys/env.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -158,7 +159,7 @@ std::uint32_t VulkanContext::matvec_groups(Kernel k,
 }
 
 bool VulkanContext::profiling() {
-    static const bool on = std::getenv("LOCUS_VK_PROFILE") != nullptr;
+    static const bool on = sys::env_flag("LOCUS_VK_PROFILE", false);
     return on;
 }
 
@@ -1475,8 +1476,7 @@ struct VulkanContext::Impl {
         // and reports an out-of-range SSBO read (e.g. a whole-word
         // Q8_0 read past an under-sized weight buffer) through the
         // debug messenger. Off, and zero cost, by default.
-        const bool validate =
-            std::getenv("LOCUS_VK_VALIDATION") != nullptr;
+        const bool validate = sys::env_flag("LOCUS_VK_VALIDATION", false);
         const VkValidationFeatureEnableEXT gpu_av[] = {
             VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT};
         VkValidationFeaturesEXT vf{};
@@ -1566,7 +1566,7 @@ struct VulkanContext::Impl {
                 if (std::strcmp(e.extensionName,
                                 VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) ==
                         0 &&
-                    std::getenv("LOCUS_VK_NO_IMPORT") == nullptr) {
+                    !sys::env_flag("LOCUS_VK_NO_IMPORT", false)) {
                     import_align = host_import_align(phys);
                     VkPhysicalDeviceProperties pp;
                     vkGetPhysicalDeviceProperties(phys, &pp);
@@ -1586,7 +1586,7 @@ struct VulkanContext::Impl {
             }
             // LOCUS_VK_NO_F16=1 takes the no-shaderFloat16 path on any
             // device (to check the fallback).
-            if (has_f16_ext && std::getenv("LOCUS_VK_NO_F16") == nullptr) {
+            if (has_f16_ext && !sys::env_flag("LOCUS_VK_NO_F16", false)) {
                 // The f16 kernels (--prefill-f16) need shaderFloat16;
                 // without it they are not built and the flag is a
                 // no-op.
@@ -1618,7 +1618,7 @@ struct VulkanContext::Impl {
                 // so skip them; LOCUS_VK_BARRIERS=1 keeps them.
                 moltenvk = dp.driverID == VK_DRIVER_ID_MOLTENVK;
                 serial_dispatch =
-                    moltenvk && std::getenv("LOCUS_VK_BARRIERS") == nullptr;
+                    moltenvk && !sys::env_flag("LOCUS_VK_BARRIERS", false);
                 // NVIDIA's driver fails to import a file mapping
                 // (VK_ERROR_OUT_OF_DEVICE_MEMORY), and after one failed
                 // import every later allocation of the device fails the
@@ -1661,7 +1661,7 @@ struct VulkanContext::Impl {
                 }
             }
             split_memory = !host_is_local && local_heap != ~0u &&
-                           std::getenv("LOCUS_VK_HOST_WEIGHTS") == nullptr;
+                           !sys::env_flag("LOCUS_VK_HOST_WEIGHTS", false);
         }
 
         VkCommandPoolCreateInfo cpi{};
@@ -1783,8 +1783,7 @@ struct VulkanContext::Impl {
         std::size_t spv_bytes = kd.spv_bytes;
         if (kd.alt_spv != nullptr) {
             const bool over = kd.shared_bytes > max_shared_mem;
-            const bool forced =
-                std::getenv("LOCUS_VK_MATMUL_SMALL") != nullptr;
+            const bool forced = sys::env_flag("LOCUS_VK_MATMUL_SMALL", false);
             if (over || forced) {
                 p.small = true;
                 spv = kd.alt_spv;

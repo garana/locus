@@ -12,6 +12,7 @@
 #include "locus/backend/gpu_metrics.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
+#include "locus/sys/env.hpp"
 #include "locus/sys/mmap_file.hpp"
 
 #include <cuda_fp16.h>
@@ -3938,7 +3939,7 @@ class WeightPool {
 
     ~WeightPool() {
         g_pool_alive.store(false);
-        if (std::getenv("LOCUS_MOE_STATS") == nullptr) {
+        if (!sys::env_flag("LOCUS_MOE_STATS", false)) {
             return;
         }
         const std::uint64_t tot = hits_ + misses_;

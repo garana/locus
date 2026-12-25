@@ -25,6 +25,7 @@
 #include "locus/model/moe_stats.hpp"
 #include "locus/model/gguf_load.hpp"
 #include "locus/model/gqa_attend.hpp"
+#include "locus/sys/env.hpp"
 #include "locus/sys/features.hpp"
 #include "locus/sys/meminfo.hpp"
 #include "locus/sys/thread_pool.hpp"
@@ -89,13 +90,7 @@ void check_widths(const Hparams& hp) {
  * LOCUS_NO_READAHEAD=1 opts out of both (A/B benchmarks).
  */
 bool readahead_enabled() {
-    return std::getenv("LOCUS_NO_READAHEAD") == nullptr;
-}
-
-/** @returns env `name` as a number, or `def` when unset or empty. */
-std::uint64_t env_u64(const char* name, std::uint64_t def) {
-    const char* v = std::getenv(name);
-    return v != nullptr && *v != '\0' ? std::strtoull(v, nullptr, 10) : def;
+    return !sys::env_flag("LOCUS_NO_READAHEAD", false);
 }
 
 }  // namespace
@@ -125,7 +120,7 @@ struct MoeHybrid {
     std::atomic<std::uint64_t> hot{0}, cold{0}, promoted{0}, evicted{0};
 
     ~MoeHybrid() {
-        if (cache == nullptr || std::getenv("LOCUS_MOE_STATS") == nullptr) {
+        if (cache == nullptr || !sys::env_flag("LOCUS_MOE_STATS", false)) {
             return;
         }
         const std::uint64_t h = hot.load(), c = cold.load();
@@ -849,7 +844,7 @@ TransformerModel TransformerModel::load(const GgufFile& g,
     // into RAM so per-token streaming is only the routed
     // experts. Policy decision on a small-RAM host, hence the
     // env gate; failures degrade to plain demand paging.
-    if (std::getenv("LOCUS_PIN_STATIC") != nullptr) {
+    if (sys::env_flag("LOCUS_PIN_STATIC", false)) {
         std::size_t locked = 0, failed = 0;
         auto pin_bytes = [&](const void* p, std::size_t n) {
             if (p == nullptr || n == 0) {
@@ -2771,8 +2766,7 @@ constexpr std::uint32_t kSgemmMinTokens = 32;
 
 /** Cached LOCUS_BATCH_DEQUANT toggle (read once). */
 bool batch_dequant_enabled() {
-    static const bool on =
-        std::getenv("LOCUS_BATCH_DEQUANT") != nullptr;
+    static const bool on = sys::env_flag("LOCUS_BATCH_DEQUANT", false);
     return on;
 }
 
@@ -3163,7 +3157,8 @@ MoeHybrid* TransformerModel::moe_hybrid() const {
         }
         const std::uint64_t slots_max =
             static_cast<std::uint64_t>(n_moe) * hp_.n_expert;
-        std::uint64_t slots = env_u64("LOCUS_MOE_HYBRID_SLOTS", UINT64_MAX);
+        std::uint64_t slots =
+            sys::env_u64("LOCUS_MOE_HYBRID_SLOTS", UINT64_MAX);
         if (slots == UINT64_MAX) {
             // Non-expert weights first (the embedding too: an
             // overestimate when it stays on the host).
@@ -3173,7 +3168,7 @@ MoeHybrid* TransformerModel::moe_hybrid() const {
         }
         slots = std::min(slots, slots_max);
         const auto step =
-            static_cast<std::uint32_t>(env_u64("LOCUS_MOE_STEP", 16));
+            static_cast<std::uint32_t>(sys::env_u64("LOCUS_MOE_STEP", 16));
         h->gpu = backend_;
         h->cpu = &backend::best_backend();
         if (h->cpu->ops.self_parallel || !h->cpu->ops.mt_safe) {
@@ -3543,8 +3538,7 @@ void TransformerModel::moe_ffn(const Layer& lay, Workspace& ws,
     // flat -- streamed models stop building memory pressure.
     // file_backed_ gate: DONTNEED on an in-memory (anonymous)
     // image would DISCARD the weights, not just evict them.
-    if (file_backed_ &&
-        std::getenv("LOCUS_WEIGHT_WINDOW") != nullptr) {
+    if (file_backed_ && sys::env_flag("LOCUS_WEIGHT_WINDOW", false)) {
         for (const auto& [e, wgt] : picked) {
             sys::advise_dontneed(lay.gate_exps.expert(e).data,
                                  lay.gate_exps.expert_bytes);
@@ -3840,7 +3834,7 @@ void TransformerModel::moe_ffn_batch(const Layer& lay,
     }
 
     // Weight window on the union (opt-in), after routed use.
-    if (file_backed_ && std::getenv("LOCUS_WEIGHT_WINDOW")) {
+    if (file_backed_ && sys::env_flag("LOCUS_WEIGHT_WINDOW", false)) {
         std::uint32_t prev = UINT32_MAX;
         for (const auto& u : uses) {
             if (u.e == prev) {
