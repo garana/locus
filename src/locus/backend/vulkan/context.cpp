@@ -1352,9 +1352,7 @@ struct VulkanContext::Impl {
      * _test overrides.
      */
     VkDeviceSize stage_cap = [] {
-        const char* mb = std::getenv("LOCUS_VK_STAGE_CAP_MB");
-        const unsigned long long v =
-            mb != nullptr ? std::strtoull(mb, nullptr, 10) : 0;
+        const std::uint64_t v = sys::env_u64("LOCUS_VK_STAGE_CAP_MB", 0);
         return static_cast<VkDeviceSize>(v != 0 ? v : 256) << 20;
     }();
     /** Staging bytes held now (pending and in flight), and their high
