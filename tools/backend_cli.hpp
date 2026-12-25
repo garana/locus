@@ -862,7 +862,15 @@ inline const ValueFlag* find_value_flag(std::string_view name) {
         {"--rerank-model", [](A& o, S v) { o.rerank_model = v; }},
         {"--guard", [](A& o, S v) { o.guards.push_back(v); }},
         {"--trust-caller-from",
-         [](A& o, S v) { o.trust_caller_from.push_back(v); }},
+         [](A& o, S v) {
+             // An empty identity is a request with no credential: never
+             // a trusted router (i#1791).
+             if (!v.empty()) {
+                 o.trust_caller_from.push_back(v);
+             } else if (o.error.empty()) {
+                 o.error = "--trust-caller-from needs a non-empty identity";
+             }
+         }},
         {"--guard-model", [](A& o, S v) { o.guard_model = v; }},
         {"--guard-categories",
          [](A& o, S v) {

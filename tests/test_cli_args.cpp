@@ -153,6 +153,24 @@ TEST_CASE("the guard flags set the guard model and its categories",
     CHECK(c.positional == std::vector<std::string>{"m.gguf"});
 }
 
+// i#1791: --trust-caller-from repeats; an empty value is refused, as it
+// would trust every request that has no credential.
+TEST_CASE("the trust-caller-from flag refuses an empty identity", "[cli]") {
+    std::array<const char*, 5> argv1 = {"prog", "--trust-caller-from",
+                                        "user:1", "--trust-caller-from=r",
+                                        "m.gguf"};
+    auto a = locus_tools::parse_backend_args(
+        static_cast<int>(argv1.size()), const_cast<char**>(argv1.data()));
+    CHECK(a.error.empty());
+    CHECK(a.trust_caller_from == std::vector<std::string>{"user:1", "r"});
+    std::array<const char*, 3> argv2 = {"prog", "--trust-caller-from=",
+                                        "m.gguf"};
+    auto b = locus_tools::parse_backend_args(
+        static_cast<int>(argv2.size()), const_cast<char**>(argv2.data()));
+    CHECK(b.trust_caller_from.empty());
+    CHECK(b.error.find("non-empty") != std::string::npos);
+}
+
 TEST_CASE("the audio-max-tokens flag sets the speech token cap", "[cli]") {
     std::array<const char*, 4> argv1 = {"prog", "--audio-max-tokens",
                                         "350", "m.gguf"};
