@@ -7,7 +7,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <random>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -20,6 +22,7 @@
 #include "locus/backend/variants.hpp"
 #include "locus/backend/vulkan/context.hpp"
 #include "locus/backend/vulkan/q8_layout.hpp"
+#include "locus/kv/kv_quant.hpp"
 #include "locus/sys/mmap_file.hpp"
 
 using locus::backend::vk::Kernel;
@@ -1072,4 +1075,96 @@ TEST_CASE("vulkan reports whether a batch is open or abandoned",
     REQUIRE(ctx.batch_open());
     ctx.end_batch();
     REQUIRE_FALSE(ctx.batch_open());
+}
+
+// i#1763: kv_store_q quantizes as the CPU codec does after i#1756. A
+// row of blocks with a NaN, +inf, -inf, only subnormals, a max of 1e7
+// and of 3e38, then ordinary ones, goes through the shader and through
+// kv_quantize_row: every dequantized value is finite; the inf and the
+// subnormal blocks store zeros; the NaN element stores 0 (Q8) or nibble
+// 8 (Q4); the huge blocks store the largest f16 scale; every value is
+// within one code step of the CPU's (the GPU rounds d through f16 and
+// 1 / d its own way).
+TEST_CASE("vulkan kv_store_q keeps non-finite and huge blocks finite",
+          "[vulkan][kv-quant]") {
+    if (!VulkanContext::available()) {
+        SKIP("no usable Vulkan device / kernels not built");
+    }
+    using locus::kv::KvType;
+    VulkanContext ctx;
+    constexpr std::uint32_t kBlock = 32, kSpecial = 6, kPlain = 4;
+    constexpr std::uint32_t n = kBlock * (kSpecial + kPlain);
+    std::mt19937 rng(1763);
+    std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+    std::vector<float> row(n);
+    for (auto& v : row) v = d(rng);
+    const auto block = [&](std::uint32_t b) { return &row[b * kBlock]; };
+    block(0)[5] = std::nanf("");
+    block(1)[7] = std::numeric_limits<float>::infinity();
+    block(2)[9] = -std::numeric_limits<float>::infinity();
+    for (std::uint32_t i = 0; i < kBlock; ++i) {
+        block(3)[i] = 1e-40f * static_cast<float>(i % 7 + 1);
+        block(4)[i] *= 1e7f;
+        block(5)[i] *= 3e38f;
+    }
+    for (const KvType type : {KvType::kQ8, KvType::kQ4}) {
+        const bool q8 = type == KvType::kQ8;
+        INFO((q8 ? "Q8" : "Q4"));
+        const std::size_t bytes = locus::kv::kv_row_bytes(n, type);
+        const std::size_t blk = bytes / (n / kBlock);
+        std::vector<std::uint8_t> cpu(bytes), gpu(bytes, 0xAA);
+        locus::kv::kv_quantize_row(row.data(), n, cpu.data(), type);
+        auto src = ctx.create_buffer(n * 4);
+        auto pool = ctx.create_buffer((bytes + 3) & ~std::size_t{3});
+        ctx.write_buffer(src, std::as_bytes(std::span(row)));
+        ctx.write_buffer(pool, std::as_bytes(std::span(gpu)));
+        const VulkanContext::Buffer bufs[] = {src, pool};
+        const std::uint32_t push[] = {n, 0u, q8 ? 1u : 2u, 0u};
+        ctx.begin_batch();
+        ctx.dispatch(Kernel::kKvStoreQ, bufs, push, 1);
+        ctx.end_batch();
+        ctx.read_buffer(pool, std::as_writable_bytes(std::span(gpu)));
+        ctx.destroy_buffer(src);
+        ctx.destroy_buffer(pool);
+        std::vector<float> gd(n), cd(n);
+        locus::kv::kv_dequantize_row(gpu.data(), n, gd.data(), type);
+        locus::kv::kv_dequantize_row(cpu.data(), n, cd.data(), type);
+        const auto scale = [&](const std::vector<std::uint8_t>& q,
+                               std::uint32_t b) {
+            std::uint16_t h = 0;
+            std::memcpy(&h, &q[b * blk], 2);
+            return h;
+        };
+        for (std::uint32_t b = 0; b < n / kBlock; ++b) {
+            INFO("block " << b);
+            const float step = std::fabs(locus::backend::f16_to_f32(
+                scale(cpu, b)));
+            for (std::uint32_t i = 0; i < kBlock; ++i) {
+                const std::size_t k = b * kBlock + i;
+                INFO("element " << i);
+                REQUIRE(std::isfinite(gd[k]));
+                CHECK(std::fabs(gd[k] - cd[k]) <= step * 1.01f + 1e-30f);
+            }
+        }
+        // The inf and the subnormal blocks store a zero scale (zeros);
+        // -0 counts (Q4's d = max / -8 of a tiny positive max rounds to
+        // f16 -0, 0x8000, on the CPU and the GPU alike).
+        for (const std::uint32_t b : {1u, 2u, 3u}) {
+            INFO("block " << b);
+            CHECK((scale(gpu, b) & 0x7FFF) == 0);
+            CHECK((scale(cpu, b) & 0x7FFF) == 0);
+        }
+        // The huge blocks store the largest f16 (65504, 0x7BFF) as
+        // their magnitude.
+        for (const std::uint32_t b : {4u, 5u}) {
+            INFO("block " << b);
+            CHECK((scale(gpu, b) & 0x7FFF) == 0x7BFF);
+        }
+        // The NaN element (block 0, element 5) stores the zero code.
+        if (q8) {
+            CHECK(static_cast<std::int8_t>(gpu[0 * blk + 2 + 5]) == 0);
+        } else {
+            CHECK((gpu[0 * blk + 2 + 5] & 0x0F) == 8);
+        }
+    }
 }

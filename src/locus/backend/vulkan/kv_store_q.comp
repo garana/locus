@@ -6,8 +6,16 @@
 // row of up-to-unaligned bytes (Q8 block = 34B, Q4 = 18B) with
 // read-modify-write on the uint view, so parallel invocations
 // could race on shared words -- one thread per row avoids that.
-// Faithful Q8/Q4 (amax/127, max/-8), not bit-identical to the CPU
-// codec; the correctness bar is cosine vs F32-KV.
+// The CPU codec's steps (kv_quant.cpp after i#1756), so the codes
+// match it up to the GPU's float rounding of d (packHalf2x16) and of
+// 1 / d: a NaN element is skipped by the max and stores code 0 /
+// nibble 8, a non-finite scale stores 0, the scale is clamped to f16's
+// range and rounded through it before the codes, and every value is
+// clamped before its cast to int (i#1763). The float tests are bit
+// tests: a driver's fast-math mode may fold isnan / isinf away. Up to
+// one code step apart from the CPU: packHalf2x16 rounds d (and may
+// flush an f16 subnormal) the driver's way, and floor(|t| + 0.5) gives
+// 1 for t = 0.49999997, where std::round gives 0.
 
 layout(local_size_x = 1) in;
 
@@ -33,6 +41,47 @@ void put_scale(uint bidx, float d) {
     put_byte(bidx + 1u, (h >> 8u) & 0xffu);
 }
 
+// True for +-inf and NaN (all exponent bits set).
+bool non_finite(float x) {
+    return (floatBitsToUint(x) & 0x7f800000u) == 0x7f800000u;
+}
+
+// True for NaN only (all exponent bits set, a nonzero mantissa).
+bool is_nan_bits(float x) {
+    return (floatBitsToUint(x) & 0x7fffffffu) > 0x7f800000u;
+}
+
+// The CPU's block_inv: a non-finite d becomes 0; else d is clamped to
+// +-65504 and rounded through f16, the value that is stored; returns
+// 1 / d, or 0 when d is 0 or 1 / d is not finite (d then 0 too).
+float block_inv(inout float d) {
+    if (non_finite(d)) {
+        d = 0.0;
+        return 0.0;
+    }
+    d = unpackHalf2x16(packHalf2x16(vec2(clamp(d, -65504.0, 65504.0),
+                                         0.0))).x;
+    if (d == 0.0) {
+        return 0.0;
+    }
+    float inv = 1.0 / d;
+    if (non_finite(inv)) {
+        d = 0.0;
+        return 0.0;
+    }
+    return inv;
+}
+
+// The CPU's q4_nibble: 8 for a NaN, else v + 8.5 clamped to [0, 15]
+// before the cast.
+int q4_nibble(float v) {
+    float t = v + 8.5;
+    if (is_nan_bits(t)) {
+        return 8;
+    }
+    return int(clamp(t, 0.0, 15.0));
+}
+
 void main() {
     uint nblk = pc.kv_dim / 32u;
     uint blk_bytes = (pc.kv_type == 1u) ? 34u : 18u;
@@ -43,14 +92,23 @@ void main() {
             // Q8: amax/127, 32 signed int8.
             float amax = 0.0;
             for (uint j = 0u; j < 32u; ++j) {
-                amax = max(amax, abs(src[base + j]));
+                float v = src[base + j];
+                if (!is_nan_bits(v) && abs(v) > amax) {
+                    amax = abs(v);
+                }
             }
             float d = amax / 127.0;
-            float id = d != 0.0 ? 1.0 / d : 0.0;
+            float id = block_inv(d);
             put_scale(dst, d);
             for (uint j = 0u; j < 32u; ++j) {
-                int q = int(round(src[base + j] * id));
-                q = clamp(q, -127, 127);
+                float t = src[base + j] * id;
+                int q = 0;  // a NaN stores 0, as on the CPU
+                if (!is_nan_bits(t)) {
+                    // std::round's rule (halves away from zero) on
+                    // every driver; GLSL round() leaves .5 to it.
+                    float r = sign(t) * floor(abs(t) + 0.5);
+                    q = int(clamp(r, -127.0, 127.0));
+                }
                 put_byte(dst + 2u + j, uint(q) & 0xffu);
             }
         } else {
@@ -59,16 +117,17 @@ void main() {
             float amax = 0.0, vmax = 0.0;
             for (uint j = 0u; j < 32u; ++j) {
                 float v = src[base + j];
-                if (abs(v) > amax) { amax = abs(v); vmax = v; }
+                if (!is_nan_bits(v) && abs(v) > amax) {
+                    amax = abs(v);
+                    vmax = v;
+                }
             }
             float d = vmax / -8.0;
-            float id = d != 0.0 ? 1.0 / d : 0.0;
+            float id = block_inv(d);
             put_scale(dst, d);
             for (uint j = 0u; j < 16u; ++j) {
-                int lo = clamp(int(src[base + j] * id + 8.5),
-                               0, 15);
-                int hi = clamp(int(src[base + j + 16u] * id + 8.5),
-                               0, 15);
+                int lo = q4_nibble(src[base + j] * id);
+                int hi = q4_nibble(src[base + j + 16u] * id);
                 put_byte(dst + 2u + j,
                          uint(lo) | (uint(hi) << 4u));
             }
