@@ -2025,9 +2025,11 @@ float* vulkan_alloc_kv(std::size_t n_floats) {
     // in host memory and the forwards decline to the per-op path
     // (i#1673). Binding the pool per layer (offset + range) would make
     // the limit per binding, so a larger pool could stay on the GPU.
+    // Compared as bound: a VK_WHOLE_SIZE binding also covers the
+    // buffer's slack (VulkanContext::bound_bytes, i#1814).
     const std::uint64_t bytes = std::uint64_t{n_floats} * 4;
     const std::uint64_t limit = s.ctx.max_storage_range();
-    if (bytes > limit) {
+    if (VulkanContext::bound_bytes(bytes) > limit) {
         std::fprintf(stderr,
                      "locus: vulkan: the KV pool needs %llu MiB, over "
                      "this device's %llu MiB storage-buffer limit "

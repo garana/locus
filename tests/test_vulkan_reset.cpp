@@ -6,6 +6,7 @@
 
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
+#include "locus/backend/vulkan/context.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/model/transformer.hpp"
 
@@ -93,14 +94,19 @@ TEST_CASE("vulkan_alloc_kv refuses a pool past the storage-buffer limit",
     locus::backend::vulkan_set_max_storage_range_for_test(kLimit);
     const std::size_t base = locus::backend::vulkan_kv_pool_count();
 
-    // The edge: a pool of exactly the limit is kept, one float more is
+    // The edge: the largest pool whose bound range (its bytes plus the
+    // buffer slack, i#1814) is the limit is kept, one float more is
     // refused, with nothing left behind.
-    float* at = locus::backend::vulkan_alloc_kv(kLimit / 4);
+    constexpr std::size_t kEdge =
+        (kLimit - locus::backend::vk::VulkanContext::kBufferSlack) / 4;
+    static_assert(locus::backend::vk::VulkanContext::bound_bytes(kEdge * 4) ==
+                  kLimit);
+    float* at = locus::backend::vulkan_alloc_kv(kEdge);
     REQUIRE(at != nullptr);
     REQUIRE(locus::backend::vulkan_kv_pool_count() == base + 1);
     locus::backend::vulkan_free_kv(at);
     REQUIRE(locus::backend::vulkan_kv_pool_count() == base);
-    REQUIRE(locus::backend::vulkan_alloc_kv(kLimit / 4 + 1) == nullptr);
+    REQUIRE(locus::backend::vulkan_alloc_kv(kEdge + 1) == nullptr);
     REQUIRE(locus::backend::vulkan_kv_pool_count() == base);
 
     // A model whose pool is over the limit gets a host pool (F32 and
