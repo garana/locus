@@ -2110,6 +2110,79 @@ TEST_CASE("a prompt the KV pool cannot hold is a 400 on each endpoint",
     CHECK(ok->status == 200);
 }
 
+// i#1753: a stream the engine fails part way (here its sequence outgrows
+// a 48-token pool with no other request to preempt: "kv pool too small
+// for request") ends with an error event in each API's shape, not with
+// a finish reason that reads as a whole answer.
+TEST_CASE("a stream that fails part way ends with an error event",
+          "[server][e2e]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+
+    locus::server::OpenAiServer::Options opt;
+    opt.engine.n_blocks = 3;  // 48 tokens: admitted, then runs out
+    TestServer ts(model, tok, opt);
+    httplib::Client client("127.0.0.1", ts.port);
+    client.set_read_timeout(30, 0);
+
+    // Sampled with a fixed seed, so the tiny model does not stop at EOS
+    // before the pool is full.
+    const json user =
+        json::array({{{"role", "user"}, {"content", "Tell a story"}}});
+    const json common{{"max_tokens", 200}, {"stream", true},
+                      {"temperature", 0.8}, {"seed", 7}};
+    json completions = common;
+    completions["prompt"] = "Once upon a time";
+    json chat = common;
+    chat["messages"] = user;
+    for (const auto& [path, body] :
+         {std::pair{"/v1/completions", completions},
+          std::pair{"/v1/chat/completions", chat}}) {
+        CAPTURE(path);
+        auto res = client.Post(path, body.dump(), "application/json");
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        const std::string& sse = res->body;
+        // Tokens went out before the failure, and they stay.
+        CHECK(sse.find(R"("choices")") != std::string::npos);
+        const std::size_t err = sse.find(R"(data: {"error")");
+        REQUIRE(err != std::string::npos);
+        CHECK(sse.find("kv pool too small", err) != std::string::npos);
+        CHECK(sse.find("data: [DONE]\n\n", err) != std::string::npos);
+        CHECK(sse.find(R"("finish_reason":"stop")") == std::string::npos);
+        CHECK(sse.find(R"("finish_reason":"length")") == std::string::npos);
+    }
+
+    json messages = common;
+    messages["messages"] = user;
+    auto res = client.Post("/v1/messages", messages.dump(),
+                           "application/json");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const std::string& sse = res->body;
+    CHECK(sse.find("event: content_block_delta") != std::string::npos);
+    const std::size_t err = sse.find("event: error\n");
+    REQUIRE(err != std::string::npos);
+    CHECK(sse.find(R"("type":"api_error")", err) != std::string::npos);
+    CHECK(sse.find("kv pool too small", err) != std::string::npos);
+    CHECK(sse.find("message_stop") == std::string::npos);
+    CHECK(sse.find(R"("stop_reason":"end_turn")") == std::string::npos);
+
+    auto m = client.Get("/metrics");
+    REQUIRE(m);
+    const std::string key = "locus_generations_failed_total";
+    const std::size_t at = m->body.find("\n" + key);
+    REQUIRE(at != std::string::npos);
+    // The value is the line's last field (after any labels).
+    const std::size_t eol = m->body.find('\n', at + 1);
+    const std::string line = m->body.substr(at + 1, eol - at - 1);
+    CHECK(std::stoull(line.substr(line.rfind(' ') + 1)) == 3);
+}
+
 TEST_CASE("prompt caching reports cache-hit usage fields",
           "[server][e2e]") {
     if (!std::filesystem::exists(model_path())) {
