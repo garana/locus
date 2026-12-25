@@ -3758,6 +3758,29 @@ class WeightPool {
         return free_b >= left + bytes + kGemmHeadroom;
     }
 
+    /**
+     * Evicts unpinned pages, least recently used first, until `bytes`
+     * fit in free device memory with kGemmHeadroom to spare, or none is
+     * left to evict (i#1659: a VAE conv's activations on a card the
+     * weights fill). An evicted weight uploads again at its next use.
+     * @returns Whether `bytes` fit now.
+     */
+    bool make_room(std::size_t bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (;;) {
+            std::size_t free_b = 0, total_b = 0;
+            if (!cuda_ok(cudaMemGetInfo(&free_b, &total_b))) {
+                return false;
+            }
+            if (free_b >= bytes + kGemmHeadroom) {
+                return true;
+            }
+            if (!evict_one()) {
+                return false;
+            }
+        }
+    }
+
     /** Frees every resident page and empties the table. For tests:
      *  the pool keys weights by host pointer (valid only while that
      *  buffer is live), so transient test weights whose addresses get
@@ -5176,6 +5199,12 @@ void cuda_pool_set_budget(std::size_t bytes) { pool().set_budget(bytes); }
 
 std::uint64_t cuda_pool_uploaded() { return pool().uploaded(); }
 
+std::size_t cuda_free_bytes() {
+    ensure_device();
+    std::size_t free_b = 0, total_b = 0;
+    return cuda_ok(cudaMemGetInfo(&free_b, &total_b)) ? free_b : 0;
+}
+
 void matvec_cuda_q8k(const Mat& w, std::span<const float> x,
                      std::span<float> out) {
     ensure_device();
@@ -5896,6 +5925,11 @@ bool cuda_dev_finish() {
     // back for the pool between tokens.
     dev_demand().release();
     return ok;
+}
+
+bool cuda_detail::cuda_make_room(std::size_t bytes) {
+    ensure_device();
+    return pool().make_room(bytes);
 }
 
 bool cuda_detail::free_vram_for_kv(int step) {

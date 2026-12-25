@@ -130,6 +130,8 @@ void cuda_pool_set_budget(std::size_t) {}
 
 std::uint64_t cuda_pool_uploaded() { return 0; }
 
+std::size_t cuda_free_bytes() { return 0; }
+
 void conv1d_cuda(std::span<const float> in, std::uint32_t in_ch,
                  std::uint32_t in_len, std::span<const float> weight,
                  std::uint32_t out_ch, std::uint32_t k,
@@ -167,8 +169,9 @@ void conv2d_cuda(std::span<const float> in, std::uint32_t in_ch,
                  std::span<float> out) {
     conv2d_check_args(in, in_ch, in_h, in_w, weight, out_ch, kh, kw, bias,
                       stride, pad, groups, out);
-    conv2d(in, in_ch, in_h, in_w, weight, out_ch, kh, kw, bias, stride, pad,
-           groups, out);
+    // The threaded host conv (i#1659), not the one-core scalar one.
+    conv2d_mt(in, in_ch, in_h, in_w, weight, out_ch, kh, kw, bias, stride,
+              pad, groups, out);
 }
 
 // CudaSeq without CUDA: unusable, so the constructor throws and the

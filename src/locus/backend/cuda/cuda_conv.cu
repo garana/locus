@@ -11,8 +11,10 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 
 namespace locus::backend {
@@ -249,26 +251,35 @@ bool run_snake1d_dev(std::span<float> x, std::uint32_t ch,
 // fuse either (the x86 baseline has no FMA; aarch64 and FMA x86 builds
 // fuse the scalar reference), not just within fp32 rounding.
 
+/**
+ * One tile of output rows [oy0, oy0 + rows) of every output channel, from
+ * a slab of input rows [iy0, iy0 + slab_h) of every input channel (i#1659:
+ * a large conv runs in row tiles that fit a full card). out holds the
+ * tile as [out_ch][rows][out_w], in the slab as [in_ch][slab_h][in_w].
+ * Bounds are checked against the whole image (in_h), so each output sums
+ * the same terms in the same order as the untiled conv.
+ */
 __global__ void conv2d_kernel(const float* in, const float* weight,
                               const float* bias, float* out,
                               std::uint32_t in_h, std::uint32_t in_w,
-                              std::uint32_t out_ch, std::uint32_t out_h,
-                              std::uint32_t out_w, std::uint32_t kh,
-                              std::uint32_t kw, std::uint32_t stride,
-                              std::uint32_t pad, std::uint32_t icg,
-                              std::uint32_t ocg) {
+                              std::uint32_t out_ch, std::uint32_t oy0,
+                              std::uint32_t rows, std::uint32_t out_w,
+                              std::uint32_t iy0, std::uint32_t slab_h,
+                              std::uint32_t kh, std::uint32_t kw,
+                              std::uint32_t stride, std::uint32_t pad,
+                              std::uint32_t icg, std::uint32_t ocg) {
     const std::size_t idx =
         static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const std::size_t oplane = static_cast<std::size_t>(out_h) * out_w;
+    const std::size_t oplane = static_cast<std::size_t>(rows) * out_w;
     if (idx >= out_ch * oplane) {
         return;
     }
     const auto oc = static_cast<std::uint32_t>(idx / oplane);
     const std::size_t rem = idx % oplane;
-    const auto oy = static_cast<std::uint32_t>(rem / out_w);
+    const auto oy = oy0 + static_cast<std::uint32_t>(rem / out_w);
     const auto ox = static_cast<std::uint32_t>(rem % out_w);
     const std::uint32_t ic0 = (oc / ocg) * icg;  // group's first in-ch
-    const std::size_t iplane = static_cast<std::size_t>(in_h) * in_w;
+    const std::size_t iplane = static_cast<std::size_t>(slab_h) * in_w;
     const long long by =
         static_cast<long long>(oy) * stride - static_cast<long long>(pad);
     const long long bx =
@@ -287,7 +298,7 @@ __global__ void conv2d_kernel(const float* in, const float* weight,
                 const long long ix = bx + kx;
                 if (ix >= 0 && ix < static_cast<long long>(in_w)) {
                     acc = __fadd_rn(acc, __fmul_rn(wp[ky * kw + kx],
-                                                   ip[iy * in_w + ix]));
+                                                   ip[(iy - iy0) * in_w + ix]));
                 }
             }
         }
@@ -295,10 +306,15 @@ __global__ void conv2d_kernel(const float* in, const float* weight,
     out[idx] = acc;
 }
 
-/** Uploads in/weight/(bias), runs conv2d_kernel, copies out back. The
- *  caller has run conv2d_check_args, so false means only a device
- *  problem (a grid past the limit, or any CUDA error); the caller then
- *  runs the scalar path. */
+/** Device memory a row-tiled conv leaves free for the rest of the step. */
+constexpr std::size_t kConvHeadroom = std::size_t{64} << 20;
+
+/** Runs conv2d_kernel in row tiles that fit the free device memory
+ *  (making room in the weight pool first), uploading each tile's input
+ *  slab and copying its output rows back. The caller has run
+ *  conv2d_check_args, so false means only a device problem (not even
+ *  one output row fits, a grid past the limit, or a CUDA error); the
+ *  caller then runs the host conv. */
 bool run_conv2d_dev(std::span<const float> in, std::uint32_t in_ch,
                     std::uint32_t in_h, std::uint32_t in_w,
                     std::span<const float> weight, std::uint32_t out_ch,
@@ -315,21 +331,58 @@ bool run_conv2d_dev(std::span<const float> in, std::uint32_t in_ch,
         return true;  // out_ch, out_h or out_w is 0: nothing to compute
     }
     const std::size_t threads = 256;
-    const std::size_t blocks = (out.size() + threads - 1) / threads;
-    if (blocks > 0x7fffffffu) {
-        return false;  // past sm_50's gridDim.x limit (2^31 - 1)
-    }
     // The weight and bias come from the weight pool by host pointer
     // (i#1610), as conv2d_vulkan caches them, so a VAE's convs upload
     // each weight once; one the pool cannot hold is copied for the call.
     const float* dw = cuda_dev_const(weight.data(), weight.size());
     const float* db =
         bias.empty() ? nullptr : cuda_dev_const(bias.data(), bias.size());
+    // Row tiles (i#1659): a tile of r output rows needs the input rows
+    // it reads (its slab, with the kh - 1 row halo) and its output rows.
+    // One tile when the whole conv fits after making room in the pool;
+    // else as many rows as the free memory holds; none fits: the caller
+    // runs the host conv.
+    const auto slab_rows = [&](std::uint32_t r) {
+        return std::min<std::size_t>(in_h, std::size_t{r - 1} * stride + kh);
+    };
+    const auto tile_bytes = [&](std::uint32_t r) {
+        return sizeof(float) * (std::size_t{in_ch} * slab_rows(r) * in_w +
+                                std::size_t{out_ch} * r * out_w);
+    };
+    std::size_t room = 0;
+    if (const char* e = std::getenv("LOCUS_CUDA_CONV_TILE_BYTES")) {
+        room = std::strtoull(e, nullptr, 10);  // tests force small tiles
+    } else if (cuda_make_room(tile_bytes(out_h) +
+                              (dw == nullptr ? weight.size_bytes() : 0))) {
+        room = tile_bytes(out_h);
+    } else {
+        // Less the per-call copies of a weight or bias the pool refused;
+        // a sum past free_b leaves room 0 (the host conv), no wrap.
+        const std::size_t copies =
+            kConvHeadroom + (dw == nullptr ? weight.size_bytes() : 0) +
+            (db == nullptr ? bias.size_bytes() : 0);
+        std::size_t free_b = 0, total_b = 0;
+        if (cuda_ok(cudaMemGetInfo(&free_b, &total_b)) && free_b > copies) {
+            room = free_b - copies;
+        }
+    }
+    std::uint32_t rows = out_h;
+    while (rows > 0 && tile_bytes(rows) > room) {
+        rows = rows > 1 ? rows / 2 : 0;
+    }
+    if (rows == 0) {
+        cuda_dev_finish();
+        return false;
+    }
+    if ((std::size_t{out_ch} * rows * out_w + threads - 1) / threads >
+        0x7fffffffu) {
+        cuda_dev_finish();
+        return false;  // past sm_50's gridDim.x limit (2^31 - 1)
+    }
     DevBuf din, dout, wcopy, bcopy;
-    bool ok = din.alloc(in.size() * sizeof(float)) &&
-              dout.alloc(out.size() * sizeof(float)) &&
-              cuda_ok(cudaMemcpy(din.p, in.data(), in.size() * sizeof(float),
-                                 cudaMemcpyHostToDevice));
+    bool ok = din.alloc(std::size_t{in_ch} * slab_rows(rows) * in_w *
+                        sizeof(float)) &&
+              dout.alloc(std::size_t{out_ch} * rows * out_w * sizeof(float));
     if (ok && dw == nullptr) {
         ok = wcopy.alloc(weight.size() * sizeof(float)) &&
              cuda_ok(cudaMemcpy(wcopy.p, weight.data(),
@@ -344,17 +397,39 @@ bool run_conv2d_dev(std::span<const float> in, std::uint32_t in_ch,
                                 cudaMemcpyHostToDevice));
         db = static_cast<const float*>(bcopy.p);
     }
-    if (ok) {
-        conv2d_kernel<<<static_cast<unsigned>(blocks),
+    const std::size_t fl = sizeof(float);
+    for (std::uint32_t oy0 = 0; ok && oy0 < out_h; oy0 += rows) {
+        const std::uint32_t r = std::min(rows, out_h - oy0);
+        // The input rows this tile reads, clamped to the image (a tile
+        // in the padding may read none: then one row is copied, unused).
+        const long long lo = static_cast<long long>(oy0) * stride - pad;
+        const long long hi =
+            static_cast<long long>(oy0 + r - 1) * stride - pad + kh - 1;
+        const auto iy0 = static_cast<std::uint32_t>(
+            std::clamp<long long>(lo, 0, in_h - 1));
+        const auto iy1 = static_cast<std::uint32_t>(
+            std::clamp<long long>(hi, 0, in_h - 1));
+        const std::uint32_t slab_h = std::max(iy1, iy0) - iy0 + 1;
+        ok = cuda_ok(cudaMemcpy2D(
+            din.p, slab_h * in_w * fl, in.data() + std::size_t{iy0} * in_w,
+            std::size_t{in_h} * in_w * fl, slab_h * in_w * fl, in_ch,
+            cudaMemcpyHostToDevice));
+        if (!ok) {
+            break;
+        }
+        const std::size_t n = std::size_t{out_ch} * r * out_w;
+        conv2d_kernel<<<static_cast<unsigned>((n + threads - 1) / threads),
                         static_cast<unsigned>(threads)>>>(
             static_cast<const float*>(din.p), dw, db,
-            static_cast<float*>(dout.p), in_h, in_w, out_ch, out_h, out_w,
-            kh, kw, stride, pad, icg, ocg);
-        ok = cuda_ok(cudaGetLastError()) && sync_counted() &&
-             cuda_ok(cudaMemcpy(out.data(), dout.p,
-                                out.size() * sizeof(float),
-                                cudaMemcpyDeviceToHost));
+            static_cast<float*>(dout.p), in_h, in_w, out_ch, oy0, r, out_w,
+            iy0, slab_h, kh, kw, stride, pad, icg, ocg);
+        ok = cuda_ok(cudaGetLastError()) &&
+             cuda_ok(cudaMemcpy2D(
+                 out.data() + std::size_t{oy0} * out_w,
+                 std::size_t{out_h} * out_w * fl, dout.p, r * out_w * fl,
+                 r * out_w * fl, out_ch, cudaMemcpyDeviceToHost));
     }
+    ok = sync_counted() && ok;
     cuda_dev_finish();  // after the sync: unpins the weight and bias
     return ok;
 }
@@ -427,8 +502,10 @@ void conv2d_cuda(std::span<const float> in, std::uint32_t in_ch,
         static Fallback& f = fallback(
             "cuda", "cpu", "conv2d device error or unsupported shape");
         f.add();
-        conv2d(in, in_ch, in_h, in_w, weight, out_ch, kh, kw, bias, stride,
-               pad, groups, out);
+        // The threaded host conv (i#1659), as the CPU image path runs:
+        // the scalar one put a VAE's last stage on one core.
+        conv2d_mt(in, in_ch, in_h, in_w, weight, out_ch, kh, kw, bias,
+                  stride, pad, groups, out);
     }
 }
 
