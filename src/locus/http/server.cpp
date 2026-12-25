@@ -826,6 +826,7 @@ void Server::serve_connection(int fd, const std::string& peer_ip,
     int served = 0;
     bool req_in_flight = false;  // bytes of the current request have arrived
     bool head_seen = false;      // this request's head is fully buffered
+    std::size_t head_scan = 0;   // buf searched for CRLFCRLF up to here
     bool continue_done = false;  // 100-continue decided for this request
     clock::time_point head_deadline;  // head phase (flat)
     clock::time_point body_start;     // when the head completed
@@ -853,7 +854,13 @@ void Server::serve_connection(int fd, const std::string& peer_ip,
         // the body is read and before any 100. A reject fills `res`
         // (status AND body) and closes; a parse_head error is left for
         // parse_request below to report identically.
-        if (!head_seen && buf.find("\r\n\r\n") != std::string_view::npos) {
+        // The search resumes 3 bytes back, so an end split across reads
+        // is found, and each byte is searched about once (i#1676).
+        if (!head_seen &&
+            buf.find("\r\n\r\n", head_scan > 3 ? head_scan - 3 : 0) ==
+                std::string_view::npos) {
+            head_scan = buf.size();
+        } else if (!head_seen) {
             head_seen = true;
             body_start = clock::now();
             body_bytes = 0;
@@ -906,6 +913,7 @@ void Server::serve_connection(int fd, const std::string& peer_ip,
             in_flight.stop();
             // Reset per-request state before the next pipelined request.
             head_seen = false;
+            head_scan = 0;  // buf now starts at the next request
             req_in_flight = false;
             continue_done = false;
             body_bytes = 0;
