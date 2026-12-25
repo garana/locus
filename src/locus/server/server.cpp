@@ -2187,8 +2187,9 @@ bool OpenAiServer::authorize(const http::Request& req,
     // X-Locus-Caller, base64 of its identity (i#1791). From anyone else
     // the header is ignored. A bad value from a trusted caller is a
     // 400, never a fallback to the router's own identity, which would
-    // merge every client into one cache scope without notice.
-    if (req.has_header("X-Locus-Caller") &&
+    // merge every client into one cache scope without notice. An empty
+    // identity (no credential) is never trusted, even if listed.
+    if (!identity.empty() && req.has_header("X-Locus-Caller") &&
         std::find(opt_.trust_caller_from.begin(),
                   opt_.trust_caller_from.end(),
                   identity) != opt_.trust_caller_from.end()) {
