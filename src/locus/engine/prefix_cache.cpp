@@ -1,6 +1,8 @@
 #include "locus/engine/prefix_cache.hpp"
 
 #include <algorithm>
+#include <cassert>
+#include <cstdint>
 #include <iterator>
 #include <optional>
 
@@ -42,7 +44,27 @@ PrefixCache::PrefixCache(kv::PagedKvCache& cache,
                          std::uint32_t slots)
     : cache_(cache),
       block_tokens_(cache.geometry().block_tokens),
-      slots_(slots) {}
+      slots_(slots),
+      holders_(cache.total_blocks(), 0),
+      pos_(cache.total_blocks(), 0) {}
+
+void PrefixCache::hold(kv::BlockId b) {
+    if (holders_.at(b)++ == 0) {
+        pos_[b] = static_cast<std::uint32_t>(held_.size());
+        held_.push_back(b);
+    }
+}
+
+void PrefixCache::unhold(kv::BlockId b) {
+    assert(holders_.at(b) > 0);
+    if (--holders_.at(b) == 0) {
+        // Swap-remove: the last held block takes b's place.
+        const kv::BlockId moved = held_.back();
+        held_[pos_[b]] = moved;
+        pos_[moved] = pos_[b];
+        held_.pop_back();
+    }
+}
 
 std::optional<PrefixCache::EntryIt> PrefixCache::find_exact(
     std::span<const tok::TokenId> prompt, std::size_t blocks,
@@ -118,6 +140,7 @@ std::uint32_t PrefixCache::insert(
     e.digest = h;
     for (kv::BlockId b : e.blocks) {
         cache_.retain_block(b);
+        hold(b);
     }
     entries_.push_front(std::move(e));
     index_[h].push_back(entries_.begin());
@@ -149,14 +172,33 @@ void PrefixCache::evict_lru() {
     }
     for (kv::BlockId b : last->blocks) {
         cache_.release_block(b);
+        unhold(b);
     }
     unindex(last);  // while `last` is still valid
     entries_.pop_back();
 }
 
 std::uint32_t PrefixCache::reclaimable() const {
-    // Holders per block across entries; a block is reclaimable when
-    // every one of its refs is an entry's.
+    return reclaimable_at_least(UINT32_MAX);
+}
+
+std::uint32_t PrefixCache::reclaimable_at_least(std::uint32_t n) const {
+    // A block is reclaimable when every one of its refs is an entry's.
+    // held_ lists each block the entries hold once (i#1799).
+    assert(holders_.size() == cache_.total_blocks());
+    std::uint32_t found = 0;
+    for (const kv::BlockId b : held_) {
+        if (found >= n) {
+            break;
+        }
+        if (cache_.block_refs(b) == holders_[b]) {
+            ++found;
+        }
+    }
+    return found;
+}
+
+std::uint32_t PrefixCache::reclaimable_by_map_for_test() const {
     std::unordered_map<kv::BlockId, std::uint32_t> holders;
     for (const Entry& e : entries_) {
         for (const kv::BlockId b : e.blocks) {
@@ -178,7 +220,8 @@ std::uint32_t PrefixCache::evict_until_free(std::uint32_t need) {
     }
     // i#1747: eviction frees only blocks no sequence holds; when even
     // emptying the cache cannot reach `need`, keep every entry.
-    if (std::uint64_t{cache_.free_blocks()} + reclaimable() < need) {
+    const std::uint32_t short_by = need - cache_.free_blocks();
+    if (reclaimable_at_least(short_by) < short_by) {
         return 0;
     }
     std::uint32_t freed = 0;

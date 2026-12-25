@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cstdint>
 #include <list>
 #include <random>
@@ -281,4 +282,102 @@ TEST_CASE("PrefixCache index survives evict and re-insert",
     cache.release(sa);
     CHECK(pc.evict_until_free(cache.free_blocks() + 1) == 1);
     REQUIRE(pc.match(a).empty());
+}
+
+// i#1799: reclaimable() walks a held-block list kept by insert and
+// eviction (no map per call). Over a random run of inserts, evictions,
+// sequences that come and go, and nested prefixes, it equals the old
+// map count after every step, reclaimable_at_least stops at its target,
+// and evicting every entry leaves no holder behind.
+TEST_CASE("PrefixCache reclaimable equals the map count over random steps",
+          "[prefix]") {
+    PagedKvCache::Geometry g = geom();
+    g.n_blocks = 64;
+    PagedKvCache cache(g);
+    PrefixCache pc(cache, /*slots=*/12);
+    std::mt19937 rng(1799);
+    std::vector<PagedKvCache::Seq> live;
+    for (int step = 0; step < 2000; ++step) {
+        const int op = static_cast<int>(rng() % 4);
+        if (op == 0 && live.size() < 6) {
+            // A sequence of 1 to 4 blocks, its prompt cached (and a
+            // nested shorter prefix, sharing its leading blocks).
+            PagedKvCache::Seq s;
+            const std::uint32_t nb = 1 + rng() % 4;
+            if (cache.ensure_capacity(s, nb * 4)) {
+                std::vector<TokenId> p(nb * 4);
+                for (auto& t : p) t = static_cast<TokenId>(rng() % 5);
+                pc.insert(p, s.blocks);
+                if (nb > 1) {
+                    p.resize((nb - 1) * 4);
+                    pc.insert(p, s.blocks);
+                }
+                live.push_back(std::move(s));
+            }
+        } else if (op == 1 && !live.empty()) {
+            // A sequence ends: only the cache holds its blocks then.
+            const std::size_t i = rng() % live.size();
+            cache.release(live[i]);
+            live.erase(live.begin() + static_cast<std::ptrdiff_t>(i));
+        } else if (op == 2) {
+            pc.evict_until_free(1 + rng() % 16);
+        } else {
+            std::vector<TokenId> q(4 * (1 + rng() % 4));
+            for (auto& t : q) t = static_cast<TokenId>(rng() % 5);
+            pc.match(q);
+        }
+        const std::uint32_t want = pc.reclaimable_by_map_for_test();
+        INFO("step " << step);
+        REQUIRE(pc.reclaimable() == want);
+        REQUIRE(pc.reclaimable_at_least(want / 2) == want / 2);
+    }
+    for (auto& s : live) cache.release(s);
+    pc.evict_until_free(g.n_blocks);
+    REQUIRE(cache.free_blocks() == g.n_blocks);
+    for (locus::kv::BlockId b = 0; b < g.n_blocks; ++b) {
+        REQUIRE(pc.holders_for_test(b) == 0);
+    }
+    CHECK(pc.reclaimable() == 0);
+}
+
+// i#1799 timing (hidden): reclaimable() against the old map count, for
+// many long entries and for a big pool with a small cache.
+TEST_CASE("PrefixCache reclaimable timing", "[.][bench][prefix]") {
+    struct Shape {
+        const char* name;
+        std::uint32_t n_blocks, entries, blocks_each;
+    };
+    const Shape shapes[] = {{"64 x 2048 in 131072", 131072, 64, 2048},
+                            {"4 x 64 in 65536", 65536, 4, 64}};
+    for (const Shape& sh : shapes) {
+        PagedKvCache::Geometry g = geom();
+        g.kv_dim = 1;
+        g.n_blocks = sh.n_blocks;
+        PagedKvCache cache(g);
+        PrefixCache pc(cache, sh.entries);
+        for (std::uint32_t e = 0; e < sh.entries; ++e) {
+            PagedKvCache::Seq s;
+            REQUIRE(cache.ensure_capacity(s, sh.blocks_each * 4));
+            std::vector<TokenId> p(sh.blocks_each * 4,
+                                   static_cast<TokenId>(e + 1));
+            pc.insert(p, s.blocks);
+            cache.release(s);
+        }
+        const auto time = [](auto&& f) {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::uint64_t sum = 0;
+            for (int i = 0; i < 200; ++i) sum += f();
+            const double us = std::chrono::duration<double, std::micro>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count() /
+                              200;
+            return std::pair{us, sum};
+        };
+        const auto [after, a] = time([&] { return pc.reclaimable(); });
+        const auto [before, b] =
+            time([&] { return pc.reclaimable_by_map_for_test(); });
+        CHECK(a == b);
+        WARN(sh.name << ": map " << before << " us, held list " << after
+                     << " us a call");
+    }
 }
