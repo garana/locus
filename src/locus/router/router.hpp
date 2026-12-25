@@ -20,6 +20,7 @@
 #include "locus/http/server.hpp"
 #include "locus/pipeline/mdns.hpp"
 #include "locus/pipeline/resolver.hpp"
+#include "locus/sys/net.hpp"
 
 namespace locus::router {
 
@@ -182,6 +183,10 @@ struct RouterConfig {
      * is off (404), since anyone who could register could take the
      * router's traffic. */
     std::vector<std::string> register_keys;
+    /** Refuse an instance or guard host that is not a host name or IP
+     *  literal (sys::valid_host, i#1698). Tests turn it off to reach
+     *  the /metrics label escape with such a host. */
+    bool check_hosts = true;
     /** How often /v1/models is fetched from each instance. */
     int refresh_ms = 10000;
     /** Load bound: an instance with more requests in flight than this
@@ -365,6 +370,11 @@ class Router {
      *  when no source lists it. Takes mu_. */
     void merge_listing(const std::string& name,
                        const std::vector<std::pair<std::string, int>>& targets);
+    /** @returns Whether `host` may join the table: sys::valid_host, or
+     *  any host when RouterConfig::check_hosts is off. */
+    bool host_ok(const std::string& host) const {
+        return !cfg_.check_hosts || sys::valid_host(host);
+    }
 
     /** One "scan:CIDR:PORT" entry. */
     struct ScanSpec {

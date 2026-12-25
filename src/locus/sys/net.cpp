@@ -13,7 +13,9 @@
 #include <linux/filter.h>
 #endif
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -21,6 +23,7 @@
 #include <cstring>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace locus::sys {
@@ -286,6 +289,51 @@ bool parse_hostport(const std::string& s, std::string& host, int& port) {
     }
     port = static_cast<int>(v);
     return true;
+}
+
+bool valid_host(std::string_view host) {
+    const auto word = [](std::string_view s, bool dots) {
+        return std::all_of(s.begin(), s.end(), [dots](char c) {
+            const auto u = static_cast<unsigned char>(c);
+            return std::isalnum(u) != 0 || c == '_' || c == '-' ||
+                   (dots && c == '.');
+        });
+    };
+    if (host.empty() || host.size() > 253 + 1) {
+        return false;
+    }
+    if (host.find(':') != std::string_view::npos) {
+        // An IPv6 literal, and its zone for a link-local address.
+        const std::size_t pct = host.find('%');
+        if (pct != std::string_view::npos) {
+            const std::string_view zone = host.substr(pct + 1);
+            if (zone.empty() || !word(zone, true)) return false;
+        }
+        const std::string addr(host.substr(0, pct));
+        in6_addr a6;
+        return ::inet_pton(AF_INET6, addr.c_str(), &a6) == 1;
+    }
+    const std::string s(host);
+    in_addr a4;
+    if (::inet_pton(AF_INET, s.c_str(), &a4) == 1) {
+        return true;
+    }
+    std::string_view name = host;
+    if (name.back() == '.') name.remove_suffix(1);  // a rooted name
+    if (name.empty() || name.size() > 253) {
+        return false;
+    }
+    std::size_t at = 0;
+    for (;;) {
+        const std::size_t dot = name.find('.', at);
+        const std::string_view label = name.substr(
+            at, dot == std::string_view::npos ? dot : dot - at);
+        if (label.empty() || label.size() > 63 || !word(label, false)) {
+            return false;
+        }
+        if (dot == std::string_view::npos) return true;
+        at = dot + 1;
+    }
 }
 
 int listen_on(const std::string& host, int port, int* out_port) {

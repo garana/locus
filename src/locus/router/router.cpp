@@ -12,6 +12,7 @@
 
 #include "json.hpp"
 #include "locus/http/json_body.hpp"
+#include "locus/http/metrics_text.hpp"
 #include "locus/pipeline/net.hpp"
 #include "locus/sys/helper_spawn.hpp"
 
@@ -344,7 +345,7 @@ Router::Router(RouterConfig cfg)
         }
         Instance in;
         if (!pipeline::parse_hostport(s, in.host, in.port) ||
-            in.host.empty() || in.port <= 0) {
+            in.host.empty() || in.port <= 0 || !host_ok(in.host)) {
             throw std::invalid_argument("bad instance address: " + s);
         }
         if (inst_.size() == kMaxInstances) {
@@ -366,7 +367,7 @@ Router::Router(RouterConfig cfg)
         std::string host;
         int port = 0;
         if (!pipeline::parse_hostport(g, host, port) || host.empty() ||
-            port <= 0) {
+            port <= 0 || !host_ok(host)) {
             throw std::invalid_argument("bad guard address: " + g +
                                         " (host:port or srv:NAME)");
         }
@@ -634,6 +635,15 @@ void Router::merge_listing(
         if (in.gone) in.healthy = false;
     }
     for (const auto& [host, port] : targets) {
+        if (!host_ok(host)) {
+            // An mDNS SRV target may hold any bytes (i#1698).
+            std::fprintf(stderr,
+                         "locus-router: %s lists a host that is not a host "
+                         "name or IP (\"%s\"); left out\n",
+                         name.c_str(),
+                         http::MetricsText::escape(host).c_str());
+            continue;
+        }
         const bool known = std::any_of(
             inst_.begin(), inst_.end(), [&](const Instance& in) {
                 return in.host == host && in.port == port;
@@ -974,8 +984,9 @@ void Router::metrics(http::ServerResponse& res) const {
         out += std::string("# HELP ") + name + " " + help + "\n";
         out += std::string("# TYPE ") + name + " " + type + "\n";
         for (std::size_t i = 0; i < inst.size(); ++i) {
-            out += std::string(name) + "{instance=\"" + inst[i].first +
-                   "\"} " + value(i) + "\n";
+            out += std::string(name) + "{instance=\"" +
+                   http::MetricsText::escape(inst[i].first) + "\"} " +
+                   value(i) + "\n";
         }
     };
     const auto u = [](std::uint64_t v) { return std::to_string(v); };
@@ -1019,7 +1030,8 @@ void Router::metrics(http::ServerResponse& res) const {
                 out += std::string("# HELP ") + name + " " + help + "\n";
                 out += std::string("# TYPE ") + name + " counter\n";
                 for (const auto& [key, st] : gstats_) {
-                    out += std::string(name) + "{guard=\"" + key + "\"} " +
+                    out += std::string(name) + "{guard=\"" +
+                           http::MetricsText::escape(key) + "\"} " +
                            value(*st) + "\n";
                 }
             };
@@ -1100,6 +1112,11 @@ void Router::registration(const http::Request& req,
                                   want.host, want.port) ||
         want.host.empty() || want.port <= 0) {
         fail(400, "address must be HOST:PORT", "invalid_request_error");
+        return;
+    }
+    if (!host_ok(want.host)) {
+        fail(400, "address host is not a valid host name or IP",
+             "invalid_request_error");
         return;
     }
     int ttl = 30;

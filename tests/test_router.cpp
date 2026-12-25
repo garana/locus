@@ -24,6 +24,7 @@
 #include "locus/http/server.hpp"
 #include "locus/model/transformer.hpp"
 #include "locus/pipeline/net.hpp"
+#include "locus/sys/net.hpp"
 #include "locus/router/router.hpp"
 #include "locus/server/server.hpp"
 #include "locus/tok/tokenizer.hpp"
@@ -1309,6 +1310,104 @@ TEST_CASE("router: a bad instance address is refused", "[router]") {
     RouterConfig cfg;
     cfg.instances = {"no-port"};
     CHECK_THROWS(Router(cfg));
+}
+
+// i#1698: an mDNS SRV target keeps any bytes and, with no address
+// record, became the host; /metrics wrote it raw into its labels, so a
+// LAN host could forge series. Hosts are checked where they join, and
+// the labels are escaped.
+TEST_CASE("router: a host that is not a name or IP is kept out",
+          "[router]") {
+    using locus::sys::valid_host;
+    for (const char* ok :
+         {"a.local", "a.local.", "my_host.local", "localhost", "10.0.0.5",
+          "::1", "fe80::1%eth0", "fe80::1%en0.5", "x-1.y_2.z"}) {
+        INFO(ok);
+        CHECK(valid_host(ok));
+    }
+    const std::string label64(64, 'a');
+    std::string long_name;
+    while (long_name.size() < 254) long_name += "abc.";
+    long_name.pop_back();
+    for (const std::string& bad :
+         {std::string(), std::string("a..b"), std::string(".a"),
+          std::string("a.local.."), std::string("a b"), std::string("x\"y"),
+          std::string("a\\b"), std::string("a\nb"), label64,
+          long_name, std::string("fe80::1%"), std::string("fe80::1%e\""),
+          std::string("1:2"), std::string("10.0.0.5:1")}) {
+        INFO(bad);
+        CHECK_FALSE(valid_host(bad));
+    }
+
+    SECTION("a static instance or guard is refused at start") {
+        RouterConfig c;
+        c.instances = {"x\"y:8080"};
+        CHECK_THROWS(Router(c));
+        RouterConfig g;
+        g.guards = {"x\"y:8080"};
+        CHECK_THROWS(Router(g));
+        // A bracketed IPv6 literal reaches the check without brackets.
+        RouterConfig v6;
+        v6.instances = {"[::1]:1", "[fe80::1%lo0]:1"};
+        CHECK_NOTHROW(Router(v6));
+    }
+
+    SECTION("an mdns target is left out, a registration gets 400") {
+        using locus::pipeline::SrvTarget;
+        FakeInstance a("A", {"text"}, "m");
+        const std::string forged =
+            "x\"} 0\nlocus_router_instance_up{instance=\"10.0.0.5:8080";
+        RouterConfig cfg;
+        cfg.register_keys = {"k1"};
+        cfg.mdns_lookup = [&](const std::string&) {
+            return std::vector<SrvTarget>{{"127.0.0.1", a.port, 0, 0},
+                                          {forged, 8080, 0, 0}};
+        };
+        RouterFixture rf({"mdns:_locus._tcp"}, cfg);
+        Client c("127.0.0.1", rf.port);
+        const auto r = c.send(ClientRequest{
+            "POST", "/locus/register", {{"Authorization", "Bearer k1"}},
+            json{{"address", "x\"y:8080"}}.dump()});
+        CHECK(r.head.status == 400);
+        const std::string text =
+            Client("127.0.0.1", rf.port)
+                .send(ClientRequest{"GET", "/metrics", {}, ""})
+                .body;
+        CHECK(text.find("10.0.0.5") == std::string::npos);
+        CHECK(text.find("x\\\"") == std::string::npos);
+        CHECK(text.find("{instance=\"" + a.addr() + "\"} ") !=
+              std::string::npos);
+    }
+
+    SECTION("with the check off, /metrics escapes the label") {
+        RouterConfig cfg;
+        cfg.check_hosts = false;
+        RouterFixture rf({"q\"\\\nx:1"}, cfg);
+        const std::string text =
+            Client("127.0.0.1", rf.port)
+                .send(ClientRequest{"GET", "/metrics", {}, ""})
+                .body;
+        CHECK(text.find("locus_router_instance_up{instance=\"q\\\"\\\\\\nx:1\"}"
+                        " 0\n") != std::string::npos);
+        // Every line is a comment or name{label="value"} value, with no
+        // raw quote inside the value.
+        std::size_t at = 0;
+        while (at < text.size()) {
+            const std::size_t nl = text.find('\n', at);
+            const std::string line = text.substr(at, nl - at);
+            at = nl == std::string::npos ? text.size() : nl + 1;
+            if (line.empty() || line[0] == '#') continue;
+            INFO(line);
+            const std::size_t open = line.find("=\"");
+            REQUIRE(open != std::string::npos);
+            std::size_t i = open + 2;
+            while (i < line.size() && line[i] != '"') {
+                i += line[i] == '\\' ? 2 : 1;
+            }
+            REQUIRE(i + 2 < line.size());
+            CHECK(line.compare(i, 3, "\"} ") == 0);
+        }
+    }
 }
 
 TEST_CASE("router: in front of a real locus-server", "[router][e2e]") {
