@@ -50,7 +50,7 @@ class DiskPrefixWorker {
      * backlog cap would be passed.
      */
     bool write(std::vector<tok::TokenId> tokens, std::uint32_t n_blocks,
-               std::vector<std::uint8_t> bytes);
+               std::vector<std::uint8_t> bytes, std::uint64_t scope = 0);
 
     /** @returns true when a write of `bytes` fits the backlog cap now
      *  (so a caller can skip copying the bytes). */
@@ -62,7 +62,8 @@ class DiskPrefixWorker {
      *     DiskPrefixStore::find, what a read of `tokens` can get now
      *     (i#675).
      */
-    std::uint32_t queued_blocks(std::span<const tok::TokenId> tokens) const;
+    std::uint32_t queued_blocks(std::span<const tok::TokenId> tokens,
+                                std::uint64_t scope = 0) const;
 
     /**
      * Queues a read of `n_blocks` blocks of `tokens` into `dst`, one
@@ -72,7 +73,8 @@ class DiskPrefixWorker {
      * finishes before the read runs.
      */
     void read(std::uint64_t id, std::vector<tok::TokenId> tokens,
-              std::uint32_t n_blocks, std::vector<std::uint8_t*> dst);
+              std::uint32_t n_blocks, std::vector<std::uint8_t*> dst,
+              std::uint64_t scope = 0);
 
     /** @returns the reads finished since the last call. */
     std::vector<Done> take_done();
@@ -89,6 +91,7 @@ class DiskPrefixWorker {
         std::uint64_t id = 0;
         std::vector<tok::TokenId> tokens;
         std::uint32_t n_blocks = 0;
+        std::uint64_t scope = 0;  // the request's prefix scope (i#1748)
         std::vector<std::uint8_t*> dst;
         std::vector<std::uint8_t> bytes;
     };

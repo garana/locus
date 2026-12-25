@@ -245,13 +245,13 @@ std::uint64_t EngineLoop::submit(
     std::vector<tok::TokenId> prompt, std::uint32_t max_new_tokens,
     model::SamplingParams sampling, std::uint64_t seed,
     std::unique_ptr<model::TokenConstraint> constraint,
-    engine::LogprobsOpt logprobs) {
+    engine::LogprobsOpt logprobs, std::uint64_t scope) {
     std::uint64_t id;
     {
         auto lk = lock_turn();
         id = engine_.submit(std::move(prompt), max_new_tokens,
                             sampling, seed, std::move(constraint),
-                            logprobs);
+                            logprobs, scope);
     }
     wake();
     return id;

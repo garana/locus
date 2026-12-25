@@ -99,7 +99,7 @@ std::uint64_t EngineGroup::submit(
     std::vector<tok::TokenId> prompt, std::uint32_t max_new_tokens,
     model::SamplingParams sampling, std::uint64_t seed,
     std::unique_ptr<model::TokenConstraint> constraint,
-    engine::LogprobsOpt logprobs) {
+    engine::LogprobsOpt logprobs, std::uint64_t scope) {
     std::size_t e = 0;
     {
         std::lock_guard<std::mutex> lk(live_mu_);
@@ -117,7 +117,12 @@ std::uint64_t EngineGroup::submit(
         // longest match, not the first block: chat prompts mostly share
         // their template's opening block.
         if (loops_.size() > 1 && prompt.size() >= kPrefixKeyTokens) {
-            const std::vector<std::uint64_t> keys = prefix_keys(prompt);
+            std::vector<std::uint64_t> keys = prefix_keys(prompt);
+            // Scoped (i#1748): one client's prompts do not steer
+            // another's routing; scope 0 keeps the plain keys.
+            for (std::uint64_t& k : keys) {
+                k ^= scope * 0x9e3779b97f4a7c15ull;
+            }
             for (auto k = keys.rbegin(); k != keys.rend(); ++k) {
                 const auto it = last_engine_.find(*k);
                 if (it != last_engine_.end()) {
@@ -140,7 +145,7 @@ std::uint64_t EngineGroup::submit(
     try {
         local = loops_[e]->submit(std::move(prompt), max_new_tokens,
                                   sampling, seed, std::move(constraint),
-                                  logprobs);
+                                  logprobs, scope);
     } catch (...) {
         // Not submitted: it must not count toward the engine's load.
         std::lock_guard<std::mutex> lk(live_mu_);

@@ -865,7 +865,12 @@ guarding the default path.
   token to recompute the last logits. Lookup is indexed by a 64-bit
   digest of each block boundary, so it costs O(prompt); the token
   sequence stays the verified key, so a collision never returns a
-  wrong prefix. A disk tier (`--prefix-cache-dir`, i#416) keeps one
+  wrong prefix. Keys carry a scope (i#1748): a hash of the caller's
+  auth identity by default (`--prefix-cache-scope identity`), so a
+  caller cannot learn from its cached tokens what another sent; 0 is
+  the shared scope (auth off, a helper with no identities, `global`),
+  which keeps the digests and file names of unscoped keys. A disk
+  tier (`--prefix-cache-dir`, i#416) keeps one
   file per prefix with the full key (the model's GGUF header, size and
   mtime, the backend and device, a digest of what computes KV
   (cmake/compute_digest.cmake over every source under src/locus,
@@ -886,7 +891,8 @@ guarding the default path.
   GEMM or the tile kernels, both picked from the free VRAM at load; a
   full card can turn the GEMM off and on, or drop the KV mirror, during
   a run, and the engine then stops using the tier for that run, i#1410),
-  the tokens and a checksum per block, so a mismatch
+  the tokens (then a nonzero scope, which also salts the file name)
+  and a checksum per block, so a mismatch
   or a torn file reads as a miss; a byte cap evicts the least recently
   used file. The checksums catch damage, not tampering, so the
   directory must be the server user's own and not group- or

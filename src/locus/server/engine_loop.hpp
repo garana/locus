@@ -84,7 +84,7 @@ class EngineLoop {
         std::uint32_t max_new_tokens,
         model::SamplingParams sampling = {}, std::uint64_t seed = 0,
         std::unique_ptr<model::TokenConstraint> constraint = nullptr,
-        engine::LogprobsOpt logprobs = {});
+        engine::LogprobsOpt logprobs = {}, std::uint64_t scope = 0);
 
     /** @returns A snapshot of the request's current state. */
     View view(std::uint64_t id);

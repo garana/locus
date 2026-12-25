@@ -140,6 +140,38 @@ TEST_CASE("DiskPrefixStore reads back what it wrote and after a reopen",
     }
 }
 
+// i#1748: a file written under a scope is found and read only under that
+// scope, also after a restart; scope 0 keeps the unscoped name and
+// layout (so files written before scopes stay valid). A scope-7 file
+// renamed to scope 8's name still misses: the scope is in the header,
+// not only in the name.
+TEST_CASE("DiskPrefixStore: a file belongs to one scope",
+          "[disk_prefix]") {
+    DirGuard g{temp_dir("locus-dps-scope")};
+    const auto in = blocks(3, 9);
+    {
+        DiskPrefixStore s(g.dir, key(), kBlockBytes, 1 << 20);
+        CHECK(s.path_for(kPrompt, 3, 0) == s.path_for(kPrompt, 3));
+        CHECK(s.path_for(kPrompt, 3, 7) != s.path_for(kPrompt, 3));
+        REQUIRE(s.write(kPrompt, 3, srcs(in), 7));
+        CHECK(s.find(kPrompt, 7) == 3);
+        CHECK(s.find(kPrompt, 8) == 0);
+        CHECK(s.find(kPrompt) == 0);
+    }
+    DiskPrefixStore s(g.dir, key(), kBlockBytes, 1 << 20);  // a restart
+    CHECK(s.find(kPrompt, 7) == 3);
+    CHECK(s.find(kPrompt, 8) == 0);
+    auto out = blocks(3, 0);
+    REQUIRE(s.read(kPrompt, 3, dsts(out), 7));
+    CHECK(out == in);
+    CHECK_FALSE(s.read(kPrompt, 3, dsts(out), 8));
+    // The scope-7 file under scope 8's name: the header check refuses it.
+    fs::copy_file(s.path_for(kPrompt, 3, 7), s.path_for(kPrompt, 3, 8));
+    DiskPrefixStore s2(g.dir, key(), kBlockBytes, 1 << 20);
+    REQUIRE(s2.find(kPrompt, 8) == 3);  // the name is there
+    CHECK_FALSE(s2.read(kPrompt, 3, dsts(out), 8));
+}
+
 TEST_CASE("DiskPrefixStore: every key field is part of the match",
           "[disk_prefix]") {
     DirGuard g{temp_dir("locus-dps-key")};
@@ -677,12 +709,13 @@ struct GatedStore : DiskPrefixStore {
     std::atomic<bool> open{false};
     std::atomic<int> writes{0};
     bool write(std::span<const TokenId> prompt, std::uint32_t n_blocks,
-               std::span<const std::uint8_t* const> src) override {
+               std::span<const std::uint8_t* const> src,
+               std::uint64_t scope = 0) override {
         ++writes;
         while (!open) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        return DiskPrefixStore::write(prompt, n_blocks, src);
+        return DiskPrefixStore::write(prompt, n_blocks, src, scope);
     }
 };
 

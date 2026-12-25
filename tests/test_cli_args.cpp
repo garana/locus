@@ -40,6 +40,29 @@ TEST_CASE("the ctx flag caps the KV pool from the command line",
     REQUIRE(c.ctx == 0);  // default: model-derived pool
 }
 
+// i#1748: --prefix-cache-scope takes identity (the default) or global;
+// anything else is an error; --no-prompt-cache turns the RAM cache off.
+TEST_CASE("the prefix-cache-scope and no-prompt-cache flags parse",
+          "[cli]") {
+    const auto parse = [](std::vector<const char*> v) {
+        return locus_tools::parse_backend_args(
+            static_cast<int>(v.size()), const_cast<char**>(v.data()));
+    };
+    const auto d = parse({"prog", "m.gguf"});
+    CHECK(d.prefix_cache_scope == "identity");
+    CHECK_FALSE(d.no_prompt_cache);
+    CHECK(locus_tools::prefix_cache_error(d).empty());
+    const auto g = parse({"prog", "--prefix-cache-scope", "global",
+                          "--no-prompt-cache", "m.gguf"});
+    CHECK(g.prefix_cache_scope == "global");
+    CHECK(g.no_prompt_cache);
+    CHECK(g.error.empty());
+    CHECK(locus_tools::prefix_cache_error(g).empty());
+    const auto e = parse({"prog", "--prefix-cache-scope=everyone", "m.gguf"});
+    CHECK(locus_tools::prefix_cache_error(e).find("identity or global") !=
+          std::string::npos);
+}
+
 TEST_CASE("the image-decoder flag takes the VQ-16 decoder path", "[cli]") {
     std::array<const char*, 4> argv1 = {"prog", "--image-decoder",
                                         "vq.gguf", "m.gguf"};

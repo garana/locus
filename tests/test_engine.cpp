@@ -949,6 +949,35 @@ TEST_CASE("prefix cache reports reused/cached token accounting",
     REQUIRE(r2->reused_prefix_tokens < prompt.size());
 }
 
+// i#1748: a request reuses only its own scope's cached prefixes: the same
+// prompt under another scope reports 0 reused tokens, the same scope a
+// hit. The shared scope 0 is one more scope.
+TEST_CASE("the prefix cache serves each scope only its own prefixes",
+          "[engine]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    Engine::Config cfg;
+    cfg.prefix_cache = true;
+    Engine engine(model, tok.eos_id(), cfg);
+    const std::vector<locus::tok::TokenId> prompt(64, 5);
+    const auto run = [&](std::uint64_t scope) {
+        const auto id =
+            engine.submit(prompt, 2, {}, 0, nullptr, {}, scope);
+        engine.run_to_completion();
+        REQUIRE(engine.get(id)->status == Status::kDone);
+        return engine.get(id)->reused_prefix_tokens;
+    };
+    CHECK(run(7) == 0);  // nothing cached yet
+    CHECK(run(7) > 0);   // the same scope hits
+    CHECK(run(8) == 0);  // another scope does not
+    CHECK(run(0) == 0);  // nor the shared one
+    CHECK(run(8) > 0);   // scope 8 now has its own entry
+}
+
 TEST_CASE("prefix cache adopts a long prompt without self-eviction",
           "[engine]") {
     // Regression: admission must adopt the cached prefix BEFORE it

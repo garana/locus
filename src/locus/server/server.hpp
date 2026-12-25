@@ -256,6 +256,13 @@ class OpenAiServer {
          * byte-exact, reported via the API usage cache fields. Enables
          * engine.prefix_cache. */
         bool prompt_cache = true;
+        /** Scope cached prefixes by the caller's auth identity
+         *  (i#1748, --prefix-cache-scope identity, the default): a
+         *  client reuses, and so learns about, only its own recent
+         *  prompts. false (global) shares one cache across callers.
+         *  With auth off every caller has the identity "", so the
+         *  cache is shared either way. */
+        bool prefix_cache_per_identity = true;
     };
 
     OpenAiServer(const model::TransformerModel& m,
@@ -405,6 +412,12 @@ class OpenAiServer {
     void auth_event(const char* event, const std::string& kind,
                     const std::string& identity);
     /**
+     * @returns the prefix-cache scope for a caller (i#1748): 0 (shared)
+     *     for an empty identity or with prefix_cache_per_identity off,
+     *     else a nonzero 64-bit hash of the identity.
+     */
+    std::uint64_t cache_scope(const std::string& identity) const;
+    /**
      * Answers a chat (OpenAI) or messages (Anthropic) request whose
      * messages carry images (i#241): the Janus vision encoder (or
      * Qwen2.5-VL's, i#1092) turns each image into its placeholder
@@ -440,11 +453,13 @@ class OpenAiServer {
      *
      * @param turns The request's messages; a completion's prompt is
      *     one user turn.
+     * @param scope The caller's prefix-cache scope (cache_scope), so a
+     *     guard's own prompt cache is per caller too (i#1748).
      * @returns The rejecting guard's name and verdict, or nullopt (no
      *     guard, or every guard let it through).
      */
     std::optional<std::pair<std::string, GuardVerdict>> guard_flags(
-        std::span<const chat::Message> turns);
+        std::span<const chat::Message> turns, std::uint64_t scope);
     /** The gate test_hold_model_lock names; throws on an unknown name. */
     ModelGate& gate_named(const std::string& name);
 
