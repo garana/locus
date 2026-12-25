@@ -1743,9 +1743,10 @@ TEST_CASE("sse4 q8k quantize is bit-identical to the scalar",
 TEST_CASE("matvec_batch_neon is byte-identical to per-token neon",
           "[ops][batch][neon]") {
     // R11 register-blocked kernel must be bit-for-bit equal to n
-    // separate matvec_neon() calls. Q4_K/Q6_K exercise the
-    // register-blocked paths; Q5_K exercises the per-token fallback
-    // + row-major scatter.
+    // separate matvec_neon() calls: Q4_K and Q6_K. The types with no
+    // NEON dot (Q5_K, Q3_K, the IQ2 types) take the row-block dequant
+    // path for n > 1 (i#1684), another sum order, so they are checked
+    // within a tolerance instead (check_batch_dequant_types).
     constexpr std::uint32_t rows = 5, blocks = 2,
                             cols = blocks * 256, n = 6;
     std::mt19937 rng(99);
@@ -1754,9 +1755,7 @@ TEST_CASE("matvec_batch_neon is byte-identical to per-token neon",
     for (auto& v : xb) {
         v = xd(rng);
     }
-    for (TensorType t : {TensorType::kQ4_K, TensorType::kQ6_K,
-                         TensorType::kQ5_K, TensorType::kQ3_K,
-                         TensorType::kIQ2_XXS, TensorType::kIQ2_S}) {
+    for (TensorType t : {TensorType::kQ4_K, TensorType::kQ6_K}) {
         std::vector<std::byte> w;
         for (std::uint32_t r = 0; r < rows; ++r) {
             auto row = k_quant_row(t, blocks, 100 + r);

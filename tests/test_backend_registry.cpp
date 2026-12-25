@@ -674,7 +674,8 @@ using BatchFn = void (*)(const Mat&, std::span<const float>,
 
 /**
  * i#1684: a variant's f32-activation batch of the types with no SIMD dot
- * (Q4_0, Q5_0, Q5_K, Q3_K, Q2_K; on x86 also Q8_0 and F16) dequantizes
+ * (Q4_0, Q5_0, Q5_K, Q3_K, Q2_K, IQ2_XXS, IQ2_S; on x86 also Q8_0 and
+ * F16) dequantizes
  * blocks of rows to f32 and runs the F32 tiles. It must track the
  * scalar matvec per token (f32 sums in another order: a tolerance, not
  * equal bits). 300 rows of 2048 columns take several row blocks, the
@@ -694,7 +695,9 @@ void check_batch_dequant_types(BatchFn fn) {
                        {TT::kQ8_0, 34, 32, 0, -1},
                        {TT::kQ5_K, 176, 256, 0, 2},
                        {TT::kQ3_K, 110, 256, 108, -1},
-                       {TT::kQ2_K, 84, 256, 80, 82}};
+                       {TT::kQ2_K, 84, 256, 80, 82},
+                       {TT::kIQ2_XXS, 66, 256, 0, -1},
+                       {TT::kIQ2_S, 82, 256, 0, -1}};
     const std::uint32_t rows = 300, cols = 2048;
     std::mt19937 rng(1684);
     std::uniform_int_distribution<int> byte_d(0, 255);
@@ -726,15 +729,23 @@ void check_batch_dequant_types(BatchFn fn) {
             for (std::uint32_t t = 0; t < n; ++t) {
                 const std::span<const float> x(
                     xb.data() + std::size_t{t} * cols, cols);
-                std::vector<float> ref(rows);
+                std::vector<float> ref(rows), wr(cols);
                 matvec(m, x, ref);
                 for (std::uint32_t r = 0; r < rows; ++r) {
                     INFO("type " << static_cast<int>(q.type) << " n " << n
                                  << " token " << t << " row " << r);
                     REQUIRE(std::isfinite(ref[r]));
-                    REQUIRE(got[std::size_t{r} * n + t] ==
-                            Catch::Approx(ref[r]).epsilon(1e-4).margin(
-                                1e-4));
+                    // Another sum order moves a result by up to a few
+                    // f32 steps of the row's sum of |w * x| (2048
+                    // terms); a wrong dequant moves it by about the
+                    // value itself. So the bound scales with that sum.
+                    dequant_row(m, r, wr);
+                    double mag = 0.0;
+                    for (std::uint32_t c = 0; c < cols; ++c) {
+                        mag += std::fabs(double{wr[c]} * x[c]);
+                    }
+                    REQUIRE(std::fabs(got[std::size_t{r} * n + t] -
+                                      ref[r]) <= 1e-5 * mag + 1e-6);
                 }
             }
         }
