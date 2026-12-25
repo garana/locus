@@ -377,13 +377,19 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
 endif()
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    # The sse4 file gives only its own functions the SSE4.1 target (a
+    # pragma opened after its headers), so the standard-library code it
+    # instantiates stays baseline. The registry and the avx2 kernels
+    # call the sse4 ones, so an x86-64 build needs this variant.
+    check_cxx_compiler_flag("-msse4.1" LOCUS_CC_SSE41)
+    if(NOT LOCUS_CC_SSE41)
+        message(FATAL_ERROR "locus on x86-64 needs a compiler with SSE4.1")
+    endif()
     set(LOCUS_SIMD_VARIANTS "sse4")
-    set_source_files_properties(
-        src/locus/backend/matvec_sse4.cpp
-        PROPERTIES COMPILE_FLAGS "-msse4.1")
+    target_compile_definitions(locus PUBLIC LOCUS_HAS_SSE4_VARIANT=1)
     # The SSE4 kernels again with AVX (no AVX2) for Sandy / Ivy Bridge:
-    # the file keeps -msse4.1 and gives only the kernels the AVX target
-    # (a pragma, see the file), picked at runtime when the CPU has AVX.
+    # the file gives only the kernels the SSE4.1 + AVX target (a pragma,
+    # see the file), picked at runtime when the CPU has AVX.
     include(CheckCXXSourceCompiles)
     check_cxx_source_compiles("
         #include <immintrin.h>
@@ -393,14 +399,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     if(LOCUS_CC_AVX_TARGET)
         list(APPEND LOCUS_SIMD_VARIANTS "sse4_avx")
         target_sources(locus PRIVATE src/locus/backend/matvec_sse4_avx.cpp)
-        set_source_files_properties(
-            src/locus/backend/matvec_sse4_avx.cpp
-            PROPERTIES COMPILE_FLAGS "-msse4.1")
         target_compile_definitions(locus PUBLIC
             LOCUS_HAS_SSE4_AVX_VARIANT=1)
     endif()
     # The avx2 file gives only its own functions the AVX2 + FMA target (a
-    # pragma opened after its headers, as matvec_sse4_avx.cpp does), so
+    # pragma opened after its headers, as the sse4 files do), so
     # the standard-library code it instantiates stays baseline.
     check_cxx_compiler_flag("-mavx2" LOCUS_CC_AVX2)
     if(LOCUS_CC_AVX2)
