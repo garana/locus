@@ -13,6 +13,7 @@
 #include "catch_amalgamated.hpp"
 #include "iq_grids.h"
 #include "locus/backend/cpu_ops.hpp"
+#include "locus/backend/fallbacks.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
 #include "locus/backend/vulkan/context.hpp"
@@ -819,6 +820,106 @@ TEST_CASE("vulkan batched prefill tracks per-token prefill",
     }
     if (ran == 0) {
         SKIP("no prefill test model present (llama-3.2-1b-q8_0.gguf)");
+    }
+}
+
+namespace {
+
+/** Sum of the Vulkan batched-prefill declines (batch_declined). */
+std::uint64_t vulkan_per_token_declines() {
+    std::uint64_t n = 0;
+    locus::backend::for_each_fallback(
+        [&](const locus::backend::Fallback& f) {
+            if (f.from == "vulkan" && f.to == "per_token") {
+                n += f.n.load();
+            }
+        });
+    return n;
+}
+
+}  // namespace
+
+// i#1827: a Q8 / Q4 KV cache takes the batched prefill (kv_store_q_b
+// stores the chunk's rows, attn_paged_q attends per query token), and
+// its logits track the per-token prefill on the same cache type.
+// qwen2.5-0.5b's rows (kv_dim 128: 136 B in Q8, 72 B in Q4) are a
+// multiple of 4 B, so the batched path runs (no decline counted);
+// stories260K's (kv_dim 32: one 34 B Q8 block) are not, so it declines
+// to the per-token path, which the case checks too.
+TEST_CASE("vulkan batched prefill reads and writes a quantized KV cache",
+          "[e2e][vulkan][kv]") {
+    if (!locus::backend::vulkan_backend_usable()) {
+        SKIP("no usable Vulkan device / kernels not built");
+    }
+    using locus::kv::KvType;
+    const auto run = [](const locus::model::TransformerModel& model,
+                        KvType kv, const std::vector<locus::tok::TokenId>& p,
+                        bool batched) {
+        auto cache = model.make_cache(0, kv);
+        auto ws = model.make_workspace();
+        locus::kv::PagedKvCache::Seq seq;
+        const std::uint32_t V = model.hparams().n_vocab;
+        std::vector<float> logits(V);
+        if (batched) {
+            // Two chunks: the second attends over the first one's
+            // blocks too.
+            const std::uint32_t half =
+                static_cast<std::uint32_t>(p.size() / 2);
+            for (const auto& [at, len] :
+                 {std::pair{0u, half},
+                  std::pair{half,
+                            static_cast<std::uint32_t>(p.size()) - half}}) {
+                REQUIRE(cache.ensure_capacity(seq, len));
+                model.forward_batch({p.data() + at, len}, cache, seq, ws,
+                                    logits);
+            }
+        } else {
+            for (const auto t : p) {
+                REQUIRE(cache.ensure_capacity(seq, 1));
+                model.forward(t, cache, seq, ws, logits);
+            }
+        }
+        cache.release(seq);
+        return logits;
+    };
+    std::size_t ran = 0;
+    for (const auto& [name, batched_path] :
+         {std::pair{"qwen2.5-0.5b-instruct-q8_0.gguf", true},
+          std::pair{"stories260K.gguf", false}}) {
+        const std::string path = test_model(name);
+        if (!std::filesystem::exists(path)) {
+            continue;
+        }
+        ++ran;
+        auto g = locus::gguf::GgufFile::open(path);
+        auto model = locus::model::TransformerModel::load(g);
+        model.use_backend(*locus::backend::find_backend("vulkan"));
+        std::mt19937 rng(1827);
+        std::uniform_int_distribution<int> id(
+            3, static_cast<int>(model.hparams().n_vocab) - 3);
+        // 40 tokens cross a 16-token block twice in each chunk.
+        std::vector<locus::tok::TokenId> prompt(40);
+        for (auto& t : prompt) {
+            t = id(rng);
+        }
+        for (const KvType kv : {KvType::kQ8, KvType::kQ4}) {
+            INFO(name << (kv == KvType::kQ8 ? " q8" : " q4"));
+            const auto want = run(model, kv, prompt, false);
+            const std::uint64_t before = vulkan_per_token_declines();
+            const auto got = run(model, kv, prompt, true);
+            const std::uint64_t declined =
+                vulkan_per_token_declines() - before;
+            if (batched_path) {
+                CHECK(declined == 0);  // the batched path ran
+            } else {
+                CHECK(declined > 0);  // a 34 B row declines, as designed
+            }
+            REQUIRE(cosine(got, want) > 0.999);
+            REQUIRE(argmax(got) == argmax(want));
+        }
+    }
+    if (ran == 0) {
+        SKIP("no quantized-KV prefill model present");
     }
 }
 

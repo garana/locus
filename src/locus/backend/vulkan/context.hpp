@@ -228,6 +228,9 @@ enum class Kernel {
      *  in one dispatch (matvec_q4_k.comp TYPE_Q3K, i#173). */
     kMatvecQ3_KGlu,
     kMatvecQ3_KSeg,
+    /** kv_store_q over a prefill chunk's rows: one workgroup per (row,
+     *  K / V), each row's block from the block table (i#1827). */
+    kKvStoreQB,
     kCount_,
 };
 

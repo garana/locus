@@ -341,6 +341,7 @@ static_assert(locus::backend::vk::kAttnGrpDvMax ==
 #include "matmul_paged_t_f16_small_spv.h"
 #include "attn_decode_f16_spv.h"
 #include "kv_scatter_f16_spv.h"
+#include "kv_store_q_b_spv.h"
 #include "attn_decode_grp_f16_spv.h"
 #include "attn_decode_grp8_spv.h"
 #include "attn_decode_grp8_f16_spv.h"
@@ -557,7 +558,7 @@ constexpr KernelDesc kDescs[] = {
     {Kernel::kSiluMul, "silu_mul", locus_silu_mul_spv,
      sizeof(locus_silu_mul_spv), 3, 4},
     {Kernel::kAttnPagedQ, "attn_paged_q", locus_attn_paged_q_spv,
-     sizeof(locus_attn_paged_q_spv), 5, 44},
+     sizeof(locus_attn_paged_q_spv), 5, 56},
     {Kernel::kKvStoreQ, "kv_store_q", locus_kv_store_q_spv,
      sizeof(locus_kv_store_q_spv), 2, 16},
     {Kernel::kMatvecF32B, "matvec_f32_b", locus_matvec_b_spv,
@@ -907,6 +908,8 @@ constexpr KernelDesc kDescs[] = {
      sizeof(locus_matvec_q3_k_glu_spv), 5, 28},
     {Kernel::kMatvecQ3_KSeg, "matvec_q3_k_seg", locus_matvec_q3_k_seg_spv,
      sizeof(locus_matvec_q3_k_seg_spv), 7, 88},
+    {Kernel::kKvStoreQB, "kv_store_q_b", locus_kv_store_q_b_spv,
+     sizeof(locus_kv_store_q_b_spv), 3, 44},
 };
 
 /** @returns Whether row i of kDescs is Kernel(i), for every kernel. */
