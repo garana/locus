@@ -1,4 +1,6 @@
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -104,6 +106,101 @@ TEST_CASE("kv quant preserves the constant-zero row", "[kv]") {
         const auto y = round_trip(z, t);
         for (float v : y) {
             REQUIRE(v == 0.0f);
+        }
+    }
+}
+
+// i#1756: a NaN, an inf, a max past the f16 scale's range and a block
+// of subnormals must not reach the float-to-int cast out of range (UB).
+// Each block dequantizes to finite values: an inf max or an
+// all-subnormal block to zeros, a huge block to saturated values, a NaN
+// element to 0 while the block's finite elements keep their usual
+// accuracy.
+TEST_CASE("kv quant keeps non-finite and extreme blocks finite",
+          "[kv][kv-quant]") {
+    constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    // A large subnormal: its block scale is subnormal too, and 1 / d
+    // overflows to inf.
+    constexpr float kSub = std::numeric_limits<float>::min() * 0.5f;
+    const auto ramp = [] {
+        std::vector<float> x(32);
+        for (std::size_t i = 0; i < x.size(); ++i) {
+            x[i] = 0.1f * static_cast<float>(i) - 1.5f;
+        }
+        return x;
+    };
+    for (KvType t : {KvType::kQ8, KvType::kQ4}) {
+        INFO((t == KvType::kQ8 ? "Q8" : "Q4"));
+        // The tolerance a plain ramp block keeps.
+        const double tol = t == KvType::kQ8 ? 0.01 : 0.12;
+        SECTION("a NaN element") {
+            auto x = ramp();
+            x[7] = kNan;
+            const auto y = round_trip(x, t);
+            for (std::size_t i = 0; i < y.size(); ++i) {
+                REQUIRE(std::isfinite(y[i]));
+                if (i != 7) {
+                    REQUIRE(std::fabs(y[i] - x[i]) <= tol);
+                }
+            }
+            REQUIRE(std::fabs(y[7]) <= tol);  // 0, up to Q4's offset
+        }
+        SECTION("an inf max gives zeros") {
+            for (float inf : {kInf, -kInf}) {
+                auto x = ramp();
+                x[3] = inf;
+                for (float v : round_trip(x, t)) {
+                    REQUIRE(v == 0.0f);
+                }
+            }
+        }
+        SECTION("only subnormal values give zeros") {
+            std::vector<float> x(32, 0.25f * kSub);
+            x[0] = -kSub;
+            for (float v : round_trip(x, t)) {
+                REQUIRE(v == 0.0f);
+            }
+        }
+        SECTION("a scale past the f16 range saturates, finite") {
+            // The scale is stored as f16 (largest 65504): Q8 overflows
+            // it above |x| 8.3e6, Q4 above 5.2e5. It is clamped to
+            // 65504, so the codes saturate and every value reads back
+            // finite with its sign; near FLT_MAX, the clamp before the
+            // cast also keeps x * inv in range.
+            constexpr float kF16Max = 65504.0f;
+            for (const float big : {1.0e7f, 3.0e38f}) {
+                INFO("max " << big);
+                std::vector<float> x(32);
+                for (std::size_t i = 0; i < x.size(); ++i) {
+                    x[i] = (i % 2 == 0 ? big : -big) *
+                           (1.0f - 0.01f * static_cast<float>(i));
+                }
+                std::vector<std::uint8_t> packed(kv_row_bytes(32, t));
+                kv_quantize_row(x.data(), x.size(), packed.data(), t);
+                std::vector<float> y(32);
+                kv_dequantize_row(packed.data(), 32, y.data(), t);
+                for (std::size_t i = 0; i < 32; ++i) {
+                    REQUIRE(std::isfinite(y[i]));
+                    REQUIRE((y[i] > 0.0f) == (x[i] > 0.0f));
+                }
+                if (t == KvType::kQ8) {
+                    // Codes +-127 at scale 65504.
+                    REQUIRE(static_cast<std::int8_t>(packed[2]) == 127);
+                    REQUIRE(static_cast<std::int8_t>(packed[3]) == -127);
+                    REQUIRE(y[0] == 127.0f * kF16Max);
+                    REQUIRE(y[1] == -127.0f * kF16Max);
+                } else {
+                    // max = x[0], d = max / -8 clamped to -65504: x[0]
+                    // gets nibble 0 (value 8 * 65504) and x[1] = -x[0]
+                    // nibble 15 (value -7 * 65504). Element j < 16 is
+                    // q[j]'s low nibble.
+                    REQUIRE((packed[2] & 0x0F) == 0);
+                    REQUIRE((packed[3] & 0x0F) == 15);
+                    REQUIRE(y[0] == 8.0f * kF16Max);
+                    REQUIRE(y[1] == -7.0f * kF16Max);
+                }
+            }
         }
     }
 }

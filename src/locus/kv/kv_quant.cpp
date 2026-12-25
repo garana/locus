@@ -22,6 +22,50 @@ std::uint16_t load_u16(const void* p) {
     return v;
 }
 
+/** The largest finite f16, the stored scale's range. */
+constexpr float kF16Max = 65504.0f;
+
+/**
+ * A block scale's reciprocal (i#1756).
+ * @param d The scale. Set to 0 when it is not finite (an inf element)
+ *     or its reciprocal overflows (only subnormal elements), so such a
+ *     block stores 0 and dequantizes to zeros. Clamped to the f16
+ *     range otherwise, as it is stored as f16 and a larger one would
+ *     read back as inf (inf times code 0 is NaN): the codes of a huge
+ *     block saturate and it dequantizes to finite values. Then rounded
+ *     to f16, so the codes are taken against the scale that is stored
+ *     (one too small for f16 becomes 0).
+ * @returns 1 / d, or 0 when d is (or was set to) 0.
+ */
+float block_inv(float& d) {
+    if (!std::isfinite(d)) {
+        d = 0.0f;
+        return 0.0f;
+    }
+    d = f16_to_f32(f32_to_f16(std::clamp(d, -kF16Max, kF16Max)));
+    const float inv = d != 0.0f ? 1.0f / d : 0.0f;
+    if (!std::isfinite(inv)) {
+        d = 0.0f;
+        return 0.0f;
+    }
+    return inv;
+}
+
+/**
+ * @param v An element times its block's reciprocal, in [-8, 8] when
+ *     finite.
+ * @returns Its Q4 nibble: 8 (the value 0) for a NaN, else v + 8.5
+ *     clamped to [0, 15] before the cast, so the cast never sees a
+ *     value out of int range (i#1756).
+ */
+int q4_nibble(float v) {
+    const float t = v + 8.5f;
+    if (std::isnan(t)) {
+        return 8;
+    }
+    return static_cast<int>(std::clamp(t, 0.0f, 15.0f));
+}
+
 }  // namespace
 
 std::size_t kv_row_bytes(std::size_t n, KvType type) {
@@ -60,15 +104,16 @@ void kv_quantize_row(const float* src, std::size_t n, void* dst,
             for (std::size_t i = 0; i < kKvBlock; ++i) {
                 amax = std::max(amax, std::fabs(x[i]));
             }
-            const float d = amax / 127.0f;
-            const float inv = d != 0.0f ? 1.0f / d : 0.0f;
+            // A NaN element is skipped here and stores 0 below.
+            float d = amax / 127.0f;
+            const float inv = block_inv(d);
             std::uint8_t* blk = out + b * kQ8Block;
             store_u16(blk, f32_to_f16(d));
             auto* q = reinterpret_cast<std::int8_t*>(blk + 2);
             for (std::size_t i = 0; i < kKvBlock; ++i) {
                 const float v = std::round(x[i] * inv);
                 q[i] = static_cast<std::int8_t>(
-                    std::min(127.0f, std::max(-127.0f, v)));
+                    std::isnan(v) ? 0.0f : std::clamp(v, -127.0f, 127.0f));
             }
         } else {  // kQ4, ggml Q4_0-style asymmetric-around-8
             // d from the largest-magnitude signed element / -8.
@@ -78,17 +123,15 @@ void kv_quantize_row(const float* src, std::size_t n, void* dst,
                     max = x[i];
                 }
             }
-            const float d = max / -8.0f;
-            const float inv = d != 0.0f ? 1.0f / d : 0.0f;
+            // A NaN element is skipped here and stores nibble 8 below.
+            float d = max / -8.0f;
+            const float inv = block_inv(d);
             std::uint8_t* blk = out + b * kQ4Block;
             store_u16(blk, f32_to_f16(d));
             std::uint8_t* q = blk + 2;
             for (std::size_t i = 0; i < kKvBlock / 2; ++i) {
-                const int lo = std::min(
-                    15, static_cast<int>(x[i] * inv + 8.5f));
-                const int hi = std::min(
-                    15, static_cast<int>(
-                            x[i + kKvBlock / 2] * inv + 8.5f));
+                const int lo = q4_nibble(x[i] * inv);
+                const int hi = q4_nibble(x[i + kKvBlock / 2] * inv);
                 q[i] = static_cast<std::uint8_t>(
                     (lo & 0x0F) | ((hi & 0x0F) << 4));
             }
