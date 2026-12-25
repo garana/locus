@@ -627,6 +627,24 @@ std::vector<chat::Message> parse_anthropic_messages(
 }
 
 /**
+ * A client number as a float (i#1758): a double past the float range
+ * makes the conversion undefined, so it is refused first. 3.4028235e38,
+ * which a float would round to FLT_MAX, is past it and refused too.
+ * @param d The value, read as a double.
+ * @param key The field name, for the message.
+ * @returns d as a float.
+ * @throws std::invalid_argument (a 400) when d is not finite or its
+ *     magnitude is over FLT_MAX.
+ */
+float checked_float(double d, const char* key) {
+    if (!std::isfinite(d) || std::fabs(d) > std::numeric_limits<float>::max()) {
+        throw std::invalid_argument(std::string(key) +
+                                    " must be a finite number");
+    }
+    return static_cast<float>(d);
+}
+
+/**
  * Reads sampling parameters common to both APIs from the request.
  * Unspecified -> greedy default (temperature 0), which keeps
  * responses deterministic unless the caller opts into sampling.
@@ -637,7 +655,7 @@ std::pair<model::SamplingParams, std::uint64_t> parse_sampling(
     model::SamplingParams p;
     const auto num = [&](const char* k, float& dst) {
         if (body.contains(k) && body[k].is_number()) {
-            dst = body[k].get<float>();
+            dst = checked_float(body[k].get<double>(), k);
         }
     };
     num("temperature", p.temperature);
@@ -3212,6 +3230,8 @@ void OpenAiServer::install_routes() {
         OutputGrammar grammar;  // an output format
         engine::LogprobsOpt lp;
         std::vector<chat::Message> guard_turns;  // what the guard judges
+        model::SamplingParams sampling;
+        std::uint64_t seed = 0;
         try {
             body = http::parse_json(req.body);
             if (chat) {
@@ -3255,6 +3275,8 @@ void OpenAiServer::install_routes() {
                 grammar = output_grammar(body, req.body);
             }
             lp = read_logprobs(body, chat);
+            // In the try: a number past the float range is a 400.
+            std::tie(sampling, seed) = parse_sampling(body);
         } catch (const std::exception& e) {
             res.status = 400;
             res.set_content(make_error(e.what()).dump(-1, ' ', false, kLossy),
@@ -3273,7 +3295,6 @@ void OpenAiServer::install_routes() {
             return;
         }
 
-        auto [sampling, seed] = parse_sampling(body);
         std::unique_ptr<model::TokenConstraint> constraint =
             output_constraint(std::move(grammar));
         auto prompt_ids =
@@ -4289,10 +4310,11 @@ void OpenAiServer::install_routes() {
                     return body[k].get<double>();
                 };
                 model::SamplingParams sp;
-                sp.temperature = static_cast<float>(num("temperature", 0.6));
-                sp.top_p = static_cast<float>(num("top_p", 0.8));
-                sp.repeat_penalty =
-                    static_cast<float>(num("repetition_penalty", 1.3));
+                sp.temperature =
+                    checked_float(num("temperature", 0.6), "temperature");
+                sp.top_p = checked_float(num("top_p", 0.8), "top_p");
+                sp.repeat_penalty = checked_float(
+                    num("repetition_penalty", 1.3), "repetition_penalty");
                 // Penalize over the whole history (prompt + generated),
                 // as HF/vLLM repetition_penalty does, not a 64 window.
                 sp.repeat_last_n = UINT32_MAX;
@@ -5277,7 +5299,7 @@ void OpenAiServer::install_routes() {
                         throw std::invalid_argument(
                             std::string(k) + " must be a number");
                     }
-                    dst = body[k].get<float>();
+                    dst = checked_float(body[k].get<double>(), k);
                 };
                 num("cfg", p.cfg);
                 num("temperature", p.temperature);
@@ -5346,10 +5368,14 @@ void OpenAiServer::install_routes() {
         json body;
         ResponsesRequest rq;
         OutputGrammar grammar;  // text.format
+        model::SamplingParams sampling;
+        std::uint64_t seed = 0;
         try {
             body = http::parse_json(req.body);
             rq = parse_responses_request(body);
             grammar = output_grammar(body, req.body);
+            // In the try: a number past the float range is a 400.
+            std::tie(sampling, seed) = parse_sampling(body);
         } catch (const std::exception& e) {
             res.status = 400;
             res.set_content(make_error(e.what()).dump(-1, ' ', false, kLossy),
@@ -5366,7 +5392,6 @@ void OpenAiServer::install_routes() {
             set_guard_error(res, flagged->first, flagged->second, false);
             return;
         }
-        auto [sampling, seed] = parse_sampling(body);
         const auto prompt = opt_.chat_template.render(rq.messages);
         auto prompt_ids =
             tok_.encode_literal(prompt.text, true, prompt.content);

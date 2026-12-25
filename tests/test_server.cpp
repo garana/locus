@@ -1096,6 +1096,64 @@ TEST_CASE("an empty completions prompt on a no-BOS tokenizer is a 400",
     CHECK(res->status == 200);
 }
 
+// i#1758: a sampling number past the float range is a 400 that names
+// the field, not an undefined double-to-float conversion. The bodies
+// are raw text, since 1e400 is past even a double.
+TEST_CASE("sampling numbers past the float range are a 400",
+          "[server][e2e]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    TestServer ts(model, tok);
+    httplib::Client client("127.0.0.1", ts.port);
+    client.set_read_timeout(60, 0);
+    const auto post = [&](const char* route, const std::string& extra) {
+        const std::string_view r = route;
+        const char* head =
+            r == "/v1/chat/completions"
+                ? R"("messages":[{"role":"user","content":"Hi"}],)"
+                  R"("max_tokens":2)"
+            : r == "/v1/responses"
+                ? R"("input":"Once upon a time","max_output_tokens":2)"
+                : R"("prompt":"Once upon a time","max_tokens":2)";
+        return client.Post(route, std::string("{") + head + "," + extra + "}",
+                           "application/json");
+    };
+    for (const char* route :
+         {"/v1/completions", "/v1/chat/completions", "/v1/responses"}) {
+        INFO(route);
+        // Past the float range: refused, naming the field.
+        for (const char* bad : {R"("temperature":1e300)",
+                                R"("top_p":-1e39)",
+                                R"("frequency_penalty":3.4028235e38)"}) {
+            INFO(bad);
+            auto res = post(route, bad);
+            REQUIRE(res);
+            CHECK(res->status == 400);
+            CHECK(res->body.find("must be a finite number") !=
+                  std::string::npos);
+        }
+        // Past the double range: the parser or the check refuses it;
+        // either way a 400, not a 500.
+        auto huge = post(route, R"("temperature":1e400)");
+        REQUIRE(huge);
+        CHECK(huge->status == 400);
+        // Values clients send today still pass: an integer, a decimal,
+        // a negative penalty, and FLT_MAX itself.
+        for (const char* ok : {R"("temperature":1)", R"("temperature":0.7)",
+                               R"("frequency_penalty":-2)",
+                               R"("presence_penalty":3.4028234e38)"}) {
+            INFO(ok);
+            auto res = post(route, ok);
+            REQUIRE(res);
+            CHECK(res->status == 200);
+        }
+    }
+}
+
 TEST_CASE("embeddings endpoint returns normalized vectors",
           "[server][e2e]") {
     if (!std::filesystem::exists(model_path())) {
