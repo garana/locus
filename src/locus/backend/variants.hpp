@@ -652,6 +652,15 @@ void cuda_set_device(int ordinal);
 void cuda_pool_reset();
 
 /**
+ * Test seam (i#1751): `hook` runs before each CUDA weight pool upload,
+ * on the uploading thread with the pool's lock released; returning
+ * false fails that upload. nullptr removes it. No-op on non-CUDA
+ * builds.
+ * @param hook Called with the weight's host pointer.
+ */
+void cuda_pool_set_upload_hook(bool (*hook)(const void* host));
+
+/**
  * @returns The CUDA weight pool's resident pages and their bytes
  *     ({0, 0} on non-CUDA builds); for tests.
  */
