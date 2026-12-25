@@ -2150,15 +2150,9 @@ std::pair<std::uint32_t, std::uint32_t> OpenAiServer::embed_cache_usage() {
     return {embed_cache_->free_blocks(), embed_cache_->geometry().n_blocks};
 }
 
-std::vector<float> OpenAiServer::embed_text(const std::string& text) {
-    std::call_once(embed_once_, [this] {
-        auto cache = std::make_unique<kv::PagedKvCache>(
-            model_.make_cache(opt_.embed_cache_blocks));
-        std::lock_guard<std::mutex> lk(embed_mu_);
-        embed_cache_ = std::move(cache);
-        embed_ws_ = model_.make_workspace();
-    });
-    const auto ids = tok_.encode(text, true);
+std::vector<tok::TokenId> OpenAiServer::embed_tokens(
+    const std::string& text) {
+    auto ids = tok_.encode(text, true);
     const auto n = ids.size();
     if (n == 0) {
         throw std::invalid_argument("embedding input is empty");
@@ -2169,6 +2163,20 @@ std::vector<float> OpenAiServer::embed_text(const std::string& text) {
             "embedding input is " + std::to_string(n) +
             " tokens; the model takes at most " + std::to_string(n_ctx));
     }
+    return ids;
+}
+
+std::vector<float> OpenAiServer::embed_text(
+    const std::vector<tok::TokenId>& ids,
+    const std::function<bool()>& alive) {
+    std::call_once(embed_once_, [this] {
+        auto cache = std::make_unique<kv::PagedKvCache>(
+            model_.make_cache(opt_.embed_cache_blocks));
+        std::lock_guard<std::mutex> lk(embed_mu_);
+        embed_cache_ = std::move(cache);
+        embed_ws_ = model_.make_workspace();
+    });
+    const auto n = ids.size();
     std::vector<float> emb(model_.hparams().n_embd);
     {
         std::lock_guard<std::mutex> lk(embed_mu_);
@@ -2176,7 +2184,7 @@ std::vector<float> OpenAiServer::embed_text(const std::string& text) {
         // The guard is the fix (a forward can throw on a backend fault);
         // the up-front reserve only turns a long input into a clear 400
         // that takes no block (ensure_capacity is all or nothing). With
-        // the whole input reserved, embed's per-token ensure_capacity(1)
+        // the whole input reserved, embed's per-chunk ensure_capacity
         // finds the room there and takes no block.
         const SeqRelease release(*embed_cache_, seq);
         if (!embed_cache_->ensure_capacity(seq,
@@ -2187,7 +2195,10 @@ std::vector<float> OpenAiServer::embed_text(const std::string& text) {
                 " tokens; the embedding cache holds " +
                 std::to_string(std::size_t{g.n_blocks} * g.block_tokens));
         }
-        model_.embed(ids, *embed_cache_, seq, embed_ws_, emb);
+        if (!model_.embed(ids, *embed_cache_, seq, embed_ws_, emb,
+                          alive)) {
+            return {};  // the client left (i#1746)
+        }
     }
     double norm = 0.0;
     for (float v : emb) {
@@ -4004,14 +4015,41 @@ void OpenAiServer::install_routes() {
                                        opt_.model_name);
                 json data = json::array();
                 if (chat) {
+                    // Every input tokenized first: the token cap is a
+                    // 400 before any forward runs and before the model
+                    // gate is taken (i#1746).
+                    std::vector<std::vector<tok::TokenId>> ids;
+                    ids.reserve(inputs.size());
+                    std::size_t total = 0;
+                    for (const auto& s : inputs) {
+                        ids.push_back(embed_tokens(s));
+                        total += ids.back().size();
+                    }
+                    if (opt_.max_embedding_tokens != 0 &&
+                        total > opt_.max_embedding_tokens) {
+                        throw std::invalid_argument(
+                            "embedding inputs are " +
+                            std::to_string(total) +
+                            " tokens; one request takes at most " +
+                            std::to_string(opt_.max_embedding_tokens));
+                    }
+                    // One lease for the whole request (i#1745), so a
+                    // long input array cannot get a 503 halfway.
                     const auto lease =
                         take_model(embed_gate_, res, ctx, 1, "embedding");
                     if (!lease.held()) return;
-                    for (std::size_t i = 0; i < inputs.size(); ++i) {
-                        data.push_back(
-                            {{"object", "embedding"},
-                             {"index", i},
-                             {"embedding", embed_text(inputs[i])}});
+                    const auto& alive = ctx.client_alive;
+                    for (std::size_t i = 0; i < ids.size(); ++i) {
+                        if (alive && !alive()) {
+                            return;  // the client left: no reply
+                        }
+                        auto e = embed_text(ids[i], alive);
+                        if (e.empty()) {
+                            return;
+                        }
+                        data.push_back({{"object", "embedding"},
+                                        {"index", i},
+                                        {"embedding", std::move(e)}});
                     }
                     set_model_headers(res, text_headers_);
                     res.set_content(

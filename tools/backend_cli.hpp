@@ -275,6 +275,9 @@ inline constexpr const char* kCommonHelp =
     "  --audio-max-tokens N locus-server: cap one /v1/audio/speech\n"
     "                   request at N audio tokens (7 per 85 ms\n"
     "                   frame; default 1024)\n"
+    "  --max-embedding-tokens N locus-server: cap one chat-model\n"
+    "                   /v1/embeddings request at N tokens over all\n"
+    "                   its inputs (default 65536; 0 = no cap)\n"
     "  --image-decoder P locus-server: enable /v1/images/generations\n"
     "                   (Janus-Pro models) with the VQ-16 decoder\n"
     "                   GGUF at path P\n"
@@ -527,6 +530,10 @@ struct BackendArgs {
     /** From --audio-max-tokens N: per-request audio-token cap for
      * /v1/audio/speech (0 = the server default). */
     std::uint32_t audio_max_tokens = 0;
+    /** From --max-embedding-tokens N: the token cap of one chat-model
+     * /v1/embeddings request over all its inputs (0 = no cap;
+     * UINT32_MAX = not given, the server default). */
+    std::uint32_t max_embedding_tokens = UINT32_MAX;
     /** From --image-decoder P: path to the VQ-16 decoder GGUF (arch
      * "vq16") enabling locus-server's /v1/images/generations; empty =
      * the endpoint is disabled (503). */
@@ -854,6 +861,11 @@ inline const ValueFlag* find_value_flag(std::string_view name) {
         {"--audio-max-tokens",
          [](A& o, S v) {
              set_number(o, "--audio-max-tokens", v, o.audio_max_tokens);
+         }},
+        {"--max-embedding-tokens",
+         [](A& o, S v) {
+             set_number(o, "--max-embedding-tokens", v,
+                        o.max_embedding_tokens);
          }},
         {"--image-decoder", [](A& o, S v) { o.image_decoder = v; }},
         {"--image-model", [](A& o, S v) { o.image_model = v; }},

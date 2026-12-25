@@ -119,6 +119,11 @@ class OpenAiServer {
          * each runs a serialized model forward, so an unbounded array
          * is a CPU-exhaustion vector. Over this gets 400. */
         std::size_t max_embeddings_inputs = 256;
+        /** Max tokens over all inputs of one chat-model /v1/embeddings
+         * call (--max-embedding-tokens; 0 = no cap): the 16 MiB body
+         * holds millions of tokens. Checked after tokenizing, before
+         * any forward; over this gets 400 (i#1746). */
+        std::uint32_t max_embedding_tokens = 65536;
         /** KV blocks of the chat model's private embedding cache; 0 =
          * the model default, min(n_ctx, 4096) tokens. A longer input
          * gets 400. */
@@ -376,8 +381,18 @@ class OpenAiServer {
      */
     std::unique_ptr<model::TokenConstraint> output_constraint(
         OutputGrammar g);
-    /** L2-normalized last-token embedding of `text` (serialized). */
-    std::vector<float> embed_text(const std::string& text);
+    /**
+     * @returns `text`'s token ids for embed_text.
+     * @throws std::invalid_argument when empty or over n_ctx.
+     */
+    std::vector<tok::TokenId> embed_tokens(const std::string& text);
+    /**
+     * L2-normalized last-token embedding of `ids` (serialized).
+     * @param alive Empty, or polled between chunks (i#1746).
+     * @returns Empty when alive stopped the run.
+     */
+    std::vector<float> embed_text(const std::vector<tok::TokenId>& ids,
+                                  const std::function<bool()>& alive);
     /**
      * Authorizes a request. When auth is off, allows (identity "").
      * Otherwise reads the bearer/x-api-key credential and resolves

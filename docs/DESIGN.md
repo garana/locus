@@ -993,7 +993,10 @@ guarding the default path.
   V3D and llvmpipe keep the CPU, which is faster there (i#680). Otherwise
   `/v1/embeddings` returns the chat model's last token's final-normed
   hidden state, L2-normalized, on a dedicated cache; CPU and CUDA
-  backends only (`TransformerModel::embed` refuses vulkan).
+  backends only (`TransformerModel::embed` refuses vulkan). The tokens
+  before the last run as headless prefill chunks; one request takes at
+  most `--max-embedding-tokens` (65536) over its inputs, and a closed
+  connection stops it between chunks.
 - Rerank: with `--rerank-model`, a GGUF of arch `bert` with
   pooling_type 4 (rank) serves `/v1/rerank` (also `/rerank`): each
   document is paired with the query as llama-server does (`<s> q

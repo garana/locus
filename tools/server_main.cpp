@@ -380,6 +380,9 @@ OpenAI + Anthropic compatible inference server (default port 8080):
         if (args.audio_max_tokens > 0) {
             opt.audio_max_tokens = args.audio_max_tokens;
         }
+        if (args.max_embedding_tokens != UINT32_MAX) {
+            opt.max_embedding_tokens = args.max_embedding_tokens;
+        }
         opt.image_decoder_path = args.image_decoder;
         opt.image_model_dir = args.image_model;
         opt.text_encoder = args.text_encoder;

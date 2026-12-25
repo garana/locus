@@ -1206,6 +1206,61 @@ TEST_CASE("a too-long embedding input is a 400 and frees its blocks",
     refused(words(100), "the embedding cache holds 64");
 }
 
+// i#1746: the tokens over all inputs of one chat-model embedding request
+// are capped (max_embedding_tokens): over the cap is a 400 naming both
+// numbers before any forward runs; 0 means no cap.
+TEST_CASE("a chat-model embedding request over the token cap is a 400",
+          "[server][e2e]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    const auto words = [](int n) {
+        std::string s;
+        for (int i = 0; i < n; ++i) s += " a";
+        return s;
+    };
+    for (const std::uint32_t cap : {60u, 0u}) {
+        DYNAMIC_SECTION("cap " << cap) {
+            locus::server::OpenAiServer::Options opt;
+            opt.max_embedding_tokens = cap;
+            TestServer ts(model, tok, opt);
+            httplib::Client client("127.0.0.1", ts.port);
+            const auto post = [&](const json& input) {
+                auto res = client.Post("/v1/embeddings",
+                                       json{{"input", input}}.dump(),
+                                       "application/json");
+                REQUIRE(res);
+                return std::pair{res->status, json::parse(res->body)};
+            };
+            // Three inputs of about 25 tokens: over 60 together, each
+            // one under it.
+            const json three = json::array(
+                {words(24), words(24), words(24)});
+            const auto [status, body] = post(three);
+            if (cap == 0) {
+                CHECK(status == 200);
+                CHECK(body["data"].size() == 3);
+                continue;
+            }
+            CHECK(status == 400);
+            const auto msg = body["error"]["message"].get<std::string>();
+            INFO(msg);
+            CHECK(msg.find("one request takes at most 60") !=
+                  std::string::npos);
+            // No forward ran: the private embedding cache was never
+            // made (embed_cache_usage reports {0, 0} until first use).
+            CHECK(ts.server.embed_cache_usage() ==
+                  std::pair<std::uint32_t, std::uint32_t>{0, 0});
+            const auto [s2, b2] = post(json::array({words(24)}));
+            CHECK(s2 == 200);
+            CHECK(b2["data"].size() == 1);
+        }
+    }
+}
+
 namespace {
 
 /** One POST on its own connection, closed after the reply (a kept-alive

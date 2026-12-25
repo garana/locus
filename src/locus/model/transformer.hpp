@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -710,13 +711,25 @@ class TransformerModel {
      * CPU/CUDA backends only -- the Vulkan full-forward does not
      * surface the hidden state.
      *
+     * With supports_batch_prefill(), all tokens but the last run
+     * through forward_batch in prefill_chunk() chunks with no head,
+     * and the last through forward() (which leaves the hidden state);
+     * else one forward() a token (i#1746). The batched result is not
+     * bit-equal to the per-token one (DESIGN.md 16).
+     *
      * @param out n_embd floats.
+     * @param alive Empty, or polled before each chunk: false stops
+     *     the run (the seq keeps what ran; the caller releases it).
+     * @returns false when alive stopped the run (out unset).
      * @throws std::invalid_argument on an empty batch, wrong `out`
      *     size, or a backend without a CPU-driver forward.
+     * @throws std::runtime_error when the cache has no room
+     *     ("embed: cache exhausted").
      */
-    void embed(std::span<const tok::TokenId> tokens,
+    bool embed(std::span<const tok::TokenId> tokens,
                kv::PagedKvCache& cache, kv::PagedKvCache::Seq& seq,
-               Workspace& ws, std::span<float> out) const;
+               Workspace& ws, std::span<float> out,
+               const std::function<bool()>& alive = {}) const;
 
     /**
      * Runs N tokens of one sequence in a single pass (R10 batched

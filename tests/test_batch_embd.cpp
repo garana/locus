@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -496,5 +497,169 @@ TEST_CASE("qwen2 forward_batch equals per-position forward",
         }
         cB.release(sB);
         cR.release(sR);
+    }
+}
+
+// i#1746: embed() runs the tokens before the last in batched chunks with
+// no head, so a long input is no longer one full forward per token. The
+// result matches the per-token path within a tolerance (not bit-equal,
+// DESIGN.md 16) on each backend that embeds; Vulkan still refuses.
+TEST_CASE("embed through batched chunks matches the per-token path",
+          "[model][batch]") {
+    if (!std::filesystem::exists(stories_path())) {
+        SKIP("stories260K.gguf absent");
+    }
+    auto g = locus::gguf::GgufFile::open(stories_path());
+    auto model = TransformerModel::load(g);
+    const auto& hp = model.hparams();
+    const std::uint32_t E = hp.n_embd;
+    const std::uint32_t n = std::min<std::uint32_t>(512, hp.n_ctx);
+    REQUIRE(n > model.prefill_chunk());  // more than one chunk
+    std::mt19937 rng(1746);
+    std::uniform_int_distribution<int> td(1, static_cast<int>(hp.n_vocab) - 1);
+    std::vector<locus::tok::TokenId> toks(n);
+    for (auto& t : toks) {
+        t = static_cast<locus::tok::TokenId>(td(rng));
+    }
+    for (const auto& be : locus::backend::backends()) {
+        if (!be.available || !be.selectable) {
+            continue;
+        }
+        DYNAMIC_SECTION("backend " << be.name) {
+            model.use_backend(be);
+            auto c = model.make_cache();
+            auto w = model.make_workspace();
+            std::vector<float> got(E);
+            if (be.name == "vulkan") {
+                Seq s;
+                CHECK_THROWS_AS(model.embed(toks, c, s, w, got),
+                                std::invalid_argument);
+                c.release(s);
+                continue;
+            }
+            // The reference: one forward a token, as embed ran before.
+            std::vector<float> want(E), logits(hp.n_vocab);
+            {
+                Seq s;
+                REQUIRE(c.ensure_capacity(s, n));
+                for (auto t : toks) {
+                    model.forward(t, c, s, w, logits);
+                }
+                std::copy_n(w.xb.data(), E, want.data());
+                c.release(s);
+            }
+            Seq s;
+            REQUIRE(model.embed(toks, c, s, w, got));
+            CHECK(s.n_tokens == n);
+            c.release(s);
+            double diff = 0.0, scale = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+            for (std::uint32_t i = 0; i < E; ++i) {
+                diff = std::max(diff,
+                                std::fabs(static_cast<double>(got[i]) -
+                                          want[i]));
+                scale = std::max(scale,
+                                 std::fabs(static_cast<double>(want[i])));
+                dot += static_cast<double>(got[i]) * want[i];
+                na += static_cast<double>(got[i]) * got[i];
+                nb += static_cast<double>(want[i]) * want[i];
+            }
+            REQUIRE(scale > 0.0);
+            const double rel = diff / scale;
+            const double cosine = dot / std::sqrt(na * nb);
+            // Metal's batched prefill stages its matmuls in half
+            // precision (about 1e-3 off the per-token path).
+            const double bound = be.name == "metal" ? 2e-3 : 1e-4;
+            INFO("max |got - want| / max |want| = " << rel
+                                                    << ", cosine "
+                                                    << cosine);
+            CHECK(rel <= bound);
+            CHECK(cosine >= 1.0 - 1e-5);
+            CHECK(c.free_blocks() == c.total_blocks());
+        }
+    }
+}
+
+// i#1746: alive returning false stops embed between chunks; the caller
+// releases the seq and every block comes back.
+TEST_CASE("embed stops when alive turns false", "[model][batch]") {
+    if (!std::filesystem::exists(stories_path())) {
+        SKIP("stories260K.gguf absent");
+    }
+    auto g = locus::gguf::GgufFile::open(stories_path());
+    auto model = TransformerModel::load(g);
+    const auto& hp = model.hparams();
+    const std::uint32_t n = std::min<std::uint32_t>(512, hp.n_ctx);
+    const std::vector<locus::tok::TokenId> toks(n, 5);
+    auto c = model.make_cache();
+    auto w = model.make_workspace();
+    std::vector<float> out(hp.n_embd, -7.0f);
+    int polls = 0;
+    Seq s;
+    CHECK_FALSE(model.embed(toks, c, s, w, out, [&] { return ++polls < 2; }));
+    CHECK(polls == 2);
+    CHECK(s.n_tokens > 0);
+    CHECK(s.n_tokens < n);
+    CHECK(out[0] == -7.0f);  // not written
+    c.release(s);
+    CHECK(c.free_blocks() == c.total_blocks());
+    // A live run on the same cache still gives a result.
+    Seq s2;
+    CHECK(model.embed(toks, c, s2, w, out, [] { return true; }));
+    c.release(s2);
+}
+
+// i#1746 timing (hidden): a 2,000-token embedding on llama-3.2-1b Q8_0,
+// the old per-token path (one forward() a token, each with the head)
+// against embed()'s headless chunks, on the best CPU backend and on
+// CUDA when usable. Prints the seconds of each.
+TEST_CASE("embed timing: per-token against batched chunks",
+          "[.][bench][model]") {
+    const std::string path = std::string(LOCUS_SOURCE_DIR) +
+                             "/tests/models/llama-3.2-1b-q8_0.gguf";
+    if (!std::filesystem::exists(path)) {
+        SKIP("llama-3.2-1b-q8_0.gguf absent");
+    }
+    auto g = locus::gguf::GgufFile::open(path);
+    auto model = TransformerModel::load(g);
+    const auto& hp = model.hparams();
+    constexpr std::uint32_t kTokens = 2000;
+    std::mt19937 rng(17460);
+    std::uniform_int_distribution<int> td(1000, 30000);
+    std::vector<locus::tok::TokenId> toks(kTokens);
+    for (auto& t : toks) {
+        t = static_cast<locus::tok::TokenId>(td(rng));
+    }
+    const auto secs = [](auto t0) {
+        return std::chrono::duration<double>(
+                   std::chrono::steady_clock::now() - t0)
+            .count();
+    };
+    std::vector<const locus::backend::Backend*> bes = {
+        &locus::backend::best_backend()};
+    if (const auto* cuda = locus::backend::find_backend("cuda");
+        cuda != nullptr && cuda->available) {
+        bes.push_back(cuda);
+    }
+    for (const auto* be : bes) {
+        model.use_backend(*be);
+        auto c = model.make_cache();
+        auto w = model.make_workspace();
+        std::vector<float> logits(hp.n_vocab), out(hp.n_embd);
+        Seq s1;
+        REQUIRE(c.ensure_capacity(s1, kTokens));
+        auto t0 = std::chrono::steady_clock::now();
+        for (auto t : toks) {
+            model.forward(t, c, s1, w, logits);
+        }
+        const double per_token = secs(t0);
+        c.release(s1);
+        Seq s2;
+        REQUIRE(c.ensure_capacity(s2, kTokens));
+        t0 = std::chrono::steady_clock::now();
+        REQUIRE(model.embed(toks, c, s2, w, out));
+        const double batched = secs(t0);
+        c.release(s2);
+        WARN(be->name << ": " << kTokens << " tokens, per-token "
+                      << per_token << " s, batched " << batched << " s");
     }
 }
