@@ -921,6 +921,13 @@ bool cuda_kv_attend(const KvAttend& a);
  *  (grow-only, one per process); 0 on non-CUDA builds. For tests. */
 std::size_t cuda_attend_part_bytes();
 
+/** Sets the cap on cuda_kv_attend's two-pass partials (i#1768): the
+ *  queries go through the two passes in slices whose partials fit it
+ *  (one query at least). 0 restores the default, 64 MB. For tests;
+ *  a no-op on non-CUDA builds.
+ *  @param bytes The cap in bytes. */
+void cuda_attend_set_part_cap(std::size_t bytes);
+
 // ---- Device primitives for a CUDA forward (i#517). Each takes and
 // returns device buffers and does not wait: the work is queued in order
 // and cuda_dev_finish waits for it and unpins every weight the calls

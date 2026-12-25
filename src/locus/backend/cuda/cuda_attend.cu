@@ -291,6 +291,10 @@ constexpr unsigned kAttendThreads = 256;
 /** Positions per chunk of gqa_attend_partial. Fixed, so a query's chunks
  *  (and so its bits) do not depend on how many queries share a launch. */
 constexpr std::uint32_t kAttendChunk = 128;
+/** The default cap on the two-pass partials of one cuda_kv_attend call
+ *  (i#1768). At 32k with 32 heads of 64 a query's partials are 32 x 256
+ *  x 66 x 4 B = 2.1 MB, so one 64 MB slice holds 31 queries. */
+constexpr std::size_t kPartCap = std::size_t{64} << 20;
 
 /**
  * Reads of a mirror element type T (float, or __half for an F16 cache's
@@ -912,6 +916,8 @@ struct AttendScratch {
     void* meta = nullptr;  // n_q positions, then n_q table offsets
     std::size_t q_bytes = 0, out_bytes = 0, blocks_bytes = 0,
                 part_bytes = 0, meta_bytes = 0;
+    /** The two-pass partials cap (i#1768); 0: kPartCap. */
+    std::size_t part_cap = 0;
 
     static bool grow(void*& p, std::size_t& have, std::size_t want) {
         if (want <= have) {
@@ -940,6 +946,12 @@ std::size_t cuda_attend_part_bytes() {
     AttendScratch& s = attend_scratch();
     std::lock_guard<std::mutex> lk(s.mu);
     return s.part_bytes;
+}
+
+void cuda_attend_set_part_cap(std::size_t bytes) {
+    AttendScratch& s = attend_scratch();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.part_cap = bytes;
 }
 
 bool cuda_kv_attend(const KvAttend& a) {
@@ -1024,20 +1036,30 @@ bool cuda_kv_attend(const KvAttend& a) {
     const auto* qpos = static_cast<const std::uint32_t*>(
         dev_tables ? a.dev_meta : s.meta);
     const auto* qtab = qpos + a.n_q;
-    // A prefill chunk of one sequence (several queries, one block table)
-    // takes the flash kernel (i#1254); decode and a batch of sequences
-    // keep the two passes below. LOCUS_CUDA_FLASH=0 keeps them for all.
+    // A run of queries that share a block table is one sequence's
+    // prefill chunk (each sequence has its own offset in the blocks
+    // array, so equal offsets mean one sequence): a run of 2 or more
+    // takes the flash kernel (i#1254), also when the call holds several
+    // sequences (i#1768). Single queries (decode) and runs the flash
+    // kernel declines take the two passes below. LOCUS_CUDA_FLASH=0
+    // keeps the two passes for all.
     static const bool flash_on = sys::env_flag("LOCUS_CUDA_FLASH", true);
-    bool one_seq = a.n_q > 1;
-    for (std::uint32_t i = 1; one_seq && i < a.n_q; ++i) {
-        one_seq = meta[a.n_q + i] == meta[a.n_q];
-    }
+    // The two passes run in query slices whose partials fit the cap
+    // (one query at least), so a call never asks for more: two 256-token
+    // chunks at 32k with 32 heads would need about 1.1 GB at once.
+    const std::size_t per_q = std::size_t{a.n_heads} * chunks *
+                              (a.head_dim + 2) * sizeof(float);
+    const std::size_t cap = s.part_cap != 0 ? s.part_cap : kPartCap;
+    const auto slice_max = static_cast<std::uint32_t>(std::clamp<std::size_t>(
+        cap / per_q, 1, a.n_q));
     // The kernels for the mirror's element type: T is float, or __half
     // for an f16 cache's mirror (a.half).
     const auto launch = [&](auto tag) {
         using T = decltype(tag);
         const auto* kv = static_cast<const T*>(a.mirror);
-        const auto flash = [&](auto kernel, std::uint32_t hd) {
+        // Queries [q0, q0 + n) of one sequence through the flash kernel.
+        const auto flash = [&](auto kernel, std::uint32_t hd,
+                               std::uint32_t q0, std::uint32_t n) {
             const std::uint32_t kt = hd <= 64 ? 32 : 16;
             const std::uint32_t h = kFlashHeads / group * group;
             const std::size_t sh =
@@ -1048,59 +1070,94 @@ bool cuda_kv_attend(const KvAttend& a) {
             }
             const std::uint32_t qt = kFlashHeads / group;
             // The sequence's table starts at its offset in the blocks
-            // array (the queries share it: one_seq), as qtab does for the
+            // array (the run's queries share it), as qtab does for the
             // two-pass kernels; the n_blocks check above covers tab + pos
             // / bt.
-            kernel<<<dim3(a.n_kv_heads, (a.n_q + qt - 1) / qt),
-                     kAttendThreads, sh>>>(
-                kv, dblocks + meta[a.n_q], a.block_stride, a.layer_off,
+            kernel<<<dim3(a.n_kv_heads, (n + qt - 1) / qt), kAttendThreads,
+                     sh>>>(
+                kv, dblocks + meta[a.n_q + q0], a.block_stride, a.layer_off,
                 a.v_off, a.block_tokens, a.n_kv_heads * a.head_dim,
-                a.kq_scale, qpos, a.n_q, group, dq, a.q_stride, dout);
+                a.kq_scale, qpos + q0, n, group, dq + q0 * a.q_stride,
+                a.q_stride, dout + q0 * a.q_stride);
             return true;
         };
-        if (flash_on && one_seq) {
-            if (a.head_dim == 64 && flash(gqa_attend_flash<T, 64>, 64)) {
-                return true;
+        const auto try_flash = [&](std::uint32_t q0, std::uint32_t n) {
+            if (!flash_on || n < 2) {
+                return false;
             }
-            if (a.head_dim == 128 && flash(gqa_attend_flash<T, 128>, 128)) {
-                return true;
+            if (a.head_dim == 64) {
+                return flash(gqa_attend_flash<T, 64>, 64, q0, n);
             }
-        }
-        // The two passes' partial sums: grown here, not up front, as
-        // the flash kernel never reads them (i#1750: a 512-token
-        // prefill chunk at 32k asked for about 1.1 GB). Decode and a
-        // batch of sequences size it when they run; a prefill whose
-        // flash launch declines (another head_dim, shared memory past
-        // 48 KB, LOCUS_CUDA_FLASH=0) still asks for its full size here.
-        // A failed grow sends the call to the host path, as before.
-        if (!AttendScratch::grow(s.part, s.part_bytes,
-                                 std::size_t{a.n_q} * a.n_heads * chunks *
-                                     (a.head_dim + 2) * sizeof(float))) {
+            if (a.head_dim == 128) {
+                return flash(gqa_attend_flash<T, 128>, 128, q0, n);
+            }
             return false;
-        }
-        const auto partial = [&](auto kernel) {
-            kernel<<<dim3(a.n_kv_heads, a.n_q, chunks), kAttendThreads,
-                     shared>>>(
-                kv, dblocks, a.block_stride, a.layer_off, a.v_off,
-                a.block_tokens, a.n_kv_heads * a.head_dim, a.head_dim,
-                a.kq_scale, qpos, qtab, dq, a.q_stride,
-                static_cast<float*>(s.part));
         };
-        switch (group) {
-            case 1: partial(gqa_attend_partial<T, 1>); break;
-            case 2: partial(gqa_attend_partial<T, 2>); break;
-            case 3: partial(gqa_attend_partial<T, 3>); break;
-            case 4: partial(gqa_attend_partial<T, 4>); break;
-            case 5: partial(gqa_attend_partial<T, 5>); break;
-            case 6: partial(gqa_attend_partial<T, 6>); break;
-            case 7: partial(gqa_attend_partial<T, 7>); break;
-            case 8: partial(gqa_attend_partial<T, 8>); break;
-            default: return false;  // checked above; other sizes: host
+        // Queries [q0, q0 + n) through the two passes, a slice at a
+        // time. The partial sums are grown here, not up front, as the
+        // flash kernel never reads them (i#1750); stream order keeps a
+        // slice's partials until its combine has read them. A failed
+        // grow sends the call to the host path, as before.
+        const auto two_pass = [&](std::uint32_t q0, std::uint32_t n) {
+            if (!AttendScratch::grow(s.part, s.part_bytes,
+                                     std::min(n, slice_max) * per_q)) {
+                return false;
+            }
+            for (std::uint32_t off = 0; off < n; off += slice_max) {
+                const std::uint32_t first = q0 + off;
+                const std::uint32_t len = std::min(slice_max, n - off);
+                const auto partial = [&](auto kernel) {
+                    kernel<<<dim3(a.n_kv_heads, len, chunks),
+                             kAttendThreads, shared>>>(
+                        kv, dblocks, a.block_stride, a.layer_off, a.v_off,
+                        a.block_tokens, a.n_kv_heads * a.head_dim,
+                        a.head_dim, a.kq_scale, qpos + first, qtab + first,
+                        dq + first * a.q_stride, a.q_stride,
+                        static_cast<float*>(s.part));
+                };
+                switch (group) {
+                    case 1: partial(gqa_attend_partial<T, 1>); break;
+                    case 2: partial(gqa_attend_partial<T, 2>); break;
+                    case 3: partial(gqa_attend_partial<T, 3>); break;
+                    case 4: partial(gqa_attend_partial<T, 4>); break;
+                    case 5: partial(gqa_attend_partial<T, 5>); break;
+                    case 6: partial(gqa_attend_partial<T, 6>); break;
+                    case 7: partial(gqa_attend_partial<T, 7>); break;
+                    case 8: partial(gqa_attend_partial<T, 8>); break;
+                    default: return false;  // checked above: host
+                }
+                gqa_attend_combine<<<dim3(a.n_kv_heads, len),
+                                     kAttendThreads>>>(
+                    static_cast<const float*>(s.part), a.head_dim, group,
+                    qpos + first, chunks, dout + first * a.q_stride,
+                    a.q_stride);
+            }
+            return true;
+        };
+        // Runs by adjacency: a sequence whose queries come in two places
+        // (A, B, A) is two runs, two flash launches over one table.
+        // Consecutive runs the flash kernel does not take are one
+        // two-pass range.
+        std::uint32_t pend = 0, pend_n = 0;
+        for (std::uint32_t i = 0; i < a.n_q;) {
+            std::uint32_t j = i + 1;
+            while (j < a.n_q && meta[a.n_q + j] == meta[a.n_q + i]) {
+                ++j;
+            }
+            if (try_flash(i, j - i)) {
+                if (pend_n != 0 && !two_pass(pend, pend_n)) {
+                    return false;
+                }
+                pend_n = 0;
+            } else {
+                if (pend_n == 0) {
+                    pend = i;
+                }
+                pend_n += j - i;
+            }
+            i = j;
         }
-        gqa_attend_combine<<<dim3(a.n_kv_heads, a.n_q), kAttendThreads>>>(
-            static_cast<const float*>(s.part), a.head_dim, group, qpos,
-            chunks, dout, a.q_stride);
-        return true;
+        return pend_n == 0 || two_pass(pend, pend_n);
     };
     if (!(a.half ? launch(__half{}) : launch(float{}))) {
         return false;
