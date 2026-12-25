@@ -1376,21 +1376,38 @@ std::uint64_t read_seed(const json& body) {
 }
 
 /**
- * The guidance_scale of a generation body, when it sets one.
+ * The size of an image body, when it sets one, checked against rule.
  *
- * @param out Takes the scale; left alone when the body sets none.
- * @throws std::invalid_argument unless it is a number from 0 to 100.
+ * @returns Whether the body set a size (w and h are left alone if not).
+ * @throws std::invalid_argument for a size that is not "WxH" or is
+ *     outside rule.
  */
-void read_guidance(const json& body, float& out) {
-    if (!body.contains("guidance_scale")) return;
-    if (!body["guidance_scale"].is_number()) {
-        throw std::invalid_argument("guidance_scale must be a number");
-    }
-    const double g = body["guidance_scale"].get<double>();
-    if (!std::isfinite(g) || g < 0.0 || g > 100.0) {
-        throw std::invalid_argument("guidance_scale must be from 0 to 100");
-    }
-    out = static_cast<float>(g);
+bool read_size(const json& body, const SizeRule& rule, std::uint32_t& w,
+               std::uint32_t& h) {
+    if (!body.contains("size")) return false;
+    std::tie(w, h) = parse_size_wxh(body_string(body, "size"));
+    check_size(w, h, rule);
+    return true;
+}
+
+/** FLUX.2 klein's sides, generations and edits. */
+constexpr SizeRule kFlux2Size{.lo = 64, .hi = 2048, .multiple = 16};
+
+/** @returns A Server-Timing value of a pipeline's three stages (ms). */
+template <class Timing>
+std::string stage_timing(const Timing& t) {
+    return "encode;dur=" + std::to_string(t.encode) +
+           ", denoise;dur=" + std::to_string(t.denoise) +
+           ", decode;dur=" + std::to_string(t.decode);
+}
+
+/** @returns A Server-Timing entry of the time from a to b, in ms. */
+std::string timing_ms(const char* name,
+                      std::chrono::steady_clock::time_point a,
+                      std::chrono::steady_clock::time_point b) {
+    return std::string(name) + ";dur=" +
+           std::to_string(
+               std::chrono::duration<double, std::milli>(b - a).count());
 }
 
 /**
@@ -4532,12 +4549,27 @@ void OpenAiServer::install_routes() {
             }
     };
 
+    // Every image route's reply (i#1760): the PNG as b64_json, its seed,
+    // the model's headers and a Server-Timing value.
+    const auto reply_image = [](http::ServerResponse& res,
+                                std::span<const std::uint8_t> rgb,
+                                std::uint32_t w, std::uint32_t h,
+                                std::uint64_t seed,
+                                const ModelHeaders& headers,
+                                const std::string& timing) {
+        const auto png = image::encode_png(rgb, {.w = w, .h = h});
+        res.set_header("X-Image-Seed", std::to_string(seed));
+        set_model_headers(res, headers);
+        res.set_header("Server-Timing", timing);
+        set_png_reply(res, png);
+    };
+
     // POST /v1/images/generations with the PixArt pipeline
     // (--image-model): prompt -> T5 -> DiT and DPM-Solver++ with CFG ->
     // VAE -> PNG, as b64_json. Extensions to the OpenAI shape:
     // negative_prompt, steps (default 20), guidance_scale (default the
     // GGUF's, 4.5) and seed. One image at a time, under image_mu_.
-    auto handle_pixart = [this](const json& body,
+    auto handle_pixart = [this, reply_image](const json& body,
                                 http::ServerResponse& res,
                                 const http::RequestContext& ctx) {
             try {
@@ -4555,31 +4587,9 @@ void OpenAiServer::install_routes() {
                     throw std::invalid_argument("size must be " + size);
                 }
                 require_b64_json(body);
-                if (body.contains("steps")) {
-                    if (!body["steps"].is_number_integer() ||
-                        body["steps"].get<std::int64_t>() < 1 ||
-                        body["steps"].get<std::int64_t>() > 100) {
-                        throw std::invalid_argument(
-                            "steps must be an integer from 1 to 100");
-                    }
-                    p.steps = static_cast<std::uint32_t>(
-                        body["steps"].get<std::int64_t>());
-                }
+                read_steps(body, 1, 100, p.steps);
                 p.guidance = pixart_->default_guidance();
-                if (body.contains("guidance_scale")) {
-                    if (!body["guidance_scale"].is_number()) {
-                        throw std::invalid_argument(
-                            "guidance_scale must be a number");
-                    }
-                    // Checked as a double: a JSON value past float's range
-                    // would make the cast undefined.
-                    const double g = body["guidance_scale"].get<double>();
-                    if (!std::isfinite(g) || g < 0.0 || g > 100.0) {
-                        throw std::invalid_argument(
-                            "guidance_scale must be from 0 to 100");
-                    }
-                    p.guidance = static_cast<float>(g);
-                }
+                read_guidance(body, p.guidance);
                 p.seed = read_seed(body);
                 // The image models' linears run on the GPU when the
                 // Vulkan device imports host memory (unified memory:
@@ -4603,16 +4613,8 @@ void OpenAiServer::install_routes() {
                     res.status = 499;  // the client went away
                     return;
                 }
-                const auto png =
-                    image::encode_png(rgb, {.w = side, .h = side});
-                res.set_header("X-Image-Seed", std::to_string(p.seed));
-                set_model_headers(res, image_headers_);
-                res.set_header(
-                    "Server-Timing",
-                    "encode;dur=" + std::to_string(took.encode) +
-                        ", denoise;dur=" + std::to_string(took.denoise) +
-                        ", decode;dur=" + std::to_string(took.decode));
-                set_png_reply(res, png);
+                reply_image(res, rgb, side, side, p.seed, image_headers_,
+                            stage_timing(took));
             } catch (const std::exception& e) {
                 set_error(res, e);
             }
@@ -4632,7 +4634,7 @@ void OpenAiServer::install_routes() {
     // of size, or 1024 x 1024 pixels without one (and at most that);
     // auto_resize (default true) resizes the reference to Kontext's
     // nearest training resolution.
-    auto handle_flux = [this](const json& body,
+    auto handle_flux = [this, reply_image](const json& body,
                               http::ServerResponse& res,
                               const http::RequestContext& ctx, bool edit) {
             try {
@@ -4682,26 +4684,12 @@ void OpenAiServer::install_routes() {
                         parse_size_wxh(str("size"));
                 }
                 require_b64_json(body);
-                if (body.contains("steps")) {
-                    p.steps =
-                        static_cast<std::uint32_t>(integer("steps", 1, 100));
-                }
+                read_steps(body, 1, 100, p.steps);
                 if (body.contains("max_sequence_length")) {
                     p.max_sequence_length = static_cast<std::uint32_t>(
                         integer("max_sequence_length", 1, 512));
                 }
-                if (body.contains("guidance_scale")) {
-                    if (!body["guidance_scale"].is_number()) {
-                        throw std::invalid_argument(
-                            "guidance_scale must be a number");
-                    }
-                    const double g = body["guidance_scale"].get<double>();
-                    if (!std::isfinite(g) || g < 0.0 || g > 100.0) {
-                        throw std::invalid_argument(
-                            "guidance_scale must be from 0 to 100");
-                    }
-                    p.guidance = static_cast<float>(g);
-                }
+                read_guidance(body, p.guidance);
                 // LoRAs (--lora-dir): the set lives until generate returns.
                 image::LoraSet lora_set;
                 const auto picks = parse_lora_fields(body);
@@ -4748,19 +4736,11 @@ void OpenAiServer::install_routes() {
                     res.status = 499;  // the client went away
                     return;
                 }
-                const auto png =
-                    image::encode_png(rgb, {.w = p.width, .h = p.height});
-                res.set_header("X-Image-Seed", std::to_string(p.seed));
-                set_model_headers(res, image_headers_);
                 if (!picks.empty()) {
                     res.set_header("X-Image-Lora", lora_header(picks));
                 }
-                res.set_header(
-                    "Server-Timing",
-                    "encode;dur=" + std::to_string(took.encode) +
-                        ", denoise;dur=" + std::to_string(took.denoise) +
-                        ", decode;dur=" + std::to_string(took.decode));
-                set_png_reply(res, png);
+                reply_image(res, rgb, p.width, p.height, p.seed,
+                            image_headers_, stage_timing(took));
             } catch (const std::exception& e) {
                 set_error(res, e);
             }
@@ -4781,7 +4761,7 @@ void OpenAiServer::install_routes() {
     // default 512) and seed. size "WxH" (default 1024x1024), each side
     // from 16 to 2048, floored to a multiple of 16. One image at a time,
     // under image_mu_.
-    auto handle_qwen_image = [this](const json& body,
+    auto handle_qwen_image = [this, reply_image](const json& body,
                                     http::ServerResponse& res,
                                     const http::RequestContext& ctx) {
         try {
@@ -4792,29 +4772,20 @@ void OpenAiServer::install_routes() {
             p.negative_prompt = body_optional_string(body, "negative_prompt");
             require_one_image(body);
             require_b64_json(body);
-            if (body.contains("size")) {
-                std::tie(p.width, p.height) =
-                    parse_size_wxh(body_string(body, "size"));
-                if (p.width < 16 || p.height < 16 || p.width > 2048 ||
-                    p.height > 2048) {
+            // Any side from 16 to 2048: the pipeline floors it to 16.
+            read_size(body, {.lo = 16, .hi = 2048}, p.width, p.height);
+            read_steps(body, 2, 100, p.steps);
+            if (body.contains("max_sequence_length")) {
+                const auto& v = body["max_sequence_length"];
+                if (!v.is_number_integer() || v.get<std::int64_t>() < 1 ||
+                    v.get<std::int64_t>() > 1024) {
                     throw std::invalid_argument(
-                        "size sides must be from 16 to 2048");
+                        "max_sequence_length must be an integer from 1 to "
+                        "1024");
                 }
+                p.max_sequence_length =
+                    static_cast<std::uint32_t>(v.get<std::int64_t>());
             }
-            const auto integer = [&](const char* k, std::int64_t lo,
-                                     std::int64_t hi, std::uint32_t& out) {
-                if (!body.contains(k)) return;
-                const auto& v = body[k];
-                if (!v.is_number_integer() || v.get<std::int64_t>() < lo ||
-                    v.get<std::int64_t>() > hi) {
-                    throw std::invalid_argument(
-                        std::string(k) + " must be an integer from " +
-                        std::to_string(lo) + " to " + std::to_string(hi));
-                }
-                out = static_cast<std::uint32_t>(v.get<std::int64_t>());
-            };
-            integer("steps", 2, 100, p.steps);
-            integer("max_sequence_length", 1, 1024, p.max_sequence_length);
             if (body.contains("true_cfg_scale")) {
                 const auto& g = body["true_cfg_scale"];
                 if (!g.is_number() || !std::isfinite(g.get<double>()) ||
@@ -4841,15 +4812,8 @@ void OpenAiServer::install_routes() {
                 res.status = 499;  // the client went away
                 return;
             }
-            const auto png = image::encode_png(rgb, {.w = w, .h = h});
-            res.set_header("X-Image-Seed", std::to_string(p.seed));
-            set_model_headers(res, image_headers_);
-            res.set_header("Server-Timing",
-                           "encode;dur=" + std::to_string(took.encode) +
-                               ", denoise;dur=" +
-                               std::to_string(took.denoise) +
-                               ", decode;dur=" + std::to_string(took.decode));
-            set_png_reply(res, png);
+            reply_image(res, rgb, w, h, p.seed, image_headers_,
+                        stage_timing(took));
         } catch (const std::exception& e) {
             set_error(res, e);
         }
@@ -4862,37 +4826,14 @@ void OpenAiServer::install_routes() {
     // steps and guidance_scale (each checked), seed.
     const auto hidream_params = [](const json& body,
                                    image::HiDreamParams& p) {
-        if (body.contains("size")) {
-            std::tie(p.width, p.height) =
-                parse_size_wxh(body_string(body, "size"));
-            if (p.width < 64 || p.height < 64 || p.width > 2048 ||
-                p.height > 2048 || p.width % 32 != 0 || p.height % 32 != 0) {
-                throw std::invalid_argument(
-                    "size sides must be multiples of 32 from 64 to 2048");
-            }
-        }
-        if (body.contains("steps")) {
-            const auto& v = body["steps"];
-            if (!v.is_number_integer() || v.get<std::int64_t>() < 1 ||
-                v.get<std::int64_t>() > 100) {
-                throw std::invalid_argument(
-                    "steps must be an integer from 1 to 100");
-            }
-            p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
-        }
-        if (body.contains("guidance_scale")) {
-            const auto& g = body["guidance_scale"];
-            if (!g.is_number() || !std::isfinite(g.get<double>()) ||
-                g.get<double>() < 0.0 || g.get<double>() > 20.0) {
-                throw std::invalid_argument(
-                    "guidance_scale must be from 0 to 20");
-            }
-            p.guidance = static_cast<float>(g.get<double>());
-        }
+        read_size(body, {.lo = 64, .hi = 2048, .multiple = 32}, p.width,
+                  p.height);
+        read_steps(body, 1, 100, p.steps);
+        read_guidance(body, p.guidance, 20);
         p.seed = read_seed(body);
     };
 
-    auto handle_hidream = [this, hidream_params](
+    auto handle_hidream = [this, hidream_params, reply_image](
                               const json& body,
                               http::ServerResponse& res,
                               const http::RequestContext& ctx) {
@@ -4920,17 +4861,8 @@ void OpenAiServer::install_routes() {
                 res.status = 499;  // the client went away
                 return;
             }
-            const auto png =
-                image::encode_png(rgb, {.w = p.width, .h = p.height});
-            res.set_header("X-Image-Seed", std::to_string(p.seed));
-            set_model_headers(res, hidream_headers_);
-            res.set_header(
-                "Server-Timing",
-                "denoise;dur=" +
-                    std::to_string(
-                        std::chrono::duration<double, std::milli>(t1 - t0)
-                            .count()));
-            set_png_reply(res, png);
+            reply_image(res, rgb, p.width, p.height, p.seed,
+                        hidream_headers_, timing_ms("denoise", t0, t1));
         } catch (const std::exception& e) {
             set_error(res, e);
         }
@@ -4942,7 +4874,7 @@ void OpenAiServer::install_routes() {
     // Ideogram 4.6 dev text to image (i#1546): size any "WxH" the
     // reference accepts (Ideogram46Pipeline::validate), steps the
     // sampler preset's 12 unless given.
-    auto handle_ideogram46 = [this](const json& body,
+    auto handle_ideogram46 = [this, reply_image](const json& body,
                                     http::ServerResponse& res,
                                     const http::RequestContext& ctx) {
         try {
@@ -4954,15 +4886,7 @@ void OpenAiServer::install_routes() {
                 std::tie(p.width, p.height) =
                     parse_size_wxh(body_string(body, "size"));
             }
-            if (body.contains("steps")) {
-                const auto& v = body["steps"];
-                if (!v.is_number_integer() || v.get<std::int64_t>() < 1 ||
-                    v.get<std::int64_t>() > 100) {
-                    throw std::invalid_argument(
-                        "steps must be an integer from 1 to 100");
-                }
-                p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
-            }
+            read_steps(body, 1, 100, p.steps);
             p.seed = read_seed(body);
             image::Ideogram46Pipeline::validate(p);
             // The DiT on ideogram_engine() (Metal where usable), the VAE
@@ -4980,22 +4904,14 @@ void OpenAiServer::install_routes() {
                 res.status = 499;  // the client went away
                 return;
             }
-            const auto png =
-                image::encode_png(rgb, {.w = p.width, .h = p.height});
-            res.set_header("X-Image-Seed", std::to_string(p.seed));
-            set_model_headers(res, image_headers_);
-            res.set_header("Server-Timing",
-                           "encode;dur=" + std::to_string(took.encode) +
-                               ", denoise;dur=" +
-                               std::to_string(took.denoise) +
-                               ", decode;dur=" + std::to_string(took.decode));
-            set_png_reply(res, png);
+            reply_image(res, rgb, p.width, p.height, p.seed, image_headers_,
+                        stage_timing(took));
         } catch (const std::exception& e) {
             set_error(res, e);
         }
     };
 
-    auto handle_flux2 = [this](const json& body,
+    auto handle_flux2 = [this, reply_image](const json& body,
                                http::ServerResponse& res,
                                const http::RequestContext& ctx) {
         try {
@@ -5004,26 +4920,8 @@ void OpenAiServer::install_routes() {
             p.prompt = require_prompt(body);
             require_one_image(body);
             require_b64_json(body);
-            if (body.contains("size")) {
-                std::tie(p.width, p.height) =
-                    parse_size_wxh(body_string(body, "size"));
-                if (p.width < 64 || p.height < 64 || p.width > 2048 ||
-                    p.height > 2048 || p.width % 16 != 0 ||
-                    p.height % 16 != 0) {
-                    throw std::invalid_argument(
-                        "size sides must be multiples of 16 from 64 to "
-                        "2048");
-                }
-            }
-            if (body.contains("steps")) {
-                const auto& v = body["steps"];
-                if (!v.is_number_integer() || v.get<std::int64_t>() < 1 ||
-                    v.get<std::int64_t>() > 50) {
-                    throw std::invalid_argument(
-                        "steps must be an integer from 1 to 50");
-                }
-                p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
-            }
+            read_size(body, kFlux2Size, p.width, p.height);
+            read_steps(body, 1, 50, p.steps);
             p.seed = read_seed(body);
             read_guidance(body, p.guidance);  // dev's; klein ignores it
             // The DiT and the VAE run on the diffusion engine's ops (the
@@ -5042,16 +4940,8 @@ void OpenAiServer::install_routes() {
                 res.status = 499;  // the client went away
                 return;
             }
-            const auto png =
-                image::encode_png(rgb, {.w = p.width, .h = p.height});
-            res.set_header("X-Image-Seed", std::to_string(p.seed));
-            set_model_headers(res, image_headers_);
-            res.set_header("Server-Timing",
-                           "encode;dur=" + std::to_string(took.encode) +
-                               ", denoise;dur=" +
-                               std::to_string(took.denoise) +
-                               ", decode;dur=" + std::to_string(took.decode));
-            set_png_reply(res, png);
+            reply_image(res, rgb, p.width, p.height, p.seed, image_headers_,
+                        stage_timing(took));
         } catch (const std::exception& e) {
             set_error(res, e);
         }
@@ -5062,7 +4952,7 @@ void OpenAiServer::install_routes() {
     // its aspect at about 1024 x 1024 pixels (the reference's
     // keep_original_aspect, at 1024 rather than 2048); several give
     // 1024 x 1024.
-    auto handle_hidream_edit = [this, hidream_params](
+    auto handle_hidream_edit = [this, hidream_params, reply_image](
                                    const json& body,
                                    http::ServerResponse& res,
                                    const http::RequestContext& ctx) {
@@ -5108,16 +4998,8 @@ void OpenAiServer::install_routes() {
                 res.status = 499;  // the client went away
                 return;
             }
-            const auto png = image::encode_png(rgb, {.w = w, .h = h});
-            res.set_header("X-Image-Seed", std::to_string(p.base.seed));
-            set_model_headers(res, hidream_headers_);
-            res.set_header(
-                "Server-Timing",
-                "denoise;dur=" +
-                    std::to_string(
-                        std::chrono::duration<double, std::milli>(t1 - t0)
-                            .count()));
-            set_png_reply(res, png);
+            reply_image(res, rgb, w, h, p.base.seed, hidream_headers_,
+                        timing_ms("denoise", t0, t1));
         } catch (const std::exception& e) {
             set_error(res, e);
         }
@@ -5126,7 +5008,7 @@ void OpenAiServer::install_routes() {
     // Qwen-Image 2.1 (i#1526): size (multiples of 32, 64 to 2048 a
     // side), steps (40, 2 to 100) and seed; no guidance, as the
     // pipeline's default.
-    auto handle_qwen21 = [this](const json& body,
+    auto handle_qwen21 = [this, reply_image](const json& body,
                                 http::ServerResponse& res,
                                 const http::RequestContext& ctx) {
         try {
@@ -5138,15 +5020,7 @@ void OpenAiServer::install_routes() {
                 std::tie(p.width, p.height) =
                     parse_size_wxh(body_string(body, "size"));
             }
-            if (body.contains("steps")) {
-                const auto& v = body["steps"];
-                if (!v.is_number_integer() || v.get<std::int64_t>() < 2 ||
-                    v.get<std::int64_t>() > 100) {
-                    throw std::invalid_argument(
-                        "steps must be an integer from 2 to 100");
-                }
-                p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
-            }
+            read_steps(body, 2, 100, p.steps);
             p.seed = read_seed(body);
             image::QwenImage21Pipeline::validate(p);
             // The transformer and the VAE on diffusion_engine()'s pick
@@ -5167,22 +5041,11 @@ void OpenAiServer::install_routes() {
                 res.status = 499;  // the client went away
                 return;
             }
-            const auto png =
-                image::encode_png(rgb, {.w = p.width, .h = p.height});
-            res.set_header("X-Image-Seed", std::to_string(p.seed));
-            set_model_headers(res, image_headers_);
             // Each stage, as the other image routes give it, and the
             // whole call (i#1617).
-            res.set_header(
-                "Server-Timing",
-                "encode;dur=" + std::to_string(took.encode) +
-                    ", denoise;dur=" + std::to_string(took.denoise) +
-                    ", decode;dur=" + std::to_string(took.decode) +
-                    ", total;dur=" +
-                    std::to_string(
-                        std::chrono::duration<double, std::milli>(t1 - t0)
-                            .count()));
-            set_png_reply(res, png);
+            reply_image(res, rgb, p.width, p.height, p.seed, image_headers_,
+                        stage_timing(took) + ", " +
+                            timing_ms("total", t0, t1));
         } catch (const std::exception& e) {
             set_error(res, e);
         }
@@ -5502,13 +5365,10 @@ void OpenAiServer::install_routes() {
     // up to 2048. auto_resize false (default true) encodes the reference
     // at the output's area when below about 1024 x 1024 (i#670). One
     // image at a time, under image_mu_.
-    auto handle_qwen_edit = [this](const json& body,
+    auto handle_qwen_edit = [this, reply_image](const json& body,
                                    http::ServerResponse& res,
                                    const http::RequestContext& ctx) {
         try {
-            const auto str = [&](const char* k) {
-                return body_string(body, k);
-            };
             image::QwenEditPipeline::Request p;
             p.prompt = require_prompt(body);
             // An optional: set, it runs true CFG (true_cfg_scale over 1),
@@ -5525,23 +5385,9 @@ void OpenAiServer::install_routes() {
             lim.max_bytes = opt_.max_body_bytes;
             p.reference = image::decode_image(
                 image_input_bytes(body["image"], opt_.max_body_bytes), lim);
-            if (body.contains("size")) {
-                std::tie(p.width, p.height) = parse_size_wxh(str("size"));
-                if (p.width < 16 || p.height < 16 || p.width > 2048 ||
-                    p.height > 2048) {
-                    throw std::invalid_argument(
-                        "size sides must be from 16 to 2048");
-                }
-            }
-            if (body.contains("steps")) {
-                const auto& s = body["steps"];
-                if (!s.is_number_integer() || s.get<std::int64_t>() < 2 ||
-                    s.get<std::int64_t>() > 100) {
-                    throw std::invalid_argument(
-                        "steps must be an integer from 2 to 100");
-                }
-                p.steps = static_cast<std::uint32_t>(s.get<std::int64_t>());
-            }
+            // Any side from 16 to 2048: the pipeline floors it to 16.
+            read_size(body, {.lo = 16, .hi = 2048}, p.width, p.height);
+            read_steps(body, 2, 100, p.steps);
             if (body.contains("auto_resize")) {
                 if (!body["auto_resize"].is_boolean()) {
                     throw std::invalid_argument(
@@ -5574,15 +5420,8 @@ void OpenAiServer::install_routes() {
                 res.status = 499;  // the client went away
                 return;
             }
-            const auto png = image::encode_png(rgb, {.w = w, .h = h});
-            res.set_header("X-Image-Seed", std::to_string(p.seed));
-            set_model_headers(res, image_headers_);
-            res.set_header("Server-Timing",
-                           "encode;dur=" + std::to_string(took.encode) +
-                               ", denoise;dur=" +
-                               std::to_string(took.denoise) +
-                               ", decode;dur=" + std::to_string(took.decode));
-            set_png_reply(res, png);
+            reply_image(res, rgb, w, h, p.seed, image_headers_,
+                        stage_timing(took));
         } catch (const std::exception& e) {
             set_error(res, e);
         }
@@ -5598,7 +5437,7 @@ void OpenAiServer::install_routes() {
     // resolution x resolution pixels (the pipeline's output_resolution,
     // 1024 by default). Without size, the output takes the last image's
     // aspect at that area.
-    auto handle_qwen21_edit = [this](const json& body,
+    auto handle_qwen21_edit = [this, reply_image](const json& body,
                                      http::ServerResponse& res,
                                      const http::RequestContext& ctx) {
         try {
@@ -5643,15 +5482,7 @@ void OpenAiServer::install_routes() {
                         static_cast<double>(refs.back().w) /
                             static_cast<double>(refs.back().h));
             }
-            if (body.contains("steps")) {
-                const auto& v = body["steps"];
-                if (!v.is_number_integer() || v.get<std::int64_t>() < 2 ||
-                    v.get<std::int64_t>() > 100) {
-                    throw std::invalid_argument(
-                        "steps must be an integer from 2 to 100");
-                }
-                p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
-            }
+            read_steps(body, 2, 100, p.steps);
             p.seed = read_seed(body);
             image::QwenImage21Pipeline::validate(p);
             const auto& op = *diffusion_engine().ops;
@@ -5669,17 +5500,8 @@ void OpenAiServer::install_routes() {
                 res.status = 499;  // the client went away
                 return;
             }
-            const auto png =
-                image::encode_png(rgb, {.w = p.width, .h = p.height});
-            res.set_header("X-Image-Seed", std::to_string(p.seed));
-            set_model_headers(res, image_headers_);
-            res.set_header(
-                "Server-Timing",
-                "total;dur=" +
-                    std::to_string(
-                        std::chrono::duration<double, std::milli>(t1 - t0)
-                            .count()));
-            set_png_reply(res, png);
+            reply_image(res, rgb, p.width, p.height, p.seed, image_headers_,
+                        timing_ms("total", t0, t1));
         } catch (const std::exception& e) {
             set_error(res, e);
         }
@@ -5688,7 +5510,7 @@ void OpenAiServer::install_routes() {
     // FLUX.2 klein edits (i#1516): image is one base64 PNG or JPEG (or a
     // data: URL), or an array of up to 10. Without size, the output takes
     // the first reference's prepared size (the pipeline's default).
-    auto handle_flux2_edit = [this](const json& body,
+    auto handle_flux2_edit = [this, reply_image](const json& body,
                                     http::ServerResponse& res,
                                     const http::RequestContext& ctx) {
         try {
@@ -5721,26 +5543,8 @@ void OpenAiServer::install_routes() {
             // (i#1533).
             p.width = refs.front().w;
             p.height = refs.front().h;
-            if (body.contains("size")) {
-                std::tie(p.width, p.height) =
-                    parse_size_wxh(body_string(body, "size"));
-                if (p.width < 64 || p.height < 64 || p.width > 2048 ||
-                    p.height > 2048 || p.width % 16 != 0 ||
-                    p.height % 16 != 0) {
-                    throw std::invalid_argument(
-                        "size sides must be multiples of 16 from 64 to "
-                        "2048");
-                }
-            }
-            if (body.contains("steps")) {
-                const auto& v = body["steps"];
-                if (!v.is_number_integer() || v.get<std::int64_t>() < 1 ||
-                    v.get<std::int64_t>() > 50) {
-                    throw std::invalid_argument(
-                        "steps must be an integer from 1 to 50");
-                }
-                p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
-            }
+            read_size(body, kFlux2Size, p.width, p.height);
+            read_steps(body, 1, 50, p.steps);
             p.seed = read_seed(body);
             read_guidance(body, p.guidance);  // dev's; klein ignores it
             const auto& op = *diffusion_engine().ops;
@@ -5754,16 +5558,8 @@ void OpenAiServer::install_routes() {
                 res.status = 499;  // the client went away
                 return;
             }
-            const auto png =
-                image::encode_png(rgb, {.w = p.width, .h = p.height});
-            res.set_header("X-Image-Seed", std::to_string(p.seed));
-            set_model_headers(res, image_headers_);
-            res.set_header("Server-Timing",
-                           "encode;dur=" + std::to_string(took.encode) +
-                               ", denoise;dur=" +
-                               std::to_string(took.denoise) +
-                               ", decode;dur=" + std::to_string(took.decode));
-            set_png_reply(res, png);
+            reply_image(res, rgb, p.width, p.height, p.seed, image_headers_,
+                        stage_timing(took));
         } catch (const std::exception& e) {
             set_error(res, e);
         }
@@ -5776,7 +5572,7 @@ void OpenAiServer::install_routes() {
     // as the reference's __call__ does. Then, unless snapback is false,
     // an output of the first reference's size gets the reference's
     // snapback post-process (image::diff_snapback, i#1552).
-    auto handle_ideogram46_edit = [this](const json& body,
+    auto handle_ideogram46_edit = [this, reply_image](const json& body,
                                          http::ServerResponse& res,
                                          const http::RequestContext& ctx) {
         try {
@@ -5811,15 +5607,7 @@ void OpenAiServer::install_routes() {
                 out_w = refs.front().w;
                 out_h = refs.front().h;
             }
-            if (body.contains("steps")) {
-                const auto& v = body["steps"];
-                if (!v.is_number_integer() || v.get<std::int64_t>() < 1 ||
-                    v.get<std::int64_t>() > 100) {
-                    throw std::invalid_argument(
-                        "steps must be an integer from 1 to 100");
-                }
-                p.steps = static_cast<std::uint32_t>(v.get<std::int64_t>());
-            }
+            read_steps(body, 1, 100, p.steps);
             p.seed = read_seed(body);
             bool snapback = true;
             if (body.contains("snapback")) {
@@ -5855,15 +5643,8 @@ void OpenAiServer::install_routes() {
                                            refs.front())
                           .rgb;
             }
-            const auto png = image::encode_png(rgb, {.w = w, .h = h});
-            res.set_header("X-Image-Seed", std::to_string(p.seed));
-            set_model_headers(res, image_headers_);
-            res.set_header("Server-Timing",
-                           "encode;dur=" + std::to_string(took.encode) +
-                               ", denoise;dur=" +
-                               std::to_string(took.denoise) +
-                               ", decode;dur=" + std::to_string(took.decode));
-            set_png_reply(res, png);
+            reply_image(res, rgb, w, h, p.seed, image_headers_,
+                        stage_timing(took));
         } catch (const std::exception& e) {
             set_error(res, e);
         }
