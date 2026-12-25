@@ -328,7 +328,8 @@ class PagedKvCache {
                      const std::size_t* len, std::size_t n) = nullptr;
         void (*push)(const void* pool, const std::size_t* off,
                      const std::size_t* len, std::size_t n) = nullptr;
-        void (*to_host)(const void* pool) = nullptr;
+        void (*to_host)(const void* pool, const std::size_t* off,
+                        const std::size_t* len, std::size_t n) = nullptr;
     };
     /** Attaches the backend copies of the external pool. */
     void attach_device_sync(const DeviceSync& sync) { dev_sync_ = sync; }

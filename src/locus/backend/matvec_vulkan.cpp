@@ -1790,13 +1790,15 @@ void vulkan_kv_push(const void* pool, const std::size_t* off,
     }
 }
 
-void vulkan_kv_to_host(const void* pool) {
+void vulkan_kv_to_host(const void* pool, const std::size_t* off,
+                       const std::size_t* len, std::size_t n) {
     KvLock k = lock_kv(pool);
     if (k.kp == nullptr || k.kp->mirror.impl == nullptr) {
         return;
     }
-    const std::size_t off = 0, len = k.kp->bytes;
-    kv_copy(*k.s, *k.kp, &off, &len, 1, true);
+    if (n > 0) {
+        kv_copy(*k.s, *k.kp, off, len, n, true);
+    }
     k.s->drop_kv_mirror(*k.kp);
     ++k.s->kv_stats.demotions;
 }

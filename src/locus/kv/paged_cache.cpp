@@ -256,9 +256,27 @@ void PagedKvCache::to_host() {
         return;
     }
     host_only_ = true;
-    if (dev_sync_.to_host != nullptr) {
-        dev_sync_.to_host(pool_key());
+    if (dev_sync_.to_host == nullptr) {
+        return;
     }
+    // Every block but those a disk load is filling (held): their host
+    // bytes are newer than the device's, and the worker may be writing
+    // them now. Runs of blocks go as one range each.
+    const std::size_t bb = block_bytes();
+    std::vector<std::size_t> off, len;
+    for (BlockId id = 0; id < geom_.n_blocks; ++id) {
+        if (!held_.empty() && held_[id] != 0) {
+            continue;
+        }
+        const std::size_t at = std::size_t{id} * bb;
+        if (!off.empty() && off.back() + len.back() == at) {
+            len.back() += bb;
+        } else {
+            off.push_back(at);
+            len.push_back(bb);
+        }
+    }
+    dev_sync_.to_host(pool_key(), off.data(), len.data(), off.size());
 }
 
 void PagedKvCache::hold_blocks(std::span<const BlockId> ids, bool on) {

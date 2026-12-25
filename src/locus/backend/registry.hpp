@@ -181,8 +181,11 @@ struct Ops {
     /** Host to device copies of byte ranges, after the host wrote. */
     void (*kv_push)(const void* pool, const std::size_t* off,
                     const std::size_t* len, std::size_t n) = nullptr;
-    /** Makes the host pool the only copy, before the CPU forward. */
-    void (*kv_to_host)(const void* pool) = nullptr;
+    /** Makes the host pool the only copy, before the CPU forward: pulls
+     *  these byte ranges (the blocks the host is not filling), then
+     *  frees the device copy. */
+    void (*kv_to_host)(const void* pool, const std::size_t* off,
+                       const std::size_t* len, std::size_t n) = nullptr;
     /**
      * Optional device mirror of a host F32 or F16 KV pool (i#466,
      * i#1420; nullptr: none), of the pool's element type (`elem` bytes,

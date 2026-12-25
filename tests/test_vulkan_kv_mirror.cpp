@@ -113,10 +113,11 @@ TEST_CASE("vulkan kv mirror demotes once to the host pool",
     lb::vulkan_kv_push(pool, &off, &len, 1);
     pool[7] = 0.0f;
     const auto d0 = lb::vulkan_kv_stats().demotions;
-    lb::vulkan_kv_to_host(pool);
-    CHECK(pool[7] == 42.0f);  // the whole mirror came back
+    const std::size_t all_off = 0, all_len = 1024 * 4;
+    lb::vulkan_kv_to_host(pool, &all_off, &all_len, 1);
+    CHECK(pool[7] == 42.0f);  // the pulled range came back
     CHECK_FALSE(lb::vulkan_kv_mirrored(pool));
-    lb::vulkan_kv_to_host(pool);  // no mirror: nothing to do
+    lb::vulkan_kv_to_host(pool, &all_off, &all_len, 1);  // nothing to do
     CHECK(lb::vulkan_kv_stats().demotions == d0 + 1);
     // Copies on a demoted pool are no-ops.
     const auto p0 = lb::vulkan_kv_stats().pulls;
@@ -161,10 +162,22 @@ TEST_CASE("vulkan kv mirror decodes as the host pool does",
     CHECK(lb::vulkan_kv_stats().pulls == p0 + 1);
     CHECK(std::memcmp(c.block_data(s.blocks[0]), ref_block.data(),
                       c.block_bytes()) == 0);
+    // A block a disk load is filling (held) keeps its host bytes
+    // through the demotion: the device's copy of it is older. A free
+    // block, so the decode below does not read it.
+    const locus::kv::BlockId held = c.geometry().n_blocks - 1;
+    REQUIRE(std::find(s.blocks.begin(), s.blocks.end(), held) ==
+            s.blocks.end());
+    c.hold_blocks(std::span<const locus::kv::BlockId>(&held, 1), true);
+    std::memset(c.block_data(held), 0x5A, c.block_bytes());
     // The CPU forward's demotion mid-sequence: the rest of the decode
     // binds the host pool, with the same rows.
     c.to_host();
     CHECK_FALSE(lb::vulkan_kv_mirrored(c.block_data(0)));
+    c.hold_blocks(std::span<const locus::kv::BlockId>(&held, 1), false);
+    const auto* hb = c.block_data(held);
+    CHECK(std::all_of(hb, hb + c.block_bytes(),
+                      [](std::uint8_t b) { return b == 0x5A; }));
     decode(m, c, s, {got.tokens.back()}, 7, got);
     c.release(s);
     REQUIRE(got.tokens.size() == ref.tokens.size());

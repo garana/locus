@@ -551,11 +551,14 @@ void vulkan_kv_pull(const void* pool, const std::size_t* off,
 void vulkan_kv_push(const void* pool, const std::size_t* off,
                     const std::size_t* len, std::size_t n);
 /**
- * Makes the host copy the pool's only copy (i#1687): pulls the whole
- * mirror and frees it, so the GPU binds the host pool from then on. A
- * no-op without a mirror. For a cache the CPU forward is about to use.
+ * Makes the host copy the pool's only copy (i#1687): pulls the byte
+ * ranges given (every block but those the host is filling, a disk load
+ * in flight) and frees the mirror, so the GPU binds the host pool from
+ * then on. A no-op without a mirror. For a cache the CPU forward is
+ * about to use.
  */
-void vulkan_kv_to_host(const void* pool);
+void vulkan_kv_to_host(const void* pool, const std::size_t* off,
+                       const std::size_t* len, std::size_t n);
 /**
  * The tensor bytes of the model whose caches come next, on the calling
  * thread's device (i#1687): vulkan_alloc_kv makes a mirror only when
