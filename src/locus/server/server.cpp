@@ -1177,9 +1177,13 @@ std::vector<std::byte> image_input_bytes(const json& v,
  * Decodes an edit's "image" list (each item as image_input_bytes takes
  * it) under one request budget of pixels (image::decode_images, i#1691).
  * The caller holds image_mu_, so one request decodes at a time.
+ * @param decodes Bumped first, before any base64 work (for tests,
+ *     i#1730).
  */
-std::vector<image::Rgb8> decode_request_images(const json& list,
-                                               std::size_t max_bytes) {
+std::vector<image::Rgb8> decode_request_images(
+    const json& list, std::size_t max_bytes,
+    std::atomic<std::uint64_t>& decodes) {
+    decodes.fetch_add(1, std::memory_order_relaxed);
     std::vector<std::vector<std::byte>> files;
     for (const auto& im : list) {
         files.push_back(image_input_bytes(im, max_bytes));
@@ -4917,8 +4921,8 @@ void OpenAiServer::install_routes() {
             const json list = body["image"].is_array()
                                   ? body["image"]
                                   : json::array({body["image"]});
-            const std::vector<image::Rgb8> refs =
-                decode_request_images(list, opt_.max_body_bytes);
+            const std::vector<image::Rgb8> refs = decode_request_images(
+                list, opt_.max_body_bytes, image_decodes_);
             image::HiDreamEditParams p;
             hidream_params(body, p.base);
             p.keep_aspect = !body.contains("size") && refs.size() == 1;
@@ -5519,8 +5523,8 @@ void OpenAiServer::install_routes() {
             const json list = body["image"].is_array()
                                   ? body["image"]
                                   : json::array({body["image"]});
-            const std::vector<image::Rgb8> refs =
-                decode_request_images(list, opt_.max_body_bytes);
+            const std::vector<image::Rgb8> refs = decode_request_images(
+                list, opt_.max_body_bytes, image_decodes_);
             // The pipeline's output_resolution (1024 by default).
             std::uint32_t resolution = 1024;
             if (body.contains("resolution")) {
@@ -5612,8 +5616,8 @@ void OpenAiServer::install_routes() {
             const json list = body["image"].is_array()
                                   ? body["image"]
                                   : json::array({body["image"]});
-            for (const auto& img :
-                 decode_request_images(list, opt_.max_body_bytes)) {
+            for (const auto& img : decode_request_images(
+                     list, opt_.max_body_bytes, image_decodes_)) {
                 refs.push_back(image::Flux2Pipeline::prepare_reference(img));
             }
             // The reference's default; a wide reference can pass the
@@ -5699,8 +5703,8 @@ void OpenAiServer::install_routes() {
             const json list = body["image"].is_array()
                                   ? body["image"]
                                   : json::array({body["image"]});
-            const std::vector<image::Rgb8> refs =
-                decode_request_images(list, opt_.max_body_bytes);
+            const std::vector<image::Rgb8> refs = decode_request_images(
+                list, opt_.max_body_bytes, image_decodes_);
             std::uint32_t out_w = 0, out_h = 0;  // 0: req's size
             if (body.contains("size")) {
                 std::tie(p.width, p.height) =

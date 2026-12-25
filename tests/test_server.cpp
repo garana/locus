@@ -4398,6 +4398,119 @@ TEST_CASE("images edits endpoint serves qwen image 2.1",
     std::filesystem::remove_all(dir);
 }
 
+namespace {
+
+/**
+ * A folder of links to the small Qwen-Image 2.1 parts that load its edit
+ * route; SKIPs the test when a part, the vision tower or the chat model
+ * is absent.
+ * @param tag Makes the folder name unique per test.
+ * @returns The folder; the caller removes it.
+ */
+std::filesystem::path qwen21_edit_dir(const std::string& tag) {
+    const std::string m = std::string(LOCUS_SOURCE_DIR) + "/tests/models/";
+    const std::vector<std::string> parts = {"qwen-image-21-text-2l-bf16.gguf",
+                                            "qwen-image-21-2b-bf16.gguf",
+                                            "qwen-image-21-vae.gguf"};
+    for (const auto& f : parts) {
+        if (!std::filesystem::exists(m + f)) SKIP(f + " absent");
+    }
+    if (!locus::image::Qwen3Vision::present(
+            locus::gguf::GgufFile::open(m + parts[0]))) {
+        SKIP("the text GGUF has no vision tower; reconvert it with "
+             "--vision-blocks 9");
+    }
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("locus-" + tag + "-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    for (const auto& f : parts) {
+        std::filesystem::create_symlink(m + f, dir / f);
+    }
+    return dir;
+}
+
+}  // namespace
+
+// i#1730 (i#1691's order): an edit takes the image lock before it
+// decodes, so while an image or video generation holds the lock an edit
+// is a 503 with Retry-After and no decode starts. Once the lock is free
+// the decode runs (a bad image is then its 400). No generation runs, so
+// this case is fast wherever the parts load.
+TEST_CASE("an image edit under the image lock is a 503 without a decode",
+          "[server][image][qwen-image-21]") {
+    const auto dir = qwen21_edit_dir("qi21lock");
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    locus::server::OpenAiServer::Options o;
+    o.image_model_dir = dir.string();
+    TestServer ts(model, tok, o);
+    httplib::Client c("127.0.0.1", ts.port);
+    c.set_read_timeout(600, 0);
+    const std::string img = golden_png_b64();
+    const json two = {{"prompt", "Make the apple blue"},
+                      {"image", json::array({img, img})},
+                      {"resolution", 256},
+                      {"steps", 2}};
+    {
+        const auto held = ts.server.test_hold_image_lock();
+        auto res = c.Post("/v1/images/edits", two.dump(), "application/json");
+        REQUIRE_RES(res);
+        INFO(res->body.substr(0, 300));
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Retry-After") == "60");
+        CHECK(ts.server.test_image_decodes() == 0);
+    }
+    json bad = two;
+    bad["image"] = json::array({img, "not base64 !"});
+    auto res = c.Post("/v1/images/edits", bad.dump(), "application/json");
+    REQUIRE_RES(res);
+    INFO(res->body.substr(0, 300));
+    CHECK(res->status == 400);
+    CHECK(ts.server.test_image_decodes() == 1);
+    std::filesystem::remove_all(dir);
+}
+
+// i#1730: after a 503 under the lock, the same edit runs once the lock
+// is free (one real 2-step edit at resolution 256), and its decode is
+// counted once.
+TEST_CASE("an image edit runs once the image lock is free",
+          "[server][image][qwen-image-21]") {
+    const auto dir = qwen21_edit_dir("qi21free");
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    locus::server::OpenAiServer::Options o;
+    o.image_model_dir = dir.string();
+    TestServer ts(model, tok, o);
+    httplib::Client c("127.0.0.1", ts.port);
+    c.set_read_timeout(600, 0);
+    c.set_write_timeout(600, 0);
+    const std::string img = golden_png_b64();
+    const json two = {{"prompt", "Make the apple blue"},
+                      {"image", json::array({img, img})},
+                      {"resolution", 256},
+                      {"size", "96x64"},
+                      {"steps", 2},
+                      {"seed", 6}};
+    {
+        const auto held = ts.server.test_hold_image_lock();
+        auto res = c.Post("/v1/images/edits", two.dump(), "application/json");
+        REQUIRE_RES(res);
+        CHECK(res->status == 503);
+    }
+    auto res = c.Post("/v1/images/edits", two.dump(), "application/json");
+    REQUIRE_RES(res);
+    INFO(res->body.substr(0, 300));
+    CHECK(res->status == 200);
+    CHECK(ts.server.test_image_decodes() == 1);
+    std::filesystem::remove_all(dir);
+}
+
 // i#1516: an --image-model folder with FLUX.2 klein's parts (its VAE GGUF
 // holds the encoder) serves /v1/images/edits and lists "image-edit": bad
 // requests are 400s (no image, 11 images, a reference under 64 pixels a
