@@ -448,6 +448,7 @@ TEST_CASE("neon q8k IQ TQ and Q2_K dots are the scalar bits", "[backend]") {
         }
     }
 }
+
 #endif
 
 namespace {
@@ -666,6 +667,92 @@ void check_matvec_variant_matches_scalar(
 
 }  // namespace
 
+namespace {
+
+using BatchFn = void (*)(const Mat&, std::span<const float>,
+                         std::span<float>, std::uint32_t);
+
+/**
+ * i#1684: a variant's f32-activation batch of the types with no SIMD dot
+ * (Q4_0, Q5_0, Q5_K, Q3_K, Q2_K; on x86 also Q8_0 and F16) dequantizes
+ * blocks of rows to f32 and runs the F32 tiles. It must track the
+ * scalar matvec per token (f32 sums in another order: a tolerance, not
+ * equal bits). 300 rows of 2048 columns take several row blocks, the
+ * last one ragged; n = 1 is the per-token path.
+ * @param fn The variant's matvec_batch.
+ */
+void check_batch_dequant_types(BatchFn fn) {
+    using TT = locus::gguf::TensorType;
+    struct Q {
+        TT type;
+        std::size_t block_bytes;  // per block_vals values
+        std::uint32_t block_vals;
+        int d_off, dmin_off;  // f16 scales kept finite; -1 if none
+    };
+    const Q types[] = {{TT::kQ4_0, 18, 32, 0, -1},
+                       {TT::kQ5_0, 22, 32, 0, -1},
+                       {TT::kQ8_0, 34, 32, 0, -1},
+                       {TT::kQ5_K, 176, 256, 0, 2},
+                       {TT::kQ3_K, 110, 256, 108, -1},
+                       {TT::kQ2_K, 84, 256, 80, 82}};
+    const std::uint32_t rows = 300, cols = 2048;
+    std::mt19937 rng(1684);
+    std::uniform_int_distribution<int> byte_d(0, 255);
+    std::uniform_real_distribution<float> scale_d(0.002f, 0.02f);
+    std::uniform_real_distribution<float> xd(-1.0f, 1.0f);
+    for (const Q& q : types) {
+        std::vector<std::byte> w(std::size_t{rows} * (cols / q.block_vals) *
+                                 q.block_bytes);
+        for (auto& by : w) {
+            by = static_cast<std::byte>(byte_d(rng));
+        }
+        for (std::size_t bl = 0; bl < w.size() / q.block_bytes; ++bl) {
+            std::byte* blk = w.data() + bl * q.block_bytes;
+            for (const int off : {q.d_off, q.dmin_off}) {
+                if (off >= 0) {
+                    const std::uint16_t d = f32_to_f16(scale_d(rng));
+                    std::memcpy(blk + off, &d, 2);
+                }
+            }
+        }
+        const Mat m{q.type, w.data(), rows, cols};
+        for (const std::uint32_t n : {1u, 3u, 6u}) {
+            std::vector<float> xb(std::size_t{n} * cols);
+            for (auto& v : xb) {
+                v = xd(rng);
+            }
+            std::vector<float> got(std::size_t{rows} * n);
+            fn(m, xb, got, n);
+            for (std::uint32_t t = 0; t < n; ++t) {
+                const std::span<const float> x(
+                    xb.data() + std::size_t{t} * cols, cols);
+                std::vector<float> ref(rows);
+                matvec(m, x, ref);
+                for (std::uint32_t r = 0; r < rows; ++r) {
+                    INFO("type " << static_cast<int>(q.type) << " n " << n
+                                 << " token " << t << " row " << r);
+                    REQUIRE(std::isfinite(ref[r]));
+                    REQUIRE(got[std::size_t{r} * n + t] ==
+                            Catch::Approx(ref[r]).epsilon(1e-4).margin(
+                                1e-4));
+                }
+            }
+        }
+    }
+}
+
+}  // namespace
+
+#if defined(__aarch64__)
+TEST_CASE("neon batch of types with no neon dot tracks scalar",
+          "[backend]") {
+    check_batch_dequant_types(&matvec_batch_neon);
+#if defined(LOCUS_HAS_NEON_DOTPROD_VARIANT)
+    check_batch_dequant_types(&neon_dotprod::matvec_batch_neon);
+#endif
+}
+#endif
+
 #if defined(__x86_64__)
 namespace {
 /** @returns Whether this CPU runs the avx2 kernels: the registry's
@@ -675,6 +762,22 @@ bool avx2_usable() {
     return b != nullptr && b->available;
 }
 }  // namespace
+
+TEST_CASE("sse4 and avx2 batches of types with no simd dot track scalar",
+          "[backend]") {
+    if (!locus::sys::detect().sse4) {
+        SKIP("CPU lacks SSE4.1");
+    }
+    check_batch_dequant_types(&matvec_batch_sse4);
+#if defined(LOCUS_HAS_SSE4_AVX_VARIANT)
+    if (locus::sys::detect().avx) {
+        check_batch_dequant_types(&sse4_avx::matvec_batch_sse4);
+    }
+#endif
+    if (avx2_usable()) {
+        check_batch_dequant_types(&matvec_batch_avx2);
+    }
+}
 
 TEST_CASE("sse4 matvec matches scalar", "[backend]") {
     if (!locus::sys::detect().sse4) {
