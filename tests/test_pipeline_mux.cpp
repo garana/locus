@@ -1022,6 +1022,84 @@ TEST_CASE("serve_stage_mux parks a backlog for a slow downstream",
     REQUIRE(sres.load() == 1);  // ended cleanly after the backlog drained
 }
 
+// i#1710: send_pending (the flush path of serve_stage_mux) sends a
+// 600 KB frame through a socket that takes a few KB per call by moving
+// an offset, not by erasing the front after each send. A second frame
+// appended while a tail is pending goes out after it. The bytes arrive
+// in order, and the buffer is compacted only past half: the bytes moved
+// stay under the bytes sent (erasing the front after each send moved
+// tens of MB here).
+TEST_CASE("send_pending flushes a large frame with few moves",
+          "[pipeline][mux]") {
+    int sv[2] = {-1, -1};
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    const int tx = sv[0];
+    const int rx = sv[1];
+    int small = 4096;
+    ::setsockopt(tx, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
+    ::setsockopt(rx, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+    REQUIRE(::fcntl(tx, F_SETFL, ::fcntl(tx, F_GETFL, 0) | O_NONBLOCK) ==
+            0);
+
+    auto pattern = [](std::size_t n, std::size_t seed) {
+        std::string s(n, '\0');
+        for (std::size_t i = 0; i < n; ++i) {
+            s[i] = static_cast<char>((i * 131 + seed) % 251);
+        }
+        return s;
+    };
+    const std::string frame = pattern(600 * 1024, 7);
+    const std::string frame2 = pattern(100 * 1024, 3);
+    const std::string want = frame + frame2;
+
+    std::string buf = frame;
+    std::size_t off = 0;
+    locus::pipeline::SendCounts counts;
+    std::string got;
+    int full = 0;  // calls that stopped on a full socket
+    auto drain = [&] {
+        char tmp[65536];
+        for (;;) {
+            const ssize_t n = ::recv(rx, tmp, sizeof(tmp), MSG_DONTWAIT);
+            if (n <= 0) {
+                return;
+            }
+            got.append(tmp, static_cast<std::size_t>(n));
+        }
+    };
+    for (int guard = 0; guard < 1000000; ++guard) {
+        const int r = locus::pipeline::send_pending(tx, buf, off, counts);
+        REQUIRE(r >= 0);
+        REQUIRE(off <= buf.size());
+        drain();
+        if (r == 0) {
+            break;
+        }
+        ++full;
+        if (full == 3) {
+            buf += frame2;  // queued while a tail is pending
+        }
+    }
+    drain();
+
+    REQUIRE(full >= 8);  // many partial sends really happened
+    REQUIRE(got.size() == want.size());
+    REQUIRE(got == want);
+    REQUIRE(counts.bytes == want.size());
+    REQUIRE(buf.empty());
+    REQUIRE(off == 0);
+    REQUIRE(buf.capacity() > 0);  // cleared, capacity kept
+    // Each move follows more than half a buffer of sends, so it copies
+    // fewer bytes than were sent since the last one; the buffer at least
+    // halves per move, which bounds their count by about log2 of its
+    // size (here under 22).
+    REQUIRE(counts.compactions >= 1);
+    REQUIRE(counts.compactions <= 22);
+    REQUIRE(counts.moved < counts.bytes);
+    ::close(tx);
+    ::close(rx);
+}
+
 // A client that sends its last frame then half-closes its send side
 // (shutdown SHUT_WR) -- the "no more input, now give me the answer"
 // pattern -- still gets its answer. The stage sees the frame and a

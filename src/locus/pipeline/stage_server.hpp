@@ -1,6 +1,8 @@
 #pragma once
 
 #include <csignal>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -295,5 +297,33 @@ bool serve_stage_mux(const std::vector<PipelineStage*>& stages,
                      const StageConn& conn = {},
                      const StageReload& reload = {},
                      std::size_t max_batch = 16);
+
+/** What send_pending did, summed over its calls. */
+struct SendCounts {
+    std::uint64_t bytes = 0;        /**< bytes the socket took. */
+    std::uint64_t compactions = 0;  /**< times the buffer was compacted. */
+    std::uint64_t moved = 0;        /**< bytes those compactions moved. */
+};
+
+/**
+ * Sends `buf` from offset `off` on a nonblocking socket until it is all
+ * sent or the socket is full (i#1710). A partial send advances `off`
+ * instead of erasing the front, so a 600 KB logits frame is not moved
+ * once per send. When all is sent, `buf` is cleared (its capacity kept)
+ * and `off` reset to 0. When the socket is full and `off` has passed
+ * half of `buf`, the unsent tail is moved to the front once, so bytes
+ * appended later do not grow the buffer without bound; each move then
+ * copies fewer bytes than were sent since the last one. The serve
+ * loop's flush path for its downstream sockets.
+ *
+ * @param fd Nonblocking connected socket.
+ * @param buf Queued bytes; callers append new frames to it.
+ * @param off Bytes of `buf` already sent.
+ * @param counts Incremented with the bytes sent and any compaction.
+ * @returns 0 all sent, 1 the socket is full and bytes remain, -1 a send
+ *     error (EPIPE, ECONNRESET, ...): the peer is gone.
+ */
+int send_pending(int fd, std::string& buf, std::size_t& off,
+                 SendCounts& counts);
 
 }  // namespace locus::pipeline
