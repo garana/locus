@@ -11,6 +11,7 @@
 #include <thread>
 
 #include "json.hpp"
+#include "locus/http/base64.hpp"
 #include "locus/http/json_body.hpp"
 #include "locus/http/metrics_text.hpp"
 #include "locus/pipeline/net.hpp"
@@ -443,7 +444,8 @@ std::map<std::string, std::string> parse_instance_keys(std::string_view text) {
     return keys;
 }
 
-bool Router::reject(const http::Request& head, http::ServerResponse& res) {
+bool Router::reject(const http::Request& head, http::ServerResponse& res,
+                    http::RequestContext& ctx) {
     // Registration checks its own keys (register_keys).
     if (!auth_ || head.path == "/health" || head.path == "/locus/register" ||
         head.path == "/locus/deregister") {
@@ -460,7 +462,10 @@ bool Router::reject(const http::Request& head, http::ServerResponse& res) {
     }
     const auto r = cred.empty() ? auth::AuthClient::Result{}
                                 : auth_->resolve(cred);
-    if (r.ok) return false;
+    if (r.ok) {
+        ctx.identity = r.identity;  // sent on as X-Locus-Caller (i#1791)
+        return false;
+    }
     if (r.unavailable) {
         // No helper answered: the key may be good (i#1678).
         res.status = 503;
@@ -487,11 +492,15 @@ const std::string* Router::instance_key(const Instance& in) const {
 }
 
 std::vector<std::pair<std::string, std::string>> Router::upstream_headers(
-    const http::Request& req, const Instance& in) const {
+    const http::Request& req, const Instance& in,
+    const std::string& caller) const {
     using UA = RouterConfig::UpstreamAuth;
     std::vector<std::pair<std::string, std::string>> h;
     for (const auto& [k, v] : req.headers) {
         if (hop_by_hop(k)) continue;
+        // Only the router names the caller: a client's own copy never
+        // goes on, in any mode (i#1791).
+        if (iequals(k, "X-Locus-Caller")) continue;
         // The client's credential goes on only in the kClient mode.
         if (cfg_.upstream_auth != UA::kClient &&
             (iequals(k, "Authorization") || iequals(k, "x-api-key"))) {
@@ -503,6 +512,15 @@ std::vector<std::pair<std::string, std::string>> Router::upstream_headers(
         if (const std::string* key = instance_key(in)) {
             h.emplace_back("Authorization", "Bearer " + *key);
         }
+    }
+    // The client's identity, which the router's key check resolved, as
+    // base64 (its alphabet has no CR, LF or other byte that could end
+    // the header), for a backend that trusts this router's key to use
+    // as the caller (--trust-caller-from, i#1791).
+    if (!caller.empty()) {
+        h.emplace_back("X-Locus-Caller",
+                       http::base64_encode(std::as_bytes(
+                           std::span(caller.data(), caller.size()))));
     }
     // A router that receives this refuses the request (handle): an
     // instance registered at a router's own address, or a router
@@ -556,10 +574,12 @@ int Router::start() {
     server_ = std::make_unique<http::Server>(
         sc,
         [this](const http::Request& req, http::ServerResponse& res,
-               const http::RequestContext&) { handle(req, res); },
+               const http::RequestContext& ctx) {
+            handle(req, res, ctx.identity);
+        },
         // The key check on the head, before the body is read.
         [this](const http::Request& head, http::ServerResponse& res,
-               http::RequestContext&) { return reject(head, res); });
+               http::RequestContext& ctx) { return reject(head, res, ctx); });
     const int port = server_->start();
     if (port < 0) {
         server_.reset();
@@ -1244,7 +1264,8 @@ Router::GuardStats& Router::guard_stats(const std::string& key) {
 }
 
 bool Router::check_guard(const http::Request& req, const Route& rt,
-                         http::ServerResponse& res) {
+                         http::ServerResponse& res,
+                         const std::string& caller) {
     auto targets = guard_targets();
     // The session's guard first, as for chat, so a conversation keeps
     // that guard's prefix cache.
@@ -1274,7 +1295,7 @@ bool Router::check_guard(const http::Request& req, const Route& rt,
         Instance in;
         in.host = t.first;
         in.port = t.second;
-        up.headers = upstream_headers(req, in);
+        up.headers = upstream_headers(req, in, caller);
         http::Client client(t.first, t.second, cfg_.upstream);
         client.set_read_timeout_ms(cfg_.guard_read_timeout_ms);
         const auto head = client.begin(up);
@@ -1338,7 +1359,8 @@ bool Router::check_guard(const http::Request& req, const Route& rt,
     return false;
 }
 
-void Router::handle(const http::Request& req, http::ServerResponse& res) {
+void Router::handle(const http::Request& req, http::ServerResponse& res,
+                    const std::string& caller) {
     if (req.path == "/health") {
         res.set_content(R"({"status":"ok"})", "application/json");
         return;
@@ -1384,7 +1406,7 @@ void Router::handle(const http::Request& req, http::ServerResponse& res) {
                          req.path == "/v1/messages" ||
                          req.path == "/v1/responses";
     if (!cfg_.guards.empty() && guarded && req.method == "POST" &&
-        !check_guard(req, rt, res)) {
+        !check_guard(req, rt, res, caller)) {
         return;
     }
     std::string target = req.target;
@@ -1471,7 +1493,7 @@ void Router::handle(const http::Request& req, http::ServerResponse& res) {
                                           : cfg_.text_read_timeout_ms);
         {
             std::lock_guard lk(mu_);
-            up.headers = upstream_headers(req, inst_[i]);
+            up.headers = upstream_headers(req, inst_[i], caller);
         }
         const auto head = client->begin(up);
         if (!head.ok) {

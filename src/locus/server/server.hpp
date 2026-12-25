@@ -263,6 +263,13 @@ class OpenAiServer {
          *  With auth off every caller has the identity "", so the
          *  cache is shared either way. */
         bool prefix_cache_per_identity = true;
+        /** The identities whose requests may name their caller in
+         *  X-Locus-Caller (base64 of the caller's identity), as
+         *  locus-router sends it in --upstream-auth key mode
+         *  (--trust-caller-from, i#1791). From such a caller the
+         *  header's identity replaces its own (a bad header is a
+         *  400); from any other caller the header is ignored. */
+        std::vector<std::string> trust_caller_from;
     };
 
     OpenAiServer(const model::TransformerModel& m,

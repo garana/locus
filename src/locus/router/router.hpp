@@ -321,7 +321,10 @@ class Router {
         std::atomic<std::uint64_t> busy_ns{0};
     };
 
-    void handle(const http::Request& req, http::ServerResponse& res);
+    /** Routes one request. @param caller The client's identity from
+     *  the key check (empty with auth off), sent on (i#1791). */
+    void handle(const http::Request& req, http::ServerResponse& res,
+                const std::string& caller);
     void models(http::ServerResponse& res) const;
     /** The router's own Prometheus metrics, per instance. */
     void metrics(http::ServerResponse& res) const;
@@ -342,7 +345,7 @@ class Router {
      *     (the guard's own 400 or 500, or a 503 when none answered).
      */
     bool check_guard(const http::Request& req, const Route& rt,
-                     http::ServerResponse& res);
+                     http::ServerResponse& res, const std::string& caller);
     /** @returns The guard instances now, as (host, port): cfg_.guards'
      *  host:port entries and each srv: name's current targets. */
     std::vector<std::pair<std::string, int>> guard_targets() const;
@@ -353,14 +356,19 @@ class Router {
     /** Returns a client to instance i's pool (up to pool_size). */
     void give(std::size_t i, std::shared_ptr<http::Client> c);
 
-    /** The head stage: the client key check (cfg_.auth_helper_argv).
+    /** The head stage: the client key check (cfg_.auth_helper_argv);
+     * a good key's identity goes to ctx.identity (i#1791).
      * @returns true to reject (res holds the 401). */
-    bool reject(const http::Request& head, http::ServerResponse& res);
+    bool reject(const http::Request& head, http::ServerResponse& res,
+                http::RequestContext& ctx);
     /** The request's headers for instance `in`: the client's, minus
-     * hop-by-hop ones, with the credential the upstream_auth mode
-     * sends, and the router's loop mark (X-Locus-Router). */
+     * hop-by-hop ones and any X-Locus-Caller, with the credential the
+     * upstream_auth mode sends, X-Locus-Caller (base64 of `caller`,
+     * when not empty, i#1791) and the router's loop mark
+     * (X-Locus-Router). */
     std::vector<std::pair<std::string, std::string>> upstream_headers(
-        const http::Request& req, const Instance& in) const;
+        const http::Request& req, const Instance& in,
+        const std::string& caller) const;
     /** The instance key for `in`: its own "HOST:PORT KEY" line, else
      * the "*" line, but "*" only for an instance given as host:port:
      * one found by SRV or registration gets a key only from a line
