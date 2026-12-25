@@ -2333,6 +2333,124 @@ TEST_CASE("metal decode norm fold tracks the unfolded decode", "[metal]") {
     CHECK(worst_any > 0.0f);
 }
 
+// i#1821: forward() leaves the last token's normed hidden state in ws.xb
+// with the batch-invariant mode on, where a lone token takes
+// metal_forward_multi, and off, where it takes metal_forward; so does
+// forward_embedding's normed_out, which Janus's image head reads after
+// its prompt steps. Before, the mode on left ws.xb untouched, so a Mac's
+// embeddings were zero vectors and Janus's first image code read a stale
+// state. The hidden span adds no change to the logits: with and without
+// it they are equal to the bit.
+TEST_CASE("metal forward leaves the normed hidden state in ws.xb",
+          "[metal]") {
+    if (!Context::usable()) {
+        SKIP("no Metal device");
+    }
+    const std::string path =
+        std::string(LOCUS_SOURCE_DIR) + "/tests/models/stories260K.gguf";
+    if (!std::filesystem::exists(path)) {
+        SKIP("stories260K.gguf absent");
+    }
+    struct Mode {
+        ~Mode() { locus::backend::metal::reset_batch_invariant(); }
+    } const mode;
+    auto g = locus::gguf::GgufFile::open(path);
+    auto model = locus::model::TransformerModel::load(g);
+    const auto& hp = model.hparams();
+    const std::uint32_t E = hp.n_embd, n = 64;
+    std::mt19937 rng(1821);
+    std::uniform_int_distribution<int> td(1, static_cast<int>(hp.n_vocab) - 1);
+    std::vector<locus::tok::TokenId> toks(n);
+    for (auto& t : toks) {
+        t = static_cast<locus::tok::TokenId>(td(rng));
+    }
+    // The normed hidden state after each step, one row a position:
+    // ws.xb after forward(), or forward_embedding's normed_out (Janus's
+    // prompt steps, which copy ws.xb).
+    const auto run = [&](std::string_view be, bool embedding) {
+        model.use_backend(*locus::backend::find_backend(be));
+        auto cache = model.make_cache();
+        auto ws = model.make_workspace();
+        locus::kv::PagedKvCache::Seq seq;
+        REQUIRE(cache.ensure_capacity(seq, n));
+        std::vector<float> logits(hp.n_vocab), normed(E);
+        std::vector<std::vector<float>> rows;
+        for (const auto t : toks) {
+            std::fill(ws.xb.begin(), ws.xb.end(), 0.0f);
+            if (embedding) {
+                model.forward_embedding(t, {}, cache, seq, ws, logits, {},
+                                        normed);
+                rows.push_back(normed);
+            } else {
+                model.forward(t, cache, seq, ws, logits);
+                rows.emplace_back(ws.xb.begin(), ws.xb.begin() + E);
+            }
+        }
+        cache.release(seq);
+        return rows;
+    };
+    const char* cpu =
+        locus::backend::find_backend("neon") != nullptr ? "neon" : "scalar";
+    const auto want = run(cpu, false);
+    for (const bool embedding : {false, true}) {
+        for (const bool on : {true, false}) {
+            CAPTURE(embedding, on);
+            locus::backend::metal::set_batch_invariant(on);
+            model.use_backend(*locus::backend::find_backend("metal"));
+            REQUIRE(model.metal_forward_supported());
+            const std::uint64_t multi0 =
+                locus::model::TransformerModel::metal_multi_tokens();
+            const auto got = run("metal", embedding);
+            // The mode on sends every token through metal_forward_multi.
+            CHECK(locus::model::TransformerModel::metal_multi_tokens() -
+                      multi0 ==
+                  (on ? n : 0));
+            for (std::uint32_t p = 0; p < n; ++p) {
+                CAPTURE(p);
+                float worst = 0.0f, scale = 0.0f;
+                for (std::uint32_t i = 0; i < E; ++i) {
+                    worst =
+                        std::max(worst, std::abs(got[p][i] - want[p][i]));
+                    scale = std::max(scale, std::abs(want[p][i]));
+                }
+                REQUIRE(scale > 0.0f);
+                CHECK(worst <= 1e-4f * scale);
+            }
+        }
+    }
+    // The span changes nothing else. With the mode on, forward() (which
+    // passes it) and the batched decode of one sequence (which does not)
+    // both take metal_forward_multi: the same logits bit for bit.
+    locus::backend::metal::set_batch_invariant(true);
+    model.use_backend(*locus::backend::find_backend("metal"));
+    const auto steps = [&](bool decode) {
+        auto cache = model.make_cache();
+        auto ws = model.make_workspace();
+        locus::kv::PagedKvCache::Seq seq;
+        REQUIRE(cache.ensure_capacity(seq, n));
+        std::vector<locus::kv::PagedKvCache::Seq*> one{&seq};
+        std::vector<float> logits(hp.n_vocab);
+        std::vector<std::vector<float>> all;
+        const std::uint64_t multi0 =
+            locus::model::TransformerModel::metal_multi_tokens();
+        for (const auto t : toks) {
+            if (decode) {
+                const std::vector<locus::tok::TokenId> tk{t};
+                model.forward_batch_decode(tk, cache, one, ws, logits);
+            } else {
+                model.forward(t, cache, seq, ws, logits);
+            }
+            all.push_back(logits);
+        }
+        CHECK(locus::model::TransformerModel::metal_multi_tokens() -
+                  multi0 ==
+              n);
+        cache.release(seq);
+        return all;
+    };
+    CHECK(steps(false) == steps(true));
+}
+
 // i#867: with no --backend and no LOCUS_BACKEND, a host with Metal runs
 // a model on Metal when metal_forward takes it, else on Vulkan where
 // usable, else best_backend(); an explicit choice wins.

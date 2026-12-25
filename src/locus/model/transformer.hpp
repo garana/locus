@@ -1094,13 +1094,19 @@ class TransformerModel {
      * @param seqs The sequences, each with room for one more position;
      *     each advanced by one on success.
      * @param logits seqs.size() rows of n_vocab, scaled.
+     * @param hidden Empty, or seqs.size() rows of n_embd: each
+     *     sequence's hidden state after the final norm, as forward()
+     *     leaves it in ws.xb (i#1821). Only forward()'s lone-token
+     *     branch passes it; the batched decode does not, so it adds
+     *     no copy per step.
      * @returns false, with nothing advanced, when it does not apply or
      *     the device fails: the caller runs a forward a sequence.
      */
     bool metal_forward_multi(std::span<const tok::TokenId> toks,
                              std::span<kv::PagedKvCache::Seq* const> seqs,
                              kv::PagedKvCache& cache,
-                             std::span<float> logits) const;
+                             std::span<float> logits,
+                             std::span<float> hidden = {}) const;
     /** The most sequences metal_forward_multi takes at once. */
     static constexpr std::uint32_t kMultiMax = 8;
 

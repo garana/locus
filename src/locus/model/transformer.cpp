@@ -1516,8 +1516,11 @@ void TransformerModel::forward_layers(tok::TokenId token,
         // are then -inf, as metal_forward leaves them.
         kv::PagedKvCache::Seq* const one_seq[] = {&seq};
         const tok::TokenId one_tok[] = {token};
+        // ws.xb gets the normed hidden state, as on every other path:
+        // embed() and Janus's image head read it (i#1821).
         if (metal_forward_multi(one_tok, one_seq, cache,
-                                out.first(hp_.n_vocab))) {
+                                out.first(hp_.n_vocab),
+                                std::span<float>(ws.xb).first(hp_.n_embd))) {
             if (rows.end != 0) {
                 const float ninf = -std::numeric_limits<float>::infinity();
                 std::fill(out.begin(), out.begin() + rows.begin, ninf);
