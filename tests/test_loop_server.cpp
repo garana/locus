@@ -311,6 +311,48 @@ TEST_CASE("loop server closes its oldest idle connection at the cap",
     for (const int f : {a, b}) ::close(f);
 }
 
+// i#1677: the cap is reached while the only connection is busy; when its
+// reply ends it turns idle, and the waiting client gets its slot at
+// once, not after the idle timeout (a minute here).
+TEST_CASE("loop server serves a waiting client when a busy one turns idle",
+          "[http][loop_server]") {
+    ServerConfig cfg;
+    cfg.max_connections = 1;
+    cfg.idle_timeout_ms = 60000;
+    const auto slow = [](const Request&, ServerResponse& res,
+                         const RequestContext&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        res.set_content("hello\n", "text/plain");
+    };
+    Running r(cfg, slow);
+    const int a = dial(r.port);
+    send_all(a, get("/hello", false));  // keep-alive, busy for 300 ms
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const int b = dial(r.port);  // at the cap: waits in the backlog
+    send_all(b, get("/hello"));
+    const auto t0 = Clock::now();
+    char abuf[4096];
+    std::string agot;
+    while (agot.find("hello\n") == std::string::npos) {
+        const ssize_t n = ::recv(a, abuf, sizeof(abuf), 0);
+        REQUIRE(n > 0);
+        agot.append(abuf, static_cast<std::size_t>(n));
+    }
+    INFO("a answered after " << std::chrono::duration_cast<
+                                    std::chrono::milliseconds>(
+                                    Clock::now() - t0)
+                                    .count()
+                             << " ms");
+    CHECK(read_to_close(b).find("hello\n") != std::string::npos);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        Clock::now() - t0)
+                        .count();
+    INFO("b waited " << ms << " ms");
+    CHECK(ms < 3000);
+    CHECK(r.server.listen_pauses() >= 1);
+    for (const int f : {a, b}) ::close(f);
+}
+
 // i#1677: out of fds, accept() fails with EMFILE and the connection
 // stays queued, so a level-triggered listen fd stays readable. The loop
 // must stop watching it, not spin, and accept again after a close. The

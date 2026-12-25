@@ -369,10 +369,20 @@ void LoopServer::apply(sys::Poller& poller, int fd,
     // Every event, wake and timeout comes through here: its deadline may
     // have moved earlier.
     switch (next) {
-        case LoopConnection::Next::kRead:
+        case LoopConnection::Next::kRead: {
             watch(sys::Poller::Dir::kRead);
             arm(c);
+            // Paused at the cap with every connection busy: this one may
+            // now be idle, so accept_ready can close it for a waiting
+            // client, not leave it until its idle timeout.
+            Clock::time_point since;
+            if (listen_paused_ &&
+                listen_resume_ == Clock::time_point::max() &&
+                c.conn->idle_keepalive(since)) {
+                resume_listen(poller);
+            }
             return;
+        }
         case LoopConnection::Next::kWrite:
             watch(sys::Poller::Dir::kWrite);
             arm(c);
