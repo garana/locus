@@ -3643,7 +3643,12 @@ TEST_CASE("images endpoint serves hidream-o1",
           json{{"prompt", prompt}, {"size", "4096x64"}},
           json{{"prompt", prompt}, {"steps", 0}},
           json{{"prompt", prompt}, {"guidance_scale", -1}},
-          json{{"prompt", prompt}, {"response_format", "url"}}}) {
+          json{{"prompt", prompt}, {"response_format", "url"}},
+          // i#1760: steps only as a JSON integer; HiDream-O1's guidance
+          // cap is 20; a side that is not a multiple of 32 is refused.
+          json{{"prompt", prompt}, {"steps", 20.0}},
+          json{{"prompt", prompt}, {"guidance_scale", 20.5}},
+          json{{"prompt", prompt}, {"size", "1000x1000"}}}) {
         INFO(bad.dump());
         auto res = post(bad);
         REQUIRE_RES(res);
@@ -3652,6 +3657,7 @@ TEST_CASE("images endpoint serves hidream-o1",
     auto res = post({{"prompt", prompt},
                      {"size", "96x64"},
                      {"steps", 2},
+                     {"guidance_scale", 7.5},
                      {"seed", 5},
                      {"response_format", "b64_json"}});
     REQUIRE_RES(res);
@@ -3710,7 +3716,11 @@ TEST_CASE("images endpoint routes to flux2 klein", "[server][image][flux2]") {
           json{{"prompt", prompt}, {"size", "100x64"}},
           json{{"prompt", prompt}, {"size", "4096x64"}},
           json{{"prompt", prompt}, {"steps", 0}},
-          json{{"prompt", prompt}, {"response_format", "url"}}}) {
+          json{{"prompt", prompt}, {"response_format", "url"}},
+          // i#1760: steps only as a JSON integer; a side that is not a
+          // multiple of 16 is refused, not rounded.
+          json{{"prompt", prompt}, {"steps", 2.0}},
+          json{{"prompt", prompt}, {"size", "1000x1000"}}}) {
         INFO(bad.dump());
         auto res = post(bad);
         REQUIRE_RES(res);
@@ -3736,7 +3746,12 @@ TEST_CASE("images endpoint routes to flux2 klein", "[server][image][flux2]") {
         CHECK(res->status == 400);
         CHECK(res->body.find("guidance_scale") != std::string::npos);
     }
-    auto res = post({{"prompt", prompt}, {"size", "64x64"}, {"steps", 1}});
+    // A valid guidance_scale (7.5) passes the checks: the request reaches
+    // the pipeline, which refuses the cut text encoder's taps.
+    auto res = post({{"prompt", prompt},
+                     {"size", "64x64"},
+                     {"steps", 1},
+                     {"guidance_scale", 7.5}});
     REQUIRE_RES(res);
     INFO(res->body.substr(0, 300));
     CHECK(res->status == 400);
@@ -3788,15 +3803,21 @@ TEST_CASE("images endpoint serves qwen image 2.1",
           json{{"prompt", prompt}, {"size", "100x64"}},
           json{{"prompt", prompt}, {"size", "4096x64"}},
           json{{"prompt", prompt}, {"steps", 1}},
-          json{{"prompt", prompt}, {"response_format", "url"}}}) {
+          json{{"prompt", prompt}, {"response_format", "url"}},
+          // i#1760: steps only as a JSON integer; the pipeline refuses a
+          // side that is not a multiple of 32.
+          json{{"prompt", prompt}, {"steps", 2.0}},
+          json{{"prompt", prompt}, {"size", "1000x1000"}}}) {
         INFO(bad.dump());
         auto res = post(bad);
         REQUIRE_RES(res);
         REQUIRE(res->status == 400);
     }
+    // guidance_scale is not read (the pipeline takes none): 7.5 passes.
     auto res = post({{"prompt", prompt},
                      {"size", "96x64"},
                      {"steps", 2},
+                     {"guidance_scale", 7.5},
                      {"seed", 4}});
     REQUIRE_RES(res);
     INFO(res->body.substr(0, 300));
@@ -4981,7 +5002,11 @@ TEST_CASE("images endpoint routes to ideogram 4.6",
           json{{"prompt", prompt}, {"size", "240x1024"}},
           json{{"prompt", prompt}, {"size", "256x1792"}},
           json{{"prompt", prompt}, {"steps", 0}},
-          json{{"prompt", prompt}, {"response_format", "url"}}}) {
+          json{{"prompt", prompt}, {"response_format", "url"}},
+          // i#1760: steps only as a JSON integer; the pipeline refuses a
+          // side that is not a multiple of 16.
+          json{{"prompt", prompt}, {"steps", 1.0}},
+          json{{"prompt", prompt}, {"size", "1000x1000"}}}) {
         INFO(bad.dump());
         auto res = post(bad);
         REQUIRE_RES(res);
