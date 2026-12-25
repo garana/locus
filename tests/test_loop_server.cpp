@@ -448,6 +448,193 @@ TEST_CASE("loop server frees a connection whose client left during the check",
     ::close(fd);
 }
 
+namespace {
+
+/** A head handler that logs each call (path and start time): /throw*
+ *  throws, /sleep* waits `nap` ms, and no Authorization gets a 401. */
+struct HeadLog {
+    int nap = 500;
+    std::mutex mu;
+    std::vector<std::string> paths;
+    std::vector<Clock::time_point> starts;
+    locus::http::HeadHandler fn() {
+        return [this](const Request& req, ServerResponse& res,
+                      RequestContext&) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                paths.push_back(req.path);
+                starts.push_back(Clock::now());
+            }
+            if (req.path.starts_with("/throw")) {
+                throw std::runtime_error("head boom");
+            }
+            if (req.path.starts_with("/sleep")) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(nap));
+            }
+            if (req.get_header_value("Authorization").empty()) {
+                res.status = 401;
+                return true;
+            }
+            return false;
+        };
+    }
+    std::vector<std::string> seen() {
+        std::lock_guard<std::mutex> lk(mu);
+        return paths;
+    }
+};
+
+const std::string kGetX = "GET /x HTTP/1.1\r\nHost: x\r\n"
+                          "Authorization: Bearer g\r\nConnection: close\r\n"
+                          "\r\n";
+
+long long ms_since(Clock::time_point t0) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               Clock::now() - t0)
+        .count();
+}
+
+}  // namespace
+
+// i#1811: queued head checks run in the order they came.
+TEST_CASE("loop server runs queued head checks in arrival order",
+          "[http][loop_server]") {
+    ServerConfig cfg;
+    cfg.worker_threads = 1;
+    HeadLog log;
+    Running r(cfg, echo_id, log.fn());
+    const int busy = dial(r.port);
+    send_all(busy, "GET /slow HTTP/1.1\r\nHost: x\r\n"
+                   "Authorization: Bearer x\r\nConnection: close\r\n\r\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::vector<int> fds;
+    for (int i = 1; i <= 4; ++i) {
+        fds.push_back(dial(r.port));
+        send_all(fds.back(), post_head("/k" + std::to_string(i), "", 100));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    for (const int fd : fds) {
+        CHECK(read_to_close(fd).rfind("HTTP/1.1 401", 0) == 0);
+        ::close(fd);
+    }
+    CHECK(read_to_close(busy).rfind("HTTP/1.1 200", 0) == 0);
+    ::close(busy);
+    const auto seen = log.seen();
+    REQUIRE(seen.size() == 5);  // /slow's own check, then the four
+    CHECK(seen == std::vector<std::string>{"/slow", "/k1", "/k2", "/k3",
+                                           "/k4"});
+}
+
+// i#1811: slow head checks take at most half the workers, so a plain
+// request is served while six of them wait on the helper.
+TEST_CASE("loop server keeps workers free from slow head checks",
+          "[http][loop_server]") {
+    const int workers = GENERATE(2, 4);
+    ServerConfig cfg;
+    cfg.worker_threads = workers;
+    HeadLog log;
+    Running r(cfg, echo_id, log.fn());
+    std::vector<int> fds;
+    for (int i = 0; i < 6; ++i) {
+        fds.push_back(dial(r.port));
+        send_all(fds.back(), post_head("/sleep", "", 100));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const int fd = dial(r.port);
+    const auto t0 = Clock::now();
+    send_all(fd, kGetX);
+    const std::string got = read_to_close(fd);
+    const auto ms = ms_since(t0);
+    ::close(fd);
+    CHECK(got.rfind("HTTP/1.1 200", 0) == 0);
+    CHECK(ms < 400);
+    for (const int f : fds) {
+        CHECK(read_to_close(f).rfind("HTTP/1.1 401", 0) == 0);
+        ::close(f);
+    }
+}
+
+// i#1811: a check that ends wakes a worker for the next waiting check,
+// with no other job to wake one.
+TEST_CASE("loop server starts a waiting head check when one ends",
+          "[http][loop_server]") {
+    ServerConfig cfg;
+    cfg.worker_threads = 4;  // two checks at once
+    HeadLog log;
+    log.nap = 300;
+    Running r(cfg, echo_id, log.fn());
+    std::vector<int> fds;
+    for (int i = 0; i < 3; ++i) {
+        fds.push_back(dial(r.port));
+        send_all(fds.back(), post_head("/sleep", "", 100));
+    }
+    for (const int f : fds) {
+        CHECK(read_to_close(f).rfind("HTTP/1.1 401", 0) == 0);
+        ::close(f);
+    }
+    std::vector<Clock::time_point> starts;
+    {
+        std::lock_guard<std::mutex> lk(log.mu);
+        starts = log.starts;
+    }
+    REQUIRE(starts.size() == 3);
+    std::sort(starts.begin(), starts.end());
+    const auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         starts[2] - starts[0])
+                         .count();
+    CHECK(gap >= 250);
+    CHECK(gap < 600);
+}
+
+// i#1811: a head check that throws gives its slot back: with one slot
+// (2 workers), the next check still runs.
+TEST_CASE("loop server frees a head check slot after a throw",
+          "[http][loop_server]") {
+    ServerConfig cfg;
+    cfg.worker_threads = 2;
+    HeadLog log;
+    Running r(cfg, echo_id, log.fn());
+    for (const char* path : {"/throw", "/throw", "/after"}) {
+        const int fd = dial(r.port);
+        send_all(fd, post_head(path, "", 100));
+        const std::string got = read_to_close(fd);
+        ::close(fd);
+        CHECK(got.rfind(std::string(path) == "/after" ? "HTTP/1.1 401"
+                                                       : "HTTP/1.1 500",
+                        0) == 0);
+    }
+    CHECK(log.seen().size() == 3);
+}
+
+// i#1811: with one worker, a waiting head check and a waiting handler
+// job take turns.
+TEST_CASE("loop server alternates head checks and jobs on one worker",
+          "[http][loop_server]") {
+    ServerConfig cfg;
+    cfg.worker_threads = 1;
+    HeadLog log;
+    Running r(cfg, echo_id, log.fn());
+    const int busy = dial(r.port);
+    send_all(busy, "GET /slow HTTP/1.1\r\nHost: x\r\n"
+                   "Authorization: Bearer x\r\nConnection: close\r\n\r\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const int a = dial(r.port);
+    send_all(a, post_head("/a", "", 100));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    const int g = dial(r.port);
+    send_all(g, kGetX);  // a job: its head check runs inside serve()
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    const int b = dial(r.port);
+    send_all(b, post_head("/b", "", 100));
+    CHECK(read_to_close(a).rfind("HTTP/1.1 401", 0) == 0);
+    CHECK(read_to_close(g).rfind("HTTP/1.1 200", 0) == 0);
+    CHECK(read_to_close(b).rfind("HTTP/1.1 401", 0) == 0);
+    CHECK(read_to_close(busy).rfind("HTTP/1.1 200", 0) == 0);
+    for (const int f : {a, g, b, busy}) ::close(f);
+    CHECK(log.seen() ==
+          std::vector<std::string>{"/slow", "/a", "/x", "/b"});
+}
+
 // i#1677: at max_connections the loop stops accepting (the client
 // waits in the kernel backlog, no reply), and accepts again once a
 // connection closes.
