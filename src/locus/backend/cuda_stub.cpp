@@ -67,6 +67,7 @@ void cuda_dev_free(float*) {}
 bool cuda_dev_upload(float*, const float*, std::size_t) { return false; }
 bool cuda_dev_download(float*, const float*, std::size_t) { return false; }
 const float* cuda_dev_const(const float*, std::size_t) { return nullptr; }
+std::size_t cuda_dev_const_arena_bytes() { return 0; }
 bool cuda_dev_matvec(const Mat&, const float*, float*) { return false; }
 bool cuda_dev_matvec_batch(const Mat&, const float*, float*, std::uint32_t,
                            float*) {

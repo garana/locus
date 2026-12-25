@@ -2200,6 +2200,88 @@ TEST_CASE("cuda pool frees a file's pages of every size when it unmaps",
     std::filesystem::remove(path);
 }
 
+// i#1830: cuda_dev_const keeps a pool page only for a vector inside a
+// live file mapping. A heap vector is copied for its forward, so a
+// buffer freed and reused at the same address and size (here: its bytes
+// rewritten in place) gives the new bytes, and no page is kept. A
+// pointer handed out stays valid when a later call grows the scratch,
+// and the scratch does not grow over repeated forwards.
+TEST_CASE("cuda_dev_const copies heap vectors and pools mapped ones",
+          "[backend][cuda]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    cuda_pool_reset();
+    const auto read = [](const float* d, std::size_t n) {
+        std::vector<float> h(n);
+        REQUIRE(cuda_dev_download(h.data(), d, n));
+        return h;
+    };
+    SECTION("a heap vector rewritten in place reads its new bytes") {
+        std::vector<float> v(1024, 1.5f);
+        const float* d1 = cuda_dev_const(v.data(), v.size());
+        REQUIRE(d1 != nullptr);
+        CHECK(read(d1, v.size()) == v);
+        REQUIRE(cuda_dev_finish());
+        std::fill(v.begin(), v.end(), -2.25f);  // the "reused" buffer
+        const float* d2 = cuda_dev_const(v.data(), v.size());
+        REQUIRE(d2 != nullptr);
+        CHECK(read(d2, v.size()) == v);
+        REQUIRE(cuda_dev_finish());
+        CHECK(cuda_pool_resident().first == 0);  // no page for it
+    }
+    SECTION("a grow keeps the blocks handed out before it") {
+        std::vector<float> small(256), big(std::size_t{3} << 20);
+        for (std::size_t i = 0; i < small.size(); ++i) {
+            small[i] = static_cast<float>(i);
+        }
+        std::fill(big.begin(), big.end(), 4.0f);
+        const float* ds = cuda_dev_const(small.data(), small.size());
+        REQUIRE(ds != nullptr);
+        // 12 MB: past the first 1 MB chunk, so a second chunk.
+        const float* db = cuda_dev_const(big.data(), big.size());
+        REQUIRE(db != nullptr);
+        CHECK(read(ds, small.size()) == small);
+        CHECK(read(db, 4) == std::vector<float>(4, 4.0f));
+        REQUIRE(cuda_dev_finish());
+        // The next forwards take one chunk of the total, and keep it.
+        const std::size_t after = cuda_dev_const_arena_bytes();
+        for (int f = 0; f < 10; ++f) {
+            REQUIRE(cuda_dev_const(small.data(), small.size()) != nullptr);
+            REQUIRE(cuda_dev_const(big.data(), big.size()) != nullptr);
+            REQUIRE(cuda_dev_finish());
+        }
+        CHECK(cuda_dev_const_arena_bytes() <= std::max<std::size_t>(
+                                                  after, 13u << 20));
+    }
+    SECTION("a vector in a mapped file is one pool page, kept") {
+        std::vector<float> v(2048, 0.75f);
+        const std::string path =
+            (std::filesystem::temp_directory_path() / "locus_i1830.bin")
+                .string();
+        {
+            std::ofstream f(path, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(v.data()),
+                    static_cast<std::streamsize>(v.size() * sizeof(float)));
+        }
+        {
+            locus::sys::MappedFile mf(path);
+            const auto* h = reinterpret_cast<const float*>(mf.bytes().data());
+            const std::uint64_t up = cuda_pool_uploaded();
+            for (int f = 0; f < 3; ++f) {
+                const float* d = cuda_dev_const(h, v.size());
+                REQUIRE(d != nullptr);
+                CHECK(read(d, v.size()) == v);
+                REQUIRE(cuda_dev_finish());
+            }
+            CHECK(cuda_pool_resident().first == 1);
+            CHECK(cuda_pool_uploaded() - up == v.size() * sizeof(float));
+        }  // unmapped: the hook frees its page
+        CHECK(cuda_pool_resident().first == 0);
+        std::filesystem::remove(path);
+    }
+}
+
 // i#1407: a model a little over the 80% budget, on a card that holds it
 // and the scratch floor, gets a budget that covers it; one the card
 // cannot hold keeps the 80% budget. A fit too tight for the prefill GEMM
