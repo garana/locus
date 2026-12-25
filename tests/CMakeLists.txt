@@ -79,6 +79,7 @@ add_executable(locus_tests
     test_speculative.cpp
     test_responses.cpp
     test_server.cpp
+    test_model_gate.cpp
     test_server_errors.cpp
     test_request_checks.cpp
     test_image_engine.cpp

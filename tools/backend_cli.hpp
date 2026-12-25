@@ -314,7 +314,11 @@ inline constexpr const char* kCommonHelp =
     "  --event-loop     locus-server: serve every connection from one\n"
     "                   I/O thread, handlers on a job pool (idle and\n"
     "                   slow clients then hold no thread)\n"
-    "  --speculative    prompt-lookup speculative decoding: draft\n"
+    "  --model-queue N  locus-server: requests that may wait for a busy\n"
+    "                   embedding, rerank or image classifier model\n"
+    "                   (default 2); more get a 503 with Retry-After.\n"
+    "                   Speech and image chat never wait\n"
+    "  --speculative   prompt-lookup speculative decoding: draft\n"
     "                   tokens from n-grams already in the context,\n"
     "                   verified in one batched forward (greedy,\n"
     "                   same output; wins when output repeats input)\n"
@@ -556,6 +560,9 @@ struct BackendArgs {
     bool speculative = false;
     /** --event-loop: locus-server on http::LoopServer (i#931). */
     bool event_loop = false;
+    /** From --model-queue N: requests that may wait for a busy
+     * embedding, rerank or classifier model (i#1745). */
+    std::uint32_t model_queue = 2;
     /** From --spec-draft N: most draft tokens per verify (0 = the
      * engine default). */
     std::uint32_t spec_draft = 0;
@@ -863,6 +870,10 @@ inline const ValueFlag* find_value_flag(std::string_view name) {
          [](A& o, S v) { set_number(o, "--concurrent", v, o.concurrent); }},
         {"--spec-draft",
          [](A& o, S v) { set_number(o, "--spec-draft", v, o.spec_draft); }},
+        {"--model-queue",
+         [](A& o, S v) {
+             set_number(o, "--model-queue", v, o.model_queue);
+         }},
         {"--kv-type",
          [](A& o, S v) {
              o.kv_type_name = v;

@@ -200,6 +200,16 @@ struct ServerConfig {
      * (max(8, ncpu - 1), capped). Worst-case buffered request memory is
      * this x limits.max_body_bytes -- budget it against host RAM. */
     int worker_threads = 0;
+    /**
+     * The workers a server starts for a worker_threads of `n`.
+     * @returns n when n > 0; else the CPU threads - 1, clamped to 8..64.
+     */
+    static int resolve_workers(int n) {
+        if (n > 0) return n;
+        const unsigned hc = std::thread::hardware_concurrency();
+        const int auto_n = static_cast<int>(hc > 1 ? hc - 1 : 1);
+        return auto_n < 8 ? 8 : (auto_n > 64 ? 64 : auto_n);
+    }
     /** Kernel accept backlog: connections beyond worker_threads wait
      * here, unread, holding no userspace buffer; beyond this the kernel
      * refuses the connection (no 503, no parse, no read). */

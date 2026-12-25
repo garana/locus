@@ -355,6 +355,7 @@ OpenAI + Anthropic compatible inference server (default port 8080):
         opt.keepalive_intvl_s = args.tcp_keepalive_intvl;
         opt.keepalive_count = args.tcp_keepalive_count;
         opt.event_loop = args.event_loop;
+        opt.model_queue = args.model_queue;
         // Capped at a day, so the milliseconds fit in 32 bits.
         opt.sse_keepalive_ms =
             std::min<std::uint32_t>(args.sse_keepalive, 86400) * 1000;

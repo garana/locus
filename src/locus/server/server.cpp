@@ -2193,7 +2193,52 @@ void vision_fail(http::ServerResponse& res, bool anthropic, int status,
     res.set_content(body.dump(-1, ' ', false, kLossy), "application/json");
 }
 
+/**
+ * Takes a model's gate for one request (i#1745). When the model is busy
+ * past its waiters, the gates' budget is spent, or the client left
+ * while waiting, res holds a 503 with Retry-After.
+ *
+ * @param what The model, for the message ("the speech model is busy").
+ * @param anthropic Answer in the /v1/messages error shape.
+ * @returns The lease; when it is not held, res holds the 503.
+ */
+ModelGate::Lease take_model(ModelGate& gate, http::ServerResponse& res,
+                            const http::RequestContext& ctx,
+                            int retry_after_s, const std::string& what,
+                            bool anthropic = false) {
+    ModelGate::Outcome out = ModelGate::Outcome::kBusy;
+    auto lease = gate.acquire(ctx.client_alive, out);
+    if (!lease.held()) {
+        const std::string msg =
+            out == ModelGate::Outcome::kGone
+                ? "the client went away while waiting for the " + what +
+                      " model"
+                : "the " + what + " model is busy; retry later";
+        vision_fail(res, anthropic, 503, msg);
+        res.set_header("Retry-After", std::to_string(retry_after_s));
+    }
+    return lease;
+}
+
 }  // namespace
+
+ModelGate& OpenAiServer::gate_named(const std::string& name) {
+    if (name == "embed") return embed_gate_;
+    if (name == "bert") return bert_gate_;
+    if (name == "rerank") return rerank_gate_;
+    if (name == "classifier") return classifier_gate_;
+    if (name == "audio") return audio_gate_;
+    if (name == "vision") return vision_gate_;
+    throw std::invalid_argument("no model gate named " + name);
+}
+
+ModelGate::Lease OpenAiServer::test_hold_model_lock(const std::string& name) {
+    return gate_named(name).hold();
+}
+
+std::size_t OpenAiServer::test_model_waiters(const std::string& name) {
+    return gate_named(name).waiters();
+}
 
 void OpenAiServer::qwen_vision_chat(bool anthropic, const VisionChat& chat,
                                     http::ServerResponse& res,
@@ -2203,7 +2248,9 @@ void OpenAiServer::qwen_vision_chat(bool anthropic, const VisionChat& chat,
         // The tower runs on the language model's backend, a CPU one
         // (checked at startup: the M-RoPE forward is CPU-only).
         const auto& op = model_.active_backend().ops;
-        std::lock_guard<std::mutex> lk(vision_mu_);
+        const auto lease =
+            take_model(vision_gate_, res, ctx, 10, "vision", anthropic);
+        if (!lease.held()) return;
         // Each image's size first (no patches yet), then its merged grid
         // for the prompt's pads: a prompt that does not fit the context
         // is refused before the patches are built (about 300 MB an image
@@ -2326,7 +2373,9 @@ void OpenAiServer::vision_chat(bool anthropic, const VisionChat& chat,
         // backend when that is a CPU one, else on the best CPU backend.
         const auto& op = *vision_engine(model_.active_backend()).ops;
         const auto& hp = model_.hparams();
-        std::lock_guard<std::mutex> lk(vision_mu_);
+        const auto lease =
+            take_model(vision_gate_, res, ctx, 10, "vision", anthropic);
+        if (!lease.held()) return;
 
         // Each image: decode, the reference preprocessing (the long side
         // to image_size, at least min_size 14, padded with gray 127, as
@@ -3855,19 +3904,20 @@ void OpenAiServer::install_routes() {
                     image::DecodeLimits lim;
                     lim.max_bytes = opt_.max_body_bytes;
                     json data = json::array();
+                    // Once for the whole array, so a busy model is a 503
+                    // before the first input, never halfway.
+                    const auto lease = take_model(classifier_gate_, res,
+                                                  ctx, 1, "image classifier");
+                    if (!lease.held()) return;
                     for (std::size_t i = 0; i < inputs.size(); ++i) {
                         const auto img = image::decode_image(
                             image_input_bytes(json(inputs[i]),
                                               opt_.max_body_bytes),
                             lim);
-                        std::vector<float> e;
-                        {
-                            std::lock_guard<std::mutex> lk(classifier_mu_);
-                            // Its convs run on Vulkan only (not CUDA).
-                            e = classifier_
-                                    ->run(img, classify_on_gpu())
-                                    .embedding;
-                        }
+                        // Its convs run on Vulkan only (not CUDA).
+                        std::vector<float> e =
+                            classifier_->run(img, classify_on_gpu())
+                                .embedding;
                         data.push_back({{"object", "embedding"},
                                         {"index", i},
                                         {"embedding", std::move(e)}});
@@ -3890,6 +3940,9 @@ void OpenAiServer::install_routes() {
                                        opt_.model_name);
                 json data = json::array();
                 if (chat) {
+                    const auto lease =
+                        take_model(embed_gate_, res, ctx, 1, "embedding");
+                    if (!lease.held()) return;
                     for (std::size_t i = 0; i < inputs.size(); ++i) {
                         data.push_back(
                             {{"object", "embedding"},
@@ -3908,7 +3961,9 @@ void OpenAiServer::install_routes() {
                 std::size_t tokens = 0;
                 std::vector<std::vector<float>> vectors;
                 {
-                    std::lock_guard<std::mutex> lk(bert_mu_);
+                    const auto lease =
+                        take_model(bert_gate_, res, ctx, 1, "embedding");
+                    if (!lease.held()) return;
                     vectors = bert_->embed(inputs,
                                            backend::best_backend().ops,
                                            &tokens, encoder_gpu_ops());
@@ -3987,7 +4042,9 @@ void OpenAiServer::install_routes() {
                     lim);
                 std::vector<float> logits;
                 {
-                    std::lock_guard<std::mutex> lk(classifier_mu_);
+                    const auto lease = take_model(classifier_gate_, res, ctx,
+                                                  1, "image classifier");
+                    if (!lease.held()) return;
                     // The convs on the GPU where it shares host memory
                     // (Apple), as the embedding encoders (#512); they
                     // run on Vulkan only, so not on CUDA.
@@ -4073,7 +4130,9 @@ void OpenAiServer::install_routes() {
                 std::size_t tokens = 0;
                 std::vector<float> scores;
                 {
-                    std::lock_guard<std::mutex> lk(rerank_mu_);
+                    const auto lease =
+                        take_model(rerank_gate_, res, ctx, 1, "rerank");
+                    if (!lease.held()) return;
                     scores = rerank_->rank(body["query"].get<std::string>(),
                                            docs, backend::best_backend().ops,
                                            &tokens, encoder_gpu_ops());
@@ -4192,8 +4251,16 @@ void OpenAiServer::install_routes() {
                     stream = body["stream"].get<bool>();
                 }
 
+                // The speech model for the whole reply, taken before any
+                // header goes out, so a busy model is a clean 503 and
+                // never a cut stream. A stream's body provider keeps it
+                // (shared: the provider is copied) until the body ends.
+                const auto lease = std::make_shared<ModelGate::Lease>(
+                    take_model(audio_gate_, res, ctx, 10, "speech"));
+                if (!lease->held()) return;
+
                 // Prefill + sampling on the dedicated cache, under
-                // audio_mu_. on_frame runs after each token that
+                // audio_gate_. on_frame runs after each token that
                 // completes a frame and returns false to stop early;
                 // alive (may be empty) is polled before each token.
                 // Returns the audio tokens generated and the prefill /
@@ -4210,7 +4277,6 @@ void OpenAiServer::install_routes() {
                                const std::function<bool()>& alive) {
                     Run r;
                     std::vector<tok::TokenId> history = ids;
-                    std::lock_guard<std::mutex> lk(audio_mu_);
                     if (!audio_cache_) {
                         audio_cache_ = std::make_unique<kv::PagedKvCache>(
                             model_.make_cache());
@@ -4293,7 +4359,9 @@ void OpenAiServer::install_routes() {
                     // are not known when the head is sent, so they are
                     // not reported.
                     res.set_chunked_content_provider(
-                        ctype, [this, run, seed, wf](http::Sink& sink) {
+                        ctype,
+                        [this, run, seed, wf, lease](http::Sink& sink) {
+                            (void)lease;  // the model, until the body ends
                             const std::uint32_t rate = snac_->sample_rate();
                             const std::uint32_t lookahead =
                                 snac_->context_frames();

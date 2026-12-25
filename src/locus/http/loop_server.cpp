@@ -96,11 +96,7 @@ int LoopServer::start() {
     }
     // The pool bounds the requests being computed, as Server's workers
     // bound its connections.
-    int n = cfg_.worker_threads;
-    if (n <= 0) {
-        const unsigned hc = std::thread::hardware_concurrency();
-        n = std::clamp(static_cast<int>(hc > 1 ? hc - 1 : 1), 8, 64);
-    }
+    const int n = ServerConfig::resolve_workers(cfg_.worker_threads);
     workers_.reserve(static_cast<std::size_t>(n));
     for (int i = 0; i < n; ++i) {
         workers_.emplace_back([this] { worker_loop(); });

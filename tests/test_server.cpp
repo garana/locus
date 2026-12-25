@@ -1205,6 +1205,114 @@ TEST_CASE("a too-long embedding input is a 400 and frees its blocks",
     refused(words(100), "the embedding cache holds 64");
 }
 
+namespace {
+
+/** One POST on its own connection, closed after the reply (a kept-alive
+ *  idle connection holds a worker of the thread-per-connection server). */
+std::pair<int, httplib::Headers> post_once(int port, const std::string& path,
+                                           const json& body) {
+    httplib::Client c("127.0.0.1", port);
+    c.set_keep_alive(false);
+    c.set_read_timeout(60, 0);
+    auto res = c.Post(path, body.dump(), "application/json");
+    REQUIRE(res);
+    return {res->status, res->headers};
+}
+
+/** Waits (5 s at most) until `n` requests wait on the server's gate. */
+void wait_for_waiters(locus::server::OpenAiServer& s, const char* gate,
+                      std::size_t n) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (s.test_model_waiters(gate) != n) {
+        REQUIRE(std::chrono::steady_clock::now() < end);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
+
+}  // namespace
+
+// i#1745: a busy model lets --model-queue requests wait and answers the
+// rest 503 with Retry-After at once, while the other routes are served.
+TEST_CASE("a busy embedding model queues two and refuses the third",
+          "[server][e2e][model_gate]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    model.use_backend(*locus::backend::find_backend("scalar"));
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    TestServer ts(model, tok);  // --model-queue's default, 2
+    const json emb{{"input", "Once upon a time"}};
+
+    auto held = ts.server.test_hold_model_lock("embed");
+    std::vector<int> waited(2, 0);
+    std::vector<std::thread> waiters;
+    for (int i = 0; i < 2; ++i) {
+        waiters.emplace_back([&, i] {
+            waited[static_cast<std::size_t>(i)] =
+                post_once(ts.port, "/v1/embeddings", emb).first;
+        });
+    }
+    wait_for_waiters(ts.server, "embed", 2);
+
+    const auto [status, headers] = post_once(ts.port, "/v1/embeddings", emb);
+    CHECK(status == 503);
+    CHECK(headers.find("Retry-After") != headers.end());
+    CHECK(headers.find("Retry-After")->second == "1");
+    // The other routes are served while the model is busy.
+    CHECK(post_once(ts.port, "/v1/completions",
+                    json{{"prompt", "Once"}, {"max_tokens", 4}})
+              .first == 200);
+    {
+        httplib::Client c("127.0.0.1", ts.port);
+        c.set_keep_alive(false);
+        auto r = c.Get("/v1/models");
+        REQUIRE(r);
+        CHECK(r->status == 200);
+    }
+
+    held.reset();
+    for (auto& t : waiters) t.join();
+    CHECK(waited[0] == 200);
+    CHECK(waited[1] == 200);
+    CHECK(ts.server.test_model_waiters("embed") == 0);
+}
+
+// i#1745 (kub's review): the waiters of all gates share one budget that
+// leaves two workers free, so chat is served with a large --model-queue.
+TEST_CASE("the model gates leave two workers for the other routes",
+          "[server][e2e][model_gate]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    model.use_backend(*locus::backend::find_backend("scalar"));
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    locus::server::OpenAiServer::Options opt;
+    opt.http_threads = 4;  // a budget of 2
+    opt.model_queue = 8;
+    TestServer ts(model, tok, opt);
+    const json emb{{"input", "Once upon a time"}};
+
+    auto held = ts.server.test_hold_model_lock("embed");
+    std::vector<std::thread> waiters;
+    for (int i = 0; i < 2; ++i) {
+        waiters.emplace_back([&] {
+            CHECK(post_once(ts.port, "/v1/embeddings", emb).first == 200);
+        });
+    }
+    wait_for_waiters(ts.server, "embed", 2);
+    // The gate has waiter room left; the budget does not.
+    CHECK(post_once(ts.port, "/v1/embeddings", emb).first == 503);
+    CHECK(post_once(ts.port, "/v1/completions",
+                    json{{"prompt", "Once"}, {"max_tokens", 4}})
+              .first == 200);
+    held.reset();
+    for (auto& t : waiters) t.join();
+}
+
 TEST_CASE("embedding model serves embeddings beside the chat model",
           "[server][e2e]") {
     const std::string bge = std::string(LOCUS_SOURCE_DIR) +

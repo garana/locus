@@ -22,6 +22,7 @@
 #include "locus/server/engine_loop.hpp"
 #include "locus/server/gen_reply.hpp"
 #include "locus/server/guard.hpp"
+#include "locus/server/model_gate.hpp"
 #include "locus/server/model_headers.hpp"
 #include "locus/tok/tokenizer.hpp"
 #include "locus/video/ffmpeg.hpp"
@@ -239,6 +240,10 @@ class OpenAiServer {
         /** The HTTP server's threads (http::ServerConfig::worker_threads:
          *  connections, or the event loop's job pool); 0 = its default. */
         int http_threads = 0;
+        /** Requests that may wait for a busy embedding, rerank or image
+         *  classifier model (--model-queue); more get a 503 with
+         *  Retry-After. Speech and image chat never wait (i#1745). */
+        std::size_t model_queue = 2;
         auth::AuthConfig auth_cache;
         /** Prompt caching (KV prefix reuse) -- on by default. A
          * request sharing a block-aligned prompt prefix with a recent
@@ -282,6 +287,17 @@ class OpenAiServer {
      * @returns {free, total}, or {0, 0} before the first embedding.
      */
     std::pair<std::uint32_t, std::uint32_t> embed_cache_usage();
+
+    /**
+     * Holds one model's gate, as a running request would (for tests).
+     * @param name "embed" (the chat model's embeddings), "bert",
+     *     "rerank", "classifier", "audio" or "vision".
+     * @returns The lease; the gate is free again when it goes away.
+     */
+    ModelGate::Lease test_hold_model_lock(const std::string& name);
+
+    /** @returns The requests waiting on that gate now (for tests). */
+    std::size_t test_model_waiters(const std::string& name);
 
     /**
      * The engine each loaded kind of request runs on, by the same rules
@@ -378,7 +394,7 @@ class OpenAiServer {
      * messages carry images (i#241): the Janus vision encoder (or
      * Qwen2.5-VL's, i#1092) turns each image into its placeholder
      * embeddings, then the reply is decoded on a dedicated cache,
-     * serialized under vision_mu_.
+     * one request at a time under vision_gate_ (a busy one is a 503).
      * Non-streaming.
      *
      * @param anthropic Answer in the /v1/messages shape.
@@ -414,10 +430,26 @@ class OpenAiServer {
      */
     std::optional<std::pair<std::string, GuardVerdict>> guard_flags(
         std::span<const chat::Message> turns);
+    /** The gate test_hold_model_lock names; throws on an unknown name. */
+    ModelGate& gate_named(const std::string& name);
 
     const model::TransformerModel& model_;
     const tok::Tokenizer& tok_;
     Options opt_;
+    /**
+     * The model routes' gates (i#1745), one budget for all: every
+     * holder or waiter takes one HTTP worker from it, and it leaves two
+     * workers for the other routes. Speech and image chat never wait;
+     * the shorter jobs let opt_.model_queue requests wait.
+     */
+    GateBudget gate_budget_{GateBudget::for_workers(
+        http::ServerConfig::resolve_workers(opt_.http_threads))};
+    ModelGate embed_gate_{opt_.model_queue, gate_budget_};
+    ModelGate bert_gate_{opt_.model_queue, gate_budget_};
+    ModelGate rerank_gate_{opt_.model_queue, gate_budget_};
+    ModelGate classifier_gate_{opt_.model_queue, gate_budget_};
+    ModelGate audio_gate_{0, gate_budget_};
+    ModelGate vision_gate_{0, gate_budget_};
     EngineGroup loop_;
     http::Handler route_handler_;    /**< dispatch (built in ctor). */
     http::HeadHandler auth_head_;    /**< auth head stage (built in ctor). */
@@ -448,13 +480,15 @@ class OpenAiServer {
     std::once_flag trie_once_;
     std::shared_ptr<const model::TokenTrie> trie_;
 
-    // Embeddings run on a dedicated cache/workspace, serialized.
+    // Embeddings run on a dedicated cache/workspace, one request at a
+    // time under embed_gate_; embed_mu_ guards the cache itself
+    // (embed_cache_usage reads it).
     std::mutex embed_mu_;
     std::once_flag embed_once_;
     std::unique_ptr<kv::PagedKvCache> embed_cache_;
     model::TransformerModel::Workspace embed_ws_;
     // The dedicated embedding model (--embedding-model; null when not
-    // given), one request at a time under bert_mu_.
+    // given), one request at a time under bert_gate_.
     std::unique_ptr<embed::EmbeddingModel> bert_;
     /** One guard and its /metrics counters. */
     struct GuardSlot {
@@ -470,26 +504,22 @@ class OpenAiServer {
     };
     /** The guards, in the order they run (empty: no guard). */
     std::vector<std::unique_ptr<GuardSlot>> guards_;
-    std::mutex bert_mu_;
     // The reranker (--rerank-model; null when not given), one request
-    // at a time under rerank_mu_.
+    // at a time under rerank_gate_.
     std::unique_ptr<embed::EmbeddingModel> rerank_;
-    std::mutex rerank_mu_;
     // The CNN image classifier (--image-classifier; null when not
-    // given), one image at a time under classifier_mu_.
+    // given), one request at a time under classifier_gate_.
     std::unique_ptr<image::ImageClassifier> classifier_;
-    std::mutex classifier_mu_;
 
     // /v1/audio/speech: the SNAC decoder (null when --audio-decoder was
     // not given) and the Orpheus audio band base resolved from the
     // vocab (-1 when the loaded model is not a TTS checkpoint). The
-    // decode runs on a serialized dedicated cache, like embeddings.
+    // decode runs on a dedicated cache under audio_gate_.
     std::unique_ptr<audio::SnacDecoder> snac_;
     tok::TokenId audio_band_base_ = -1;
     /** Head rows speech samples from (Orpheus's own tokens); all rows
      * when the vocab is not laid out as expected. */
     model::LogitRows audio_rows_;
-    std::mutex audio_mu_;
     std::unique_ptr<kv::PagedKvCache> audio_cache_;
     model::TransformerModel::Workspace audio_ws_;
 
@@ -548,10 +578,9 @@ class OpenAiServer {
     std::unique_ptr<image::JanusVision> vision_;
     // Or Qwen2.5-VL's vision tower (--mmproj with a qwen2vl model,
     // i#1092), its matrices in qwen_vision_gguf_'s mapping; the same
-    // lock, cache and workspace.
+    // gate (vision_gate_), cache and workspace.
     std::unique_ptr<gguf::GgufFile> qwen_vision_gguf_;
     std::unique_ptr<image::QwenVision> qwen_vision_;
-    std::mutex vision_mu_;
 
     // X-Model and X-Model-Files (i#1107) for each kind of reply: the
     // chat model (with the mmproj), embeddings, rerank, classify,
