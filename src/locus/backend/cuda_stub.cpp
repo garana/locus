@@ -125,6 +125,8 @@ void cuda_set_device(int ordinal) {
 
 void cuda_pool_reset() {}
 
+void cuda_pool_set_upload_hook(bool (*)(const void*)) {}
+
 std::pair<std::size_t, std::size_t> cuda_pool_resident() { return {0, 0}; }
 
 void cuda_pool_set_budget(std::size_t) {}

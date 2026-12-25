@@ -1,10 +1,14 @@
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "catch_amalgamated.hpp"
@@ -1729,6 +1733,233 @@ TEST_CASE("cuda pool keeps a pinned page when a row view of it comes",
     CHECK(pages == 1);
     CHECK(resident == bytes);
     CHECK(cuda_pool_uploaded() == uploaded);
+}
+
+namespace {
+
+/** A Q8_0 weight of rows x cols with random quants (i#1751 tests). */
+std::vector<std::byte> random_q8(std::uint32_t rows, std::uint32_t cols,
+                                 unsigned seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> qd(-127, 127);
+    const std::size_t bytes = std::size_t{rows} * (cols / 32) * 34;
+    std::vector<std::byte> w(bytes);
+    for (std::size_t bl = 0; bl < bytes / 34; ++bl) {
+        std::byte* blk = w.data() + bl * 34;
+        const std::uint16_t d = f32_to_f16(0.02f);
+        std::memcpy(blk, &d, 2);
+        for (int i = 0; i < 32; ++i) {
+            blk[2 + i] =
+                static_cast<std::byte>(static_cast<std::int8_t>(qd(rng)));
+        }
+    }
+    return w;
+}
+
+/** One device matvec of `w` on `dx` into `dy`, finished and read back;
+ *  empty on a failure. */
+std::vector<float> dev_matvec_once(const Mat& w, const float* dx,
+                                   float* dy) {
+    std::vector<float> y(w.rows);
+    if (!cuda_dev_matvec(w, dx, dy) || !cuda_dev_finish() ||
+        !cuda_dev_download(y.data(), dy, w.rows)) {
+        return {};
+    }
+    return y;
+}
+
+/** Device buffers freed, and the pool and its hook reset, at scope end. */
+struct PoolCase {
+    std::vector<float*> bufs;
+    float* make(std::size_t n) {
+        bufs.push_back(cuda_dev_alloc(n));
+        return bufs.back();
+    }
+    ~PoolCase() {
+        cuda_pool_set_upload_hook(nullptr);
+        cuda_pool_reset();
+        for (float* p : bufs) {
+            cuda_dev_free(p);
+        }
+    }
+};
+
+/** The slow-upload hook's state: the host pointer it holds back, and
+ *  whether the resident weight's matvec ended while it was held. */
+struct SlowUpload {
+    std::mutex mu;
+    std::condition_variable cv;
+    const void* host = nullptr;
+    bool entered = false;
+    bool other_done = false;
+};
+SlowUpload g_slow;
+
+bool slow_upload_hook(const void* host) {
+    std::unique_lock<std::mutex> lk(g_slow.mu);
+    if (host != g_slow.host) {
+        return true;
+    }
+    g_slow.entered = true;
+    g_slow.cv.notify_all();
+    // Held until the other thread's matvec ends; with the pool's lock
+    // held over the upload (main before i#1751) that never happens and
+    // the wait times out.
+    g_slow.cv.wait_for(lk, std::chrono::seconds(20),
+                       [] { return g_slow.other_done; });
+    return true;
+}
+
+bool failing_upload_hook(const void*) { return false; }
+
+}  // namespace
+
+// i#1751: an upload runs with the pool's lock released, so a matvec of
+// a resident weight on another thread does not wait behind it.
+TEST_CASE("cuda pool serves a resident weight during another's upload",
+          "[backend][cuda]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    const std::uint32_t rows = 256, cols = 2048;
+    const auto w1 = random_q8(rows, cols, 17511);
+    const auto w2 = random_q8(rows, cols, 17512);
+    std::vector<float> x(cols);
+    std::mt19937 rng(1751);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (auto& v : x) {
+        v = dist(rng);
+    }
+    const Mat m1{locus::gguf::TensorType::kQ8_0, w1.data(), rows, cols};
+    const Mat m2{locus::gguf::TensorType::kQ8_0, w2.data(), rows, cols};
+    PoolCase pc;
+    float* dx = pc.make(cols);
+    float* d1 = pc.make(rows);
+    float* d2 = pc.make(rows);
+    REQUIRE(dx != nullptr);
+    REQUIRE(d1 != nullptr);
+    REQUIRE(d2 != nullptr);
+    REQUIRE(cuda_dev_upload(dx, x.data(), x.size()));
+    cuda_pool_reset();
+    // References, then only w1 resident.
+    const auto want1 = dev_matvec_once(m1, dx, d1);
+    const auto want2 = dev_matvec_once(m2, dx, d2);
+    REQUIRE(!want1.empty());
+    REQUIRE(!want2.empty());
+    cuda_evict(m2);
+    REQUIRE(cuda_pool_resident().first == 1);
+    {
+        const std::lock_guard<std::mutex> lk(g_slow.mu);
+        g_slow.host = m2.data;
+        g_slow.entered = false;
+        g_slow.other_done = false;
+    }
+    cuda_pool_set_upload_hook(&slow_upload_hook);
+    std::vector<float> got2;
+    std::thread t([&] {
+        cuda_set_device(0);
+        got2 = dev_matvec_once(m2, dx, d2);
+    });
+    {
+        std::unique_lock<std::mutex> lk(g_slow.mu);
+        REQUIRE(g_slow.cv.wait_for(lk, std::chrono::seconds(20),
+                                   [] { return g_slow.entered; }));
+    }
+    // w2's upload is held in the hook; w1 is a pool hit.
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto got1 = dev_matvec_once(m1, dx, d1);
+    const double s = std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - t0)
+                         .count();
+    bool done_in_time = false;
+    {
+        const std::lock_guard<std::mutex> lk(g_slow.mu);
+        done_in_time = !g_slow.other_done;  // the hook still waits
+        g_slow.other_done = true;
+    }
+    g_slow.cv.notify_all();
+    t.join();
+    INFO("resident matvec took " << s << " s during the held upload");
+    CHECK(done_in_time);
+    CHECK(s < 10.0);
+    CHECK(got1 == want1);
+    CHECK(got2 == want2);
+    CHECK(cuda_pool_resident().first == 2);
+}
+
+// i#1751: a page whose upload fails leaves the pool (no page without its
+// bytes); the call takes the demand copy, and the next call uploads.
+TEST_CASE("cuda pool drops a page whose upload fails", "[backend][cuda]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    const std::uint32_t rows = 256, cols = 2048;
+    const auto w = random_q8(rows, cols, 17513);
+    const std::vector<float> x(cols, 0.5f);
+    const Mat m{locus::gguf::TensorType::kQ8_0, w.data(), rows, cols};
+    PoolCase pc;
+    float* dx = pc.make(cols);
+    float* dy = pc.make(rows);
+    REQUIRE(dx != nullptr);
+    REQUIRE(dy != nullptr);
+    REQUIRE(cuda_dev_upload(dx, x.data(), x.size()));
+    cuda_pool_reset();
+    const auto want = dev_matvec_once(m, dx, dy);
+    REQUIRE(!want.empty());
+    cuda_pool_reset();
+    cuda_pool_set_upload_hook(&failing_upload_hook);
+    CHECK(dev_matvec_once(m, dx, dy) == want);  // the demand copy
+    CHECK(cuda_pool_resident() == std::pair<std::size_t, std::size_t>{0, 0});
+    cuda_pool_set_upload_hook(nullptr);
+    CHECK(dev_matvec_once(m, dx, dy) == want);
+    CHECK(cuda_pool_resident().first == 1);
+}
+
+// i#1751: threads that first use one weight at once share its upload
+// (the later ones wait for the loading page, or take the demand copy
+// when they lost the race to reserve it); all get the same output.
+TEST_CASE("cuda pool shares one upload among first users",
+          "[backend][cuda]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    const std::uint32_t rows = 512, cols = 4096;
+    const auto w = random_q8(rows, cols, 17514);
+    const std::vector<float> x(cols, 0.25f);
+    const Mat m{locus::gguf::TensorType::kQ8_0, w.data(), rows, cols};
+    PoolCase pc;
+    float* dx = pc.make(cols);
+    REQUIRE(dx != nullptr);
+    REQUIRE(cuda_dev_upload(dx, x.data(), x.size()));
+    constexpr int kThreads = 4;
+    std::vector<float*> dy(kThreads);
+    for (auto& p : dy) {
+        p = pc.make(rows);
+        REQUIRE(p != nullptr);
+    }
+    cuda_pool_reset();
+    const auto want = dev_matvec_once(m, dx, dy[0]);
+    REQUIRE(!want.empty());
+    for (int round = 0; round < 3; ++round) {
+        cuda_pool_reset();
+        const std::uint64_t before = cuda_pool_uploaded();
+        std::vector<std::vector<float>> got(kThreads);
+        std::vector<std::thread> ts;
+        for (int i = 0; i < kThreads; ++i) {
+            ts.emplace_back([&, i] {
+                cuda_set_device(0);
+                got[i] = dev_matvec_once(m, dx, dy[i]);
+            });
+        }
+        for (auto& t : ts) {
+            t.join();
+        }
+        for (int i = 0; i < kThreads; ++i) {
+            CHECK(got[i] == want);
+        }
+        CHECK(cuda_pool_resident().first == 1);
+        CHECK(cuda_pool_uploaded() - before == w.size());
+    }
 }
 
 // i#1407: a model a little over the 80% budget, on a card that holds it
