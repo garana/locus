@@ -984,6 +984,13 @@ std::size_t TransformerModel::kv_pool_bytes(std::uint32_t n_blocks,
                : kv::PagedKvCache::pool_bytes(geom);
 }
 
+std::uint32_t TransformerModel::cache_tokens(std::uint32_t n_blocks) const {
+    const auto geom = cache_geometry(cache_layer_count(), layer_begin_,
+                                     spec_->kv_dim(hp_), hp_.n_ctx, n_blocks,
+                                     kv::KvType::kF32);
+    return geom.n_blocks * geom.block_tokens;
+}
+
 kv::PagedKvCache TransformerModel::make_cache(
     std::uint32_t n_blocks, kv::KvType kv_type) const {
     const kv::PagedKvCache::Geometry geom =

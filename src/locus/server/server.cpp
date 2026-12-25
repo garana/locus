@@ -4136,9 +4136,27 @@ void OpenAiServer::install_routes() {
                         "need temperature >= 0, 0 < top_p <= 1, "
                         "repetition_penalty > 0");
                 }
-                const std::uint32_t cap =
+                // The prompt and one frame (7 audio tokens) must fit the
+                // audio cache, checked before the stream header or any
+                // prefill (i#1754: a prompt that did not fit was a 200
+                // with no audio, after prefilling a whole context). The
+                // audio budget is clamped to the room left, in whole
+                // frames, so a long max_tokens ends at a frame edge.
+                constexpr std::uint32_t kFrame = 7;
+                const std::uint32_t room = model_.cache_tokens();
+                if (ids.size() + kFrame > room) {
+                    throw std::invalid_argument(
+                        "speech input is " + std::to_string(ids.size()) +
+                        " tokens; the audio cache holds " +
+                        std::to_string(room) +
+                        " with room for one frame of audio");
+                }
+                const auto room_frames = static_cast<std::uint32_t>(
+                    (room - ids.size()) / kFrame * kFrame);
+                const std::uint32_t cap = std::min(
                     read_count(body, "max_tokens", opt_.audio_max_tokens,
-                               opt_.audio_max_tokens);
+                               opt_.audio_max_tokens),
+                    room_frames);
                 const std::uint64_t seed = read_seed(body);
                 bool stream = false;
                 if (body.contains("stream")) {
@@ -4159,6 +4177,11 @@ void OpenAiServer::install_routes() {
                 struct Run {
                     std::uint32_t generated = 0;
                     Clock::time_point t0, t1, t2;
+                    /** false when the prompt did not fit the cache
+                     *  (only the prefill sets it; a cache that fills
+                     *  during generation ends the audio as a length
+                     *  stop, i#1754). */
+                    bool ok = true;
                 };
                 auto run = [this, ids, sp, cap](
                                std::mt19937_64& rng,
@@ -4216,6 +4239,7 @@ void OpenAiServer::install_routes() {
                                   logits.end(), ninf);
                     }
                     r.t1 = Clock::now();
+                    r.ok = ok;
                     for (std::uint32_t i = 0; ok && i < cap; ++i) {
                         if (alive && !alive()) break;
                         const auto next =
@@ -4282,7 +4306,8 @@ void OpenAiServer::install_routes() {
                                     !send(audio::wav_stream_header(rate))) {
                                     return;
                                 }
-                                run(rng, sampler,
+                                const Run sr = run(
+                                    rng, sampler,
                                     [&] {
                                         const auto codes =
                                             sampler.codes_lenient();
@@ -4303,6 +4328,13 @@ void OpenAiServer::install_routes() {
                                         return alive;
                                     },
                                     {});
+                                if (!sr.ok) {
+                                    // The head is out: end the transfer
+                                    // truncated, logged (i#1754, i#980).
+                                    throw std::runtime_error(
+                                        "speech prompt did not fit the "
+                                        "audio cache");
+                                }
                                 if (alive) {
                                     const auto codes =
                                         sampler.codes_lenient();
@@ -4324,6 +4356,12 @@ void OpenAiServer::install_routes() {
                 std::mt19937_64 rng(seed);
                 const Run r = run(rng, sampler, [] { return true; },
                                   ctx.client_alive);
+                if (!r.ok) {
+                    // The pre-check makes this rare; still never a 200
+                    // with no audio (i#1754).
+                    throw std::runtime_error(
+                        "speech prompt did not fit the audio cache");
+                }
                 const auto t3a = Clock::now();
                 const auto wav = snac_->decode(sampler.codes_lenient());
                 const auto t3 = Clock::now();
