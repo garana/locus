@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "image_stage_legs.hpp"
 #include "locus/backend/metal/context.hpp"
 #include "locus/backend/metal/matvec.hpp"
 #include "locus/backend/registry.hpp"
@@ -117,6 +118,24 @@ TEST_CASE("ideogram46 pipeline matches the reference on small real parts",
             WARN(leg.name << ": image error " << rel << " relative rms");
             CHECK(rel <= 1e-4);
         }
+    }
+    // i#1661: the server's split engines (LOCUS_IMAGE_VAE_ENGINE) match
+    // the one engine's bound; a GPU leg reports its error.
+    for (const auto& leg : image_stage_legs::legs()) {
+        CAPTURE(leg.name);
+        const auto img =
+            p->generate_from(noise, req, *leg.dit, {}, nullptr, leg.vae);
+        REQUIRE(img.size() == 3 * plane);
+        double err = 0.0, norm = 0.0;
+        for (std::size_t i = 0; i < img.size(); ++i) {
+            const double got = std::clamp(img[i], -1.0f, 1.0f);
+            const double want = ref[2 + i];
+            err += (got - want) * (got - want);
+            norm += want * want;
+        }
+        const double rel = std::sqrt(err / norm);
+        WARN(leg.name << ": image error " << rel << " relative rms");
+        if (!leg.gpu) CHECK(rel <= 1e-4);
     }
 
     // A cancelled run returns nothing.

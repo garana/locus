@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "image_stage_legs.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "qwen_tiny.hpp"
 
@@ -119,6 +120,23 @@ TEST_CASE("qwen edit pipeline matches diffusers on tiny parts",
                       << norm);
     // Measured on an M2 Pro: 1.3e-7 of the RMS, the worst value 6e-7.
     REQUIRE(err <= 1e-5 * norm);
+
+    // i#1661: the MMDiT on one ops, the VAE and the vision tower on
+    // another, match the one engine's bound; a GPU leg reports its error.
+    for (const auto& leg : image_stage_legs::legs()) {
+        CAPTURE(leg.name);
+        const auto split =
+            p->edit_from(noise, req, *leg.dit, {}, nullptr, leg.vae);
+        REQUIRE(split.size() == img.size());
+        double se = 0.0;
+        for (std::size_t i = 0; i < split.size(); ++i) {
+            const double d = double{split[i]} - ref[i + 2];
+            se += d * d;
+        }
+        const double e = std::sqrt(se / static_cast<double>(split.size()));
+        WARN(leg.name << ": error rms " << e);
+        if (!leg.gpu) CHECK(e <= 1e-5 * norm);
+    }
 
     // A cancelled edit returns nothing.
     CHECK(p->edit_from(noise, req, op, [] { return false; }).empty());

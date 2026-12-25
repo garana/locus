@@ -124,7 +124,7 @@ std::vector<float> QwenImagePipeline::text_rows(const std::string& prompt,
 std::vector<float> QwenImagePipeline::generate_from(
     std::span<const float> noise, const Request& req,
     const backend::Ops& op, const std::function<bool()>& alive,
-    Timing* timing) const {
+    Timing* timing, const backend::Ops* vae_op) const {
     if (!std::isfinite(req.true_cfg_scale) || req.steps > 1000 ||
         req.max_sequence_length == 0 ||
         req.max_sequence_length > kImageTokenizerMax) {
@@ -157,7 +157,8 @@ std::vector<float> QwenImagePipeline::generate_from(
     if (timing != nullptr) timing->denoise = ms_since(t0);
     if (out.empty()) return {};
     t0 = std::chrono::steady_clock::now();
-    auto img = qwen_edit_decode(*vae_, out, h, w, op);
+    auto img = qwen_edit_decode(*vae_, out, h, w,
+                                vae_op != nullptr ? *vae_op : op);
     if (timing != nullptr) timing->decode = ms_since(t0);
     return img;
 }
@@ -165,14 +166,15 @@ std::vector<float> QwenImagePipeline::generate_from(
 std::vector<std::uint8_t> QwenImagePipeline::generate(
     const Request& req, const backend::Ops& op,
     const std::function<bool()>& alive, std::uint32_t& out_w,
-    std::uint32_t& out_h, Timing* timing) const {
+    std::uint32_t& out_h, Timing* timing,
+    const backend::Ops* vae_op) const {
     const auto [w, h] = output_size(req);
     const std::uint32_t s = vae_->scale(), c = vae_->z_dim();
     // prepare_latents: randn of [c][h / s][w / s], then packed.
     const auto z = PixArtPipeline::normal_latent(
         req.seed, std::size_t{c} * (h / s) * (w / s));
     const auto noise = FluxSampler::pack(z, c, h / s, w / s);
-    const auto img = generate_from(noise, req, op, alive, timing);
+    const auto img = generate_from(noise, req, op, alive, timing, vae_op);
     if (img.empty()) return {};
     out_w = w;
     out_h = h;

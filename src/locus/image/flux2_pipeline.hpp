@@ -100,30 +100,33 @@ class Flux2Pipeline {
     /**
      * The image, as RGB bytes.
      *
-     * @param op The backend ops for the DiT and the VAE (the text
-     *     encoder runs on the CPU).
+     * @param op The backend ops for the DiT (the text encoder runs on
+     *     the CPU).
      * @param alive Polled before each step; false cancels.
+     * @param vae_op The VAE's ops (encode and decode); null: op
+     *     (i#1661).
      * @returns height x width x 3 bytes, row-major; empty when cancelled.
      * @throws std::invalid_argument on a bad request.
      */
-    std::vector<std::uint8_t> generate(const Request& req,
-                                       const backend::Ops& op,
-                                       const std::function<bool()>& alive,
-                                       Timing* timing = nullptr) const;
+    std::vector<std::uint8_t> generate(
+        const Request& req, const backend::Ops& op,
+        const std::function<bool()>& alive, Timing* timing = nullptr,
+        const backend::Ops* vae_op = nullptr) const;
 
     /**
      * The image from given start noise (tests: the reference's).
      *
      * @param noise The packed latents: (height / 16) x (width / 16)
      *     tokens of channels() values, row-major.
+     * @param vae_op As generate's.
      * @returns [3][height][width] floats, the VAE's output before the
      *     postprocess; empty when cancelled.
      */
-    std::vector<float> generate_from(std::span<const float> noise,
-                                     const Request& req,
-                                     const backend::Ops& op,
-                                     const std::function<bool()>& alive,
-                                     Timing* timing = nullptr) const;
+    std::vector<float> generate_from(
+        std::span<const float> noise, const Request& req,
+        const backend::Ops& op, const std::function<bool()>& alive,
+        Timing* timing = nullptr,
+        const backend::Ops* vae_op = nullptr) const;
 
     /** A reference image as the pipeline hands it to the VAE. */
     struct Reference {
@@ -155,23 +158,23 @@ class Flux2Pipeline {
      * reference this is generate_from.
      *
      * @param refs prepare_reference's results.
+     * @param vae_op As generate's.
      * @throws std::invalid_argument on a bad request, or references
      *     without may_edit().
      */
-    std::vector<float> edit_from(std::span<const float> noise,
-                                 const Request& req,
-                                 std::span<const Reference> refs,
-                                 const backend::Ops& op,
-                                 const std::function<bool()>& alive,
-                                 Timing* timing = nullptr) const;
+    std::vector<float> edit_from(
+        std::span<const float> noise, const Request& req,
+        std::span<const Reference> refs, const backend::Ops& op,
+        const std::function<bool()>& alive, Timing* timing = nullptr,
+        const backend::Ops* vae_op = nullptr) const;
 
     /** edit_from with generate's seeded noise, as RGB bytes; empty when
      *  cancelled. */
-    std::vector<std::uint8_t> edit(const Request& req,
-                                   std::span<const Reference> refs,
-                                   const backend::Ops& op,
-                                   const std::function<bool()>& alive,
-                                   Timing* timing = nullptr) const;
+    std::vector<std::uint8_t> edit(
+        const Request& req, std::span<const Reference> refs,
+        const backend::Ops& op, const std::function<bool()>& alive,
+        Timing* timing = nullptr,
+        const backend::Ops* vae_op = nullptr) const;
 
     /** @returns The packed latent channels per token (128). */
     std::uint32_t channels() const { return dit_->channels(); }

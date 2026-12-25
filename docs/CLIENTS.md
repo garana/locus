@@ -250,7 +250,12 @@ of area; the default is 1024x1024. The DiT and the VAE run on Vulkan
 when the GPU maps host memory (unified memory), else on the CPU
 (`LOCUS_IMAGE_ENGINE=cuda` puts them on a CUDA device, `vulkan` on any
 Vulkan one, `cpu` on the CPU); the text
-encoder runs on the CPU. Where a Metal device is usable (Apple) the
+encoder runs on the CPU. For every diffusion model,
+`LOCUS_IMAGE_VAE_ENGINE` (same names) moves the VAE, and the text
+encoders or vision towers that the model runs on its engine, apart from
+the DiT: on a 2 GB card, `LOCUS_IMAGE_ENGINE=cuda` with
+`LOCUS_IMAGE_VAE_ENGINE=cpu` keeps the faster DiT steps without the
+VAE's slow convs there. Where a Metal device is usable (Apple) the
 DiT runs on Metal and the VAE stays as above: on an M4 Max a Q8_0 DiT
 step takes 2.5 s at 512 x 512 against 4.0 s on Vulkan, 15.2 s at
 1024 x 1024 against 16.3 s; `LOCUS_IDEOGRAM_METAL=0` or a set

@@ -127,33 +127,34 @@ class QwenImagePipeline {
     /**
      * The image, as RGB bytes.
      *
-     * @param op The backend ops for the MMDiT and the VAE (the language
-     *     model runs on the CPU).
+     * @param op The backend ops for the MMDiT (the language model runs
+     *     on the CPU).
      * @param alive Polled before each MMDiT step; false cancels.
      * @param out_w, out_h Receive the output size.
+     * @param vae_op The VAE's ops; null: op (i#1661).
      * @returns out_w * out_h * 3 bytes, row-major RGB (the pipeline's
      *     PIL output: x * 255 rounded), or empty when cancelled.
      * @throws std::invalid_argument on a bad request.
      */
-    std::vector<std::uint8_t> generate(const Request& req,
-                                       const backend::Ops& op,
-                                       const std::function<bool()>& alive,
-                                       std::uint32_t& out_w,
-                                       std::uint32_t& out_h,
-                                       Timing* timing = nullptr) const;
+    std::vector<std::uint8_t> generate(
+        const Request& req, const backend::Ops& op,
+        const std::function<bool()>& alive, std::uint32_t& out_w,
+        std::uint32_t& out_h, Timing* timing = nullptr,
+        const backend::Ops* vae_op = nullptr) const;
 
     /**
      * The image from given start noise (for tests).
      *
      * @param noise The packed start latents of the output size.
+     * @param vae_op The VAE's ops; null: op.
      * @returns [height][width][3] floats in [0, 1] (output_type "np"),
      *     or empty when cancelled.
      */
-    std::vector<float> generate_from(std::span<const float> noise,
-                                     const Request& req,
-                                     const backend::Ops& op,
-                                     const std::function<bool()>& alive,
-                                     Timing* timing = nullptr) const;
+    std::vector<float> generate_from(
+        std::span<const float> noise, const Request& req,
+        const backend::Ops& op, const std::function<bool()>& alive,
+        Timing* timing = nullptr,
+        const backend::Ops* vae_op = nullptr) const;
 
     /**
      * The output size of a request, floored to multiples of 2 x the
