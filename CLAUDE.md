@@ -88,11 +88,11 @@ and an x86 host tests every code PR.
 - SIMD kernel variants: one source file per variant
   (`backend/matvec_sse4.cpp`, `matvec_sse4_avx.cpp`, `matvec_avx2.cpp`,
   `matvec_neon.cpp`, `matvec_neon_dotprod.cpp`,
-  `matvec_neon_dotprod_fast.cpp`), and only that file
-  gets the variant's instruction flags (`set_source_files_properties`
-  in CMakeLists.txt, or a target pragma opened after the headers, as
-  the dotprod file does), so the rest of the binary stays baseline and
-  runs on any CPU of the arch. CMake builds every variant the compiler
+  `matvec_neon_dotprod_fast.cpp`), and only that file's own functions
+  get the variant's instructions: a target pragma opened after its
+  headers (no whole-file flags), so the rest of the binary, inline
+  header and std copies included, stays baseline and runs on any CPU
+  of the arch. CMake builds every variant the compiler
   accepts (`check_cxx_compiler_flag` / `check_cxx_source_compiles`);
   none is chosen at build time. At startup `locus::sys::detect()` reads
   the CPU's features, `backend/registry.cpp` marks each variant

@@ -1,6 +1,16 @@
+// SSE4.1 kernels for x86-64 CPUs that have it; the registry picks them
+// when sys::detect() reports SSE4.1.
+//
+// Only the functions below get the SSE4.1 target (a pragma opened
+// after every header is in), so the inline copies of header and
+// standard-library functions this TU emits carry no SSE4.1
+// instructions into code that runs on a CPU without it (the linker
+// keeps one copy of each). matvec_sse4_avx.cpp includes this file
+// inside its own "sse4.1,avx" region, so the pragma here is skipped.
+
 #include "locus/backend/variants.hpp"
 
-#if defined(__x86_64__) && defined(__SSE4_1__)
+#if defined(__x86_64__) && defined(LOCUS_HAS_SSE4_VARIANT)
 
 #include <smmintrin.h>  // SSE4.1
 #if defined(LOCUS_SSE4_AVX_VARIANT)
@@ -14,6 +24,16 @@
 #include <vector>
 
 #include "iq_grids.h"
+
+#if !defined(LOCUS_SSE4_AVX_VARIANT)
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((target("sse4.1"))), \
+                             apply_to = function)
+#else
+#pragma GCC push_options
+#pragma GCC target("sse4.1")
+#endif
+#endif
 
 namespace locus::backend {
 // matvec_sse4_avx.cpp compiles this file again with AVX enabled, into
@@ -2932,4 +2952,12 @@ void matvec_batch_sse4(const Mat& w, std::span<const float> x_batch,
 #endif
 }  // namespace locus::backend
 
-#endif  // __x86_64__ && __SSE4_1__
+#if !defined(LOCUS_SSE4_AVX_VARIANT)
+#if defined(__clang__)
+#pragma clang attribute pop
+#else
+#pragma GCC pop_options
+#endif
+#endif
+
+#endif  // __x86_64__ && LOCUS_HAS_SSE4_VARIANT

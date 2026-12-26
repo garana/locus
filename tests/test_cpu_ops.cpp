@@ -901,7 +901,7 @@ TEST_CASE("matvec_neon matches the scalar reference for K-quants",
 #endif
 
 // Guard on the arch only: matvec_sse4 is defined for all x86-64
-// builds (matvec_sse4.cpp carries -msse4.1); __SSE4_1__ is NOT set
+// builds (matvec_sse4.cpp has an SSE4.1 target); __SSE4_1__ is NOT set
 // in this TU, so guarding on it would silently drop the test. Gate
 // execution at runtime instead, since a non-SSE4.1 CPU would fault.
 #if defined(__x86_64__)
