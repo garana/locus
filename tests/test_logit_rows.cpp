@@ -244,7 +244,12 @@ TEST_CASE("vulkan forward with a logit row range matches the full head",
     auto g = locus::gguf::GgufFile::open(path);
     auto model = locus::model::TransformerModel::load(g);
     model.use_backend(*locus::backend::find_backend("vulkan"));
-    REQUIRE(locus::backend::vulkan_forward_supported(model));
+    if (!locus::backend::vulkan_forward_supported(model)) {
+        // The head (about 215 MB) is past this device's storage-buffer
+        // limit (llvmpipe: 128 MiB), so the GPU forward declines it
+        // (i#1818); i#1845 keeps such a head on the GPU in row slices.
+        SKIP("the head passes this device's storage-buffer limit");
+    }
     const std::uint32_t V = model.hparams().n_vocab;
     require_rows_match(model, {128000, V});
     require_rows_match(model, {1000, 9000});

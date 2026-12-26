@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <span>
 #include <string>
 #include <utility>
@@ -500,10 +501,13 @@ bool vulkan_prefill_f16();
  * @returns The query tokens per attention sub-block of the batched
  * Vulkan prefill for n queries of `heads` heads over n_pos positions:
  * as many as keep the heads x n_pos score rows within the scratch cap
- * (1 GiB of floats by default), at least 1 and at most n (i#313).
+ * (1 GiB of floats by default), at least 1 and at most n (i#313); with
+ * `limit_bytes` (a device's maxStorageBufferRange), also within one
+ * binding of that size (i#1818).
  */
 std::uint32_t vulkan_attn_block(std::uint32_t n, std::uint32_t heads,
-                                std::uint32_t n_pos);
+                                std::uint32_t n_pos,
+                                std::uint64_t limit_bytes = UINT64_MAX);
 
 /**
  * Sets the batched prefill's attention scratch cap to `floats` (0

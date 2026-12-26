@@ -208,6 +208,49 @@ int current_device() {
  *  and not torn down. */
 bool state_alive() { return g_state_alive[current_device()].load(); }
 
+/** Each device's maxStorageBufferRange (its State sets it, as does the
+ *  test seam); 0 until that device's State exists. One per device: a
+ *  State made on another device (a thread bound to it) must not change
+ *  what this one may bind. */
+std::atomic<std::uint64_t> g_bind_limit[kMaxDevices] = {};
+
+/** Makes the calling thread's device's State, so its g_bind_limit slot
+ *  is set (defined after state()). */
+void make_state();
+
+/**
+ * @returns Whether a buffer of `bytes`, bound whole, stays within the
+ *     calling thread's device's storage-buffer limit (i#1818). A weight
+ *     past it (a 0.5 to 1B model's output head on llvmpipe's 128 MiB)
+ *     runs on the CPU: the per-op entries fall back and the GPU forwards
+ *     decline the model. Before that device's State exists (the first
+ *     matvec on a thread, a check at load), the State is made here: the
+ *     caller is about to use it anyway, and the limit must be known.
+ *     That only happens from a caller that holds no lock: the forwards
+ *     and the MoE route call state() before they check, so their slot
+ *     is set. With no usable Vulkan device (a CPU-only run, a test
+ *     asking vulkan_forward_supported), no State is made and the answer
+ *     is true, as before: nothing can bind then.
+ */
+bool gpu_bytes_fit(std::uint64_t bytes) {
+    const int d = current_device();
+    std::uint64_t lim = g_bind_limit[d].load(std::memory_order_relaxed);
+    if (lim == 0) {
+        if (!vulkan_backend_usable()) {
+            return true;  // no device: nothing will bind (a CPU-only run)
+        }
+        make_state();
+        lim = g_bind_limit[d].load(std::memory_order_relaxed);
+    }
+    return VulkanContext::bound_bytes(vk::gpu_alloc_bytes(
+               static_cast<std::size_t>(bytes))) <= lim;
+}
+
+/** @returns gpu_bytes_fit for w's whole buffer (true for no weight). */
+bool gpu_weight_fits(const Mat& w) {
+    return w.rows == 0 || gpu_bytes_fit(weight_bytes(w));
+}
+
 /** Which device each KV pool (by host pointer) was allocated on, under
  *  its own lock: a cache may be freed, or used, from a thread bound to
  *  another device, and must not take that device's state lock to ask. */
@@ -267,6 +310,7 @@ struct State {
     bool moe_misfit_for_test = false;
 
     explicit State(int d) : ctx(d), device(d) {
+        g_bind_limit[d].store(ctx.max_storage_range());
         pool.create = [this](std::size_t n) {
             return ctx.create_buffer(n, MemKind::kWeights);
         };
@@ -946,6 +990,11 @@ DeviceMutex& state_mu() {
     return device_mu(d < kMaxDevices ? d : 0);
 }
 
+void make_state() {
+    std::lock_guard lk(state_mu());  // recursive: a forward may hold it
+    state();
+}
+
 /**
  * Records matvec kernel `k` over `rows` rows: the row groups on x, and
  * as z slices when they pass the device's x limit (i#1770).
@@ -986,16 +1035,19 @@ void rec_matvec(State& s, const Mat& w, VulkanContext::Buffer x,
 
 /**
  * @returns Whether ms (2 or 3 matrices) can run as one
- * rec_matvec_seg dispatch: all Q8_0 of one width.
+ * rec_matvec_seg dispatch: all Q8_0 of one width, their stacked buffer
+ * (upload_cat) within the binding limit (i#1818).
  */
 bool seg_ok(std::span<const Mat* const> ms) {
+    std::uint64_t total = 0;
     for (const Mat* w : ms) {
         if (w->type != gguf::TensorType::kQ8_0 ||
             w->cols != ms[0]->cols) {
             return false;
         }
+        total += weight_bytes(*w);
     }
-    return ms.size() == 2 || ms.size() == 3;
+    return (ms.size() == 2 || ms.size() == 3) && gpu_bytes_fit(total);
 }
 
 /**
@@ -1667,13 +1719,25 @@ constexpr std::uint32_t kAttnPartBlocks = 256;
 /** The cap in use (vulkan_set_attn_part_blocks; tests only). */
 std::atomic<std::uint32_t> attn_part_blocks{kAttnPartBlocks};
 
-/** vulkan_attn_block at the cap in use. */
+/**
+ * vulkan_attn_block at the cap in use, also kept within a storage
+ * binding of `limit_bytes` (the device's maxStorageBufferRange less
+ * the buffer slack: 128 MiB on llvmpipe, under the 1 GiB cap; i#1818).
+ */
 std::uint32_t attn_block(std::uint32_t n, std::uint32_t heads,
-                         std::uint32_t n_pos) {
+                         std::uint32_t n_pos,
+                         std::uint64_t limit_bytes = UINT64_MAX) {
     const std::size_t per = std::size_t{heads} * n_pos;
+    std::size_t cap = attn_scratch_floats.load();
+    if (limit_bytes != UINT64_MAX) {
+        const std::uint64_t room =
+            limit_bytes > VulkanContext::kBufferSlack
+                ? limit_bytes - VulkanContext::kBufferSlack
+                : 0;
+        cap = std::min<std::size_t>(cap, static_cast<std::size_t>(room / 4));
+    }
     return static_cast<std::uint32_t>(std::clamp<std::size_t>(
-        attn_scratch_floats.load() / std::max<std::size_t>(per, 1), 1,
-        std::max(n, 1u)));
+        cap / std::max<std::size_t>(per, 1), 1, std::max(n, 1u)));
 }
 
 /**
@@ -1839,7 +1903,8 @@ void rec_attn_gqa(State& s, const PagedPool& pp, VulkanContext::Buffer q,
         return;
     }
     const std::uint32_t n_kv = heads / group;
-    const std::uint32_t mb = attn_block(n, heads, n_pos);
+    const std::uint32_t mb =
+        attn_block(n, heads, n_pos, s.ctx.max_storage_range());
     for (std::uint32_t t0 = 0; t0 < n; t0 += mb) {
         // Queries t0 .. t0 + m - 1 see positions [0, np).
         const std::uint32_t m = std::min(mb, n - t0);
@@ -1906,7 +1971,8 @@ void rec_attn_mla(State& s, const PagedPool& pp, VulkanContext::Buffer q,
     // Query sub-blocks as rec_attn_gqa: tokens t0 .. t0 + m - 1 are
     // rows t0 * heads .. of q_abs / q / lat and see positions [0, np).
     const std::uint32_t qw = nope + rope_d;
-    const std::uint32_t mb = attn_block(n, heads, n_pos);
+    const std::uint32_t mb =
+        attn_block(n, heads, n_pos, s.ctx.max_storage_range());
     for (std::uint32_t t0 = 0; t0 < n; t0 += mb) {
         const std::uint32_t m = std::min(mb, n - t0);
         const std::uint32_t np = base + t0 + m;
@@ -1967,8 +2033,9 @@ bool vulkan_prefill_f16() {
 }
 
 std::uint32_t vulkan_attn_block(std::uint32_t n, std::uint32_t heads,
-                                std::uint32_t n_pos) {
-    return attn_block(n, heads, n_pos);
+                                std::uint32_t n_pos,
+                                std::uint64_t limit_bytes) {
+    return attn_block(n, heads, n_pos, limit_bytes);
 }
 
 void vulkan_set_attn_scratch_floats(std::size_t floats) {
@@ -2245,7 +2312,9 @@ void vulkan_set_max_groups_for_test(std::uint32_t x, std::uint32_t y,
 
 void vulkan_set_max_storage_range_for_test(std::uint64_t bytes) {
     std::lock_guard lk(state_mu());
-    state().ctx.set_max_storage_range_for_test(bytes);
+    State& s = state();
+    s.ctx.set_max_storage_range_for_test(bytes);
+    g_bind_limit[s.device].store(s.ctx.max_storage_range());  // the weights
 }
 
 void vulkan_rebuild_state_for_test(std::uint32_t row_groups_z) {
@@ -2319,6 +2388,13 @@ void matvec_vulkan(const Mat& w, std::span<const float> x,
         matvec(w, x, out);  // no shader for this weight type
         return;
     }
+    if (!gpu_weight_fits(w)) {
+        static Fallback& f = fallback("vulkan", "cpu",
+                                      "weight past the storage-buffer limit");
+        f.add();
+        matvec(w, x, out);
+        return;
+    }
     run_matvec(w, x, out, 1);
 }
 
@@ -2339,9 +2415,11 @@ void matvec_batch_vulkan(const Mat& w, std::span<const float> x,
     if (n == 0) {
         return;
     }
-    if (matmul_kernel(w) == Kernel::kCount_ &&
-        matvec_kernel(w) == Kernel::kCount_) {
-        matvec_batch_scalar(w, x, out, n);  // no shader for this type
+    if ((matmul_kernel(w) == Kernel::kCount_ &&
+         matvec_kernel(w) == Kernel::kCount_) ||
+        !gpu_weight_fits(w)) {
+        // No shader for this type, or a weight past the binding limit.
+        matvec_batch_scalar(w, x, out, n);
         return;
     }
     const std::size_t rows = w.rows;
@@ -2365,9 +2443,11 @@ void vulkan_linear_tokens(const Mat& w, std::span<const float> x,
     if (x.size() < cols * n || out.size() < rows * n) {
         throw std::invalid_argument("vulkan_linear_tokens: short spans");
     }
-    if (matmul_kernel(w) == Kernel::kCount_ &&
-        matvec_kernel(w) == Kernel::kCount_) {
-        for (std::size_t t = 0; t < n; ++t) {  // no shader for this type
+    if ((matmul_kernel(w) == Kernel::kCount_ &&
+         matvec_kernel(w) == Kernel::kCount_) ||
+        !gpu_weight_fits(w)) {
+        // No shader for this type, or a weight past the binding limit.
+        for (std::size_t t = 0; t < n; ++t) {
             matvec(w, x.subspan(t * cols, cols), out.subspan(t * rows, rows));
         }
         return;
@@ -2665,8 +2745,9 @@ bool gpu_route_ok(State& s, const model::TransformerModel& m,
     for (const auto* em : {&lay.gate_exps, &lay.up_exps, &lay.down_exps}) {
         if (batched_kernel(em->base) == Kernel::kCount_ ||
             em->expert_bytes * hp.n_expert >
-                std::numeric_limits<std::uint32_t>::max()) {
-            return false;
+                std::numeric_limits<std::uint32_t>::max() ||
+            !gpu_bytes_fit(em->expert_bytes * hp.n_expert)) {
+            return false;  // the stack is one buffer (i#1818)
         }
     }
     return experts_fit(s, m);
@@ -2768,13 +2849,24 @@ bool gpu_weights_ok(const model::TransformerModel& m) {
         if (!mla && !l.has_separate_qkv(hp)) {
             return false;
         }
-        if (matvec_kernel(l.wo) == Kernel::kCount_) {
+        if (matvec_kernel(l.wo) == Kernel::kCount_ ||
+            !gpu_weight_fits(l.wo)) {
             return false;
         }
+        // A kernel for the type, and a buffer within the binding limit
+        // (i#1818). The routed experts of a tensor are one stacked
+        // buffer (upload_experts: expert_bytes x n_expert).
         auto ok = [](const Mat& w) {
             return w.rows == 0 ||
-                   matvec_kernel(w) != Kernel::kCount_;
+                   (matvec_kernel(w) != Kernel::kCount_ &&
+                    gpu_weight_fits(w));
         };
+        for (const auto* em : {&l.gate_exps, &l.up_exps, &l.down_exps}) {
+            if (em->base.rows != 0 &&
+                !gpu_bytes_fit(em->expert_bytes * hp.n_expert)) {
+                return false;
+            }
+        }
         if (!ok(l.wq) || !ok(l.wq_a) || !ok(l.wq_b) ||
             !ok(l.wk) || !ok(l.wv) || !ok(l.w_gate) ||
             !ok(l.w_up) || !ok(l.w_down) || !ok(l.gate_inp) ||
@@ -2786,7 +2878,8 @@ bool gpu_weights_ok(const model::TransformerModel& m) {
         }
     }
     return m.layer_end() != hp.n_layers ||
-           matvec_kernel(m.output_weight()) != Kernel::kCount_;
+           (matvec_kernel(m.output_weight()) != Kernel::kCount_ &&
+            gpu_weight_fits(m.output_weight()));
 }
 
 }  // namespace
@@ -4532,9 +4625,12 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
     const auto bgate = s.chunk_buf(C::kCGate, ff_rows);
     const auto bup = s.chunk_buf(C::kCUp, ff_rows);
     const auto batt_out = s.chunk_buf(C::kCAttOut, std::size_t{n} * att_dim);
-    const auto batt =
-        s.chunk_buf(C::kCAtt, std::size_t{attn_block(n, H, n_pos)} * H *
-                                  n_pos);
+    // Sized by the same limit as the sub-blocks (rec_attn_*), as every
+    // binding covers the whole buffer.
+    const auto batt = s.chunk_buf(
+        C::kCAtt, std::size_t{attn_block(n, H, n_pos,
+                                         s.ctx.max_storage_range())} *
+                      H * n_pos);
     const auto blogits = s.chunk_buf(C::kCLogits, n_logits);
     s.grow(s.table, s.table_n, cache.total_blocks());
 
