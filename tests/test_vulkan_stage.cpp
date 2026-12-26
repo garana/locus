@@ -288,6 +288,12 @@ TEST_CASE("a qwen2 multi pass matches its sequences' single passes",
     auto model = TransformerModel::load(g);
     model.use_backend(*locus::backend::find_backend("vulkan"));
     REQUIRE(model.layers()[0].has_qkv_bias());
+    if (!locus::backend::vulkan_forward_supported(model)) {
+        // The head (about 145 MB) is past this device's storage-buffer
+        // limit (llvmpipe: 128 MiB), so the GPU forwards decline it
+        // (i#1818); i#1845 keeps such a head on the GPU in row slices.
+        SKIP("the head passes this device's storage-buffer limit");
+    }
     const std::uint32_t E = model.hparams().n_embd;
     const std::uint32_t V = model.hparams().n_vocab;
     constexpr std::uint32_t n = 3;
