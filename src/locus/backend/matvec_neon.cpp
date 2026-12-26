@@ -2398,28 +2398,61 @@ void matvec_batch_neon(const Mat& w, std::span<const float> x_batch,
     }
     // Register-blocked F32 (i#982), as BF16 above: 2-row x 4-token
     // tiles (f32_tile_neon), byte-identical to dot_f32_neon per token.
-    if (w.type == gguf::TensorType::kF32) {
-        const auto* rows = reinterpret_cast<const float*>(w.data);
-        float* out = out_batch.data();
+    // f32_rows computes out rows r0 .. r0 + nr - 1 from the f32 rows at
+    // `rows` (row r of them is out row r0 + r).
+    const auto f32_rows = [&](const float* rows, std::uint32_t r0,
+                              std::uint32_t nr) {
+        float* out = out_batch.data() + std::size_t{r0} * n;
         std::uint32_t t = 0;
         for (; t + 4 <= n; t += 4) {
             const float* xt = x_batch.data() + t * cols;
             std::uint32_t r = 0;
-            for (; r + 2 <= w.rows; r += 2) {
+            for (; r + 2 <= nr; r += 2) {
                 f32_tile_neon<2, 4>(rows + r * cols, xt, cols,
                                     out + std::size_t{r} * n + t, n);
             }
-            if (r < w.rows) {
+            if (r < nr) {
                 f32_tile_neon<1, 4>(rows + r * cols, xt, cols,
                                     out + std::size_t{r} * n + t, n);
             }
         }
         for (; t < n; ++t) {
             const float* xt = x_batch.data() + t * cols;
-            for (std::uint32_t r = 0; r < w.rows; ++r) {
+            for (std::uint32_t r = 0; r < nr; ++r) {
                 out[std::size_t{r} * n + t] =
                     dot_f32_neon(rows + r * cols, xt, cols);
             }
+        }
+    };
+    if (w.type == gguf::TensorType::kF32) {
+        f32_rows(reinterpret_cast<const float*>(w.data), 0, w.rows);
+        return;
+    }
+    // Types with no NEON dot (matvec_neon's scalar fallback: Q4_0,
+    // Q5_0, Q5_K, Q2_K, Q3_K, the IQ types but IQ1_S, ...), with more
+    // than one token (i#1684): dequantize a block of rows to f32 once
+    // and run the F32 tiles over it for every token, instead of one
+    // scalar dot per row per token. The activations stay f32. The
+    // buffer is about kDequantBlockBytes, whatever the row width.
+    if (n > 1 && w.type != gguf::TensorType::kQ8_0 &&
+        w.type != gguf::TensorType::kIQ1_S) {
+        constexpr std::size_t kDequantBlockBytes = std::size_t{256} << 10;
+        const auto nr = static_cast<std::uint32_t>(std::clamp<std::size_t>(
+            kDequantBlockBytes / (std::size_t{cols} * 4), 1, w.rows));
+        thread_local std::vector<float> block;
+        block.resize(std::size_t{nr} * cols);
+        for (std::uint32_t r0 = 0; r0 < w.rows; r0 += nr) {
+            const std::uint32_t m = std::min(nr, w.rows - r0);
+            for (std::uint32_t r = 0; r < m; ++r) {
+                dequant_row(w, r0 + r,
+                            {block.data() + std::size_t{r} * cols, cols});
+            }
+            f32_rows(block.data(), r0, m);
+        }
+        // A wide weight's block can be far larger than kDequant-
+        // BlockBytes for one row; give that memory back.
+        if (block.capacity() * 4 > 2 * kDequantBlockBytes) {
+            std::vector<float>().swap(block);
         }
         return;
     }

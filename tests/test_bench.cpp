@@ -324,6 +324,72 @@ TEST_CASE("bench: neon q8k IQ TQ and Q2_K", "[.][bench]") {
     SUCCEED();
 }
 
+// i#1684: the f32-activation batch (image models' mat_batch) for types
+// with no NEON dot: one matvec_neon call per token (the scalar dots,
+// the old batch path) against matvec_batch_neon (rows dequantized to
+// f32 once per block, then the F32 tiles). One thread; FLUX.2 DiT-like
+// 3072 x 3072 weight, 64 tokens; ms per batch.
+TEST_CASE("bench: neon f32 batch of types with no neon dot", "[.][bench]") {
+    using TT = locus::gguf::TensorType;
+    struct Q {
+        TT type;
+        const char* name;
+        std::size_t bytes;
+        std::uint32_t vals;
+        int d_off, dmin_off;
+    };
+    const std::uint32_t rows = 3072, cols = 3072, kN = 64;
+    std::mt19937 rng(1684);
+    std::uniform_int_distribution<int> byte_d(0, 255);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> xb(std::size_t{kN} * cols), ob(std::size_t{kN} * rows);
+    std::vector<float> col(rows);
+    for (auto& v : xb) {
+        v = dist(rng);
+    }
+    for (const Q& q : {Q{TT::kQ4_0, "Q4_0", 18, 32, 0, -1},
+                       Q{TT::kQ5_0, "Q5_0", 22, 32, 0, -1},
+                       Q{TT::kQ5_K, "Q5_K", 176, 256, 0, 2},
+                       Q{TT::kQ3_K, "Q3_K", 110, 256, 108, -1},
+                       Q{TT::kQ2_K, "Q2_K", 84, 256, 80, 82}}) {
+        std::vector<std::byte> w(std::size_t{rows} * (cols / q.vals) *
+                                 q.bytes);
+        for (auto& by : w) {
+            by = static_cast<std::byte>(byte_d(rng));
+        }
+        for (std::size_t bl = 0; bl < w.size() / q.bytes; ++bl) {
+            for (const int off : {q.d_off, q.dmin_off}) {
+                if (off >= 0) {
+                    const std::uint16_t d = f32_to_f16(0.01f);
+                    std::memcpy(w.data() + bl * q.bytes + off, &d, 2);
+                }
+            }
+        }
+        const Mat m{q.type, w.data(), rows, cols};
+        const auto ms = [](auto&& fn) {
+            fn();  // warm
+            const auto t0 = std::chrono::steady_clock::now();
+            fn();
+            return std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t0)
+                .count();
+        };
+        const double per_token = ms([&] {
+            for (std::uint32_t t = 0; t < kN; ++t) {
+                matvec_neon(m, {xb.data() + std::size_t{t} * cols, cols},
+                            col);
+                for (std::uint32_t r = 0; r < rows; ++r) {
+                    ob[std::size_t{r} * kN + t] = col[r];
+                }
+            }
+        });
+        const double batched = ms([&] { matvec_batch_neon(m, xb, ob, kN); });
+        WARN(q.name << ": per-token " << per_token << " ms, batched "
+                    << batched << " ms (" << per_token / batched << "x)");
+    }
+    SUCCEED();
+}
+
 TEST_CASE("bench: neon q8k block-32 prefill batch", "[.][bench]") {
     // i#1076: Qwen2.5 0.5B's FFN up projection (4864 x 896) against a
     // 64-token batch, one thread, ns per token; against 64 one-token

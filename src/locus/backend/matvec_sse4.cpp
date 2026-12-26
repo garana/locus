@@ -2880,11 +2880,40 @@ void matvec_batch_sse4(const Mat& w, std::span<const float> x_batch,
             dot_bf16_tile4, dot_bf16_sse4);
         return;
     }
-    // Other types: n per-token matvec_sse4() calls scattered into the
-    // row-major layout. No weight-traffic amortization (not the hot
-    // path), but bit-exact to the per-token sse4 kernel -- which for
-    // Q8_0 is SIMD, so delegating to matvec_batch_scalar would
-    // diverge and break batched==per-token token-exactness.
+    // Other types (Q8_0, F16, Q4_0, Q5_0, Q2_K, Q3_K, Q5_K, the IQ
+    // types), with more than one token (i#1684): dequantize a block of
+    // rows (about kRowBlockBytes of f32) once and run the F32 tiles over
+    // it for every token, instead of one dot per row per token (scalar
+    // for all but Q8_0). The activations stay f32; the sums are the F32
+    // kernel's, so close to the per-token bits, not equal.
+    if (n > 1) {
+        const std::size_t cols = w.cols;
+        const auto nr = static_cast<std::uint32_t>(std::clamp<std::size_t>(
+            kRowBlockBytes / (cols * sizeof(float)), 1, w.rows));
+        thread_local std::vector<float> block;
+        block.resize(std::size_t{nr} * cols);
+        for (std::uint32_t r0 = 0; r0 < w.rows; r0 += nr) {
+            const std::uint32_t m = std::min(nr, w.rows - r0);
+            for (std::uint32_t r = 0; r < m; ++r) {
+                dequant_row(w, r0 + r, {block.data() + r * cols, cols});
+            }
+            const Mat view{gguf::TensorType::kF32, nullptr, m, w.cols};
+            batch_rows_tile4(
+                view, x_batch.data(), out_batch.data() + std::size_t{r0} * n,
+                n, cols * sizeof(float),
+                [&](std::uint32_t r) -> const float* {
+                    return block.data() + r * cols;
+                },
+                dot_f32_tile4, dot_f32_sse4);
+        }
+        // A wide weight's one-row block can far exceed kRowBlockBytes;
+        // give that memory back.
+        if (block.capacity() * sizeof(float) > 2 * kRowBlockBytes) {
+            std::vector<float>().swap(block);
+        }
+        return;
+    }
+    // One token: matvec_sse4 (its per-token kernels).
     std::vector<float> col(w.rows);
     const std::size_t xc = w.cols;
     for (std::uint32_t t = 0; t < n; ++t) {

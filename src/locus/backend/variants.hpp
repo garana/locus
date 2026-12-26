@@ -37,9 +37,11 @@ void matvec_neon_q8k(const Mat& w, std::span<const float> x,
  * at t*w.cols) into out_batch (row-major, out[r*n + t]). Q4_K and
  * Q6_K rows are weight-stationary -- each weight block is read and
  * dequantized ONCE, then FMA'd into all n token accumulators, so
- * weight DRAM traffic drops ~n-fold vs n matvec() calls. Other
- * types fall back to per-token matvec_neon. Byte-identical to n
- * matvec_neon() calls (same per-block accumulation order).
+ * weight DRAM traffic drops ~n-fold vs n matvec() calls. F32 / BF16 /
+ * F16 use 2-row x 4-token tiles; these are byte-identical to n
+ * matvec_neon() calls. Q8_0 and IQ1_S go per token. The other types,
+ * when n > 1, dequantize row blocks to f32 for the F32 tiles (i#1684),
+ * which is close to the per-token result but not bit-equal.
  * Single-threaded: the model row-slices and calls this per slice.
  */
 void matvec_batch_neon(const Mat& w, std::span<const float> x_batch,
@@ -189,8 +191,10 @@ void matvec_q8k_batch_pre_sse4(const Mat& w, const QuantBatch& b,
  * SSE4 batched matvec (R11 Ops::matvec_batch): Q4_K/Q6_K use a
  * register-blocked kernel (weight block dequanted once, FMA'd into n
  * token accumulators -- byte-identical to n matvec_sse4() calls but
- * ~n-fold less weight traffic); other types delegate to
- * matvec_batch_scalar. out_batch is row-major (out[r*n + t]).
+ * ~n-fold less weight traffic); F32 / BF16 use 4-token tiles; other
+ * types, when n > 1, dequantize row blocks to f32 for the F32 tiles
+ * (i#1684), which is close to per-token but not bit-equal.
+ * out_batch is row-major (out[r*n + t]).
  */
 void matvec_batch_sse4(const Mat& w, std::span<const float> x_batch,
                        std::span<float> out_batch, std::uint32_t n);
@@ -250,8 +254,9 @@ void matvec_avx2(const Mat& w, std::span<const float> x,
 /**
  * The batch of matvec_avx2 (Ops::matvec_batch): F32, BF16 and F16 in row
  * blocks that stay in L2, four tokens per row, with matvec_avx2's bits
- * per token; other types go to matvec_batch_sse4. out_batch is
- * row-major (row r, token t at r * n + t).
+ * per token; Q4_K / Q6_K and one-token calls go to matvec_batch_sse4;
+ * other types dequantize row blocks to f32 for the F32 batch (i#1684).
+ * out_batch is row-major (row r, token t at r * n + t).
  */
 void matvec_batch_avx2(const Mat& w, std::span<const float> x_batch,
                        std::span<float> out_batch, std::uint32_t n);

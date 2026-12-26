@@ -1898,6 +1898,34 @@ void matvec_batch_avx2(const Mat& w, std::span<const float> x_batch,
         batch_rows<F16Row>(w, x_batch.data(), out_batch.data(), n);
         return;
     }
+    // Types with no AVX2 batch kernel but Q4_K / Q6_K (sse4 has theirs),
+    // with more than one token (i#1684): dequantize a block of rows
+    // (about kRowBlockBytes of f32) once, then the F32 batch over it.
+    if (n > 1 && w.type != gguf::TensorType::kQ4_K &&
+        w.type != gguf::TensorType::kQ6_K) {
+        const std::size_t cols = w.cols;
+        const auto nr = static_cast<std::uint32_t>(std::clamp<std::size_t>(
+            kRowBlockBytes / (cols * sizeof(float)), 1, w.rows));
+        thread_local std::vector<float> block;
+        block.resize(std::size_t{nr} * cols);
+        for (std::uint32_t r0 = 0; r0 < w.rows; r0 += nr) {
+            const std::uint32_t m = std::min(nr, w.rows - r0);
+            for (std::uint32_t r = 0; r < m; ++r) {
+                dequant_row(w, r0 + r, {block.data() + r * cols, cols});
+            }
+            const Mat view{gguf::TensorType::kF32,
+                           reinterpret_cast<const std::byte*>(block.data()),
+                           m, w.cols};
+            batch_rows<F32Row>(view, x_batch.data(),
+                               out_batch.data() + std::size_t{r0} * n, n);
+        }
+        // A wide weight's one-row block can far exceed kRowBlockBytes;
+        // give that memory back.
+        if (block.capacity() * sizeof(float) > 2 * kRowBlockBytes) {
+            std::vector<float>().swap(block);
+        }
+        return;
+    }
     sse4k::matvec_batch_sse4(w, x_batch, out_batch, n);
 }
 
