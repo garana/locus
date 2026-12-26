@@ -4,12 +4,12 @@
 #include <thread>
 
 #include "catch_amalgamated.hpp"
-#include "locus/model/stage_metrics.hpp"
+#include "locus/metrics/stage_metrics.hpp"
 #include "locus/sys/features.hpp"
 
-using locus::model::Stage;
-using locus::model::StageLap;
-using locus::model::StageMetrics;
+using locus::metrics::Stage;
+using locus::metrics::StageLap;
+using locus::metrics::StageMetrics;
 
 // i#285: per (layer, stage) sums, the no-layer row, and the stage total.
 TEST_CASE("stage metrics sum per layer and stage", "[metrics]") {
@@ -29,8 +29,8 @@ TEST_CASE("stage metrics sum per layer and stage", "[metrics]") {
     REQUIRE(m.ns(StageMetrics::kNoLayer, Stage::kHead) == 4);
     REQUIRE(m.ns(StageMetrics::kNoLayer, Stage::kNorm) == 2);
     REQUIRE(m.stage_ns(Stage::kNorm) == 2);
-    REQUIRE(std::string(locus::model::stage_name(Stage::kMoe)) == "moe");
-    REQUIRE(std::string(locus::model::stage_name(Stage::kSample)) ==
+    REQUIRE(std::string(locus::metrics::stage_name(Stage::kMoe)) == "moe");
+    REQUIRE(std::string(locus::metrics::stage_name(Stage::kSample)) ==
             "sample");
 }
 

@@ -28,7 +28,7 @@ enum class GpuApi : std::uint8_t { kVulkan, kCuda, kMetal, kCount };
 /** @returns The API's metric label ("vulkan", "cuda" or "metal"). */
 const char* gpu_api_name(GpuApi a);
 
-/** Slots for counters by forward phase (index: model::RunPhase:
+/** Slots for counters by forward phase (index: metrics::RunPhase:
  *  prefill, decode, verify). */
 constexpr std::size_t kGpuPhaseSlots = 3;
 
@@ -76,9 +76,9 @@ void for_each_kernel_count(
  *   GPUEndTime, read once it completes, no work added on the GPU).
  * - device_samples: the batches timed for device_ns. Few samples mean
  *   a rough estimate (a short request may sample none of its prefill).
- * - phase_ns: device_ns by forward phase (index: model::RunPhase),
+ * - phase_ns: device_ns by forward phase (index: metrics::RunPhase),
  *   Metal only, every batch.
- * - stage_ns: device time by forward stage (index: model::Stage), from
+ * - stage_ns: device time by forward stage (index: metrics::Stage), from
  *   the timestamps the forward writes at each stage's end (Vulkan);
  *   unmarked_ns: the time outside a marked stage (a single matvec, the
  *   image and video models). Estimated from fewer batches than
@@ -88,7 +88,7 @@ void for_each_kernel_count(
  * - bytes: device memory this process holds, per MemKind.
  */
 struct GpuMetrics {
-    /** Slots in stage_ns, at least model::Stage::kCount. */
+    /** Slots in stage_ns, at least metrics::Stage::kCount. */
     static constexpr std::size_t kStageSlots = 16;
 
     std::atomic<std::uint64_t> submits{0};

@@ -25,7 +25,7 @@
 #include "locus/backend/gpu_profile.hpp"
 // kKernelParts: kernels.metal, embedded by CMake in pieces.
 #include "locus/backend/metal/kernels_src.hpp"
-#include "locus/model/expert_metrics.hpp"
+#include "locus/metrics/expert_metrics.hpp"
 
 namespace locus::backend::metal {
 
@@ -179,9 +179,9 @@ namespace {
 
 /** @returns This thread's forward phase, as a GpuMetrics phase slot. */
 std::size_t phase_slot() {
-    static_assert(static_cast<std::size_t>(model::RunPhase::kVerify) <
+    static_assert(static_cast<std::size_t>(metrics::RunPhase::kVerify) <
                   kGpuPhaseSlots);
-    return static_cast<std::size_t>(model::run_phase());
+    return static_cast<std::size_t>(metrics::run_phase());
 }
 
 /**
@@ -261,7 +261,7 @@ void settle(id<MTLCommandBuffer> cb, std::string_view what,
         GpuProfile* gp = span ? gpu_profile() : nullptr;
         if (gp != nullptr) {
             const double off = host_to_steady_ns();
-            std::string stack(model::run_phase_name(model::run_phase()));
+            std::string stack(metrics::run_phase_name(metrics::run_phase()));
             stack += ';';
             stack += what;
             gp->add("metal " + device, stack,
@@ -614,7 +614,7 @@ void Context::end_batch() {
         };
         const double off = host_to_steady_ns();
         const std::string device = "metal " + impl_->name;
-        std::string stack(model::run_phase_name(model::run_phase()));
+        std::string stack(metrics::run_phase_name(metrics::run_phase()));
         stack += ';';
         const std::size_t root = stack.size();
         constexpr std::size_t kPerBuf = Impl::kBufSamples / 2;

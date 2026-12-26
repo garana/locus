@@ -19,10 +19,10 @@
 #include "locus/backend/repack.hpp"
 #include "locus/backend/variants.hpp"
 #include "locus/backend/vulkan_forward.hpp"
+#include "locus/metrics/expert_metrics.hpp"
+#include "locus/metrics/moe_stats.hpp"
 #include "locus/model/arch.hpp"
 #include "locus/model/expert_cache.hpp"
-#include "locus/model/expert_metrics.hpp"
-#include "locus/model/moe_stats.hpp"
 #include "locus/model/gguf_load.hpp"
 #include "locus/model/gqa_attend.hpp"
 #include "locus/sys/env.hpp"
@@ -37,6 +37,15 @@ using backend::Mat;
 using gguf::Error;
 using gguf::GgufFile;
 using gguf::TensorInfo;
+using metrics::expert_api;
+using metrics::ExpertCalls;
+using metrics::MoeStats;
+using metrics::run_phase;
+using metrics::RunPhase;
+using metrics::RunPhaseScope;
+using metrics::Stage;
+using metrics::StageLap;
+using metrics::StageMetrics;
 
 namespace {
 

@@ -2,7 +2,7 @@
 
 #include "locus/backend/vulkan/mem_fit.hpp"
 #include "locus/backend/gpu_profile.hpp"
-#include "locus/model/expert_metrics.hpp"
+#include "locus/metrics/expert_metrics.hpp"
 #include "locus/sys/env.hpp"
 
 #include <algorithm>
@@ -2733,7 +2733,7 @@ void VulkanContext::begin_batch() {
     // Under gpu_profile() every batch is timed whole (i#1394), so the
     // sampled counters' scales are 1, as under profiling().
     im.batch_gp = gpu_profile() != nullptr;
-    im.batch_phase = model::run_phase_name(model::run_phase());
+    im.batch_phase = metrics::run_phase_name(metrics::run_phase());
     const bool all = VulkanContext::profiling() || im.batch_gp;
     im.batch_timed =
         im.qpool != VK_NULL_HANDLE && (all || im.sample_batch());

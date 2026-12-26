@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "locus/backend/gpu_profile.hpp"
-#include "locus/model/expert_metrics.hpp"
+#include "locus/metrics/expert_metrics.hpp"
 
 namespace locus::backend::cuda_detail {
 namespace {
@@ -272,7 +272,7 @@ ProfScope::ProfScope(std::string_view name, std::string_view detail,
         }
     }
     const std::string_view phase =
-        model::run_phase_name(model::run_phase());
+        metrics::run_phase_name(metrics::run_phase());
     std::string s(phase);
     s += ';';
     s += name;

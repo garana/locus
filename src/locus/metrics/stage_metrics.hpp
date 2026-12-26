@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <memory>
 
-namespace locus::model {
+namespace locus::metrics {
 
 /** The parts of a forward step that StageMetrics times. */
 enum class Stage : std::uint8_t {
@@ -91,4 +91,4 @@ class StageLap {
     Clock::time_point t_;
 };
 
-}  // namespace locus::model
+}  // namespace locus::metrics

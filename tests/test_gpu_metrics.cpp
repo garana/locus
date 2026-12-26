@@ -9,7 +9,7 @@
 #include "locus/backend/gpu_metrics.hpp"
 #include "locus/backend/metal/context.hpp"
 #include "locus/backend/vulkan/context.hpp"
-#include "locus/model/expert_metrics.hpp"
+#include "locus/metrics/expert_metrics.hpp"
 
 using locus::backend::GpuApi;
 using locus::backend::GpuMetrics;
@@ -193,7 +193,7 @@ TEST_CASE("gpu kernel counters are stable and listed by api", "[metrics]") {
 TEST_CASE("metal batches feed the gpu metrics by phase and kernel",
           "[metrics][metal]") {
     using locus::backend::metal::Context;
-    using locus::model::RunPhase;
+    using locus::metrics::RunPhase;
     if (!Context::usable()) {
         SKIP("no Metal device");
     }
@@ -220,7 +220,7 @@ TEST_CASE("metal batches feed the gpu metrics by phase and kernel",
     const std::uint64_t kdecode0 = count.n[kDecode].load();
     const std::uint64_t kprefill0 = count.n[kPrefill].load();
     {
-        const locus::model::RunPhaseScope scope(RunPhase::kDecode);
+        const locus::metrics::RunPhaseScope scope(RunPhase::kDecode);
         ctx.begin_batch();
         for (int i = 0; i < 4; ++i) {
             ctx.dispatch("add_f32", args, params_bytes, n, 256);

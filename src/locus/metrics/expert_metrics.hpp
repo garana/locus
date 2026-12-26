@@ -6,7 +6,7 @@
 
 #include "locus/sys/histogram.hpp"
 
-namespace locus::model {
+namespace locus::metrics {
 
 /**
  * The phase of the forward call a thread runs (i#1219): a prompt chunk,
@@ -146,4 +146,4 @@ class ExpertCalls {
  */
 std::string_view expert_api(std::string_view backend, bool& gpu);
 
-}  // namespace locus::model
+}  // namespace locus::metrics

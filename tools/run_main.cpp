@@ -16,7 +16,7 @@
 #include "locus/engine/engine.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/model/transformer.hpp"
-#include "locus/model/moe_stats.hpp"
+#include "locus/metrics/moe_stats.hpp"
 #include "locus/pipeline/expert_client.hpp"
 #include "locus/pipeline/net.hpp"
 #include "locus/sys/features.hpp"
@@ -376,7 +376,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "remote expert calls: %llu\n",
                          static_cast<unsigned long long>(experts->calls()));
         }
-        locus::model::MoeStats::report();
+        locus::metrics::MoeStats::report();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;
