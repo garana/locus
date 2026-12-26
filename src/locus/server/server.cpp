@@ -160,8 +160,7 @@ const ImageEngineHost& image_engine_host() {
         // Probed only when asked for: a discrete device is never the
         // automatic pick, and the probe builds its kernels.
         const auto wants_vulkan = [](const char* var) {
-            const char* e = std::getenv(var);
-            return e != nullptr && std::string_view(e) == "vulkan";
+            return sys::env_str(var) == std::optional<std::string>("vulkan");
         };
         h.vulkan_usable =
             h.unified_vulkan ||
@@ -196,8 +195,11 @@ EngineChoice image_engine_choice(const ImageEnginePick& pick) {
  *  engine the host cannot run throws, and the server calls this when it
  *  loads an image model, so that fails at start. */
 const ImageEnginePick& diffusion_pick() {
-    static const ImageEnginePick pick = pick_image_engine(
-        image_engine_host(), std::getenv("LOCUS_IMAGE_ENGINE"));
+    static const ImageEnginePick pick = [] {
+        const auto forced = sys::env_str("LOCUS_IMAGE_ENGINE");
+        return pick_image_engine(image_engine_host(),
+                                 forced ? forced->c_str() : nullptr);
+    }();
     return pick;
 }
 
@@ -211,9 +213,11 @@ EngineChoice diffusion_engine() {
  *  diffusion_engine()'s. Picked once; an engine the host cannot run
  *  throws at start, as diffusion_engine(). */
 EngineChoice vae_engine() {
-    static const ImageEnginePick pick =
-        pick_image_vae_engine(image_engine_host(), diffusion_pick(),
-                              std::getenv("LOCUS_IMAGE_VAE_ENGINE"));
+    static const ImageEnginePick pick = [] {
+        const auto forced = sys::env_str("LOCUS_IMAGE_VAE_ENGINE");
+        return pick_image_vae_engine(image_engine_host(), diffusion_pick(),
+                                     forced ? forced->c_str() : nullptr);
+    }();
     return image_engine_choice(pick);
 }
 
