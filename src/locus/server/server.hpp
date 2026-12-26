@@ -376,6 +376,9 @@ class OpenAiServer {
     /** Builds the dispatch + auth-head handlers into route_handler_ /
      * auth_head_ (called once, from the ctor). */
     void install_routes();
+    /** POST /v1/audio/speech (routes_audio.cpp). */
+    void handle_audio(const http::Request& req, http::ServerResponse& res,
+                      const http::RequestContext& ctx);
     /** Fills the *_headers_ below from the loaded models' GGUFs (called
      * once, from the ctor, after every model is loaded). */
     void build_model_headers();
