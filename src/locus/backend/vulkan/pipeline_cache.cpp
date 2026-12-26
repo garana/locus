@@ -13,6 +13,8 @@
 #include <string_view>
 #include <system_error>
 
+#include "locus/sys/env.hpp"
+
 namespace locus::backend::vk {
 
 namespace fs = std::filesystem;
@@ -53,12 +55,12 @@ std::optional<std::string> nonempty_env(const char* name) {
 }  // namespace
 
 std::optional<fs::path> pipeline_cache_dir(std::string& why_off) {
-    if (const char* v = std::getenv("LOCUS_VK_PIPELINE_CACHE")) {
-        if (off_value(v)) {
+    if (const auto v = sys::env_str("LOCUS_VK_PIPELINE_CACHE")) {
+        if (off_value(*v)) {
             why_off = "LOCUS_VK_PIPELINE_CACHE turns it off";
             return std::nullopt;
         }
-        return fs::path(v);
+        return fs::path(*v);
     }
     if (const auto xdg = nonempty_env("XDG_CACHE_HOME");
         xdg && fs::path(*xdg).is_absolute()) {
