@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "locus/backend/cpu_ops.hpp"
+#include "locus/backend/pool_claim.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/gguf/gguf.hpp"
 
@@ -43,14 +44,10 @@ class QwenVision {
     QwenVision(QwenVision&&) = default;
     /** No copy: a copy's patch_mat_ would point at the source's
      *  patch_w_. No assignment: it would free patch_w_'s old buffer
-     *  without the evict of ~QwenVision. */
+     *  while patch_claim_ still covered it. */
     QwenVision(const QwenVision&) = delete;
     QwenVision& operator=(const QwenVision&) = delete;
     QwenVision& operator=(QwenVision&&) = delete;
-    /** Drops patch_mat_'s page from the CUDA weight pool (i#1835): the
-     *  pool keys it by patch_w_'s address, which a later allocation may
-     *  reuse. */
-    ~QwenVision();
 
     /** @returns Pixels per patch side (14). */
     std::uint32_t patch_size() const { return patch_; }
@@ -124,6 +121,11 @@ class QwenVision {
      *  after patch_mat_ is set. */
     std::vector<float> patch_w_;
     backend::Mat patch_mat_;         ///< over patch_w_
+    /** patch_w_ registered with the CUDA weight pool (i#1837), so the
+     *  pool keeps a page for this heap buffer; declared after patch_w_,
+     *  so it ends (dropping the page) before the buffer is freed, and a
+     *  move takes it with the buffer it covers (i#1835). */
+    backend::PoolClaim patch_claim_;
     std::span<const float> post_ln_, mm0_b_, mm2_b_;
     backend::Mat mm0_, mm2_;
     std::vector<Block> blocks_;

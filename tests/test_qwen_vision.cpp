@@ -170,7 +170,8 @@ std::vector<float> ref_linear(const std::vector<float>& w,
 // matrix in a heap buffer (as QwenVision's patch_mat_) that is evicted
 // before its bytes change gets the new bytes on its next use, though the
 // address and size stay the same (a freed buffer whose address a later
-// one reuses).
+// one reuses). The pool keeps pages of a heap buffer only while a claim
+// registers it (i#1837), as QwenVision's own claim does.
 TEST_CASE("cuda pool serves new bytes at an evicted heap address",
           "[qwen-vision][image][cuda]") {
     if (!locus::backend::cuda_backend_usable()) {
@@ -184,6 +185,8 @@ TEST_CASE("cuda pool serves new bytes at an evicted heap address",
     const locus::backend::Mat m{
         locus::gguf::TensorType::kF32,
         reinterpret_cast<const std::byte*>(w.data()), rows, cols};
+    const locus::backend::PoolClaim claim(w.data(), w.size() * sizeof(float));
+    REQUIRE(claim.active());
     std::vector<float> out(std::size_t{n} * rows);
     locus::backend::cuda_linear_tokens(m, x, n, out);
     REQUIRE(locus::backend::cuda_pool_resident().first == 1);
