@@ -529,6 +529,184 @@ TEST_CASE("cuda flash prefill leaves the two-pass partials alone",
           std::size_t{n_heads} * chunks * (hd + 2) * sizeof(float));
 }
 
+// i#1768: one call can carry several sequences' queries. Each run of
+// queries that share a block table (one sequence's prefill chunk) takes
+// the flash kernel, so two 256-token chunks deep in their sequences do
+// not grow the two-pass partials; single queries (decode) go through
+// the two passes in slices whose partials fit the cap, bit-equal to one
+// slice (the same kernels a query). A sequence in two places (A, B, A)
+// is two runs.
+TEST_CASE("cuda attention: several sequences in one call",
+          "[cuda][attention][mirror]") {
+    if (!locus::backend::cuda_backend_usable()) {
+        SKIP("no usable CUDA device");
+    }
+    struct CapReset {
+        ~CapReset() { locus::backend::cuda_attend_set_part_cap(0); }
+    } cap_reset;
+    std::mt19937 rng(1768);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    constexpr std::uint32_t hd = 64, n_kv = 2, grp = 4, layer = 0;
+    constexpr std::uint32_t n_pos = 4096;
+    PagedKvCache::Geometry g;
+    g.n_layers = 1;
+    g.kv_dim = n_kv * hd;
+    g.block_tokens = 16;
+    g.n_blocks = 2 * n_pos / 16;  // two sequences: 8 MB of K and V
+    PagedKvCache cache(g);
+    void* dev = locus::backend::cuda_kv_mirror_alloc(
+        PagedKvCache::pool_floats(g), sizeof(float));
+    REQUIRE(dev != nullptr);
+    cache.attach_mirror({dev, &locus::backend::cuda_kv_mirror_store,
+                         &locus::backend::cuda_kv_mirror_free,
+                         &locus::backend::cuda_kv_mirror_commit});
+    Seq sa, sb;
+    REQUIRE(cache.ensure_capacity(sa, n_pos));
+    REQUIRE(cache.ensure_capacity(sb, n_pos));
+    for (Seq* s : {&sa, &sb}) {
+        for (std::uint32_t t = 0; t < n_pos; ++t) {
+            for (std::uint32_t i = 0; i < g.kv_dim; ++i) {
+                cache.k(*s, layer, t)[i] = ud(rng);
+                cache.v(*s, layer, t)[i] = ud(rng);
+            }
+        }
+        cache.sync_rows(*s, layer, 0, n_pos);
+    }
+    // The blocks array: A's table, then B's, at offset tab_b.
+    std::vector<std::uint32_t> blocks(sa.blocks.begin(), sa.blocks.end());
+    const auto tab_b = static_cast<std::uint32_t>(blocks.size());
+    blocks.insert(blocks.end(), sb.blocks.begin(), sb.blocks.end());
+    const std::uint32_t n_heads = n_kv * grp;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    const std::size_t w = std::size_t{n_heads} * hd;
+    // One query: its sequence (0 = A, 1 = B) and position.
+    struct Q {
+        int seq;
+        std::uint32_t pos;
+    };
+    const auto attend = [&](const std::vector<Q>& qs,
+                            const std::vector<float>& q,
+                            std::vector<float>& out) {
+        std::vector<std::uint32_t> pos, tab;
+        for (const Q& e : qs) {
+            pos.push_back(e.pos);
+            tab.push_back(e.seq == 0 ? 0 : tab_b);
+        }
+        locus::backend::KvAttend a;
+        a.mirror = cache.mirror_data();
+        a.blocks = blocks.data();
+        a.n_blocks = static_cast<std::uint32_t>(blocks.size());
+        a.block_stride = cache.block_floats();
+        a.layer_off = cache.layer_offset(layer);
+        a.v_off = cache.layer_floats() / 2;
+        a.block_tokens = g.block_tokens;
+        a.n_heads = n_heads;
+        a.n_kv_heads = n_kv;
+        a.head_dim = hd;
+        a.kq_scale = scale;
+        a.n_q = static_cast<std::uint32_t>(qs.size());
+        a.q_pos = pos.data();
+        a.q_table = tab.data();
+        a.q = q.data();
+        a.out = out.data();
+        a.q_stride = w;
+        return locus::backend::cuda_kv_attend(a);
+    };
+    const auto check = [&](const std::vector<Q>& qs,
+                           const std::vector<float>& q,
+                           const std::vector<float>& out, std::size_t i) {
+        INFO("query " << i << " seq " << qs[i].seq << " pos " << qs[i].pos);
+        const Seq& s = qs[i].seq == 0 ? sa : sb;
+        std::vector<float> ref(w);
+        locus::model::gqa_attend(
+            q.data() + i * w, ref.data(), n_heads, hd, grp, qs[i].pos, scale,
+            [&](std::uint32_t t) -> const float* {
+                return cache.k(s, layer, t);
+            },
+            [&](std::uint32_t t) -> const float* {
+                return cache.v(s, layer, t);
+            });
+        for (std::size_t j = 0; j < w; ++j) {
+            REQUIRE(out[i * w + j] ==
+                    Catch::Approx(ref[j]).epsilon(1e-4).margin(1e-5));
+        }
+    };
+    const auto random_q = [&](std::size_t n) {
+        std::vector<float> q(n * w);
+        for (auto& v : q) v = ud(rng);
+        return q;
+    };
+    const std::size_t chunks = n_pos / 128;  // kAttendChunk positions
+    const std::size_t per_q =
+        std::size_t{n_heads} * chunks * (hd + 2) * sizeof(float);
+    const char* fe = std::getenv("LOCUS_CUDA_FLASH");
+    const bool flash_off = fe != nullptr && std::string_view(fe) == "0";
+
+    // Two sequences' 256-token prefill chunks at the end of each.
+    {
+        std::vector<Q> qs;
+        for (int s = 0; s < 2; ++s) {
+            for (std::uint32_t i = 0; i < 256; ++i) {
+                qs.push_back({s, n_pos - 256 + i});
+            }
+        }
+        const auto q = random_q(qs.size());
+        std::vector<float> out(q.size());
+        const std::size_t before = locus::backend::cuda_attend_part_bytes();
+        REQUIRE(attend(qs, q, out));
+        for (const std::size_t i : {0u, 255u, 256u, 511u}) {
+            check(qs, q, out, i);
+        }
+        if (!flash_off) {
+            // Both runs took flash: the partials did not grow (the old
+            // code asked for 512 x per_q, 35 MB here).
+            CHECK(locus::backend::cuda_attend_part_bytes() == before);
+        }
+    }
+    // Mixed: an A run, B and A singles in turn, an A run again; the
+    // singles (and with LOCUS_CUDA_FLASH=0, all) in slices of 4.
+    {
+        locus::backend::cuda_attend_set_part_cap(4 * per_q);
+        std::vector<Q> qs;
+        for (std::uint32_t i = 0; i < 64; ++i) {
+            qs.push_back({0, 1000 + i});
+        }
+        for (std::uint32_t i = 0; i < 9; ++i) {
+            qs.push_back({i % 2 == 0 ? 1 : 0, n_pos - 1 - 7 * i});
+        }
+        for (std::uint32_t i = 0; i < 32; ++i) {
+            qs.push_back({0, 2000 + i});
+        }
+        const auto q = random_q(qs.size());
+        std::vector<float> out(q.size());
+        const std::size_t before = locus::backend::cuda_attend_part_bytes();
+        REQUIRE(attend(qs, q, out));
+        for (std::size_t i = 0; i < qs.size(); ++i) {
+            check(qs, q, out, i);
+        }
+        CHECK(locus::backend::cuda_attend_part_bytes() <=
+              std::max(before, 4 * per_q));
+    }
+    // A decode step of 40 sequences' queries: one slice against slices
+    // of 7, bit-equal.
+    {
+        std::vector<Q> qs;
+        for (std::uint32_t i = 0; i < 40; ++i) {
+            qs.push_back({static_cast<int>(i % 2), n_pos - 1 - 13 * i});
+        }
+        const auto q = random_q(qs.size());
+        std::vector<float> one(q.size()), sliced(q.size());
+        locus::backend::cuda_attend_set_part_cap(0);  // 64 MB: one slice
+        REQUIRE(attend(qs, q, one));
+        locus::backend::cuda_attend_set_part_cap(7 * per_q);
+        REQUIRE(attend(qs, q, sliced));
+        CHECK(one == sliced);
+        for (const std::size_t i : {0u, 6u, 7u, 39u}) {
+            check(qs, q, sliced, i);
+        }
+    }
+}
+
 TEST_CASE("cuda attention: prefill and decode give the same logits",
           "[cuda][attention][mirror]") {
     const auto* cuda = locus::backend::find_backend("cuda");

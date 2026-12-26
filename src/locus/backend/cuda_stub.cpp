@@ -60,6 +60,7 @@ std::size_t cuda_kv_mirror_backed(const void*) { return 0; }
 
 bool cuda_kv_attend(const KvAttend&) { return false; }
 std::size_t cuda_attend_part_bytes() { return 0; }
+void cuda_attend_set_part_cap(std::size_t) {}
 
 float* cuda_dev_alloc(std::size_t) { return nullptr; }
 void cuda_dev_free(float*) {}
