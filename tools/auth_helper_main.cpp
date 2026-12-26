@@ -23,6 +23,7 @@
 #include <map>
 #include <string>
 
+#include "locus/sys/env.hpp"
 #include "locus/sys/helper_message.hpp"
 
 namespace {
@@ -61,14 +62,14 @@ int main(int argc, char** argv) {
             allowed.emplace(tok, n);
         }
     };
-    if (const char* env = std::getenv("LOCUS_AUTH_TOKENS")) {
+    if (const auto env = locus::sys::env_str("LOCUS_AUTH_TOKENS")) {
         std::string tok;
-        for (const char* c = env; *c != '\0'; ++c) {
-            if (*c == ',') {
+        for (const char c : *env) {
+            if (c == ',') {
                 add(tok);
                 tok.clear();
             } else {
-                tok.push_back(*c);
+                tok.push_back(c);
             }
         }
         add(tok);

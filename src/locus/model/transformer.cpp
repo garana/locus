@@ -245,10 +245,7 @@ void advise_expert(const TransformerModel::Layer& lay, std::uint32_t e) {
  *  weights halves a resident model's CPU decode (Qwen1.5-MoE on the
  *  M4 Max: 92 to 46 tok/s). */
 bool disk_bytes_on() {
-    static const bool on = [] {
-        const char* e = std::getenv("LOCUS_MOE_DISK_BYTES");
-        return e != nullptr && std::string_view(e) == "1";
-    }();
+    static const bool on = sys::env_flag("LOCUS_MOE_DISK_BYTES", false);
     return on;
 }
 
@@ -313,12 +310,8 @@ std::size_t mt_fanout() {
     static const unsigned pcores = sys::performance_cores();
     std::size_t t =
         pcores > 0 ? std::min<std::size_t>(pool, pcores) : pool;
-    if (const char* env = std::getenv("LOCUS_THREADS")) {
-        const long v = std::atol(env);
-        if (v >= 1) {
-            t = std::min<std::size_t>(
-                pool, static_cast<std::size_t>(v));
-        }
+    if (const std::uint64_t v = sys::env_u64("LOCUS_THREADS", 0); v >= 1) {
+        t = static_cast<std::size_t>(std::min<std::uint64_t>(pool, v));
     }
     return t;
 }
@@ -354,8 +347,7 @@ bool TransformerModel::q8k_activations_for(const backend::Backend* b) const {
     if (q8k_override_ >= 0) {
         return q8k_override_ == 1;
     }
-    if (const char* e = std::getenv("LOCUS_F32_ACTIVATIONS");
-        e != nullptr && *e != '\0' && std::string_view(e) != "0") {
+    if (sys::env_flag("LOCUS_F32_ACTIVATIONS", false)) {
         return false;
     }
     return hp_.q8k_default || (b != nullptr && b->ops.prefers_q8k);
@@ -406,8 +398,7 @@ void TransformerModel::prepare_cpu_layout() {
     if (packed_ != nullptr) {
         return;
     }
-    if (const char* e = std::getenv("LOCUS_CPU_REPACK");
-        e != nullptr && std::string_view(e) == "0") {
+    if (!sys::env_flag("LOCUS_CPU_REPACK", true)) {
         return;
     }
     // The copy is anonymous memory about the size of the weights it
@@ -3173,7 +3164,9 @@ MoeHybrid* TransformerModel::moe_hybrid() const {
         const backend::Ops& op = backend_->ops;
         const bool pooled = op.prefetch != nullptr && op.evict != nullptr &&
                             op.pool_budget != nullptr;
-        if (!moe_hybrid_wanted(std::getenv("LOCUS_MOE_HYBRID"), pooled,
+        const auto hybrid_env = sys::env_str("LOCUS_MOE_HYBRID");
+        if (!moe_hybrid_wanted(hybrid_env ? hybrid_env->c_str() : nullptr,
+                               pooled,
                                weight_bytes_,
                                pooled ? op.pool_budget() / 10 * 9 : 0)) {
             return;

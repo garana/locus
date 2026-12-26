@@ -17,6 +17,7 @@
 #include "locus/model/arch.hpp"
 #include "locus/model/transformer.hpp"
 #include "locus/pipeline/net.hpp"
+#include "locus/sys/env.hpp"
 #include "locus/sys/features.hpp"
 
 #include "cli_spec.hpp"
@@ -1110,8 +1111,8 @@ inline std::string apply_device(const BackendArgs& a) {
     // --backend, else LOCUS_BACKEND, as the registry picks.
     std::string be = a.choice;
     if (be.empty()) {
-        if (const char* env = std::getenv("LOCUS_BACKEND")) {
-            be = env;
+        if (auto env = locus::sys::env_str("LOCUS_BACKEND")) {
+            be = std::move(*env);
         }
     }
     if (a.devices.size() > 1) {

@@ -43,6 +43,7 @@
 #include "iq_grids.h"
 #include "locus/backend/cpu_ops.hpp"
 #include "locus/backend/repack.hpp"
+#include "locus/sys/env.hpp"
 
 #if defined(__clang__)
 #pragma clang attribute push( \
@@ -984,8 +985,7 @@ void pack_q8_0x4(const float* d, const std::int8_t* q, std::size_t nb,
  *  (set_q4_0_asm; LOCUS_CPU_ASM=0 turns it off). */
 std::atomic<bool>& q4_0_asm_flag() {
     static std::atomic<bool> on{[] {
-        const char* e = std::getenv("LOCUS_CPU_ASM");
-        return e == nullptr || e[0] != '0';
+        return sys::env_flag("LOCUS_CPU_ASM", true);
     }()};
     return on;
 }

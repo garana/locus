@@ -9,6 +9,7 @@
 #include "locus/backend/metal/context.hpp"
 #include "locus/backend/metal/kv_pool.hpp"
 #include "locus/backend/variants.hpp"
+#include "locus/sys/env.hpp"
 #include "locus/sys/features.hpp"
 
 namespace locus::backend {
@@ -241,8 +242,8 @@ const Backend& best_backend() {
 const Backend& resolve_backend(std::string_view choice) {
     std::string name(choice);
     if (name.empty()) {
-        if (const char* env = std::getenv("LOCUS_BACKEND")) {
-            name = env;
+        if (auto env = sys::env_str("LOCUS_BACKEND")) {
+            name = std::move(*env);
         }
     }
     if (name.empty()) {
@@ -264,8 +265,8 @@ const Backend& resolve_backend(std::string_view choice) {
 }
 
 bool backend_defaulted(std::string_view choice) {
-    const char* env = std::getenv("LOCUS_BACKEND");
-    return choice.empty() && (env == nullptr || *env == '\0');
+    const auto env = sys::env_str("LOCUS_BACKEND");
+    return choice.empty() && (!env || env->empty());
 }
 
 bool vulkan_beats_cpu(std::string_view type, std::string_view name) {

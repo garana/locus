@@ -14,6 +14,7 @@
 #include "locus/backend/variants.hpp"
 #include "locus/model/arch.hpp"
 #include "locus/model/transformer.hpp"
+#include "locus/sys/env.hpp"
 
 namespace locus::model {
 
@@ -120,10 +121,7 @@ TransformerModel::PoolClaim::~PoolClaim() {
 }
 
 bool TransformerModel::cuda_forward_supported() const {
-    static const bool off = [] {
-        const char* e = std::getenv("LOCUS_CUDA_FORWARD");
-        return e != nullptr && std::string_view(e) == "0";
-    }();
+    static const bool off = !sys::env_flag("LOCUS_CUDA_FORWARD", true);
     // The plain llama attention, or qwen2's (q / k / v biases, NEOX
     // RoPE; not qwen2vl's M-RoPE, whose text positions are not the
     // sequence's), as Metal's forward takes (i#1196).

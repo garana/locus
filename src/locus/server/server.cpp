@@ -72,6 +72,7 @@
 #include "locus/server/responses.hpp"
 #include "locus/server/image_lora.hpp"
 #include "locus/server/tools.hpp"
+#include "locus/sys/env.hpp"
 #include "locus/sys/features.hpp"
 #include "locus/sys/helper_spawn.hpp"
 #include "locus/sys/meminfo.hpp"
@@ -157,7 +158,8 @@ const backend::Ops& cuda_diffusion_ops() { return backend::cuda_image_ops(); }
  *  start. */
 EngineChoice diffusion_engine() {
     static const ImageEnginePick pick = [] {
-        const char* forced = std::getenv("LOCUS_IMAGE_ENGINE");
+        const auto forced_env = sys::env_str("LOCUS_IMAGE_ENGINE");
+        const char* forced = forced_env ? forced_env->c_str() : nullptr;
         ImageEngineHost host;
         host.unified_vulkan = backend::vulkan_imports_host_memory();
         const backend::Backend* cuda = backend::find_backend("cuda");
@@ -191,10 +193,7 @@ EngineChoice diffusion_engine() {
  *  1024 px 16.4 s against 17.6 s.
  *  LOCUS_FLUX_METAL=0, or no Metal device: diffusion_engine(). */
 EngineChoice flux_engine() {
-    static const bool on = [] {
-        const char* e = std::getenv("LOCUS_FLUX_METAL");
-        return e == nullptr || std::string_view(e) != "0";
-    }();
+    static const bool on = sys::env_flag("LOCUS_FLUX_METAL", true);
     if (on && backend::metal::Context::usable()) {
         return {"metal", &backend::metal::image_ops()};
     }
@@ -206,10 +205,7 @@ EngineChoice flux_engine() {
  *  diffusion_engine(). LOCUS_PIXART_METAL=0 keeps diffusion_engine()
  *  for the DiT too. */
 EngineChoice pixart_engine() {
-    static const bool on = [] {
-        const char* e = std::getenv("LOCUS_PIXART_METAL");
-        return e == nullptr || std::string_view(e) != "0";
-    }();
+    static const bool on = sys::env_flag("LOCUS_PIXART_METAL", true);
     if (on && backend::metal::Context::usable()) {
         return {"metal", &backend::metal::image_ops()};
     }
@@ -225,10 +221,7 @@ EngineChoice pixart_engine() {
  *  diffusion_engine() for the DiT too. A CUDA branch (i#1617) would go
  *  between Metal and diffusion_engine(). */
 EngineChoice ideogram_engine() {
-    static const bool on = [] {
-        const char* e = std::getenv("LOCUS_IDEOGRAM_METAL");
-        return e == nullptr || std::string_view(e) != "0";
-    }();
+    static const bool on = sys::env_flag("LOCUS_IDEOGRAM_METAL", true);
     if (on && backend::metal::Context::usable()) {
         return {"metal", &backend::metal::image_ops()};
     }

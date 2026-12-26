@@ -14,6 +14,7 @@
 #include "locus/backend/metal/matvec.hpp"
 #include "locus/backend/variants.hpp"
 #include "locus/engine/compute_digest.hpp"
+#include "locus/sys/env.hpp"
 
 namespace locus::engine {
 
@@ -87,8 +88,8 @@ DiskKey disk_key_for(const gguf::GgufFile& g, const std::string& path,
           "LOCUS_METAL_PREFILL_COLS", "LOCUS_METAL_PREFILL_MV_ROWS",
           "LOCUS_METAL_MM8", "LOCUS_METAL_MM_TILE",
           "LOCUS_METAL_MM_HALF_K", "LOCUS_METAL_ATTN_FA"}) {
-        const char* v = std::getenv(var);
-        const std::string s = v != nullptr ? std::string("=") + v : "";
+        const auto v = sys::env_str(var);
+        const std::string s = v ? "=" + *v : "";
         o = fnv(fnv(o, var, std::strlen(var)), s.data(), s.size());
     }
     // The backend's own name: k.backend carries the digest after it.

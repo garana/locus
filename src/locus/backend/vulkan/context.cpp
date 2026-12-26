@@ -164,10 +164,7 @@ bool VulkanContext::profiling() {
 }
 
 bool VulkanContext::tracing() {
-    static const bool on = [] {
-        const char* e = std::getenv("LOCUS_VK_TRACE");
-        return e != nullptr && *e != '\0' && std::string_view(e) != "0";
-    }();
+    static const bool on = sys::env_flag("LOCUS_VK_TRACE", false);
     return on;
 }
 
@@ -1355,9 +1352,7 @@ struct VulkanContext::Impl {
      * _test overrides.
      */
     VkDeviceSize stage_cap = [] {
-        const char* mb = std::getenv("LOCUS_VK_STAGE_CAP_MB");
-        const unsigned long long v =
-            mb != nullptr ? std::strtoull(mb, nullptr, 10) : 0;
+        const std::uint64_t v = sys::env_u64("LOCUS_VK_STAGE_CAP_MB", 0);
         return static_cast<VkDeviceSize>(v != 0 ? v : 256) << 20;
     }();
     /** Staging bytes held now (pending and in flight), and their high
@@ -1649,8 +1644,9 @@ struct VulkanContext::Impl {
             }
         }
         {
-            const char* e = std::getenv("LOCUS_VK_SPIN_WAIT");
-            spin_wait = e != nullptr ? std::string_view(e) != "0" : moltenvk;
+            spin_wait = sys::env_str("LOCUS_VK_SPIN_WAIT")
+                            ? sys::env_flag("LOCUS_VK_SPIN_WAIT", true)
+                            : moltenvk;
         }
         dci.enabledExtensionCount =
             static_cast<std::uint32_t>(dexts.size());
@@ -1712,15 +1708,16 @@ struct VulkanContext::Impl {
                 std::min(rgz != 0 ? rgz : 32768u, dev_groups[0]);
             device_name = pp.deviceName;
             vendor_id = pp.vendorID;
-            const char* e = std::getenv("LOCUS_VK_MATMUL_PREFETCH");
             matmul_prefetch =
-                e != nullptr ? std::string_view(e) != "0"
-                             : device_name.find("V3D") == std::string::npos;
-            const char* sp = std::getenv("LOCUS_VK_SPLIT");
-            split_forced = sp != nullptr;
+                sys::env_str("LOCUS_VK_MATMUL_PREFETCH")
+                    ? sys::env_flag("LOCUS_VK_MATMUL_PREFETCH", true)
+                    : device_name.find("V3D") == std::string::npos;
+            // Set but not a number: 0, no split, as before.
+            split_forced = sys::env_str("LOCUS_VK_SPLIT").has_value();
             split_groups =
-                sp != nullptr
-                    ? static_cast<std::uint32_t>(std::strtoul(sp, nullptr, 10))
+                split_forced
+                    ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                          sys::env_u64("LOCUS_VK_SPLIT", 0), UINT32_MAX))
                 : device_name.find("V3D") != std::string::npos
                     ? kV3dSplitGroups
                     : 0;
@@ -1756,8 +1753,7 @@ struct VulkanContext::Impl {
             qpi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
             qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
             qpi.queryCount = kMaxTs;
-            const char* level = std::getenv("LOCUS_VK_PROFILE");
-            per_kernel = level != nullptr && std::atoi(level) >= 2;
+            per_kernel = sys::env_u64("LOCUS_VK_PROFILE", 0) >= 2;
             check(vkCreateQueryPool(device, &qpi, nullptr, &qpool),
                   "create query pool");
         }

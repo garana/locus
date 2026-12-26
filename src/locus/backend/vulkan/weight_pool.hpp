@@ -10,6 +10,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "locus/sys/env.hpp"
+
 namespace locus::backend {
 
 /**
@@ -74,8 +76,9 @@ struct WeightPoolT {
 
     /** Reads LOCUS_GPU_POOL_MB; unbounded when unset/zero. */
     void init_budget() {
-        if (const char* mb = std::getenv("LOCUS_GPU_POOL_MB")) {
-            budget_ = static_cast<std::size_t>(std::atoll(mb))
+        if (sys::env_str("LOCUS_GPU_POOL_MB")) {
+            budget_ = static_cast<std::size_t>(
+                          sys::env_u64("LOCUS_GPU_POOL_MB", 0))
                       << 20;
         }
         if (budget_ == 0) {
