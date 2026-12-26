@@ -195,20 +195,20 @@ TEST_CASE("backend cuda_gemm_takes names the CUDA GEMM's types",
     CHECK_FALSE(cuda_gemm_takes(TensorType::kQ4_0));
 }
 
-// i#1660 with i#1661: a DiT on CUDA by the automatic rule puts the VAE
-// stage on the CPU; a forced LOCUS_IMAGE_ENGINE=cuda keeps it with the
-// DiT; LOCUS_IMAGE_VAE_ENGINE still wins.
-TEST_CASE("an automatic CUDA DiT keeps the VAE on the CPU", "[server]") {
+// i#1660 with i#1661: a DiT on CUDA by the automatic rule takes the VAE
+// stage with it (on a GT 1030 the VAE ran 2 to 3x faster on CUDA than on
+// the CPU); LOCUS_IMAGE_VAE_ENGINE still moves it.
+TEST_CASE("an automatic CUDA DiT takes the VAE with it", "[server]") {
     using locus::gguf::TensorType;
     using locus::server::pick_image_vae_engine;
     const ImageEngineHost cuda{false, false, true, &fake_gemm_takes};
     const auto dit = pick_image_engine(cuda, nullptr, TensorType::kQ8_0);
     REQUIRE(dit.engine == ImageEngine::kCuda);
     const auto vae = pick_image_vae_engine(cuda, dit, nullptr);
-    CHECK(vae.engine == ImageEngine::kCpu);
-    CHECK(vae.why.find("LOCUS_IMAGE_VAE_ENGINE=cuda") != std::string::npos);
-    CHECK(pick_image_vae_engine(cuda, dit, "cuda").engine ==
-          ImageEngine::kCuda);
+    CHECK(vae.engine == ImageEngine::kCuda);
+    CHECK(vae.why == "as the DiT");
+    CHECK(pick_image_vae_engine(cuda, dit, "cpu").engine ==
+          ImageEngine::kCpu);
     const auto forced = pick_image_engine(cuda, "cuda", TensorType::kQ8_0);
     CHECK(pick_image_vae_engine(cuda, forced, nullptr).engine ==
           ImageEngine::kCuda);
