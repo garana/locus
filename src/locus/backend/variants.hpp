@@ -734,6 +734,13 @@ void matvec_batch_cuda(const Mat& w, std::span<const float> x_batch,
 bool cuda_backend_usable();
 
 /**
+ * @returns Whether the CUDA prefill GEMM (dequantize + cuBLAS SGEMM)
+ *     takes weights of `type`; false on non-CUDA builds. The image
+ *     server's automatic engine pick asks this (i#1660).
+ */
+bool cuda_gemm_takes(gguf::TensorType type);
+
+/**
  * @returns The current CUDA device's name (cudaDeviceProp::name), or ""
  *     with no usable device or on a non-CUDA build.
  */

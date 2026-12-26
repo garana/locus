@@ -121,6 +121,7 @@ void cuda_linear_tokens(const Mat& w, std::span<const float> x,
 }
 
 bool cuda_backend_usable() { return false; }
+bool cuda_gemm_takes(gguf::TensorType) { return false; }
 
 std::string cuda_device_name() { return ""; }
 

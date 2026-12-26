@@ -253,9 +253,12 @@ Vulkan one, `cpu` on the CPU); the text
 encoder runs on the CPU. For every diffusion model,
 `LOCUS_IMAGE_VAE_ENGINE` (same names) moves the VAE, and the text
 encoders or vision towers that the model runs on its engine, apart from
-the DiT: on a 2 GB card, `LOCUS_IMAGE_ENGINE=cuda` with
-`LOCUS_IMAGE_VAE_ENGINE=cpu` keeps the faster DiT steps without the
-VAE's slow convs there. Where a Metal device is usable (Apple) the
+the DiT (unset, it follows the DiT). On a host with a CUDA device and
+no unified-memory Vulkan one, every diffusion model runs on CUDA by
+default when the DiT is quantized and the CUDA GEMM takes it (Q4_K,
+Q5_K, Q6_K, Q8_0 or IQ4_XS); an F32, BF16 or F16 DiT stays on the CPU
+(`LOCUS_IMAGE_ENGINE=cuda` runs BF16 and F16 there). Where
+a Metal device is usable (Apple) the
 DiT runs on Metal and the VAE stays as above: on an M4 Max a Q8_0 DiT
 step takes 2.5 s at 512 x 512 against 4.0 s on Vulkan, 15.2 s at
 1024 x 1024 against 16.3 s; `LOCUS_IDEOGRAM_METAL=0` or a set
