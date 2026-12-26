@@ -175,12 +175,10 @@ inline ImageEnginePick pick_image_engine(
  * The VAE stage's engine (i#1661): the VAE, and the text encoders and
  * vision towers that take ops (CLIP and T5 for FLUX.1 and PixArt, the
  * edits' vision towers). The one `forced` names when set (the
- * operator's LOCUS_IMAGE_VAE_ENGINE); else the CPU when the DiT took
- * CUDA by the automatic rule (i#1660); else the DiT's pick. On a GT 1030
- * the Qwen-Image 2.1 DiT ran 4.6x faster on CUDA, while the VAE ran 13x
- * slower there than on the CPU: `cuda` for the DiT and `cpu` for the
- * VAE takes the best of both. A forced LOCUS_IMAGE_ENGINE=cuda keeps the
- * VAE with the DiT, as before.
+ * operator's LOCUS_IMAGE_VAE_ENGINE); else the DiT's pick. On a GT 1030
+ * the Qwen-Image 2.1 VAE decode ran 2 to 3x faster on CUDA than on the
+ * CPU (145 to 227 s against about 490 s, with #1659's row tiles), so the
+ * VAE follows the DiT to CUDA too (i#1660).
  *
  * @param host What the host has.
  * @param dit pick_image_engine's result.
@@ -193,12 +191,6 @@ inline ImageEnginePick pick_image_vae_engine(const ImageEngineHost& host,
                                              const char* forced) {
     if (forced != nullptr) {
         return forced_image_engine(host, "LOCUS_IMAGE_VAE_ENGINE", forced);
-    }
-    if (dit.engine == ImageEngine::kCuda && !dit.forced) {
-        return {ImageEngine::kCpu,
-                "the CPU, as the DiT took CUDA by default (a 2 GB card ran "
-                "the VAE 13x slower than the CPU, i#1661); "
-                "LOCUS_IMAGE_VAE_ENGINE=cuda moves it"};
     }
     return {dit.engine, "as the DiT"};
 }
