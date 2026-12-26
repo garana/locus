@@ -2395,7 +2395,7 @@ TEST_CASE("serve_stage_mux caps input frames and times out a stalled one",
 // returns, and the jthread joins. Hidden, so it does not run by default:
 // a manual check of the guard. `locus_tests "[i1863]"` must end with one
 // failed assertion within seconds, not hang.
-TEST_CASE("serve_stage_mux: a failed check returns, not hangs (i#1863)",
+TEST_CASE("serve_stage_mux: a failed check returns and does not hang",
           "[.][i1863]") {
     if (!std::filesystem::exists(model_path())) {
         SKIP("model not present; run scripts/tests/fetch-test-model.sh");
