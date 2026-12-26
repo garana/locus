@@ -143,6 +143,8 @@ bool PagedKvCache::fork(const Seq& parent, Seq& child) {
         }
         copy_id = *id;
         commit_block(copy_id);
+        // The parent's block may be current only on the device.
+        pull_blocks(std::span<const BlockId>(&parent.blocks[full], 1));
         if (quantized()) {
             std::memcpy(qpool_ptr_ + *id * q_block_stride_,
                         qpool_ptr_ +
@@ -161,6 +163,7 @@ bool PagedKvCache::fork(const Seq& parent, Seq& child) {
     }
     if (copy_id != kInvalidBlock) {
         child.blocks.push_back(copy_id);
+        push_blocks(std::span<const BlockId>(&copy_id, 1));
         // The host copied the tail rows; the mirror's copy of that
         // block still holds whatever the block held before.
         for (std::uint32_t rel = 0; rel < geom_.n_layers; ++rel) {
@@ -224,7 +227,82 @@ void PagedKvCache::push_rows(BlockId b, std::uint32_t rel,
     }
 }
 
+void PagedKvCache::copy_blocks(std::span<const BlockId> ids, bool pull) {
+    auto* fn = pull ? dev_sync_.pull : dev_sync_.push;
+    if (fn == nullptr || host_only_ || ids.empty()) {
+        return;
+    }
+    const std::size_t bb = block_bytes();
+    std::vector<std::size_t> off, len;
+    off.reserve(ids.size());
+    len.reserve(ids.size());
+    for (const BlockId id : ids) {
+        off.push_back(std::size_t{id} * bb);
+        len.push_back(bb);
+    }
+    fn(pool_key(), off.data(), len.data(), ids.size());
+}
+
+void PagedKvCache::pull_blocks(std::span<const BlockId> ids) {
+    copy_blocks(ids, true);
+}
+
+void PagedKvCache::push_blocks(std::span<const BlockId> ids) {
+    copy_blocks(ids, false);
+}
+
+void PagedKvCache::to_host() {
+    if (host_only_) {
+        return;
+    }
+    host_only_ = true;
+    if (dev_sync_.to_host == nullptr) {
+        return;
+    }
+    // Every block but those a disk load is filling (held): their host
+    // bytes are newer than the device's, and the worker may be writing
+    // them now. Runs of blocks go as one range each.
+    const std::size_t bb = block_bytes();
+    std::vector<std::size_t> off, len;
+    for (BlockId id = 0; id < geom_.n_blocks; ++id) {
+        if (!held_.empty() && held_[id] != 0) {
+            continue;
+        }
+        const std::size_t at = std::size_t{id} * bb;
+        if (!off.empty() && off.back() + len.back() == at) {
+            len.back() += bb;
+        } else {
+            off.push_back(at);
+            len.push_back(bb);
+        }
+    }
+    dev_sync_.to_host(pool_key(), off.data(), len.data(), off.size());
+}
+
+void PagedKvCache::hold_blocks(std::span<const BlockId> ids, bool on) {
+    if (held_.empty()) {
+        held_.assign(geom_.n_blocks, 0);
+    }
+    for (const BlockId id : ids) {
+        held_.at(id) = on ? 1 : 0;
+    }
+}
+
+void PagedKvCache::poison_host() {
+    if (host_only_) {
+        return;
+    }
+    const std::size_t bb = block_bytes();
+    for (BlockId id = 0; id < geom_.n_blocks; ++id) {
+        if (held_.empty() || held_[id] == 0) {
+            std::memset(block_data(id), 0xFF, bb);
+        }
+    }
+}
+
 void PagedKvCache::sync_block(BlockId id) {
+    // A disk load replaced the host bytes: the device copy follows.
+    push_blocks(std::span<const BlockId>(&id, 1));
     if (!mirror_) {
         return;
     }

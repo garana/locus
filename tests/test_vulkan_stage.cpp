@@ -111,6 +111,10 @@ TEST_CASE("two vulkan stages give the full vulkan forward's logits",
         const auto pos = static_cast<std::uint32_t>(p);
         const std::uint32_t kv_dim = cb.geometry().kv_dim;
         std::vector<float> rs(kv_dim), rf(kv_dim);
+        // On a discrete GPU the rows live in the KV mirror (i#1687).
+        cm.pull_blocks(sm.blocks);
+        cb.pull_blocks(sb.blocks);
+        fc.pull_blocks(fs.blocks);
         for (std::uint32_t l = k1; l < L; ++l) {
             PagedKvCache& c = l < k ? cm : cb;
             const PagedKvCache::Seq& s = l < k ? sm : sb;
@@ -259,6 +263,9 @@ TEST_CASE("two batched vulkan stages give the full multi pass's logits",
         std::vector<float> rs(cb.geometry().kv_dim), rf(rs.size());
         for (std::uint32_t i = 0; i < n; ++i) {
             REQUIRE(sb[i].n_tokens == p + 1);
+            // The rows live in the KV mirror on a discrete GPU (i#1687).
+            cb.pull_blocks(sb[i].blocks);
+            fc.pull_blocks(fs[i].blocks);
             for (std::uint32_t l = k; l < L; ++l) {
                 for (const bool value : {false, true}) {
                     cb.load_row(sb[i], l, pos, value, rs);

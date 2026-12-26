@@ -536,6 +536,48 @@ void vulkan_free_kv(float* pool);
 /** @returns The GPU-mapped KV pools alive now (for tests). */
 std::size_t vulkan_kv_pool_count();
 /**
+ * Device to host copy of byte ranges of a pool's device-local mirror
+ * (i#1687), before the host reads them; waits for the GPU. A no-op
+ * for a pool with no mirror (unified memory, or demoted).
+ *
+ * @param pool A vulkan_alloc_kv pointer.
+ * @param off Byte offsets into the pool, `n` of them.
+ * @param len Byte lengths, `n` of them.
+ */
+void vulkan_kv_pull(const void* pool, const std::size_t* off,
+                    const std::size_t* len, std::size_t n);
+/** Host to device copy of byte ranges (after the host wrote them);
+ *  as vulkan_kv_pull otherwise. */
+void vulkan_kv_push(const void* pool, const std::size_t* off,
+                    const std::size_t* len, std::size_t n);
+/**
+ * Makes the host copy the pool's only copy (i#1687): pulls the byte
+ * ranges given (every block but those the host is filling, a disk load
+ * in flight) and frees the mirror, so the GPU binds the host pool from
+ * then on. A no-op without a mirror. For a cache the CPU forward is
+ * about to use.
+ */
+void vulkan_kv_to_host(const void* pool, const std::size_t* off,
+                       const std::size_t* len, std::size_t n);
+/**
+ * The tensor bytes of the model whose caches come next, on the calling
+ * thread's device (i#1687): vulkan_alloc_kv makes a mirror only when
+ * those weights still fit whole in device memory beside it, so a
+ * mirror never makes the weights spill.
+ */
+void vulkan_kv_mirror_reserve(std::uint64_t weight_bytes);
+/** @returns Whether `pool` has a device-local mirror now. */
+bool vulkan_kv_mirrored(const void* pool);
+/** Counters of the KV mirror's copies (i#1687), for tests. */
+struct VulkanKvStats {
+    std::uint64_t pulls = 0;
+    std::uint64_t pushes = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t demotions = 0;
+};
+/** @returns The counters on the calling thread's device. */
+VulkanKvStats vulkan_kv_stats();
+/**
  * Test seam (i#976): on the calling thread's device, the next `n`
  * buffer allocations fail, as an out-of-memory device's do; 0 clears
  * it.

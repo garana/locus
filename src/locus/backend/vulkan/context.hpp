@@ -746,6 +746,24 @@ class VulkanContext {
                      std::size_t dst_off, std::size_t bytes);
 
     /**
+     * A device-local buffer only the GPU reads and writes (a KV mirror,
+     * i#1687): no host mapping (mapped() is null) and no staging.
+     *
+     * @param bytes Buffer size.
+     * @param kind What it holds, for the memory-by-kind metrics.
+     * @returns The buffer, or an empty Buffer (impl == nullptr) when
+     *     the device has no separate device-local memory
+     *     (device_local_weights() false) or it is full.
+     */
+    Buffer create_device_buffer(std::size_t bytes, MemKind kind);
+
+    /**
+     * Records a zero fill of b's first `bytes` (a multiple of 4) into
+     * the open batch, fenced against surrounding dispatches.
+     */
+    void fill_zero(Buffer b, std::size_t bytes);
+
+    /**
      * GPU f32 matvec over resident buffers:
      * out[r] = dot(w row r, x). One-dispatch batch (synchronous);
      * persistent weights avoid per-call uploads.

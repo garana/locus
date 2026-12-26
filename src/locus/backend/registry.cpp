@@ -168,6 +168,9 @@ const std::vector<Backend>& list() {
                       .dequant_row = &dequant_row,
                       .alloc_kv = &vulkan_alloc_kv,
                       .free_kv = &vulkan_free_kv,
+                      .kv_pull = &vulkan_kv_pull,
+                      .kv_push = &vulkan_kv_push,
+                      .kv_to_host = &vulkan_kv_to_host,
                       .mt_safe = false}});
         const bool cu = cuda_backend_usable();
         b.push_back({"cuda",

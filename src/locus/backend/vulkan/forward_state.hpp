@@ -13,6 +13,7 @@
 
 #include "iq_grids.h"
 #include "locus/backend/cpu_ops.hpp"
+#include "locus/backend/variants.hpp"
 #include "locus/backend/vulkan/context.hpp"
 #include "locus/backend/vulkan/limits.hpp"
 #include "locus/backend/vulkan/q8_layout.hpp"
@@ -62,8 +63,25 @@ struct State {
     /** The device index this State runs on. */
     int device = 0;
     WeightPool pool;
-    std::unordered_map<const void*, VulkanContext::Buffer>
-        kv_pools;
+    /**
+     * A KV pool: the host-mapped buffer the cache's pointer is, and on
+     * a split_memory device a device-local mirror the kernels bind
+     * instead (i#1687). With a mirror the GPU holds the current
+     * contents; the host copy is current only for the ranges pulled.
+     */
+    struct KvPool {
+        VulkanContext::Buffer host;
+        VulkanContext::Buffer mirror;
+        std::size_t bytes = 0;
+        /** @returns The buffer kernels bind. */
+        VulkanContext::Buffer bind() const {
+            return mirror.impl != nullptr ? mirror : host;
+        }
+    };
+    std::unordered_map<const void*, KvPool> kv_pools;
+    VulkanKvStats kv_stats;
+    /** vulkan_kv_mirror_reserve: the next caches' model's weights. */
+    std::uint64_t kv_weight_reserve = 0;
     /** --prefill-f16: matmuls take their f16-staging variants. */
     bool prefill_f16 = false;
     /** Per-model GPU-routing verdict (memory fit), decided once. */
@@ -84,6 +102,13 @@ struct State {
      * (i#445). ~State frees them too, before ctx destroys the VkDevice.
      */
     void free_buffers(bool kv = true);
+
+    /**
+     * Frees kp's device-local mirror, if any, and gives its bytes back
+     * to a bounded weight budget (i#1687). The caller pulls first when
+     * the host copy must stay current.
+     */
+    void drop_kv_mirror(KvPool& kp);
 
     /** Image-model attention (vulkan_attention): Q, per-head K, per-head
      *  V^T, scores and output. Scratch rewritten every call, never in
