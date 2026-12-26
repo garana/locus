@@ -3463,7 +3463,9 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                         pos + 1,      geom.block_tokens,
                         q_block_b,    rel * q_layer_b,
                         geom.block_tokens * q_row_b,
-                        q_row_b,      kv_code};
+                        q_row_b,      kv_code,
+                        0,            pos + 1,   // one query: y = 1
+                        0};
                     s.ctx.dispatch(Kernel::kAttnPagedQ, bufs, push,
                                    hp.n_heads);
                 }
@@ -4549,18 +4551,32 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
     const auto n = static_cast<std::uint32_t>(tokens.size());
     const bool f16 = cache.geometry().kv_type == kv::KvType::kF16;
     const bool mla = hp.arch == model::Arch::kDeepseek2;
-    // F16 is the one non-F32 pool the batched path reads.
+    // A Q8 / Q4 pool (i#1827) stores its rows through kv_store_q_b and
+    // attends through attn_paged_q, one query token per workgroup row.
+    const bool qblk = cache.quantized() && !f16;
     if (n == 0 || !vulkan_forward_supported(m)) {
         return false;
     }
-    if (cache.quantized() && !f16) {
-        return batch_declined("quantized KV cache");
+    if (qblk && mla) {
+        return batch_declined("quantized KV cache with MLA");
+    }
+    if (qblk && hp.swa_window > 0) {
+        // attn_paged_q attends every position: no sliding window.
+        return batch_declined("quantized KV cache with a sliding window");
+    }
+    if (qblk && cache.q_row_bytes() % 4 != 0) {
+        // Two rows of one block would share a uint word of the pool.
+        return batch_declined("quantized KV row not a multiple of 4 B");
+    }
+    if (qblk && n > s.ctx.max_groups()[1]) {
+        return batch_declined("chunk past the y group limit");
     }
     auto pool_it = s.kv_pools.find(
-        f16 ? static_cast<const void*>(cache.qpool_data())
-            : static_cast<const void*>(cache.pool_data()));
+        cache.quantized() ? static_cast<const void*>(cache.qpool_data())
+                          : static_cast<const void*>(cache.pool_data()));
     if (pool_it == s.kv_pools.end()) {
-        check_pool_device(f16 ? static_cast<const void*>(cache.qpool_data())
+        check_pool_device(cache.quantized()
+                              ? static_cast<const void*>(cache.qpool_data())
                               : static_cast<const void*>(cache.pool_data()));
         return batch_declined("KV pool not GPU-mapped");
     }
@@ -4604,6 +4620,15 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
     const std::uint32_t H = hp.n_heads;
     const std::uint32_t layer_stride = geom.block_tokens * kv_dim * 2;
     const std::uint32_t block_stride = geom.n_layers * layer_stride;
+    // Q8 / Q4 pools count bytes (R14 #45); unused otherwise.
+    const std::uint32_t q_row_b =
+        qblk ? static_cast<std::uint32_t>(cache.q_row_bytes()) : 0;
+    const std::uint32_t q_layer_b =
+        qblk ? static_cast<std::uint32_t>(cache.q_layer_stride()) : 0;
+    const std::uint32_t q_block_b =
+        qblk ? static_cast<std::uint32_t>(cache.q_block_stride()) : 0;
+    const std::uint32_t kv_code =
+        geom.kv_type == kv::KvType::kQ8 ? 1u : 2u;
     const std::uint32_t q_dim = mla ? H * qk : H * hp.head_dim;
     const std::uint32_t att_dim = mla ? H * vd : H * hp.head_dim;
     const std::uint32_t n_pos = base + n;  // last token's span
@@ -4852,10 +4877,46 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
                 rope_rows(bk, divisors, hp.n_kv_heads, hd, 0, hd, kv_dim,
                           false, lbase);
             }
-            scatter_rows(bk, kv_dim, layer_off);
-            scatter_rows(bv, kv_dim, layer_off + layer_stride / 2);
-            rec_attn_gqa(s, pp, bq, batt, batt_out, n, base, H, group, hd,
-                         q_dim, layer_off, layer_stride / 2, window);
+            if (qblk) {
+                // Q8 / Q4 (i#1827): the chunk's K and V rows quantized
+                // into their blocks, then each query token attends its
+                // causal span through the block codec, in query
+                // sub-blocks that keep the scores within batt.
+                const std::uint32_t v_b = geom.block_tokens * q_row_b;
+                for (const auto& [src, off] :
+                     {std::pair{bk, l * q_layer_b},
+                      std::pair{bv, l * q_layer_b + v_b}}) {
+                    const VulkanContext::Buffer bufs[] = {src, pool,
+                                                          s.table};
+                    const std::uint32_t push[] = {
+                        kv_dim,    kv_code, base,   geom.block_tokens,
+                        q_block_b, q_row_b, off,    0,
+                        0,         kv_dim,  0};
+                    s.ctx.dispatch(Kernel::kKvStoreQB, bufs, push, 1, n);
+                }
+                const std::uint32_t mb =
+                    attn_block(n, H, n_pos, s.ctx.max_storage_range());
+                for (std::uint32_t t0 = 0; t0 < n; t0 += mb) {
+                    const std::uint32_t mq = std::min(mb, n - t0);
+                    const VulkanContext::Buffer bufs[] = {
+                        bq, pool, s.table, batt, batt_out};
+                    const std::uint32_t push[] = {
+                        H,         group,
+                        hd,        kv_dim,
+                        base + t0 + 1, geom.block_tokens,
+                        q_block_b, l * q_layer_b,
+                        v_b,       q_row_b,
+                        kv_code,   q_dim,
+                        n_pos,     t0 * q_dim};
+                    s.ctx.dispatch(Kernel::kAttnPagedQ, bufs, push, H, mq);
+                }
+            } else {
+                scatter_rows(bk, kv_dim, layer_off);
+                scatter_rows(bv, kv_dim, layer_off + layer_stride / 2);
+                rec_attn_gqa(s, pp, bq, batt, batt_out, n, base, H, group,
+                             hd, q_dim, layer_off, layer_stride / 2,
+                             window);
+            }
         } else {
             const bool split = lay.wk_b.rows > 0;
             const auto divisors = s.rope_divisors({}, rope_d / 2);

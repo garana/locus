@@ -22,12 +22,35 @@ layout(local_size_x = 1) in;
 layout(std430, binding = 0) readonly buffer SRC { float src[]; };
 layout(std430, binding = 1) buffer POOL { uint pool[]; };
 
+#ifdef BATCHED
+// A prefill chunk's rows (i#1827): workgroup (y, z) stores token row y
+// of plane z (0 = K, 1 = V) at its position's block from the table, as
+// kv_scatter places float rows. Rows are whole blocks and the host
+// declines a row size that is not a multiple of 4 B, so two
+// workgroups never write one uint word.
+layout(std430, binding = 2) readonly buffer TABLE { uint table[]; };
+
+layout(push_constant) uniform PC {
+    uint kv_dim;       // elements in the row (multiple of 32)
+    uint kv_type;      // 1 = Q8, 2 = Q4
+    uint pos0;         // position of row 0
+    uint block_tokens;
+    uint block_bytes;  // bytes per block
+    uint row_bytes;    // bytes of one K or V row
+    uint dst_off;      // bytes: the layer's offset in a block
+    uint dst_plane;    // bytes: K row -> V row
+    uint src_off;      // floats: row 0 of plane 0 in SRC
+    uint src_stride;   // floats between rows in SRC
+    uint src_plane;    // floats between the K and V planes in SRC
+} pc;
+#else
 layout(push_constant) uniform PC {
     uint kv_dim;     // elements in the row (multiple of 32)
     uint dst_byte;   // byte offset of this row's start in the pool
     uint kv_type;    // 1 = Q8, 2 = Q4
     uint src_off;    // float offset of the row inside SRC
 } pc;
+#endif
 
 void put_byte(uint bidx, uint val) {
     uint w = bidx >> 2u;
@@ -82,12 +105,14 @@ int q4_nibble(float v) {
     return int(clamp(t, 0.0, 15.0));
 }
 
-void main() {
+// Quantizes the kv_dim floats at src[src_row] into the row of blocks
+// at byte dst_row of the pool.
+void store_row(uint src_row, uint dst_row) {
     uint nblk = pc.kv_dim / 32u;
     uint blk_bytes = (pc.kv_type == 1u) ? 34u : 18u;
     for (uint b = 0u; b < nblk; ++b) {
-        uint base = pc.src_off + b * 32u;
-        uint dst = pc.dst_byte + b * blk_bytes;
+        uint base = src_row + b * 32u;
+        uint dst = dst_row + b * blk_bytes;
         if (pc.kv_type == 1u) {
             // Q8: amax/127, 32 signed int8.
             float amax = 0.0;
@@ -133,4 +158,18 @@ void main() {
             }
         }
     }
+}
+
+void main() {
+#ifdef BATCHED
+    uint t = gl_WorkGroupID.y;
+    uint z = gl_WorkGroupID.z;
+    uint pos = pc.pos0 + t;
+    uint dst = table[pos / pc.block_tokens] * pc.block_bytes +
+               pc.dst_off + z * pc.dst_plane +
+               (pos % pc.block_tokens) * pc.row_bytes;
+    store_row(pc.src_off + t * pc.src_stride + z * pc.src_plane, dst);
+#else
+    store_row(pc.src_off, pc.dst_byte);
+#endif
 }

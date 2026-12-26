@@ -502,6 +502,7 @@ if(Vulkan_FOUND)
             attn_decode_grp8_f16=attn_decode_grp:HG8,KV_F16
             attn_combine_part=attn_combine:PARTIAL
             kv_scatter_f16=kv_scatter:KV_F16
+            kv_store_q_b=kv_store_q:BATCHED
             rmsnorm_b=rmsnorm:BATCHED
             rmsnorm_res=rmsnorm:RESID
             rmsnorm_res_b=rmsnorm:BATCHED,RESID

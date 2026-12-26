@@ -13,10 +13,12 @@
 #include "catch_amalgamated.hpp"
 #include "iq_grids.h"
 #include "locus/backend/cpu_ops.hpp"
+#include "locus/backend/fallbacks.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
 #include "locus/backend/vulkan/context.hpp"
 #include "locus/backend/vulkan/q8_layout.hpp"
+#include "locus/backend/vulkan_forward.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/model/transformer.hpp"
 
@@ -819,6 +821,145 @@ TEST_CASE("vulkan batched prefill tracks per-token prefill",
     }
     if (ran == 0) {
         SKIP("no prefill test model present (llama-3.2-1b-q8_0.gguf)");
+    }
+}
+
+namespace {
+
+/** Sum of the Vulkan batched-prefill declines (batch_declined). */
+std::uint64_t vulkan_per_token_declines() {
+    std::uint64_t n = 0;
+    locus::backend::for_each_fallback(
+        [&](const locus::backend::Fallback& f) {
+            if (f.from == "vulkan" && f.to == "per_token") {
+                n += f.n.load();
+            }
+        });
+    return n;
+}
+
+}  // namespace
+
+// i#1827: a Q8 / Q4 KV cache takes the batched prefill (kv_store_q_b
+// stores the chunk's rows, attn_paged_q attends per query token), and
+// its logits track the per-token prefill on the same cache type.
+// qwen2.5-0.5b's rows (kv_dim 128: 136 B in Q8, 72 B in Q4) are a
+// multiple of 4 B, so the batched path runs (no decline counted);
+// stories260K's (kv_dim 32: one 34 B Q8 block) are not, so it declines
+// to the per-token path, which the case checks too.
+TEST_CASE("vulkan batched prefill reads and writes a quantized KV cache",
+          "[e2e][vulkan][kv]") {
+    if (!locus::backend::vulkan_backend_usable()) {
+        SKIP("no usable Vulkan device / kernels not built");
+    }
+    using locus::kv::KvType;
+    const auto run = [](const locus::model::TransformerModel& model,
+                        KvType kv, const std::vector<locus::tok::TokenId>& p,
+                        bool batched) {
+        // 8 blocks (128 tokens at 16 a block) hold the 40-token prompt;
+        // the default (the model's whole context) would hold six large
+        // pools in turn, too much for a 4 GB host.
+        const std::size_t pools = locus::backend::vulkan_kv_pool_count();
+        auto cache = model.make_cache(8, kv);
+        // The pool is on the device (not refused to host memory, where
+        // attention would run on the CPU and both paths would match).
+        REQUIRE(locus::backend::vulkan_kv_pool_count() == pools + 1);
+        auto ws = model.make_workspace();
+        locus::kv::PagedKvCache::Seq seq;
+        const std::uint32_t V = model.hparams().n_vocab;
+        std::vector<float> logits(V);
+        if (batched) {
+            // Two chunks: the second attends over the first one's
+            // blocks too.
+            const std::uint32_t half =
+                static_cast<std::uint32_t>(p.size() / 2);
+            for (const auto& [at, len] :
+                 {std::pair{0u, half},
+                  std::pair{half,
+                            static_cast<std::uint32_t>(p.size()) - half}}) {
+                REQUIRE(cache.ensure_capacity(seq, len));
+                model.forward_batch({p.data() + at, len}, cache, seq, ws,
+                                    logits);
+            }
+        } else {
+            for (const auto t : p) {
+                REQUIRE(cache.ensure_capacity(seq, 1));
+                model.forward(t, cache, seq, ws, logits);
+            }
+        }
+        cache.release(seq);
+        return logits;
+    };
+    std::size_t ran = 0;
+    for (const auto& [name, batched_path] :
+         {std::pair{"llama-3.2-1b-q8_0.gguf", true},
+          std::pair{"qwen2.5-0.5b-instruct-q8_0.gguf", true},
+          std::pair{"stories260K.gguf", false}}) {
+        const std::string path = test_model(name);
+        if (!std::filesystem::exists(path)) {
+            continue;
+        }
+        auto g = locus::gguf::GgufFile::open(path);
+        auto model = locus::model::TransformerModel::load(g);
+        model.use_backend(*locus::backend::find_backend("vulkan"));
+        // A model the GPU forward declines on this device (llama's and
+        // qwen's heads are past llvmpipe's 128 MiB binding limit) runs
+        // per op in both paths, which match by construction: no check.
+        if (!locus::backend::vulkan_forward_supported(model)) {
+            WARN(name << ": the GPU forward declines it on this device");
+            continue;
+        }
+        ++ran;
+        std::mt19937 rng(1827);
+        std::uniform_int_distribution<int> id(
+            3, static_cast<int>(model.hparams().n_vocab) - 3);
+        // 40 tokens cross a 16-token block twice in each chunk.
+        std::vector<locus::tok::TokenId> prompt(40);
+        for (auto& t : prompt) {
+            t = id(rng);
+        }
+        // The F32 cache's logits: the quantized runs are judged by how
+        // close each comes to them. Batched and per-token rows differ in
+        // the last bits, and a Q4 / Q8 store can round such rows to
+        // different codes, so the two quantized runs need not agree to
+        // 0.999; a bug in the batched store or attention would put it
+        // clearly further from F32 than the per-token run.
+        const auto ref = run(model, KvType::kF32, prompt, false);
+        // The F32 cache through the batched path: the rows it stores
+        // (biases, rope) match the per-token ones, so the quantized
+        // runs below start from the same K / V values.
+        const auto ref_b = run(model, KvType::kF32, prompt, true);
+        WARN(name << " f32: batched vs per-token " << cosine(ref_b, ref));
+        CHECK(cosine(ref_b, ref) > 0.9999);
+        for (const KvType kv : {KvType::kQ8, KvType::kQ4}) {
+            const char* kname = kv == KvType::kQ8 ? " q8" : " q4";
+            INFO(name << kname);
+            const auto want = run(model, kv, prompt, false);
+            const std::uint64_t before = vulkan_per_token_declines();
+            const auto got = run(model, kv, prompt, true);
+            const std::uint64_t declined =
+                vulkan_per_token_declines() - before;
+            if (batched_path) {
+                CHECK(declined == 0);  // the batched path ran
+            } else {
+                CHECK(declined > 0);  // a 34 B row declines, as designed
+            }
+            // The batched path is deterministic (no race between its
+            // workgroups): a second run gives the same logits.
+            const auto again = run(model, kv, prompt, true);
+            const double tok_ref = cosine(want, ref);
+            const double bat_ref = cosine(got, ref);
+            WARN(name << kname << ": per-token vs f32 " << tok_ref
+                      << ", batched vs f32 " << bat_ref
+                      << ", batched vs per-token " << cosine(got, want)
+                      << ", batched rerun " << cosine(again, got));
+            CHECK(again == got);
+            CHECK(bat_ref > tok_ref - 0.01);
+        }
+    }
+    if (ran == 0) {
+        SKIP("no quantized-KV prefill model present, or none the GPU "
+             "forward takes on this device");
     }
 }
 

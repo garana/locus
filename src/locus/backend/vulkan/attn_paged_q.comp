@@ -38,6 +38,13 @@ layout(push_constant) uniform PC {
     uint v_offset;       // BYTES: K row -> V row delta
     uint row_bytes;      // BYTES of one K or V row
     uint kv_type;        // 1 = Q8, 2 = Q4
+    // Prefill (i#1827): workgroup y is query token t, which attends
+    // over n_pos + t positions (causal); its q and o rows start at
+    // t * q_stride and its scores at (t * n_heads + h) * att_stride.
+    // Decode dispatches y = 1 with att_stride = n_pos: as before.
+    uint q_stride;       // floats per token in q and o
+    uint att_stride;     // floats per (token, head) score row
+    uint q_off;          // floats: q / o row of workgroup y = 0
 } pc;
 
 shared float red[WG];
@@ -110,17 +117,19 @@ uint kv_base(uint t) {
 
 void main() {
     uint h = gl_WorkGroupID.x;
+    uint tq = gl_WorkGroupID.y;
     uint tid = gl_LocalInvocationID.x;
     if (h >= pc.n_heads) {
         return;
     }
-    uint qh = h * pc.head_dim;
+    uint n_pos = pc.n_pos + tq;
+    uint qh = pc.q_off + tq * pc.q_stride + h * pc.head_dim;
     uint kvh = (h / pc.group) * pc.head_dim;
-    uint arow = h * pc.n_pos;
+    uint arow = (tq * pc.n_heads + h) * pc.att_stride;
     float scale = inversesqrt(float(pc.head_dim));
 
     float mx = -3.4e38;
-    for (uint t = tid; t < pc.n_pos; t += WG) {
+    for (uint t = tid; t < n_pos; t += WG) {
         uint kb = kv_base(t);
         float s = 0.0;
         for (uint i = 0; i < pc.head_dim; ++i) {
@@ -132,7 +141,7 @@ void main() {
     }
     mx = reduce_max(mx);
     float sum = 0.0;
-    for (uint t = tid; t < pc.n_pos; t += WG) {
+    for (uint t = tid; t < n_pos; t += WG) {
         float e = exp(att[arow + t] - mx);
         att[arow + t] = e;
         sum += e;
@@ -144,7 +153,7 @@ void main() {
     for (uint idx = tid; idx < pc.head_dim * np; idx += WG) {
         uint i = idx % pc.head_dim;
         float acc = 0.0;
-        for (uint t = idx / pc.head_dim; t < pc.n_pos; t += np) {
+        for (uint t = idx / pc.head_dim; t < n_pos; t += np) {
             uint vb = kv_base(t) + pc.v_offset;
             acc += att[arow + t] * deq(vb, kvh + i);
         }
