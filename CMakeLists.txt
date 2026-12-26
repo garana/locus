@@ -157,6 +157,9 @@ add_library(locus
     src/locus/model/transformer.cpp
     src/locus/model/transformer_cuda.cpp
     src/locus/model/transformer_metal.cpp
+    src/locus/model/transformer_vulkan.cpp
+    src/locus/model/transformer_vulkan_batch.cpp
+    src/locus/model/transformer_vulkan_multi.cpp
     src/locus/model/expert_cache.cpp
     src/locus/metrics/expert_metrics.cpp
     src/locus/metrics/moe_stats.cpp
@@ -233,6 +236,27 @@ find_package(Threads REQUIRED)
 target_link_libraries(locus PUBLIC Threads::Threads)
 # res_nquery / ns_parserr for the resolver's record TTL (i#40).
 target_link_libraries(locus PUBLIC resolv)
+
+# Layering (i#1696): the backend (kernels, device contexts) includes no
+# model/, kv/ or tok/ header; the model calls the backend, not the
+# reverse. Checked at configure time over every file under
+# src/locus/backend (cuda/ and metal/ too).
+file(GLOB_RECURSE LOCUS_BACKEND_FILES CONFIGURE_DEPENDS
+     ${CMAKE_SOURCE_DIR}/src/locus/backend/*)
+set(LOCUS_LAYER_ERRORS "")
+foreach(src IN LISTS LOCUS_BACKEND_FILES)
+    file(STRINGS ${src} hits
+         REGEX "^[ \t]*#[ \t]*include[ \t]*[<\"]locus/(model|kv|tok)/")
+    foreach(hit IN LISTS hits)
+        file(RELATIVE_PATH rel ${CMAKE_SOURCE_DIR} ${src})
+        string(APPEND LOCUS_LAYER_ERRORS "\n  ${rel}: ${hit}")
+    endforeach()
+endforeach()
+if(LOCUS_LAYER_ERRORS)
+    message(FATAL_ERROR
+        "src/locus/backend must not include model/, kv/ or tok/ "
+        "headers:${LOCUS_LAYER_ERRORS}")
+endif()
 
 add_executable(locus-run tools/run_main.cpp)
 target_link_libraries(locus-run PRIVATE locus)

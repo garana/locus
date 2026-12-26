@@ -17,9 +17,9 @@
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
 #include "locus/metrics/expert_metrics.hpp"
-#include "locus/backend/vulkan_forward.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/model/transformer.hpp"
+#include "locus/model/transformer_vulkan.hpp"
 #include "gguf_builder.hpp"
 
 using locus::model::TransformerModel;

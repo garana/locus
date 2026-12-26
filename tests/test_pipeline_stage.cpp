@@ -16,9 +16,9 @@
 #include <unistd.h>
 
 #include "catch_amalgamated.hpp"
-#include "locus/backend/vulkan_forward.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/model/transformer.hpp"
+#include "locus/model/transformer_vulkan.hpp"
 #include "locus/pipeline/message.hpp"
 #include "locus/pipeline/net.hpp"
 #include "locus/pipeline/resolver.hpp"

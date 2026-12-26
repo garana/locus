@@ -3,9 +3,9 @@
 #include <vector>
 
 #include "catch_amalgamated.hpp"
-#include "locus/backend/vulkan_forward.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/model/transformer.hpp"
+#include "locus/model/transformer_vulkan.hpp"
 #include "gguf_builder.hpp"
 
 using locus::model::TransformerModel;
