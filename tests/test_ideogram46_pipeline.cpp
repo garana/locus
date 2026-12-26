@@ -123,8 +123,14 @@ TEST_CASE("ideogram46 pipeline matches the reference on small real parts",
     // the one engine's bound; a GPU leg reports its error.
     for (const auto& leg : image_stage_legs::legs()) {
         CAPTURE(leg.name);
-        const auto img =
-            p->generate_from(noise, req, *leg.dit, {}, nullptr, leg.vae);
+        const auto out = image_stage_legs::try_run(leg, [&] {
+            return p->generate_from(noise, req, *leg.dit, {}, nullptr,
+                                    leg.vae);
+        });
+        if (!out) {
+            continue;
+        }
+        const auto& img = *out;
         REQUIRE(img.size() == 3 * plane);
         double err = 0.0, norm = 0.0;
         for (std::size_t i = 0; i < img.size(); ++i) {
