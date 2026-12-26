@@ -83,15 +83,17 @@ class QwenImage21Pipeline {
      * @param noise (h / 16) (w / 16) tokens of 64, row-major, as the
      *     pipeline's packed latents.
      * @param alive Polled before each step; false stops (may be empty).
+     * @param op The transformer's ops.
      * @param timing Filled with each stage's time when not null.
+     * @param vae_op The VAE's ops; null: op (i#1661).
      * @returns [4][h][w] in [-1, 1]; empty when stopped.
      * @throws std::invalid_argument on a bad size.
      */
-    std::vector<float> generate_from(std::span<const float> noise,
-                                     const Request& r,
-                                     const backend::Ops& op,
-                                     const std::function<bool()>& alive,
-                                     Timing* timing = nullptr) const;
+    std::vector<float> generate_from(
+        std::span<const float> noise, const Request& r,
+        const backend::Ops& op, const std::function<bool()>& alive,
+        Timing* timing = nullptr,
+        const backend::Ops* vae_op = nullptr) const;
 
     /**
      * generate_from with locus's seeded start noise
@@ -101,10 +103,10 @@ class QwenImage21Pipeline {
      *
      * @returns h * w * 3 bytes; empty when stopped.
      */
-    std::vector<std::uint8_t> generate(const Request& r,
-                                       const backend::Ops& op,
-                                       const std::function<bool()>& alive,
-                                       Timing* timing = nullptr) const;
+    std::vector<std::uint8_t> generate(
+        const Request& r, const backend::Ops& op,
+        const std::function<bool()>& alive, Timing* timing = nullptr,
+        const backend::Ops* vae_op = nullptr) const;
 
     /** @throws std::invalid_argument on a bad request. */
     static void validate(const Request& r);
@@ -132,29 +134,34 @@ class QwenImage21Pipeline {
      *
      * @param refs One or more opaque references.
      * @param resolution The pipeline's output_resolution (1024).
+     * @param vae_op The ops for the VAE (encode and decode) and the
+     *     vision tower; null: op (i#1661).
      * @returns [4][h][w] in [-1, 1]; empty when stopped.
      * @throws std::invalid_argument on a bad request or no vision tower.
      */
-    std::vector<float> edit_from(std::span<const float> noise,
-                                 const Request& r, std::span<const Rgb8> refs,
-                                 std::uint32_t resolution,
-                                 const backend::Ops& op,
-                                 const std::function<bool()>& alive) const;
+    std::vector<float> edit_from(
+        std::span<const float> noise, const Request& r,
+        std::span<const Rgb8> refs, std::uint32_t resolution,
+        const backend::Ops& op, const std::function<bool()>& alive,
+        const backend::Ops* vae_op = nullptr) const;
 
     /** edit_from with locus's seeded noise, as RGB bytes (generate's
      *  form). */
-    std::vector<std::uint8_t> edit(const Request& r, std::span<const Rgb8> refs,
-                                   std::uint32_t resolution,
-                                   const backend::Ops& op,
-                                   const std::function<bool()>& alive) const;
+    std::vector<std::uint8_t> edit(
+        const Request& r, std::span<const Rgb8> refs,
+        std::uint32_t resolution, const backend::Ops& op,
+        const std::function<bool()>& alive,
+        const backend::Ops* vae_op = nullptr) const;
 
   private:
     QwenImage21Pipeline() = default;
-    /** The loop and the decode from a filled prefix; adds the steps'
-     *  time to timing->denoise and the VAE's to timing->decode. */
+    /** The loop (on op) and the decode (on vae_op) from a filled prefix;
+     *  adds the steps' time to timing->denoise and the VAE's to
+     *  timing->decode. */
     std::vector<float> denoise(QwenImage21Dit::Prefix& prefix,
                                std::span<const float> noise,
                                const Request& r, const backend::Ops& op,
+                               const backend::Ops& vae_op,
                                const std::function<bool()>& alive,
                                Timing* timing = nullptr) const;
     /** locus's seeded start noise, packed. */

@@ -12,6 +12,7 @@
 
 #include "catch_amalgamated.hpp"
 #include "gguf_builder.hpp"
+#include "image_stage_legs.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "qwen_tiny.hpp"
 
@@ -143,6 +144,29 @@ TEST_CASE("qwen image pipeline matches diffusers on tiny parts",
     // GCC 12 alike (the worst value under 1e-6); 1e-5 keeps a ~48x
     // margin and catches a slip the size of #1097's 1.8e-4.
     REQUIRE(err <= 1e-5 * norm);
+
+    // i#1661: the MMDiT and the VAE on different ops match the one
+    // engine's bound; a GPU leg reports its error.
+    for (const auto& leg : image_stage_legs::legs()) {
+        CAPTURE(leg.name);
+        const auto out = image_stage_legs::try_run(leg, [&] {
+            return p->generate_from(noise, req, *leg.dit, {}, nullptr,
+                                    leg.vae);
+        });
+        if (!out) {
+            continue;
+        }
+        const auto& split = *out;
+        REQUIRE(split.size() == img.size());
+        double se = 0.0;
+        for (std::size_t i = 0; i < split.size(); ++i) {
+            const double d = double{split[i]} - ref[i + 2];
+            se += d * d;
+        }
+        const double e = std::sqrt(se / static_cast<double>(split.size()));
+        WARN(leg.name << ": error rms " << e);
+        if (!leg.gpu) CHECK(e <= 1e-5 * norm);
+    }
 
     // A cancelled run returns nothing; the byte output has the size;
     // a size that floors to 0 is refused.

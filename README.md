@@ -504,7 +504,10 @@ Metal; the start log names the engine and why. `cuda` runs them on the
 CUDA image ops, but it is not the default yet: on a GT 1030 the
 Qwen-Image 2.1 DiT ran 4.6x faster there, yet the whole image ran
 slower, as the VAE's convs fall back to one thread on a full 2 GB card
-(#1659).
+(#1659). `LOCUS_IMAGE_VAE_ENGINE=cpu`, `vulkan` or `cuda` moves the
+VAE stage (the VAE, and CLIP, T5 or a vision tower where the model
+gives them ops) to its own engine, for example the DiT on `cuda` and
+the VAE on `cpu`; unset, it follows the DiT's engine.
 
 Without `--backend` or `LOCUS_BACKEND`, a Mac runs a model on metal
 when metal's whole-token forward takes it (an f32 or f16 KV cache),

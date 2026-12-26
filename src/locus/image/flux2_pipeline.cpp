@@ -114,14 +114,17 @@ Flux2Pipeline::Reference Flux2Pipeline::prepare_reference(const Rgb8& img) {
 
 std::vector<float> Flux2Pipeline::generate_from(
     std::span<const float> noise, const Request& req, const backend::Ops& op,
-    const std::function<bool()>& alive, Timing* timing) const {
-    return edit_from(noise, req, {}, op, alive, timing);
+    const std::function<bool()>& alive, Timing* timing,
+    const backend::Ops* vae_op) const {
+    return edit_from(noise, req, {}, op, alive, timing, vae_op);
 }
 
 std::vector<float> Flux2Pipeline::edit_from(
     std::span<const float> noise, const Request& req,
     std::span<const Reference> refs, const backend::Ops& op,
-    const std::function<bool()>& alive, Timing* timing) const {
+    const std::function<bool()>& alive, Timing* timing,
+    const backend::Ops* vae_op) const {
+    const backend::Ops& vop = vae_op != nullptr ? *vae_op : op;
     if (!refs.empty() && !may_edit()) {
         throw std::invalid_argument(
             "flux2: edits need the VAE's encoder (convert-flux2.py "
@@ -180,7 +183,7 @@ std::vector<float> Flux2Pipeline::edit_from(
     for (std::size_t k = 0; k < refs.size(); ++k) {
         if (alive && !alive()) return {};
         const auto& r = refs[k];
-        const auto lat = vae_->encode_packed(r.chw, r.h, r.w, op);
+        const auto lat = vae_->encode_packed(r.chw, r.h, r.w, vop);
         x.insert(x.end(), lat.begin(), lat.end());
         add_ids(10.0f + 10.0f * static_cast<float>(k), r.h / 16, r.w / 16);
         n_all += (r.h / 16) * (r.w / 16);
@@ -204,7 +207,7 @@ std::vector<float> Flux2Pipeline::edit_from(
     if (timing != nullptr) timing->denoise = ms_since(t0);
 
     t0 = std::chrono::steady_clock::now();
-    auto img = vae_->decode_packed(x, hp, wp, op);
+    auto img = vae_->decode_packed(x, hp, wp, vop);
     if (timing != nullptr) timing->decode = ms_since(t0);
     return img;
 }
@@ -231,8 +234,10 @@ std::vector<float> Flux2Pipeline::seeded_noise(const Request& req) const {
 
 std::vector<std::uint8_t> Flux2Pipeline::generate(
     const Request& req, const backend::Ops& op,
-    const std::function<bool()>& alive, Timing* timing) const {
-    const auto img = generate_from(seeded_noise(req), req, op, alive, timing);
+    const std::function<bool()>& alive, Timing* timing,
+    const backend::Ops* vae_op) const {
+    const auto img =
+        generate_from(seeded_noise(req), req, op, alive, timing, vae_op);
     if (img.empty()) return {};
     return SdVaeDecoder::to_rgb8(img, req.height, req.width);
 }
@@ -240,9 +245,9 @@ std::vector<std::uint8_t> Flux2Pipeline::generate(
 std::vector<std::uint8_t> Flux2Pipeline::edit(
     const Request& req, std::span<const Reference> refs,
     const backend::Ops& op, const std::function<bool()>& alive,
-    Timing* timing) const {
+    Timing* timing, const backend::Ops* vae_op) const {
     const auto img =
-        edit_from(seeded_noise(req), req, refs, op, alive, timing);
+        edit_from(seeded_noise(req), req, refs, op, alive, timing, vae_op);
     if (img.empty()) return {};
     return SdVaeDecoder::to_rgb8(img, req.height, req.width);
 }

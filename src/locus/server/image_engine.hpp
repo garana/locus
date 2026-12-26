@@ -54,6 +54,34 @@ struct ImageEnginePick {
 };
 
 /**
+ * The engine an operator's variable names.
+ *
+ * @param var The variable's name, for the reason and the error.
+ * @param value Its value (not null).
+ * @returns The engine, with "<var>=<value>" as the reason.
+ * @throws std::invalid_argument when value is not a known engine, or
+ *     names one the host cannot run.
+ */
+inline ImageEnginePick forced_image_engine(const ImageEngineHost& host,
+                                           std::string_view var,
+                                           const char* value) {
+    const std::string why = std::string(var) + "=" + value;
+    const auto e = parse_image_engine(value);
+    if (!e) {
+        throw std::invalid_argument(why + ": not one of cpu, vulkan, cuda");
+    }
+    const bool ok = *e == ImageEngine::kCpu ||
+                    (*e == ImageEngine::kVulkan && host.vulkan_usable) ||
+                    (*e == ImageEngine::kCuda && host.cuda_usable);
+    if (!ok) {
+        throw std::invalid_argument(why + ": no usable " +
+                                    std::string(image_engine_name(*e)) +
+                                    " device");
+    }
+    return {*e, why};
+}
+
+/**
  * The diffusion models' engine: the one `forced` names when set (the
  * operator's LOCUS_IMAGE_ENGINE); else Vulkan when its device imports
  * host memory; else the CPU. A discrete Vulkan device and a CUDA device
@@ -71,22 +99,7 @@ struct ImageEnginePick {
 inline ImageEnginePick pick_image_engine(const ImageEngineHost& host,
                                          const char* forced) {
     if (forced != nullptr) {
-        const auto e = parse_image_engine(forced);
-        if (!e) {
-            throw std::invalid_argument(
-                std::string("LOCUS_IMAGE_ENGINE=") + forced +
-                ": not one of cpu, vulkan, cuda");
-        }
-        const bool ok = *e == ImageEngine::kCpu ||
-                        (*e == ImageEngine::kVulkan && host.vulkan_usable) ||
-                        (*e == ImageEngine::kCuda && host.cuda_usable);
-        if (!ok) {
-            throw std::invalid_argument(
-                std::string("LOCUS_IMAGE_ENGINE=") + forced +
-                ": no usable " + std::string(image_engine_name(*e)) +
-                " device");
-        }
-        return {*e, std::string("LOCUS_IMAGE_ENGINE=") + forced};
+        return forced_image_engine(host, "LOCUS_IMAGE_ENGINE", forced);
     }
     if (host.unified_vulkan) {
         return {ImageEngine::kVulkan, "a unified-memory Vulkan device"};
@@ -98,6 +111,30 @@ inline ImageEnginePick pick_image_engine(const ImageEngineHost& host,
                 "card, i#1659)"};
     }
     return {ImageEngine::kCpu, "no unified-memory Vulkan device"};
+}
+
+/**
+ * The VAE stage's engine (i#1661): the VAE, and the text encoders and
+ * vision towers that take ops (CLIP and T5 for FLUX.1 and PixArt, the
+ * edits' vision towers). The one `forced` names when set (the
+ * operator's LOCUS_IMAGE_VAE_ENGINE); else the DiT's pick, so nothing
+ * changes unless it is set. On a GT 1030 the Qwen-Image 2.1 DiT ran
+ * 4.6x faster on CUDA, while the VAE ran 13x slower there than on the
+ * CPU: `cuda` for the DiT and `cpu` for the VAE takes the best of both.
+ *
+ * @param host What the host has.
+ * @param dit pick_image_engine's result.
+ * @param forced LOCUS_IMAGE_VAE_ENGINE's value, or null when unset.
+ * @returns The engine and the reason.
+ * @throws std::invalid_argument as forced_image_engine.
+ */
+inline ImageEnginePick pick_image_vae_engine(const ImageEngineHost& host,
+                                             const ImageEnginePick& dit,
+                                             const char* forced) {
+    if (forced != nullptr) {
+        return forced_image_engine(host, "LOCUS_IMAGE_VAE_ENGINE", forced);
+    }
+    return {dit.engine, "as the DiT"};
 }
 
 /**
