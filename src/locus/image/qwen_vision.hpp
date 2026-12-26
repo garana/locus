@@ -38,6 +38,20 @@ class QwenVision {
      */
     static QwenVision load(const gguf::GgufFile& g);
 
+    QwenVision() = default;
+    /** A move keeps patch_w_'s buffer, so patch_mat_ stays valid. */
+    QwenVision(QwenVision&&) = default;
+    /** No copy: a copy's patch_mat_ would point at the source's
+     *  patch_w_. No assignment: it would free patch_w_'s old buffer
+     *  without the evict of ~QwenVision. */
+    QwenVision(const QwenVision&) = delete;
+    QwenVision& operator=(const QwenVision&) = delete;
+    QwenVision& operator=(QwenVision&&) = delete;
+    /** Drops patch_mat_'s page from the CUDA weight pool (i#1835): the
+     *  pool keys it by patch_w_'s address, which a later allocation may
+     *  reuse. */
+    ~QwenVision();
+
     /** @returns Pixels per patch side (14). */
     std::uint32_t patch_size() const { return patch_; }
     /** @returns Patches per merged token side (2). */
@@ -106,7 +120,9 @@ class QwenVision {
     float eps_ = 0.0f;
     float mean_[3] = {}, std_[3] = {};
     std::vector<float> inv_freq_;    ///< hd / 4 rotary frequencies
-    std::vector<float> patch_w_;     ///< width x patch_dim(), F32
+    /** width x patch_dim(), F32; filled once in load(), never resized
+     *  after patch_mat_ is set. */
+    std::vector<float> patch_w_;
     backend::Mat patch_mat_;         ///< over patch_w_
     std::span<const float> post_ln_, mm0_b_, mm2_b_;
     backend::Mat mm0_, mm2_;

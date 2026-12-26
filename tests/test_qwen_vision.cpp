@@ -8,11 +8,13 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "catch_amalgamated.hpp"
 #include "locus/backend/registry.hpp"
+#include "locus/backend/variants.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "png_parse.hpp"
 #include "qwen_tiny.hpp"
@@ -140,6 +142,85 @@ TEST_CASE("qwen vision rejects another projector and a bad grid",
     REQUIRE_THROWS_AS(v.encode(px, 4, 4, op), std::invalid_argument);
     std::vector<std::uint8_t> rgb(std::size_t{30} * 28 * 3);
     REQUIRE_THROWS_AS(v.patches(rgb, 30, 28), std::invalid_argument);
+}
+
+namespace {
+
+/** @returns w x for each of n token-major rows of x, in double. */
+std::vector<float> ref_linear(const std::vector<float>& w,
+                              const std::vector<float>& x, std::uint32_t rows,
+                              std::uint32_t cols, std::uint32_t n) {
+    std::vector<float> out(std::size_t{n} * rows);
+    for (std::uint32_t t = 0; t < n; ++t) {
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            double s = 0.0;
+            for (std::uint32_t c = 0; c < cols; ++c) {
+                s += double{w[std::size_t{r} * cols + c]} *
+                     x[std::size_t{t} * cols + c];
+            }
+            out[std::size_t{t} * rows + r] = static_cast<float>(s);
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+// i#1835: the CUDA weight pool keys a page by host address. An F32
+// matrix in a heap buffer (as QwenVision's patch_mat_) that is evicted
+// before its bytes change gets the new bytes on its next use, though the
+// address and size stay the same (a freed buffer whose address a later
+// one reuses).
+TEST_CASE("cuda pool serves new bytes at an evicted heap address",
+          "[qwen-vision][image][cuda]") {
+    if (!locus::backend::cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    locus::backend::cuda_pool_reset();
+    constexpr std::uint32_t rows = 64, cols = 256, n = 4;
+    std::uint32_t state = 1835;
+    std::vector<float> w = lcg(state, std::size_t{rows} * cols);
+    const auto x = lcg(state, std::size_t{n} * cols);
+    const locus::backend::Mat m{
+        locus::gguf::TensorType::kF32,
+        reinterpret_cast<const std::byte*>(w.data()), rows, cols};
+    std::vector<float> out(std::size_t{n} * rows);
+    locus::backend::cuda_linear_tokens(m, x, n, out);
+    REQUIRE(locus::backend::cuda_pool_resident().first == 1);
+    check_close(out, ref_linear(w, x, rows, cols, n), 1e-5);
+
+    locus::backend::cuda_evict(m);
+    CHECK(locus::backend::cuda_pool_resident().first == 0);
+    for (float& v : w) v = 1.0f - 2.0f * v;  // same pointer, new bytes
+    locus::backend::cuda_linear_tokens(m, x, n, out);
+    check_close(out, ref_linear(w, x, rows, cols, n), 1e-5);
+    locus::backend::cuda_pool_reset();
+}
+
+// i#1835: a QwenVision whose tower ran on the CUDA image ops drops its
+// patch matrix (a heap buffer of its own) from the pool when it goes;
+// the other matrices stay in the GGUF image, which the test owns.
+TEST_CASE("qwen vision drops its patch matrix from the CUDA pool",
+          "[qwen-vision][image][cuda]") {
+    if (!locus::backend::cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    locus::backend::cuda_pool_reset();
+    const auto img = synth_mmproj();
+    const auto g = locus::gguf::GgufFile::parse(img);
+    auto v = std::make_unique<QwenVision>(QwenVision::load(g));
+    std::uint32_t state = 777;
+    auto px = lcg(state, std::size_t{kGh} * kGw * v->patch_dim());
+    for (float& x : px) x *= 4.0f;
+    const auto out =
+        v->encode(px, kGh, kGw, locus::backend::cuda_image_ops());
+    check_close(out, read_f32(kDir + "golden/qwen_vision_synth.f32"),
+                1e-4);
+    const std::size_t pages = locus::backend::cuda_pool_resident().first;
+    REQUIRE(pages > 0);
+    v.reset();
+    CHECK(locus::backend::cuda_pool_resident().first == pages - 1);
+    locus::backend::cuda_pool_reset();  // img's pages go with img
 }
 
 // i#530: the Qwen2.5-VL 7B tower (llama.cpp's mmproj, F16) on a crop of
