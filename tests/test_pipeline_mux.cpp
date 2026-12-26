@@ -1476,6 +1476,10 @@ int connect_from(const char* src, int port) {
         ::close(fd);
         return -1;
     }
+    // A bounded connect: a SYN the kernel filter drops (Linux --allow)
+    // would otherwise retry for about two minutes.
+    timeval tv{2, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     a.sin_port = htons(static_cast<std::uint16_t>(port));
     ::inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
     if (::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
@@ -1535,12 +1539,16 @@ TEST_CASE("serve_stage_mux serves on after refusing a peer",
     c.round_trip(1);
     REQUIRE(c.ok);
     // The refused peer: the stage closes it at accept.
+    // On Linux --allow is also a kernel filter on the listener, so the
+    // SYN is dropped and the connect fails; elsewhere the stage accepts
+    // it and closes it at once. Either way it is never served.
     const int stranger = connect_from("127.0.0.2", ps);
-    REQUIRE(stranger >= 0);
-    recv_timeout(stranger, 10000);
-    char b = 0;
-    CHECK(::recv(stranger, &b, 1, 0) <= 0);
-    ::close(stranger);
+    if (stranger >= 0) {
+        recv_timeout(stranger, 10000);
+        char b = 0;
+        CHECK(::recv(stranger, &b, 1, 0) <= 0);
+        ::close(stranger);
+    }
     // The live session still gets its logits (the old loop sat in a
     // blocking accept() here until another peer connected).
     c.round_trip(2);
