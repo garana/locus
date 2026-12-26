@@ -16,6 +16,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "catch_amalgamated.hpp"
@@ -68,12 +69,53 @@ std::vector<locus::tok::TokenId> mono_generate(
     return gen;
 }
 
+/**
+ * Owns one client-side socket and closes it when it goes out of scope
+ * (i#1863). A mux test runs serve_stage_mux on a std::jthread, which
+ * joins in its destructor. When a REQUIRE fails, it throws; an open
+ * client fd then keeps the server's session alive, and the join waits
+ * forever, so the suite hangs with no output. Declared after the
+ * jthread, an Fd is destroyed first: the fd closes, the server sees EOF
+ * and returns, and the failure is reported. Converts to int, so it goes
+ * straight into the socket calls.
+ */
+struct Fd {
+    int fd = -1;
+
+    Fd() = default;
+    /** @param f The fd to own (may be negative: owns nothing). */
+    explicit Fd(int f) : fd(f) {}
+    Fd(const Fd&) = delete;
+    Fd& operator=(const Fd&) = delete;
+    Fd(Fd&& o) noexcept : fd(o.fd) { o.fd = -1; }
+    Fd& operator=(Fd&& o) noexcept {
+        if (this != &o) {
+            close();
+            fd = o.fd;
+            o.fd = -1;
+        }
+        return *this;
+    }
+    ~Fd() { close(); }
+
+    /** @returns The raw fd (-1 once closed). */
+    operator int() const { return fd; }
+
+    /** Closes the fd now, if it is open; a second call does nothing. */
+    void close() {
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+};
+
 // Drives one multiplexed session one token at a time: writes a kToken
 // to the stage and reads the kLogits the stage returns on this session's
 // own downstream fd. Position advances per call.
 struct Client {
-    int to_stage = -1;   // write tokens here (into the stage)
-    int from_stage = -1;  // read logits here (session's downstream)
+    Fd to_stage;    // write tokens here (into the stage)
+    Fd from_stage;  // read logits here (session's downstream)
     std::uint64_t request_id = 0;
     std::uint32_t pos = 0;
     std::vector<float> logits;
@@ -156,16 +198,16 @@ TEST_CASE("serve_stage_mux serves two concurrent sessions in isolation",
     // with the two clients.
     Client a;
     a.request_id = 101;
-    a.to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    a.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(a.to_stage >= 0);
-    a.from_stage = locus::pipeline::accept_one(lc, nullptr);
+    a.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr));
     REQUIRE(a.from_stage >= 0);
 
     Client b;
     b.request_id = 202;
-    b.to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    b.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(b.to_stage >= 0);
-    b.from_stage = locus::pipeline::accept_one(lc, nullptr);
+    b.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr));
     REQUIRE(b.from_stage >= 0);
     ::close(lc);
 
@@ -205,11 +247,11 @@ TEST_CASE("serve_stage_mux serves two concurrent sessions in isolation",
         }
     }
 
-    ::close(a.to_stage);  // EOF ends session A
-    ::close(b.to_stage);  // EOF ends session B
+    a.to_stage.close();  // EOF ends session A
+    b.to_stage.close();  // EOF ends session B
     server.join();
-    ::close(a.from_stage);
-    ::close(b.from_stage);
+    a.from_stage.close();
+    b.from_stage.close();
 
     REQUIRE(a.ok);
     REQUIRE(b.ok);
@@ -272,25 +314,26 @@ TEST_CASE("serve_stage_mux reuses a connection after SESSION_END, "
     });
 
     // ONE upstream connection, reused for both sequences.
-    const int to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    Fd to_stage(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(to_stage >= 0);
 
     // Runs a full sequence (prompt + greedy gen) over the shared
     // connection; each sequence's downstream is the stage's dial, so it is
     // a fresh accept on the collector. A reset connection dials its next
     // downstream on the next sequence's first frame (i#459), so the first
-    // token goes out before the accept. @returns the generated tokens.
+    // token goes out before the accept. The client borrows `to_stage` and
+    // hands it back at the end; `from_out` gets the downstream fd.
+    // @returns the generated tokens.
     auto run_seq = [&](std::uint64_t rid,
                        const std::vector<locus::tok::TokenId>& prompt,
-                       int& from_out) {
+                       Fd& from_out) {
         Client c;
-        c.to_stage = to_stage;  // the shared, reused inbound connection
+        c.to_stage = std::move(to_stage);  // the shared, reused connection
         c.request_id = rid;
         REQUIRE(locus::pipeline::write_message(
-            to_stage, locus::pipeline::make_token(rid, 0, prompt[0])));
-        c.from_stage = locus::pipeline::accept_one(lc, nullptr, 5000);
+            c.to_stage, locus::pipeline::make_token(rid, 0, prompt[0])));
+        c.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr, 5000));
         REQUIRE(c.from_stage >= 0);
-        from_out = c.from_stage;
         Message first;
         REQUIRE(locus::pipeline::read_message(c.from_stage, first) ==
                 ReadResult::kOk);
@@ -310,10 +353,12 @@ TEST_CASE("serve_stage_mux reuses a connection after SESSION_END, "
             c.round_trip(n);
         }
         REQUIRE(c.ok);
+        to_stage = std::move(c.to_stage);
+        from_out = std::move(c.from_stage);
         return gen;
     };
 
-    int a_from = -1, b_from = -1;
+    Fd a_from, b_from;
     const auto gen_a = run_seq(101, pa, a_from);
     REQUIRE(gen_a == ref_a);
 
@@ -330,14 +375,10 @@ TEST_CASE("serve_stage_mux reuses a connection after SESSION_END, "
     const auto gen_b = run_seq(202, pb, b_from);
     REQUIRE(gen_b == ref_b);  // fresh KV: B did not inherit A's cache
 
-    ::close(to_stage);  // ends the reused connection -> server stops
+    to_stage.close();  // ends the reused connection -> server stops
     server.join();
-    if (a_from >= 0) {
-        ::close(a_from);
-    }
-    if (b_from >= 0) {
-        ::close(b_from);
-    }
+    a_from.close();
+    b_from.close();
     ::close(lc);
     REQUIRE(sres.load() == 1);  // the connection's final session ended clean
 }
@@ -391,18 +432,17 @@ TEST_CASE("serve_stage_mux reuses a pooled downstream (issue 68)",
                    : 0;
     });
 
-    const int to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
-    REQUIRE(to_stage >= 0);
+    // Client a owns both fds; b takes them over below.
+    Client a;
+    a.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
+    REQUIRE(a.to_stage >= 0);
 
     // The stage dials its downstream once, for sequence A. That one fd
     // carries A's logits, then the pool SESSION_END, then B's logits.
-    const int from_stage = locus::pipeline::accept_one(lc, nullptr, 5000);
-    REQUIRE(from_stage >= 0);
-    locus::pipeline::set_recv_timeout(from_stage, 5000);
+    a.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr, 5000));
+    REQUIRE(a.from_stage >= 0);
+    locus::pipeline::set_recv_timeout(a.from_stage, 5000);
 
-    Client a;
-    a.to_stage = to_stage;
-    a.from_stage = from_stage;
     a.request_id = 101;
     for (const auto t : pa) {
         a.round_trip(t);
@@ -423,9 +463,9 @@ TEST_CASE("serve_stage_mux reuses a pooled downstream (issue 68)",
     // reuses it for B, so a SESSION_END echoing A's request_id arrives on
     // the SAME downstream fd before any of B's logits.
     REQUIRE(locus::pipeline::write_message(
-        to_stage, locus::pipeline::make_session_end(101)));
+        a.to_stage, locus::pipeline::make_session_end(101)));
     Message se;
-    REQUIRE(locus::pipeline::read_message(from_stage, se) ==
+    REQUIRE(locus::pipeline::read_message(a.from_stage, se) ==
             ReadResult::kOk);
     REQUIRE(se.type == MsgType::kSessionEnd);
     REQUIRE(se.request_id == 101);  // the forwarded id, echoed back
@@ -436,8 +476,8 @@ TEST_CASE("serve_stage_mux reuses a pooled downstream (issue 68)",
     // Sequence B over the reused downstream fd: byte-identical to a fresh
     // dial and KV-isolated from A (a leaked A seq would corrupt these).
     Client b;
-    b.to_stage = to_stage;
-    b.from_stage = from_stage;  // the SAME fd -- the reused downstream
+    b.to_stage = std::move(a.to_stage);
+    b.from_stage = std::move(a.from_stage);  // the SAME reused downstream
     b.request_id = 202;
     for (const auto t : pb) {
         b.round_trip(t);
@@ -454,9 +494,9 @@ TEST_CASE("serve_stage_mux reuses a pooled downstream (issue 68)",
     REQUIRE(b.ok);
     REQUIRE(gen_b == ref_b);
 
-    ::close(to_stage);  // ends the reused connection -> server stops
+    b.to_stage.close();  // ends the reused connection -> server stops
     server.join();
-    ::close(from_stage);
+    b.from_stage.close();
     ::close(lc);
     REQUIRE(sres.load() == 1);
 }
@@ -507,17 +547,16 @@ TEST_CASE("serve_stage_mux replaces a dead pooled downstream (issue 68)",
     });
 
     // Runs one client to completion over its own inbound connection and
-    // downstream accept; returns the collector-side downstream fd (left
-    // open) so the caller can inspect/kill it.
-    auto run_client = [&](std::uint64_t rid, int& from_out) {
-        const int to = locus::pipeline::connect_to("127.0.0.1", ps);
-        REQUIRE(to >= 0);
-        const int from = locus::pipeline::accept_one(lc, nullptr, 5000);
-        REQUIRE(from >= 0);
-        locus::pipeline::set_recv_timeout(from, 5000);
+    // downstream accept; hands back both fds (left open) in `to_out` and
+    // `from_out` so the caller can inspect/kill them. @returns the
+    // generated tokens.
+    auto run_client = [&](std::uint64_t rid, Fd& to_out, Fd& from_out) {
         Client c;
-        c.to_stage = to;
-        c.from_stage = from;
+        c.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
+        REQUIRE(c.to_stage >= 0);
+        c.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr, 5000));
+        REQUIRE(c.from_stage >= 0);
+        locus::pipeline::set_recv_timeout(c.from_stage, 5000);
         c.request_id = rid;
         for (const auto t : prompt) {
             c.round_trip(t);
@@ -532,8 +571,9 @@ TEST_CASE("serve_stage_mux replaces a dead pooled downstream (issue 68)",
             c.round_trip(n);
         }
         REQUIRE(c.ok);
-        from_out = from;
-        return std::make_pair(to, gen);
+        to_out = std::move(c.to_stage);
+        from_out = std::move(c.from_stage);
+        return gen;
     };
 
     // Client 1: run it, then end its inbound connection so its downstream
@@ -541,25 +581,25 @@ TEST_CASE("serve_stage_mux replaces a dead pooled downstream (issue 68)",
     // pools it; reading that frame confirms the pool actually holds the fd
     // BEFORE we kill it (so client 2 is guaranteed to probe a dead entry,
     // not an empty pool).
-    int c1_from = -1;
-    auto [c1_to, gen1] = run_client(101, c1_from);
+    Fd c1_to, c1_from;
+    const auto gen1 = run_client(101, c1_to, c1_from);
     REQUIRE(gen1 == ref);
-    ::close(c1_to);  // clean EOF -> free_session pools the downstream
+    c1_to.close();  // clean EOF -> free_session pools the downstream
     Message se;
     REQUIRE(locus::pipeline::read_message(c1_from, se) == ReadResult::kOk);
     REQUIRE(se.type == MsgType::kSessionEnd);  // pooled, confirmed
-    ::close(c1_from);  // the pooled peer dies while idle
+    c1_from.close();  // the pooled peer dies while idle
 
     // Client 2: the stage checks the pooled fd out, probes it, finds it
     // dead, closes it, and dials fresh -- so a SECOND accept arrives and
     // the generation still matches the reference.
-    int c2_from = -1;
-    auto [c2_to, gen2] = run_client(202, c2_from);
+    Fd c2_to, c2_from;
+    const auto gen2 = run_client(202, c2_to, c2_from);
     REQUIRE(gen2 == ref);  // fresh dial, correct output
 
-    ::close(c2_to);
+    c2_to.close();
     server.join();
-    ::close(c2_from);
+    c2_from.close();
     ::close(lc);
     REQUIRE(sres.load() == 1);  // both inbound connections ended clean
 }
@@ -606,15 +646,13 @@ TEST_CASE("serve_stage_mux closes pooled downstreams at teardown (i#68)",
                    : 0;
     });
 
-    const int to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
-    REQUIRE(to_stage >= 0);
-    const int from_stage = locus::pipeline::accept_one(lc, nullptr, 5000);
-    REQUIRE(from_stage >= 0);
-    locus::pipeline::set_recv_timeout(from_stage, 5000);
-
     Client c;
-    c.to_stage = to_stage;
-    c.from_stage = from_stage;
+    c.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
+    REQUIRE(c.to_stage >= 0);
+    c.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr, 5000));
+    REQUIRE(c.from_stage >= 0);
+    locus::pipeline::set_recv_timeout(c.from_stage, 5000);
+
     c.request_id = 303;
     for (const auto t : prompt) {
         c.round_trip(t);
@@ -631,18 +669,18 @@ TEST_CASE("serve_stage_mux closes pooled downstreams at teardown (i#68)",
     REQUIRE(c.ok);
     REQUIRE(gen == ref);
 
-    ::close(to_stage);  // clean EOF -> free_session pools the downstream
-    server.join();      // serve_sessions reached -> teardown runs
+    c.to_stage.close();  // clean EOF -> free_session pools the downstream
+    server.join();       // serve_sessions reached -> teardown runs
 
     // On the pooled downstream: the SESSION_END from the pool handshake,
     // then a clean EOF as teardown closes the idle fd.
     Message se;
-    REQUIRE(locus::pipeline::read_message(from_stage, se) ==
+    REQUIRE(locus::pipeline::read_message(c.from_stage, se) ==
             ReadResult::kOk);
     REQUIRE(se.type == MsgType::kSessionEnd);
-    REQUIRE(locus::pipeline::read_message(from_stage, se) ==
+    REQUIRE(locus::pipeline::read_message(c.from_stage, se) ==
             ReadResult::kEof);  // teardown closed the pooled fd
-    ::close(from_stage);
+    c.from_stage.close();
     ::close(lc);
     REQUIRE(sres.load() == 1);
 }
@@ -698,16 +736,16 @@ TEST_CASE("serve_stage_mux spreads sessions across two executors",
 
     Client a;
     a.request_id = 101;
-    a.to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    a.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(a.to_stage >= 0);
-    a.from_stage = locus::pipeline::accept_one(lc, nullptr);
+    a.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr));
     REQUIRE(a.from_stage >= 0);
 
     Client b;
     b.request_id = 202;
-    b.to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    b.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(b.to_stage >= 0);
-    b.from_stage = locus::pipeline::accept_one(lc, nullptr);
+    b.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr));
     REQUIRE(b.from_stage >= 0);
     ::close(lc);
 
@@ -744,11 +782,11 @@ TEST_CASE("serve_stage_mux spreads sessions across two executors",
         }
     }
 
-    ::close(a.to_stage);
-    ::close(b.to_stage);
+    a.to_stage.close();
+    b.to_stage.close();
     server.join();
-    ::close(a.from_stage);
-    ::close(b.from_stage);
+    a.from_stage.close();
+    b.from_stage.close();
 
     REQUIRE(a.ok);
     REQUIRE(b.ok);
@@ -788,9 +826,9 @@ TEST_CASE("serve_stage_mux reassembles a frame split across reads",
                    : 0;
     });
 
-    const int to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    Fd to_stage(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(to_stage >= 0);
-    const int from_stage = locus::pipeline::accept_one(lc, nullptr);
+    Fd from_stage(locus::pipeline::accept_one(lc, nullptr));
     REQUIRE(from_stage >= 0);
     ::close(lc);
 
@@ -812,9 +850,9 @@ TEST_CASE("serve_stage_mux reassembles a frame split across reads",
             ReadResult::kOk);
     REQUIRE(lg.type == MsgType::kLogits);  // reassembled and answered
 
-    ::close(to_stage);
+    to_stage.close();
     server.join();
-    ::close(from_stage);
+    from_stage.close();
     REQUIRE(sres.load() == 1);
 }
 
@@ -850,9 +888,9 @@ TEST_CASE("serve_stage_mux: EOF at a boundary is clean, mid-frame is not",
                        : 0;
         });
 
-        const int to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+        Fd to_stage(locus::pipeline::connect_to("127.0.0.1", ps));
         REQUIRE(to_stage >= 0);
-        const int from_stage = locus::pipeline::accept_one(lc, nullptr);
+        Fd from_stage(locus::pipeline::accept_one(lc, nullptr));
         REQUIRE(from_stage >= 0);
         ::close(lc);
 
@@ -873,9 +911,9 @@ TEST_CASE("serve_stage_mux: EOF at a boundary is clean, mid-frame is not",
             REQUIRE(locus::pipeline::read_message(from_stage, lg) ==
                     ReadResult::kOk);
         }
-        ::close(to_stage);
+        to_stage.close();
         server.join();
-        ::close(from_stage);
+        from_stage.close();
         return sres.load();
     };
 
@@ -919,7 +957,7 @@ TEST_CASE("serve_stage_mux drops an idle peer that resets the connection",
                    : 0;
     });
 
-    const int to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    Fd to_stage(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(to_stage >= 0);
     // Abortive close: with SO_LINGER timeout 0, close() sends a RST
     // instead of a FIN, so the stage's input socket errors rather than
@@ -932,13 +970,13 @@ TEST_CASE("serve_stage_mux drops an idle peer that resets the connection",
     // Let the stage accept and dial back, so the session is fully
     // established and idle before the reset (nothing is ever written to
     // it, so a failed write can never be what notices the drop).
-    const int from_stage = locus::pipeline::accept_one(lc, nullptr);
+    Fd from_stage(locus::pipeline::accept_one(lc, nullptr));
     REQUIRE(from_stage >= 0);
     ::close(lc);
 
-    ::close(to_stage);  // RST to the stage's input fd
+    to_stage.close();  // RST to the stage's input fd
     server.join();
-    ::close(from_stage);
+    from_stage.close();
     REQUIRE(sres.load() == 0);  // dropped, counted unclean
 }
 
@@ -990,9 +1028,9 @@ TEST_CASE("serve_stage_mux parks a backlog for a slow downstream",
                    : 0;
     });
 
-    const int to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    Fd to_stage(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(to_stage >= 0);
-    const int from_stage = locus::pipeline::accept_one(lc, nullptr);
+    Fd from_stage(locus::pipeline::accept_one(lc, nullptr));
     REQUIRE(from_stage >= 0);
     ::close(lc);
 
@@ -1018,9 +1056,9 @@ TEST_CASE("serve_stage_mux parks a backlog for a slow downstream",
         REQUIRE(lg.position == static_cast<std::uint32_t>(i));
     }
 
-    ::close(to_stage);
+    to_stage.close();
     server.join();
-    ::close(from_stage);
+    from_stage.close();
     REQUIRE(sres.load() == 1);  // ended cleanly after the backlog drained
 }
 
@@ -1137,9 +1175,9 @@ TEST_CASE("serve_stage_mux answers a client that half-closes after a frame",
                    : 0;
     });
 
-    const int to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    Fd to_stage(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(to_stage >= 0);
-    const int from_stage = locus::pipeline::accept_one(lc, nullptr);
+    Fd from_stage(locus::pipeline::accept_one(lc, nullptr));
     REQUIRE(from_stage >= 0);
     ::close(lc);
 
@@ -1154,9 +1192,9 @@ TEST_CASE("serve_stage_mux answers a client that half-closes after a frame",
             ReadResult::kOk);
     REQUIRE(lg.type == MsgType::kLogits);  // answered despite the EOF
 
-    ::close(to_stage);
+    to_stage.close();
     server.join();
-    ::close(from_stage);
+    from_stage.close();
     REQUIRE(sres.load() == 1);  // ended cleanly (EOF at a frame boundary)
 }
 
@@ -1258,10 +1296,10 @@ TEST_CASE("serve_stage_mux dials across the pool past a refused entry",
 
     Client a;
     a.request_id = 7;
-    a.to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    a.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(a.to_stage >= 0);
     // The stage dials `dead` (fails), then `pc` (this accept completes).
-    a.from_stage = locus::pipeline::accept_one(lc, nullptr);
+    a.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr));
     REQUIRE(a.from_stage >= 0);
     ::close(lc);
 
@@ -1277,9 +1315,9 @@ TEST_CASE("serve_stage_mux dials across the pool past a refused entry",
         }
         a.round_trip(n);
     }
-    ::close(a.to_stage);
+    a.to_stage.close();
     server.join();
-    ::close(a.from_stage);
+    a.from_stage.close();
 
     REQUIRE(a.ok);
     REQUIRE(gen == ref);
@@ -1321,13 +1359,13 @@ TEST_CASE("serve_stage_mux drops a session with a dead downstream pool",
                    : 0;
     });
 
-    const int c = locus::pipeline::connect_to("127.0.0.1", ps);
+    Fd c(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(c >= 0);
     // The stage accepts, dials the dead pool, exhausts it, drops. Server
     // must RETURN (not hang) with an unclean result.
     server.join();
     REQUIRE(sres.load() == 0);
-    ::close(c);
+    c.close();
 }
 
 // Issue 39: a non-numeric downstream with NO resolver can never be dialed
@@ -1366,13 +1404,13 @@ TEST_CASE("serve_stage_mux drops a hostname downstream with no resolver",
                    : 0;
     });
 
-    const int c = locus::pipeline::connect_to("127.0.0.1", ps);
+    Fd c(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(c >= 0);
     // Must return promptly (the big reconnect budget is never spent) with
     // an unclean result.
     server.join();
     REQUIRE(sres.load() == 0);
-    ::close(c);
+    c.close();
 }
 
 // Issue 39: a reload can replace the pool wholesale, and build_runtime
@@ -1432,10 +1470,10 @@ TEST_CASE("serve_stage_mux drops a session when a reload empties the pool",
                    : 0;
     });
 
-    const int c = locus::pipeline::connect_to("127.0.0.1", ps);
+    Fd c(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(c >= 0);
     server.join();  // must return promptly: dropped, not hung, not crashed
-    ::close(c);
+    c.close();
     ::close(lc);
     REQUIRE(sres.load() == 0);  // ended unclean (nothing to dial)
 }
@@ -1500,9 +1538,9 @@ TEST_CASE("serve_stage_mux: SESSION_END with an emptied pool drops, no "
     // Bring a session up on the (non-empty) pool and run one token.
     Client a;
     a.request_id = 101;
-    a.to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    a.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(a.to_stage >= 0);
-    a.from_stage = locus::pipeline::accept_one(lc, nullptr);
+    a.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr));
     REQUIRE(a.from_stage >= 0);
     a.round_trip(1);
     REQUIRE(a.ok);
@@ -1523,8 +1561,8 @@ TEST_CASE("serve_stage_mux: SESSION_END with an emptied pool drops, no "
         a.to_stage, locus::pipeline::make_session_end(101)));
 
     server.join();  // returns promptly iff the guard dropped the session
-    ::close(a.to_stage);
-    ::close(a.from_stage);
+    a.to_stage.close();
+    a.from_stage.close();
     ::close(lc);
     ::close(wfds[0]);
     ::close(wfds[1]);
@@ -1865,9 +1903,9 @@ TEST_CASE("serve_stage_mux reports its live peers", "[pipeline][mux][e2e]") {
 
     Client a;
     a.request_id = 7;
-    a.to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    a.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(a.to_stage >= 0);
-    a.from_stage = locus::pipeline::accept_one(lc, nullptr);
+    a.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr));
     REQUIRE(a.from_stage >= 0);
     ::close(lc);
     // A few round trips keep the session live across several reports.
@@ -1888,9 +1926,9 @@ TEST_CASE("serve_stage_mux reports its live peers", "[pipeline][mux][e2e]") {
         const auto* in = reinterpret_cast<const sockaddr_in*>(&ss);
         return "127.0.0.1:" + std::to_string(ntohs(in->sin_port));
     }();
-    ::close(a.to_stage);  // EOF ends the session, and serve_sessions = 1
+    a.to_stage.close();  // EOF ends the session, and serve_sessions = 1
     server.join();
-    ::close(a.from_stage);
+    a.from_stage.close();
 
     REQUIRE(got.size() == 2);
     REQUIRE(got[0].role == PeerInfo::Role::kUpstream);
@@ -1998,9 +2036,9 @@ TEST_CASE("serve_stage_mux serves /metrics while a session runs",
 
     Client a;
     a.request_id = 9;
-    a.to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    a.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(a.to_stage >= 0);
-    a.from_stage = locus::pipeline::accept_one(lc, nullptr);
+    a.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr));
     REQUIRE(a.from_stage >= 0);
     ::close(lc);
     const auto toks = tok.encode("Once upon a time", true);
@@ -2036,9 +2074,9 @@ TEST_CASE("serve_stage_mux serves /metrics while a session runs",
 #endif
     REQUIRE(http_get(pm, "/other").rfind("HTTP/1.1 404", 0) == 0);
 
-    ::close(a.to_stage);  // EOF ends the session, and serve_sessions = 1
+    a.to_stage.close();  // EOF ends the session, and serve_sessions = 1
     server.join();
-    ::close(a.from_stage);
+    a.from_stage.close();
     ::close(lm);  // the caller's listener
 }
 
@@ -2094,15 +2132,14 @@ TEST_CASE("serve_stage_mux applies --allow to the metrics port",
 #endif
     if (filtered) {
         CHECK(locus::pipeline::connect_to("::1", pm, 500) < 0);
-    } else if (const int v6 = locus::pipeline::connect_to("::1", pm);
-               v6 >= 0) {
+    } else if (Fd v6(locus::pipeline::connect_to("::1", pm)); v6 >= 0) {
         const std::string req =
             "GET /metrics HTTP/1.1\r\nHost: stage\r\n"
             "Connection: close\r\n\r\n";
         ::send(v6, req.data(), req.size(), MSG_NOSIGNAL);
         char buf[256];
         REQUIRE(::recv(v6, buf, sizeof(buf), 0) <= 0);  // closed, no page
-        ::close(v6);
+        v6.close();
     } else {  // a host without IPv6 loopback skips this half
         WARN("no IPv6 loopback: the refused half did not run");
     }
@@ -2110,18 +2147,18 @@ TEST_CASE("serve_stage_mux applies --allow to the metrics port",
     // One session ends the server (serve_sessions = 1).
     Client a;
     a.request_id = 11;
-    a.to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    a.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(a.to_stage >= 0);
-    a.from_stage = locus::pipeline::accept_one(lc, nullptr);
+    a.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr));
     REQUIRE(a.from_stage >= 0);
     ::close(lc);
     for (const auto t : tok.encode("Once", true)) {
         a.round_trip(t);
     }
     REQUIRE(a.ok);
-    ::close(a.to_stage);
+    a.to_stage.close();
     server.join();
-    ::close(a.from_stage);
+    a.from_stage.close();
     ::close(lm);
 }
 
@@ -2170,10 +2207,10 @@ TEST_CASE("serve_stage_mux runs the key handshake on input and dial",
     // 1. Both ends hold the key: frames flow, the tokens match.
     Client a;
     a.request_id = 1;
-    a.to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    a.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(a.to_stage >= 0);
     REQUIRE(locus::pipeline::handshake_connect(a.to_stage, key, 2000));
-    a.from_stage = locus::pipeline::accept_one(lc, nullptr, 2000);
+    a.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr, 2000));
     REQUIRE(a.from_stage >= 0);
     REQUIRE(locus::pipeline::handshake_accept(a.from_stage, key, 2000));
     for (const auto t : prompt) {
@@ -2181,8 +2218,8 @@ TEST_CASE("serve_stage_mux runs the key handshake on input and dial",
     }
     REQUIRE(a.ok);
     REQUIRE(locus::model::argmax(a.logits) == ref.at(0));
-    ::close(a.to_stage);
-    ::close(a.from_stage);
+    a.to_stage.close();
+    a.from_stage.close();
 
     // Reads until EOF, for up to 3 s. @returns whether the stage closed
     // `fd`.
@@ -2200,23 +2237,23 @@ TEST_CASE("serve_stage_mux runs the key handshake on input and dial",
     };
 
     // 2. A client with another key: refused, and the stage never dials.
-    const int b = locus::pipeline::connect_to("127.0.0.1", ps);
+    Fd b(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(b >= 0);
     REQUIRE_FALSE(locus::pipeline::handshake_connect(b, other, 2000));
     REQUIRE(closed_by_stage(b));
-    ::close(b);
+    b.close();
     REQUIRE(locus::pipeline::accept_one(lc, nullptr, 200) < 0);  // no dial
 
     // 2b. A client that streams 1 MiB in place of an answer: the stage
     // reads only the answer's 56 bytes, refuses them, and never dials.
-    const int f = locus::pipeline::connect_to("127.0.0.1", ps);
+    Fd f(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(f >= 0);
     {
-        std::jthread flood([f] {
+        std::jthread flood([fd = static_cast<int>(f)] {
             const std::string junk(1 << 20, 'j');
             std::size_t off = 0;
             while (off < junk.size()) {
-                const ssize_t n = ::send(f, junk.data() + off,
+                const ssize_t n = ::send(fd, junk.data() + off,
                                          junk.size() - off, MSG_NOSIGNAL);
                 if (n <= 0) {
                     return;  // the stage closed the connection
@@ -2227,26 +2264,26 @@ TEST_CASE("serve_stage_mux runs the key handshake on input and dial",
         REQUIRE(closed_by_stage(f));
         ::shutdown(f, SHUT_RDWR);  // ends a send still blocked
     }
-    ::close(f);
+    f.close();
     REQUIRE(locus::pipeline::accept_one(lc, nullptr, 200) < 0);
 
     // 3. A downstream with another key: the stage drops the session.
-    const int c = locus::pipeline::connect_to("127.0.0.1", ps);
+    Fd c(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(c >= 0);
     REQUIRE(locus::pipeline::handshake_connect(c, key, 2000));
-    const int cd = locus::pipeline::accept_one(lc, nullptr, 2000);
+    Fd cd(locus::pipeline::accept_one(lc, nullptr, 2000));
     REQUIRE(cd >= 0);
     REQUIRE_FALSE(locus::pipeline::handshake_accept(cd, other, 2000));
-    ::close(cd);
+    cd.close();
     REQUIRE(closed_by_stage(c));
-    ::close(c);
+    c.close();
 
     // 4. A client that reads the hello and never answers: dropped after
     // handshake_timeout_ms.
-    const int d = locus::pipeline::connect_to("127.0.0.1", ps);
+    Fd d(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(d >= 0);
     REQUIRE(closed_by_stage(d));
-    ::close(d);
+    d.close();
 
     server.join();
     ::close(lc);
@@ -2304,24 +2341,24 @@ TEST_CASE("serve_stage_mux caps input frames and times out a stalled one",
     // 1. Idle between frames for longer than the frame timeout: kept.
     Client a;
     a.request_id = 1;
-    a.to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    a.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(a.to_stage >= 0);
-    a.from_stage = locus::pipeline::accept_one(lc, nullptr, 2000);
+    a.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr, 2000));
     REQUIRE(a.from_stage >= 0);
     const auto ids = tok.encode("Once upon", true);
     a.round_trip(ids.at(0));
     std::this_thread::sleep_for(std::chrono::milliseconds(700));
     a.round_trip(ids.at(1));
     REQUIRE(a.ok);
-    ::close(a.to_stage);
-    ::close(a.from_stage);
+    a.to_stage.close();
+    a.from_stage.close();
 
     // 2. A frame header that claims n_embd + 1 floats: closed from the
     // prefix (the payload is never sent).
     {
-        const int b = locus::pipeline::connect_to("127.0.0.1", ps);
+        Fd b(locus::pipeline::connect_to("127.0.0.1", ps));
         REQUIRE(b >= 0);
-        const int bd = locus::pipeline::accept_one(lc, nullptr, 2000);
+        Fd bd(locus::pipeline::accept_one(lc, nullptr, 2000));
         Message m;
         m.type = MsgType::kActivation;
         m.data.assign(n_embd + 1, 0.0f);
@@ -2329,17 +2366,15 @@ TEST_CASE("serve_stage_mux caps input frames and times out a stalled one",
         locus::pipeline::encode(m, frame);
         REQUIRE(::send(b, frame.data(), 40, MSG_NOSIGNAL) == 40);
         CHECK(closed_by_stage(b));
-        ::close(b);
-        if (bd >= 0) {
-            ::close(bd);
-        }
+        b.close();
+        bd.close();  // no-op when the accept failed
     }
 
     // 3. Ten bytes of a frame, then nothing: dropped after the timeout.
     {
-        const int c = locus::pipeline::connect_to("127.0.0.1", ps);
+        Fd c(locus::pipeline::connect_to("127.0.0.1", ps));
         REQUIRE(c >= 0);
-        const int cd = locus::pipeline::accept_one(lc, nullptr, 2000);
+        Fd cd(locus::pipeline::accept_one(lc, nullptr, 2000));
         std::string frame;
         locus::pipeline::encode(locus::pipeline::make_token(3, 0, 1), frame);
         REQUIRE(::send(c, frame.data(), 10, MSG_NOSIGNAL) == 10);
@@ -2349,13 +2384,54 @@ TEST_CASE("serve_stage_mux caps input frames and times out a stalled one",
                             std::chrono::steady_clock::now() - t0)
                             .count();
         CHECK(ms >= 250);  // not before the timeout
-        ::close(c);
-        if (cd >= 0) {
-            ::close(cd);
-        }
+        c.close();
+        cd.close();  // no-op when the accept failed
     }
 
     server.join();
     ::close(lc);
     REQUIRE(sres.load() == 0);  // sessions 2 and 3 ended unclean
+}
+
+// i#1863: a failed check in a mux test ends the case; it does not hang
+// the suite. The client's fds are Fd guards declared after the server's
+// jthread, so the throw closes them first, the server sees EOF and
+// returns, and the jthread joins. Hidden, so it does not run by default:
+// a manual check of the guard. `locus_tests "[i1863]"` must end with one
+// failed assertion within seconds, not hang.
+TEST_CASE("serve_stage_mux: a failed check returns, not hangs (i#1863)",
+          "[.][i1863]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    const std::uint32_t L = model.hparams().n_layers;
+
+    int pc = 0;
+    const int lc = locus::pipeline::listen_on("127.0.0.1", 0, &pc);
+    REQUIRE(lc >= 0);
+    int ps = 0;
+    const int ls = locus::pipeline::listen_on("127.0.0.1", 0, &ps);
+    REQUIRE(ls >= 0);
+
+    PipelineStage stage(model, 0, L);
+    locus::pipeline::StageConn conn;
+    conn.serve_sessions = 1;
+    std::jthread server([&] {
+        locus::pipeline::serve_stage_mux(stage, ls, {}, {{"127.0.0.1", pc}},
+                                         conn);
+    });
+
+    Client a;
+    a.request_id = 1;
+    a.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
+    REQUIRE(a.to_stage >= 0);
+    a.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr, 2000));
+    REQUIRE(a.from_stage >= 0);
+    ::close(lc);
+    a.round_trip(1);
+    REQUIRE(a.ok);  // the session is live
+
+    REQUIRE(a.pos == 0);  // fails on purpose (pos is 1); a's fds are open
 }
