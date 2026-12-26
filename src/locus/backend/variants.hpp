@@ -991,7 +991,9 @@ bool cuda_dev_download(float* h, const float* d, std::size_t n);
  * @returns A device copy of host vector h (a norm weight, a conv weight
  *     or bias), valid until this thread's cuda_dev_finish; nullptr when
  *     it does not fit. A vector inside one live file mapping is a weight
- *     pool page (uploaded once, pinned until cuda_dev_finish); any other
+ *     pool page (uploaded once, pinned until cuda_dev_finish), and so is
+ *     one inside a registered range (cuda_pool_register, i#1844), which
+ *     falls back to the scratch when the pool has no room; any other
  *     is copied for this forward into a per-thread scratch, as a heap
  *     buffer may be freed and its address reused (i#1830), so the pool's
  *     mapped-or-registered rule (i#1837) never refuses it.
