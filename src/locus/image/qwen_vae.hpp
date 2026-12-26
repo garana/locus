@@ -3,8 +3,10 @@
 #include <atomic>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
+#include "locus/backend/pool_claim.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/gguf/gguf.hpp"
 
@@ -87,10 +89,50 @@ class QwenVae {
     /** z = z * latents_std + latents_mean, per channel, in place. */
     void denormalize(std::span<float> z) const;
 
-    /** One conv as 2D: [out][in][k][k] weights and a bias. */
+    /**
+     * One conv as 2D: [out][in][k][k] weights and a bias. claim(), the
+     * last step of load, registers w and b with the CUDA weight pool
+     * (i#1844), so their pages stay on the card across calls; w and b
+     * do not change after it. A copy claims its own new vectors; a
+     * move takes the claims with the buffers they cover.
+     */
     struct Conv {
         std::vector<float> w, b;
         std::uint32_t in = 0, out = 0, k = 0;
+        // After w and b: they end before the vectors are freed.
+        backend::PoolClaim cw, cb;
+
+        Conv() = default;
+        Conv(const Conv& o) : w(o.w), b(o.b), in(o.in), out(o.out), k(o.k) {
+            if (o.cw.active() || o.cb.active()) claim();
+        }
+        Conv(Conv&&) noexcept = default;
+        Conv& operator=(const Conv& o) {
+            if (this != &o) *this = Conv(o);
+            return *this;
+        }
+        /** Ends this conv's claims before its vectors are replaced. */
+        Conv& operator=(Conv&& o) noexcept {
+            if (this != &o) {
+                cw = backend::PoolClaim();
+                cb = backend::PoolClaim();
+                w = std::move(o.w);
+                b = std::move(o.b);
+                in = o.in;
+                out = o.out;
+                k = o.k;
+                cw = std::move(o.cw);
+                cb = std::move(o.cb);
+            }
+            return *this;
+        }
+
+        /** Registers w and b with the CUDA weight pool (no-op without
+         *  CUDA); call once they hold their final values. */
+        void claim() {
+            if (!w.empty()) cw = backend::PoolClaim(w.data(), w.size() * 4);
+            if (!b.empty()) cb = backend::PoolClaim(b.data(), b.size() * 4);
+        }
     };
     /** A residual block (shortcut.out == 0 when there is none). */
     struct Res {
@@ -159,10 +201,6 @@ class QwenVae {
     /** Set by a call on the Vulkan image ops (see ~QwenVae); atomic, as
      *  encode / decode are const and may run on several threads. */
     mutable Flag gpu_used_;
-    /** Set by a call on the CUDA image ops: ~QwenVae then drops the
-     *  conv weights' pages from the CUDA pool, keyed by these vectors'
-     *  addresses, which a later allocation may reuse. */
-    mutable Flag cuda_used_;
 
     std::uint32_t z_ = 0, downs_ = 0;
     std::uint32_t in_ch_ = 3, out_ch_ = 3;  ///< image channels

@@ -5460,8 +5460,10 @@ const float* cuda_dev_const(const float* h, std::size_t n) {
     ensure_device();
     const std::size_t bytes = n * sizeof(float);
     // A vector inside one live mapping: a pool page, uploaded once and
-    // dropped by the unmap hook. Any other (a heap vector) is copied
-    // for this forward (i#1830).
+    // dropped by the unmap hook. One in a registered range (i#1844): a
+    // page too, dropped when its claim ends; with no room for it, the
+    // scratch below. Any other (a heap vector) is copied for this
+    // forward (i#1830). Neither check holds a lock into acquire.
     if (sys::in_file_mapping(h, bytes)) {
         PageKey pinned;
         const void* p = pool().acquire(h, bytes, pinned);
@@ -5469,6 +5471,14 @@ const float* cuda_dev_const(const float* h, std::size_t n) {
             dev_pins().push_back(pinned);
         }
         return static_cast<const float*>(p);
+    }
+    if (pool().registered(h, bytes)) {
+        PageKey pinned;
+        const void* p = pool().acquire(h, bytes, pinned);
+        if (p != nullptr) {
+            dev_pins().push_back(pinned);
+            return static_cast<const float*>(p);
+        }
     }
     void* d = dev_consts().get(bytes);
     if (d == nullptr ||
