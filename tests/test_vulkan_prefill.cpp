@@ -18,9 +18,9 @@
 #include "locus/backend/variants.hpp"
 #include "locus/backend/vulkan/context.hpp"
 #include "locus/backend/vulkan/q8_layout.hpp"
-#include "locus/backend/vulkan_forward.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/model/transformer.hpp"
+#include "locus/model/transformer_vulkan.hpp"
 
 using locus::backend::vk::Kernel;
 using locus::backend::vk::VulkanContext;

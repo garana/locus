@@ -20,9 +20,9 @@
 #include "catch_amalgamated.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
-#include "locus/backend/vulkan_forward.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/model/transformer.hpp"
+#include "locus/model/transformer_vulkan.hpp"
 #include "locus/backend/vulkan/context.hpp"
 
 using locus::backend::vk::VulkanContext;
