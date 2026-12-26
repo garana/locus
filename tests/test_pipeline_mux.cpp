@@ -1647,9 +1647,9 @@ TEST_CASE("serve_stage_mux serves on after refusing a peer",
                    : 0;
     });
     Client c;
-    c.to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    c.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(c.to_stage >= 0);
-    c.from_stage = locus::pipeline::accept_one(lc, nullptr);
+    c.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr));
     REQUIRE(c.from_stage >= 0);
     recv_timeout(c.from_stage, 10000);
     c.round_trip(1);
@@ -1658,20 +1658,20 @@ TEST_CASE("serve_stage_mux serves on after refusing a peer",
     // On Linux --allow is also a kernel filter on the listener, so the
     // SYN is dropped and the connect fails; elsewhere the stage accepts
     // it and closes it at once. Either way it is never served.
-    const int stranger = connect_from("127.0.0.2", ps);
+    Fd stranger(connect_from("127.0.0.2", ps));
     if (stranger >= 0) {
         recv_timeout(stranger, 10000);
         char b = 0;
         CHECK(::recv(stranger, &b, 1, 0) <= 0);
-        ::close(stranger);
+        stranger.close();
     }
     // The live session still gets its logits (the old loop sat in a
     // blocking accept() here until another peer connected).
     c.round_trip(2);
     CHECK(c.ok);
-    ::close(c.to_stage);
+    c.to_stage.close();
     server.join();
-    ::close(c.from_stage);
+    c.from_stage.close();
     ::close(lc);
     CHECK(sres.load() == 1);
 }
@@ -1703,9 +1703,9 @@ TEST_CASE("serve_stage_mux closes connections past max_pending",
                    : 0;
     });
     // Two silent peers each get the stage's hello and are held.
-    int held[2];
-    for (int& fd : held) {
-        fd = locus::pipeline::connect_to("127.0.0.1", ps);
+    Fd held[2];
+    for (Fd& fd : held) {
+        fd = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
         REQUIRE(fd >= 0);
         recv_timeout(fd, 5000);
         char hello[24];
@@ -1713,15 +1713,15 @@ TEST_CASE("serve_stage_mux closes connections past max_pending",
                 static_cast<ssize_t>(sizeof(hello)));
     }
     // The third is closed at once: no hello, an EOF or a reset.
-    const int third = locus::pipeline::connect_to("127.0.0.1", ps);
+    Fd third(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(third >= 0);
     recv_timeout(third, 1000);
     char b = 0;
     CHECK(::recv(third, &b, 1, 0) <= 0);
-    ::close(third);
+    third.close();
     server.join();  // both pending sessions hit the handshake timeout
-    for (const int fd : held) {
-        ::close(fd);
+    for (Fd& fd : held) {
+        fd.close();
     }
     CHECK(sres.load() == 0);  // timed-out sessions end unclean
 }
@@ -1754,17 +1754,17 @@ TEST_CASE("serve_stage_mux keeps serving when accept runs out of fds",
                    : 0;
     });
     Client a;
-    a.to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    a.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(a.to_stage >= 0);
-    a.from_stage = locus::pipeline::accept_one(lc, nullptr);
+    a.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr));
     REQUIRE(a.from_stage >= 0);
     recv_timeout(a.from_stage, 10000);
     a.round_trip(1);
     REQUIRE(a.ok);
     // The next client's socket is made first; then no fd is left, so
     // the stage's accept() of it fails with EMFILE.
-    const int b_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    REQUIRE(b_fd >= 0);
+    Fd b_to(::socket(AF_INET, SOCK_STREAM, 0));
+    REQUIRE(b_to >= 0);
     rlimit old{};
     REQUIRE(::getrlimit(RLIMIT_NOFILE, &old) == 0);
     const int top = ::dup(0);
@@ -1778,7 +1778,7 @@ TEST_CASE("serve_stage_mux keeps serving when accept runs out of fds",
     sa.sin_port = htons(static_cast<std::uint16_t>(ps));
     ::inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
     const bool b_conn =
-        ::connect(b_fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0;
+        ::connect(b_to, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0;
     // The stage's accept fails while the limit holds; the live session
     // is served meanwhile.
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
@@ -1789,22 +1789,18 @@ TEST_CASE("serve_stage_mux keeps serving when accept runs out of fds",
     // fds free again: within the pause, the stage accepts b and dials
     // its downstream. (macOS may have reset b's pending connection; a
     // new client then shows the same.)
-    int b_to = b_fd;
     pollfd pf{lc, POLLIN, 0};
     if (::poll(&pf, 1, 3000) != 1) {
-        ::close(b_fd);
-        b_to = locus::pipeline::connect_to("127.0.0.1", ps);
+        b_to = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
         REQUIRE(b_to >= 0);
     }
-    const int b_from = locus::pipeline::accept_one(lc, nullptr, 5000);
+    Fd b_from(locus::pipeline::accept_one(lc, nullptr, 5000));
     CHECK(b_from >= 0);
-    ::close(a.to_stage);
-    ::close(b_to);
+    a.to_stage.close();
+    b_to.close();
     server.join();
-    ::close(a.from_stage);
-    if (b_from >= 0) {
-        ::close(b_from);
-    }
+    a.from_stage.close();
+    b_from.close();
     ::close(lc);
 }
 
