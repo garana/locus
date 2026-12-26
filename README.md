@@ -109,7 +109,8 @@ small, vendored dependency set.
   (T5's attention stays on the CPU). On Apple the FLUX, PixArt and
   Ideogram 4.6 DiTs run on Metal instead, their text encoders and VAEs
   on Vulkan or the CPU (LOCUS_FLUX_METAL=0, LOCUS_PIXART_METAL=0 or
-  LOCUS_IDEOGRAM_METAL=0 keeps a DiT on Vulkan):
+  LOCUS_IDEOGRAM_METAL=0 keeps a DiT on Vulkan; a set
+  LOCUS_IMAGE_ENGINE moves all three to its engine):
   on an M4 Max a 256 x 256 FLUX image with 4 steps takes about 11 s,
   1024 x 1024 about 65 s, and a 20-step PixArt image about 9 s;
   elsewhere FLUX runs on the CPU, minutes per image. Request fields:
@@ -498,7 +499,8 @@ tested against the CPU, but the server runs them on Vulkan where the
 device shares host memory, else on the CPU (`diffusion_engine()` and
 `vision_engine()` in `server.cpp`). `LOCUS_IMAGE_ENGINE=cpu`, `vulkan`
 or `cuda` forces the diffusion models' engine (LTX-Video stays on the
-CPU); the start log names the engine and why. `cuda` runs them on the
+CPU), the FLUX.1, PixArt and Ideogram 4.6 DiTs too, which then leave
+Metal; the start log names the engine and why. `cuda` runs them on the
 CUDA image ops, but it is not the default yet: on a GT 1030 the
 Qwen-Image 2.1 DiT ran 4.6x faster there, yet the whole image ran
 slower, as the VAE's convs fall back to one thread on a full 2 GB card

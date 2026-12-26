@@ -175,7 +175,8 @@ that lists the names to send.
 (*) `size` is any "WxH" with both sides multiples of 16, up to 2048 a
 side and 1024 x 1024 pixels in all; the default is 1024x1024. On
 Apple the DiT runs each step on Metal (CLIP, T5 and the VAE on
-Vulkan; `LOCUS_FLUX_METAL=0` keeps the DiT on Vulkan): on an M4 Max a
+Vulkan; `LOCUS_FLUX_METAL=0` keeps the DiT on Vulkan, and a set
+`LOCUS_IMAGE_ENGINE` puts it on that engine): on an M4 Max a
 256x256 image with 4 steps takes about 11 s, and one step at
 1024x1024 about 13 s; text generation on Metal waits at most one
 transformer block. On another Vulkan GPU with unified memory the DiT
@@ -252,10 +253,11 @@ Vulkan one, `cpu` on the CPU); the text
 encoder runs on the CPU. Where a Metal device is usable (Apple) the
 DiT runs on Metal and the VAE stays as above: on an M4 Max a Q8_0 DiT
 step takes 2.5 s at 512 x 512 against 4.0 s on Vulkan, 15.2 s at
-1024 x 1024 against 16.3 s; `LOCUS_IDEOGRAM_METAL=0` keeps the DiT
-with the VAE. `LOCUS_FLUX_GPU=0` turns off the DiT's whole-step GPU
-stream on any engine: each op runs on its own, the linears on the
-engine and the rest on the CPU. `--text-encoder HOST:PORT` runs its text
+1024 x 1024 against 16.3 s; `LOCUS_IDEOGRAM_METAL=0` or a set
+`LOCUS_IMAGE_ENGINE` keeps the DiT with the VAE. `LOCUS_FLUX_GPU=0`
+turns off the DiT's whole-step GPU stream on any engine: each op runs
+on its own, the linears on the engine and the rest on the CPU.
+`--text-encoder HOST:PORT` runs its text
 encoder on a `locus-text-encoder --model <qwen3vl.gguf>` there, as for
 FLUX.2 below; reference images stay on the server. A prompt past 2048
 tokens fails (the encoder logs why). A request whose `model` starts
