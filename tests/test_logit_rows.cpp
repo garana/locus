@@ -9,8 +9,10 @@
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "locus/backend/cpu_ops.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
+#include "locus/backend/vulkan/context.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/kv/paged_cache.hpp"
 #include "locus/model/transformer.hpp"
@@ -244,12 +246,18 @@ TEST_CASE("vulkan forward with a logit row range matches the full head",
     auto g = locus::gguf::GgufFile::open(path);
     auto model = locus::model::TransformerModel::load(g);
     model.use_backend(*locus::backend::find_backend("vulkan"));
-    if (!locus::backend::vulkan_forward_supported(model)) {
-        // The head (about 215 MB) is past this device's storage-buffer
-        // limit (llvmpipe: 128 MiB), so the GPU forward declines it
-        // (i#1818); i#1845 keeps such a head on the GPU in row slices.
-        SKIP("the head passes this device's storage-buffer limit");
+    // The head (about 215 MB) passes llvmpipe's 128 MiB storage-buffer
+    // limit, but row slices keep it on the GPU (i#1845). Only a head
+    // whose one buffer also passes the allocation cap may decline.
+    const locus::backend::Mat& head = model.output_weight();
+    const std::uint64_t bound = locus::backend::vk::VulkanContext::bound_bytes(
+        locus::backend::mat_row_bytes(head) * head.rows);
+    const auto lim = locus::backend::vulkan_buffer_limits();
+    if (bound > lim.storage_range && bound > lim.max_alloc) {
+        SKIP("the head passes this device's storage-buffer and "
+             "allocation limits");
     }
+    REQUIRE(locus::backend::vulkan_forward_supported(model));
     const std::uint32_t V = model.hparams().n_vocab;
     require_rows_match(model, {128000, V});
     require_rows_match(model, {1000, 9000});

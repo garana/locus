@@ -349,9 +349,12 @@ bool gpu_weights_ok(const model::TransformerModel& m) {
             return false;
         }
     }
+    // A head past the limit (a 0.5 to 1B model's on llvmpipe) runs in
+    // row slices (i#1845); the layer weights above must fit whole.
+    const Mat& head = m.output_weight();
     return m.layer_end() != hp.n_layers ||
-           (matvec_kernel(m.output_weight()) != Kernel::kCount_ &&
-            gpu_weight_fits(m.output_weight()));
+           (matvec_kernel(head) != Kernel::kCount_ &&
+            (gpu_weight_fits(head) || gpu_weight_slices(head)));
 }
 
 KvGeom kv_geom(const kv::PagedKvCache& cache) {

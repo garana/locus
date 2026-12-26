@@ -565,6 +565,36 @@ class VulkanContext {
     }
 
     /**
+     * One buffer of a dispatch bound at (offset, range) instead of
+     * whole (i#1845): a weight past maxStorageBufferRange is bound in
+     * row slices, each within the limit.
+     */
+    struct BindSlice {
+        /** The buffer's index in the dispatch's list; ~0u: none, every
+         *  buffer is bound whole. */
+        std::uint32_t index = ~0u;
+        /** Bytes past the buffer's start: a multiple of
+         *  minStorageBufferOffsetAlignment. */
+        std::uint64_t offset = 0;
+        /** Bytes the binding covers: within the buffer's bound range
+         *  and max_storage_range(). */
+        std::uint64_t range = 0;
+    };
+
+    /**
+     * @returns The range a VK_WHOLE_SIZE binding of `b` covers: at least
+     *     bound_bytes of its asked size.
+     */
+    std::size_t bound_range(Buffer b) const;
+
+    /**
+     * @returns The device's maxMemoryAllocationSize: the largest buffer
+     *     create_buffer can make (1 GiB on V3D, 2 GiB on llvmpipe), so
+     *     the largest weight that row slices can keep on the GPU.
+     */
+    std::uint64_t max_alloc_bytes() const;
+
+    /**
      * @param bytes Buffer size.
      * @param kind What it holds, for the memory-by-kind metrics. A
      *     kWeights or kTable buffer on a discrete GPU is filled through
@@ -714,6 +744,20 @@ class VulkanContext {
                   std::span<const std::uint32_t> push,
                   std::uint32_t groups_x, std::uint32_t groups_y = 1,
                   std::uint32_t groups_z = 1);
+
+    /**
+     * Records one compute dispatch as above, with buffer slice.index
+     * bound at (slice.offset, slice.range) and the others whole
+     * (i#1845). The descriptor-set cache keys the slice, so a cached
+     * set never binds another slice.
+     *
+     * @throws std::runtime_error when the slice leaves its buffer,
+     *     passes max_storage_range(), or starts unaligned.
+     */
+    void dispatch(Kernel k, std::span<const Buffer> buffers,
+                  std::span<const std::uint32_t> push,
+                  const BindSlice& slice, std::uint32_t groups_x,
+                  std::uint32_t groups_y = 1, std::uint32_t groups_z = 1);
 
     /**
      * Timed batches (timestamps()) that also time their stages: 1 in

@@ -200,8 +200,10 @@ void make_state();
  * @returns Whether a buffer of `bytes`, bound whole, stays within the
  *     calling thread's device's storage-buffer limit (i#1818). A weight
  *     past it (a 0.5 to 1B model's output head on llvmpipe's 128 MiB)
- *     runs on the CPU: the per-op entries fall back and the GPU forwards
- *     decline the model. Before that device's State exists (the first
+ *     is bound in row slices where gpu_weight_slices allows (the per-op
+ *     entries, the head); elsewhere it runs on the CPU, and the GPU
+ *     forwards decline a model with such a layer weight (i#1845).
+ *     Before that device's State exists (the first
  *     matvec on a thread, a check at load), the State is made here: the
  *     caller is about to use it anyway, and the limit must be known.
  *     That only happens from a caller that holds no lock: the forwards
@@ -227,6 +229,87 @@ bool gpu_bytes_fit(std::uint64_t bytes) {
 /** @returns gpu_bytes_fit for w's whole buffer (true for no weight). */
 bool gpu_weight_fits(const Mat& w) {
     return w.rows == 0 || gpu_bytes_fit(weight_bytes(w));
+}
+
+/** Each device's maxMemoryAllocationSize, set with g_bind_limit by its
+ *  State (i#1845); 0 until that device's State exists. */
+std::atomic<std::uint64_t> g_alloc_limit[kMaxDevices] = {};
+
+/**
+ * Row slices (i#1845) start at a multiple of this many bytes. Vulkan
+ * caps minStorageBufferOffsetAlignment at 256, so every device takes
+ * the offset; and each byte keeps its address mod 256 inside the slice,
+ * so the shaders take the same aligned paths as on a whole binding.
+ */
+constexpr std::uint64_t kSliceAlign = 256;
+
+/**
+ * @returns The most rows of `row_bytes` that one slice binding holds
+ *     within `limit`: the rows, the lead below the aligned start (under
+ *     kSliceAlign) and the buffer slack; 0 when not one row fits.
+ */
+std::uint64_t slice_rows_max(std::uint64_t row_bytes, std::uint64_t limit) {
+    const std::uint64_t pad = VulkanContext::kBufferSlack + kSliceAlign;
+    return limit > pad && row_bytes > 0 ? (limit - pad) / row_bytes : 0;
+}
+
+/**
+ * @returns Whether w, past the calling thread's device's binding limit
+ *     (gpu_weight_fits is false), still runs on the GPU in row slices
+ *     (i#1845): its one buffer within the device's allocation cap, and
+ *     one row within a slice. False before that device's State exists:
+ *     gpu_weight_fits makes it, so ask that first.
+ */
+bool gpu_weight_slices(const Mat& w) {
+    const int d = current_device();
+    const std::uint64_t lim = g_bind_limit[d].load(std::memory_order_relaxed);
+    const std::uint64_t cap = g_alloc_limit[d].load(std::memory_order_relaxed);
+    const std::uint64_t bytes = weight_bytes(w);
+    return lim != 0 && w.rows != 0 && bytes != 0 &&
+           VulkanContext::bound_bytes(vk::gpu_alloc_bytes(
+               static_cast<std::size_t>(bytes))) <= cap &&
+           slice_rows_max(bytes / w.rows, lim) != 0;
+}
+
+/**
+ * Splits a weight's dispatch into row slices when its buffer wb, bound
+ * whole, passes the storage-buffer limit (i#1845). Rows [0, w.rows) of
+ * w start w_byte_off bytes into wb. A slice of n rows from row r0
+ * starts at its first byte rounded down to kSliceAlign, and is bound
+ * as buffer 0 for f(r0, n, slice, lead): lead is the bytes from the
+ * binding's start to row r0 (the kernel's w_off).
+ *
+ * @returns false, and f is not called, when wb fits whole.
+ * @throws std::runtime_error when not one row fits a slice.
+ */
+template <typename F>
+bool in_row_slices(const VulkanContext& ctx, const Mat& w,
+                   VulkanContext::Buffer wb, std::uint64_t w_byte_off,
+                   F&& f) {
+    const std::uint64_t lim = ctx.max_storage_range();
+    const std::uint64_t whole = ctx.bound_range(wb);
+    if (whole <= lim || w.rows == 0) {
+        return false;
+    }
+    const std::uint64_t rb = weight_bytes(w) / w.rows;
+    const std::uint64_t per = slice_rows_max(rb, lim);
+    if (per == 0) {
+        throw std::runtime_error(
+            "vulkan: one weight row passes the storage-buffer limit");
+    }
+    for (std::uint32_t r0 = 0; r0 < w.rows;) {
+        const auto n = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(per, w.rows - r0));
+        const std::uint64_t start = w_byte_off + std::uint64_t{r0} * rb;
+        const std::uint64_t off = start / kSliceAlign * kSliceAlign;
+        const std::uint64_t bytes = start - off + std::uint64_t{n} * rb;
+        const VulkanContext::BindSlice slice{
+            0, off,
+            std::min(bytes + VulkanContext::kBufferSlack, whole - off)};
+        f(r0, n, slice, start - off);
+        r0 += n;
+    }
+    return true;
 }
 
 /** Which device each KV pool (by host pointer) was allocated on, under
@@ -275,6 +358,7 @@ void report_states();
 
 State::State(int d) : ctx(d), device(d) {
     g_bind_limit[d].store(ctx.max_storage_range());
+    g_alloc_limit[d].store(ctx.max_alloc_bytes());
     pool.create = [this](std::size_t n) {
         return ctx.create_buffer(n, MemKind::kWeights);
     };
@@ -588,6 +672,26 @@ void rec_matvec(State& s, const Mat& w, VulkanContext::Buffer x,
     const VulkanContext::Buffer grid = s.grid_for(k);
     const VulkanContext::Buffer bufs[] = {wb, x, out, grid};
     const std::size_t nbuf = grid.impl != nullptr ? 4u : 3u;
+    // A weight past the binding limit: one dispatch per row slice, its
+    // rows written from their own output offset (i#1845).
+    if (in_row_slices(s.ctx, w, wb, w_byte_off,
+                      [&](std::uint32_t r0, std::uint32_t n,
+                          const VulkanContext::BindSlice& slice,
+                          std::uint64_t lead) {
+                          const std::uint32_t push[] = {
+                              n,
+                              w.cols,
+                              out_offset + r0,
+                              accumulate ? 1u : 0u,
+                              w_off_units(w, lead),
+                              x_off,
+                              fbits(scale)};
+                          const auto g = s.ctx.matvec_grid(k, n);
+                          s.ctx.dispatch(k, {bufs, nbuf}, push, slice, g[0],
+                                         1, g[1]);
+                      })) {
+        return;
+    }
     const std::uint32_t push[] = {w.rows,
                                   w.cols,
                                   out_offset,
@@ -905,29 +1009,37 @@ Kernel q8n_variant(const VulkanContext& ctx, Kernel k, std::uint32_t n) {
     return k;
 }
 
+namespace {
+
 /**
- * Records out[t] (+)= scale * W x[t] for every token row t (and
- * batch b) in one matmul dispatch, reading each weight tile once per
- * kMatmulToks tokens. Weight types without a matmul kernel fall back
- * to one matvec per (batch, token): correct, just not amortized.
- *
- * A grid under kMinGroups workgroups (few weight rows, e.g. MLA's
- * kv_a, or a short chunk) splits the K range over more of them, as
- * rec_paged_matmul does, when the output is one tight plane (single
- * batch, out_off 0, rows apart) that sum_splits can add up.
+ * @returns The short-batch kernel rec_matmul takes for w and r, or
+ *     kCount_ when it takes a matmul tile (or the per-token matvecs).
  */
-void rec_matmul(State& s, const Mat& w, VulkanContext::Buffer wb,
-                VulkanContext::Buffer x, VulkanContext::Buffer out,
-                const MatmulRows& r, bool accumulate,
-                std::uint64_t w_byte_off, float scale) {
+Kernel matmul_small(const State& s, const Mat& w, const MatmulRows& r) {
+    const Kernel small =
+        q8n_variant(s.ctx, small_batch_kernel(w, r.n_tok), r.n_tok);
+    return r.n_tok <= kSmallBatch && r.div == 1 && r.w_bdiv == 1
+               ? small
+               : Kernel::kCount_;
+}
+
+/**
+ * rec_matmul with w bound as `slice` (BindSlice: ~0u index for whole),
+ * w_byte_off then counted from the slice's start (i#1845). With a slice,
+ * w has a short-batch kernel or a matmul tile (matmul_small,
+ * matmul_kernel): the per-token matvecs bind wb themselves.
+ */
+void rec_matmul_bound(State& s, const Mat& w, VulkanContext::Buffer wb,
+                      VulkanContext::Buffer x, VulkanContext::Buffer out,
+                      const MatmulRows& r, bool accumulate,
+                      std::uint64_t w_byte_off, float scale,
+                      const VulkanContext::BindSlice& slice) {
     // A short batch (a speculative verify, a tiny chunk, the CFG pair of
     // vulkan_forward_multi): one weight read for all its tokens
     // (matvec_*_n, bandwidth-bound) instead of a mostly-padding matmul
     // tile.
-    const Kernel small =
-        q8n_variant(s.ctx, small_batch_kernel(w, r.n_tok), r.n_tok);
-    if (small != Kernel::kCount_ && r.n_tok <= kSmallBatch && r.div == 1 &&
-        r.w_bdiv == 1) {
+    const Kernel small = matmul_small(s, w, r);
+    if (small != Kernel::kCount_) {
         const VulkanContext::Buffer bufs[] = {wb, x, out};
         const std::uint32_t push[] = {w.rows,
                                       w.cols,
@@ -942,7 +1054,8 @@ void rec_matmul(State& s, const Mat& w, VulkanContext::Buffer wb,
                                       w_off_units(w, r.w_bstride_bytes),
                                       r.x_bstride,
                                       r.out_bstride};
-        dispatch_rows(s.ctx, small, bufs, push, w.rows, r.n_batch);
+        const auto g = s.ctx.matvec_grid(small, w.rows);
+        s.ctx.dispatch(small, bufs, push, slice, g[0], r.n_batch, g[1]);
         return;
     }
     const Kernel k = matmul_kernel(w);
@@ -1005,7 +1118,7 @@ void rec_matmul(State& s, const Mat& w, VulkanContext::Buffer wb,
                                   plane,
                                   r.x_inner,
                                   r.out_inner};
-    s.ctx.dispatch(staged(s, k), bufs, push, row_tiles,
+    s.ctx.dispatch(staged(s, k), bufs, push, slice, row_tiles,
                    tiles * r.n_batch * k_splits);
     if (k_splits > 1) {
         const VulkanContext::Buffer sbufs[] = {dst, out};
@@ -1014,6 +1127,52 @@ void rec_matmul(State& s, const Mat& w, VulkanContext::Buffer wb,
         s.ctx.dispatch(Kernel::kSumSplits, sbufs, spush,
                        (plane + 255) / 256);
     }
+}
+
+}  // namespace
+
+/**
+ * Records out[t] (+)= scale * W x[t] for every token row t (and
+ * batch b) in one matmul dispatch, reading each weight tile once per
+ * kMatmulToks tokens. Weight types without a matmul kernel fall back
+ * to one matvec per (batch, token): correct, just not amortized.
+ *
+ * A grid under kMinGroups workgroups (few weight rows, e.g. MLA's
+ * kv_a, or a short chunk) splits the K range over more of them, as
+ * rec_paged_matmul does, when the output is one tight plane (single
+ * batch, out_off 0, rows apart) that sum_splits can add up.
+ */
+void rec_matmul(State& s, const Mat& w, VulkanContext::Buffer wb,
+                VulkanContext::Buffer x, VulkanContext::Buffer out,
+                const MatmulRows& r, bool accumulate,
+                std::uint64_t w_byte_off, float scale) {
+    // A weight past the binding limit (i#1845): one short-batch or tile
+    // dispatch per row slice, its rows written from their own output
+    // offset. The per-token matvecs (no such kernel) slice in
+    // rec_matvec.
+    if (matmul_small(s, w, r) != Kernel::kCount_ ||
+        matmul_kernel(w) != Kernel::kCount_) {
+        const auto one = [&](std::uint32_t r0, std::uint32_t n,
+                             const VulkanContext::BindSlice& slice,
+                             std::uint64_t lead) {
+            if (r.n_batch != 1) {
+                // A batch stride would leave the slice: no caller has
+                // such a weight past the limit.
+                throw std::runtime_error(
+                    "vulkan: a batched matmul weight passes the "
+                    "storage-buffer limit");
+            }
+            MatmulRows rs = r;
+            rs.out_off += r0;
+            rec_matmul_bound(s, mat_rows(w, r0, n), wb, x, out, rs,
+                             accumulate, lead, scale, slice);
+        };
+        if (in_row_slices(s.ctx, w, wb, w_byte_off, one)) {
+            return;
+        }
+    }
+    rec_matmul_bound(s, w, wb, x, out, r, accumulate, w_byte_off, scale,
+                     VulkanContext::BindSlice{});
 }
 
 /**
@@ -1895,6 +2054,12 @@ void vulkan_set_max_storage_range_for_test(std::uint64_t bytes) {
     g_bind_limit[s.device].store(s.ctx.max_storage_range());  // the weights
 }
 
+VulkanBufferLimits vulkan_buffer_limits() {
+    std::lock_guard lk(state_mu());
+    const State& s = state();
+    return {s.ctx.max_storage_range(), s.ctx.max_alloc_bytes()};
+}
+
 void vulkan_rebuild_state_for_test(std::uint32_t row_groups_z) {
     std::lock_guard lk(state_mu());
     VulkanContext::set_row_groups_z_for_test(row_groups_z);
@@ -1933,20 +2098,16 @@ double run_matvec(const Mat& w, std::span<const float> x,
                   std::span<float> out, std::uint32_t reps) {
     std::lock_guard lk(state_mu());
     State& s = state();
-    const Kernel k = matvec_kernel(w);
     auto wb = s.upload_w(w);
     s.grow(s.x, s.x_n, x.size());
     s.grow(s.xb, s.xb_n, out.size());
     s.ctx.write_buffer(s.x, std::as_bytes(x));
-    const VulkanContext::Buffer grid = s.grid_for(k);
+    s.grid_for(matvec_kernel(w));  // made before the batch, as before
     s.ctx.begin_batch();
     State::BatchScope batch_scope{s};
-    const VulkanContext::Buffer bufs[] = {wb, s.x, s.xb, grid};
-    const std::size_t nbuf = grid.impl != nullptr ? 4u : 3u;
-    const std::uint32_t push[] = {w.rows, w.cols, 0, 0, 0, 0,
-                                  fbits(1.0f)};
     for (std::uint32_t i = 0; i < reps; ++i) {
-        dispatch_rows(s.ctx, k, {bufs, nbuf}, push, w.rows);
+        // One dispatch, or one per row slice past the limit (i#1845).
+        rec_matvec(s, w, s.x, s.xb, 0, false, 0, 0, 1.0f, &wb);
     }
     const auto t0 = std::chrono::steady_clock::now();
     s.end_batch();
@@ -1966,7 +2127,9 @@ void matvec_vulkan(const Mat& w, std::span<const float> x,
         matvec(w, x, out);  // no shader for this weight type
         return;
     }
-    if (!gpu_weight_fits(w)) {
+    if (!gpu_weight_fits(w) && !gpu_weight_slices(w)) {
+        // Past the binding limit, and too large to allocate or a row
+        // too wide to bind in slices (i#1845).
         static Fallback& f = fallback("vulkan", "cpu",
                                       "weight past the storage-buffer limit");
         f.add();
@@ -1995,8 +2158,9 @@ void matvec_batch_vulkan(const Mat& w, std::span<const float> x,
     }
     if ((matmul_kernel(w) == Kernel::kCount_ &&
          matvec_kernel(w) == Kernel::kCount_) ||
-        !gpu_weight_fits(w)) {
-        // No shader for this type, or a weight past the binding limit.
+        (!gpu_weight_fits(w) && !gpu_weight_slices(w))) {
+        // No shader for this type, or a weight past the binding limit
+        // that row slices cannot keep on the GPU (i#1845).
         matvec_batch_scalar(w, x, out, n);
         return;
     }
@@ -2023,8 +2187,9 @@ void vulkan_linear_tokens(const Mat& w, std::span<const float> x,
     }
     if ((matmul_kernel(w) == Kernel::kCount_ &&
          matvec_kernel(w) == Kernel::kCount_) ||
-        !gpu_weight_fits(w)) {
-        // No shader for this type, or a weight past the binding limit.
+        (!gpu_weight_fits(w) && !gpu_weight_slices(w))) {
+        // No shader for this type, or a weight past the binding limit
+        // that row slices cannot keep on the GPU (i#1845).
         for (std::size_t t = 0; t < n; ++t) {
             matvec(w, x.subspan(t * cols, cols), out.subspan(t * rows, rows));
         }

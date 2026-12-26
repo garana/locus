@@ -40,6 +40,7 @@ inline std::uint32_t fbits(float v) {
 std::size_t weight_bytes(const Mat& w);
 bool gpu_bytes_fit(std::uint64_t bytes);
 bool gpu_weight_fits(const Mat& w);
+bool gpu_weight_slices(const Mat& w);
 Kernel matvec_kernel(const Mat& w);
 Kernel batched_kernel(const Mat& w);
 std::uint32_t w_off_units(const Mat& w, std::uint64_t bytes);

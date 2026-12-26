@@ -651,6 +651,24 @@ void vulkan_set_max_groups_for_test(std::uint32_t x, std::uint32_t y,
  * (i#1673).
  */
 void vulkan_set_max_storage_range_for_test(std::uint64_t bytes);
+
+/** The buffer limits of the calling thread's Vulkan device (i#1845). */
+struct VulkanBufferLimits {
+    /** maxStorageBufferRange, or the lower test limit: the most bytes
+     *  one binding covers. */
+    std::uint64_t storage_range = 0;
+    /** maxMemoryAllocationSize: the largest buffer. A weight past
+     *  storage_range runs on the GPU in row slices while its buffer
+     *  stays within this. */
+    std::uint64_t max_alloc = 0;
+};
+
+/**
+ * @returns The calling thread's device's buffer limits (its State is
+ *     made if needed), so a test can tell a decline the limits call for
+ *     from a wrong one.
+ */
+VulkanBufferLimits vulkan_buffer_limits();
 /**
  * Drops the calling thread's Vulkan state (its context, pipelines and
  * cached weights) and sets the matvec z slice size the next state's
