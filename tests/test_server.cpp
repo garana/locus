@@ -1154,6 +1154,132 @@ TEST_CASE("sampling numbers past the float range are a 400",
     }
 }
 
+namespace {
+
+/**
+ * Joins the text deltas of an SSE body: chat's delta.content, Messages'
+ * content_block_delta text, Responses' output_text.delta.
+ * @param sse The body.
+ * @param pieces Set to each delta's text, in order.
+ * @returns The deltas joined.
+ */
+std::string sse_text(const std::string& sse,
+                     std::vector<std::string>& pieces) {
+    std::string joined;
+    const std::string dp = "data: ";
+    for (std::size_t at = 0;
+         (at = sse.find(dp, at)) != std::string::npos;) {
+        const std::size_t nl = sse.find("\n\n", at);
+        const std::string line = sse.substr(at + dp.size(),
+                                            nl - at - dp.size());
+        at = nl + 2;
+        if (line == "[DONE]") {
+            continue;
+        }
+        const json e = json::parse(line);
+        std::string piece;
+        if (e.contains("choices")) {
+            const json& d = e["choices"][0].value("delta", json::object());
+            if (d.contains("content") && d["content"].is_string()) {
+                piece = d["content"];
+            }
+        } else if (e.value("type", "") == "content_block_delta") {
+            piece = e["delta"].value("text", "");
+        } else if (e.value("type", "") == "response.output_text.delta") {
+            piece = e.value("delta", "");
+        } else {
+            continue;
+        }
+        if (!piece.empty()) {
+            pieces.push_back(piece);
+            joined += piece;
+        }
+    }
+    return joined;
+}
+
+}  // namespace
+
+// i#1744: a character the model emits as several byte tokens streams
+// whole on chat, Messages and Responses, as the non-streamed text has
+// it. stories260K has no token for the CJK character, so the grammar
+// makes it emit three byte tokens (an SPM byte fallback).
+TEST_CASE("streamed text keeps a character split across tokens",
+          "[server][e2e]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    TestServer ts(model, tok);
+    httplib::Client client("127.0.0.1", ts.port);
+    const std::string kChar = "\xE4\xB8\xAD";        // U+4E2D
+    const std::string kReplacement = "\xEF\xBF\xBD";  // U+FFFD
+
+    /** One request in each API's shape, the grammar as its format. */
+    const auto post = [&](const std::string& api, const std::string& gbnf,
+                          int max_tokens, bool stream) {
+        const json f{{"type", "grammar"}, {"grammar", gbnf}};
+        const json msgs =
+            json::array({{{"role", "user"}, {"content", "Say it."}}});
+        json req;
+        std::string path;
+        if (api == "chat") {
+            path = "/v1/chat/completions";
+            req = {{"messages", msgs},
+                   {"max_tokens", max_tokens},
+                   {"response_format", f}};
+        } else if (api == "messages") {
+            path = "/v1/messages";
+            req = {{"messages", msgs},
+                   {"max_tokens", max_tokens},
+                   {"output_config", {{"format", f}}}};
+        } else {
+            path = "/v1/responses";
+            req = {{"input", "Say it."},
+                   {"max_output_tokens", max_tokens},
+                   {"text", {{"format", f}}}};
+        }
+        req["stream"] = stream;
+        auto res = client.Post(path, req.dump(), "application/json");
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return res->body;
+    };
+
+    for (const std::string api : {"chat", "messages", "responses"}) {
+        INFO("api " << api);
+        DYNAMIC_SECTION("a whole character arrives in one delta: " << api) {
+            const std::string gbnf = "root ::= \"a" + kChar + "b\"";
+            // The non-streamed reply has the text; its usage shows the
+            // character took several tokens.
+            const json full = json::parse(post(api, gbnf, 16, false));
+            if (api == "chat") {
+                REQUIRE(full["choices"][0]["message"]["content"] ==
+                        "a" + kChar + "b");
+                REQUIRE(full["usage"]["completion_tokens"].get<int>() >= 5);
+            }
+            std::vector<std::string> pieces;
+            const std::string text = sse_text(post(api, gbnf, 16, true),
+                                              pieces);
+            CHECK(text == "a" + kChar + "b");
+            for (const auto& p : pieces) {
+                CHECK(p.find(kReplacement) == std::string::npos);
+            }
+        }
+        DYNAMIC_SECTION("a stream that ends inside a character: " << api) {
+            // Two of the character's three bytes, then max_tokens: the
+            // end flushes them, which the JSON dump turns into exactly
+            // one U+FFFD; no text is dropped.
+            std::vector<std::string> pieces;
+            const std::string text = sse_text(
+                post(api, "root ::= \"" + kChar + "\"", 2, true), pieces);
+            CHECK(text == kReplacement);
+        }
+    }
+}
+
 TEST_CASE("embeddings endpoint returns normalized vectors",
           "[server][e2e]") {
     if (!std::filesystem::exists(model_path())) {

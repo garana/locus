@@ -76,6 +76,7 @@
 #include "locus/sys/features.hpp"
 #include "locus/sys/helper_spawn.hpp"
 #include "locus/sys/meminfo.hpp"
+#include "locus/tok/utf8_carry.hpp"
 #include "locus/sys/perf_counters.hpp"
 #include "locus/video/jobs.hpp"
 
@@ -3574,12 +3575,30 @@ void OpenAiServer::install_routes() {
         // streaming agent (Copilot CLI, etc.) never sees raw tool
         // JSON as content.
         auto state = std::make_shared<std::size_t>(0);
+        // Holds a character split across tokens (i#1744).
+        auto carry = std::make_shared<tok::Utf8Carry>();
         auto tools_sp =
             std::make_shared<std::vector<ToolSpec>>(std::move(tools));
         const bool buffer_tools = chat && !tools_sp->empty();
         gr.step =
-            [this, id, chat, rid, sse_object, state, tools_sp,
+            [this, id, chat, rid, sse_object, state, carry, tools_sp,
              buffer_tools](const EngineLoop::View& v, std::string& payload) {
+                const auto emit = [&](const std::string& piece) {
+                    if (piece.empty()) {
+                        return;
+                    }
+                    json delta = chat ? json{{"index", 0},
+                                             {"delta",
+                                              {{"content", piece}}}}
+                                      : json{{"index", 0},
+                                             {"text", piece}};
+                    json chunk{{"id", rid},
+                               {"object", sse_object},
+                               {"choices", json::array({delta})}};
+                    payload += "data: " +
+                               chunk.dump(-1, ' ', false, kLossy) +
+                               "\n\n";
+                };
                 if (!buffer_tools) {
                     for (std::size_t i = *state;
                          i < v.generated.size(); ++i) {
@@ -3587,21 +3606,11 @@ void OpenAiServer::install_routes() {
                         if (t == tok_.eos_id()) {
                             continue;
                         }
-                        const std::string piece =
-                            tok_.decode({&t, 1});
-                        json delta =
-                            chat ? json{{"index", 0},
-                                        {"delta",
-                                         {{"content", piece}}}}
-                                 : json{{"index", 0},
-                                        {"text", piece}};
-                        json chunk{{"id", rid},
-                                   {"object", sse_object},
-                                   {"choices",
-                                    json::array({delta})}};
-                        payload += "data: " +
-                                   chunk.dump(-1, ' ', false, kLossy) +
-                                   "\n\n";
+                        emit(carry->push(tok_.decode({&t, 1})));
+                    }
+                    // Any end (a cancel too) sends what is held.
+                    if (engine::is_terminal(v.status)) {
+                        emit(carry->flush());
                     }
                 }
                 *state = v.generated.size();
@@ -3881,6 +3890,8 @@ void OpenAiServer::install_routes() {
         struct St {
             std::size_t emitted = 0;
             bool started = false;
+            // Holds a character split across tokens (i#1744).
+            tok::Utf8Carry carry;
         };
         auto st = std::make_shared<St>();
         auto tools_sp =
@@ -3922,11 +3933,9 @@ void OpenAiServer::install_routes() {
                     st->started = true;
                 }
                 if (!buffer_tools) {
-                    for (std::size_t i = st->emitted;
-                         i < v.generated.size(); ++i) {
-                        const tok::TokenId t = v.generated[i];
-                        if (t == tok_.eos_id()) {
-                            continue;
+                    const auto emit = [&](const std::string& text) {
+                        if (text.empty()) {
+                            return;
                         }
                         payload +=
                             "event: content_block_delta\ndata: " +
@@ -3934,9 +3943,21 @@ void OpenAiServer::install_routes() {
                                  {"index", 0},
                                  {"delta",
                                   {{"type", "text_delta"},
-                                   {"text", tok_.decode({&t, 1})}}}}
+                                   {"text", text}}}}
                                 .dump(-1, ' ', false, kLossy) +
                             "\n\n";
+                    };
+                    for (std::size_t i = st->emitted;
+                         i < v.generated.size(); ++i) {
+                        const tok::TokenId t = v.generated[i];
+                        if (t == tok_.eos_id()) {
+                            continue;
+                        }
+                        emit(st->carry.push(tok_.decode({&t, 1})));
+                    }
+                    // Any end (a cancel too) sends what is held.
+                    if (engine::is_terminal(v.status)) {
+                        emit(st->carry.flush());
                     }
                 }
                 st->emitted = v.generated.size();
@@ -5511,6 +5532,8 @@ void OpenAiServer::install_routes() {
             std::size_t seen = 0;
             bool begun = false;
             bool opened = false;
+            // Holds a character split across tokens (i#1744).
+            tok::Utf8Carry carry;
         };
         auto st = std::make_shared<St>();
         gr.step = [this, r, rq_sp, settle, st](const EngineLoop::View& v,
@@ -5528,7 +5551,15 @@ void OpenAiServer::install_routes() {
                         payload += st->sse.message_open(*r);
                         st->opened = true;
                     }
-                    payload += st->sse.text_delta(*r, tok_.decode({&t, 1}));
+                    const std::string text =
+                        st->carry.push(tok_.decode({&t, 1}));
+                    if (!text.empty()) {
+                        payload += st->sse.text_delta(*r, text);
+                    }
+                }
+                // Any end (a cancel too) sends what is held.
+                if (engine::is_terminal(v.status) && !st->carry.empty()) {
+                    payload += st->sse.text_delta(*r, st->carry.flush());
                 }
             }
             st->seen = v.generated.size();
