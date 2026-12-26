@@ -134,8 +134,7 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
     const std::uint32_t ff = hp.n_ff;
     const std::uint32_t kv_dim = geom.kv_dim;
     const std::uint32_t q_dim = H * hd;
-    const std::uint32_t layer_stride = geom.block_tokens * kv_dim * 2;
-    const std::uint32_t block_stride = geom.n_layers * layer_stride;
+    const KvGeom kg = kv_geom(cache);
     const std::uint32_t group =
         hp.n_kv_heads > 0 ? H / hp.n_kv_heads : 1;
     const std::uint32_t n_rows = row_end - row_begin;
@@ -230,7 +229,7 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
     State::BatchScope batch_scope{s};
     for (std::uint32_t l = layer_begin; l < layer_end; ++l) {
         const auto& lay = m.layers()[l];
-        const std::uint32_t rel = l - geom.layer_base;  // cache's index
+        const std::uint32_t rel = kg.rel(l);  // cache's index
         norm_rows(lay.attn_norm, bx, bxb);
         mark(s, metrics::Stage::kNorm);
         if (qkv_cat) {
@@ -308,31 +307,24 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
                     fbits(1.0f),   0,  0};
                 s.ctx.dispatch(rope_k, bufs, push, hp.n_kv_heads);
             }
-            {
-                // This sequence's K and V rows into its own block,
-                // through its own table.
-                const VulkanContext::Buffer bufs[] = {bk, pool,
-                                                      s.mtable[i]};
-                const std::uint32_t push[] = {
-                    kv_dim,       pos,        geom.block_tokens,
-                    block_stride, kv_dim,     rel * layer_stride,
-                    k_at,         kv_dim,     v_from_k,
-                    layer_stride / 2};
-                s.ctx.dispatch(Kernel::kKvScatter, bufs, push, 1, 1, 2);
-            }
+            // This sequence's K and V rows into its own block, through
+            // its own table (a float pool: multi declines the others).
+            rec_kv_store(s, kg, pool, s.mtable[i], rel, pos, 1,
+                         KvSrc{bk, kv_dim, k_at, kv_dim, v_from_k},
+                         KvPlane::kKV);
             // Sequence 0's q and output rows sit at offset 0 of the
             // batch planes, so its attention reads and writes them in
             // place; the others go through the scratch rows (copies
             // only, so the math is the same either way).
             const PagedPool pp{pool, s.mtable[i], geom.block_tokens,
-                               block_stride, kv_dim, false};
+                               kg.block_stride, kv_dim, false};
             if (i == 0) {
                 rec_attn_gqa(s, pp, bq, s.att, batt, 1, pos, H, group, hd,
-                             q_dim, rel * layer_stride, layer_stride / 2);
+                             q_dim, kg.layer_off(rel), kg.v_plane());
             } else {
                 copy(bq, q_at, s.q, 0, q_dim);
                 rec_attn_gqa(s, pp, s.q, s.att, s.attout, 1, pos, H, group,
-                             hd, q_dim, rel * layer_stride, layer_stride / 2);
+                             hd, q_dim, kg.layer_off(rel), kg.v_plane());
                 copy(s.attout, 0, batt, i * q_dim, q_dim);
             }
         }
