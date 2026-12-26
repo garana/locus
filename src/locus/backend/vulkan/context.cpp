@@ -1049,6 +1049,10 @@ struct VulkanContext::Impl {
     struct SetKey {
         int kernel;
         std::array<VkBuffer, kMaxBufs> bufs;
+        /** The buffer bound as a slice (BindSlice, i#1845): ~0u for
+         *  none. A slice of one buffer must not hit another's set. */
+        std::uint32_t slice_index = ~0u;
+        VkDeviceSize slice_off = 0, slice_range = 0;
         bool operator==(const SetKey&) const = default;
     };
     struct SetKeyHash {
@@ -1057,7 +1061,9 @@ struct VulkanContext::Impl {
             for (VkBuffer b : k.bufs) {
                 h = h * 1000003u ^ std::hash<const void*>{}(b);
             }
-            return h;
+            h = h * 1000003u ^ k.slice_index;
+            h = h * 1000003u ^ static_cast<std::size_t>(k.slice_off);
+            return h * 1000003u ^ static_cast<std::size_t>(k.slice_range);
         }
     };
     std::unordered_map<SetKey, VkDescriptorSet, SetKeyHash> sets;
@@ -1218,6 +1224,9 @@ struct VulkanContext::Impl {
     /** The limit vulkan_alloc_kv checks: dev_storage_range, or lower
      *  in a test (i#1673). */
     std::uint64_t max_storage_range = std::uint64_t{1} << 27;
+    /** Device maxMemoryAllocationSize (Vulkan 1.1), read at init; the
+     *  storage range until then (i#1845). */
+    std::uint64_t max_alloc = std::uint64_t{1} << 27;
     /** The matvec shaders' ROW_GROUPS_Z (i#1770): min(32768, the x
      *  limit), or the test value, fixed when the pipelines are built. */
     std::uint32_t row_groups_z = 32768;
@@ -1716,6 +1725,19 @@ struct VulkanContext::Impl {
             max_groups = dev_groups;
             dev_storage_range = pp.limits.maxStorageBufferRange;
             max_storage_range = dev_storage_range;
+            // Without Vulkan 1.1, no weight past the storage range is
+            // made (the storage range stands for the allocation cap).
+            max_alloc = dev_storage_range;
+            if (pp.apiVersion >= VK_API_VERSION_1_1) {
+                VkPhysicalDeviceMaintenance3Properties m3{};
+                m3.sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+                VkPhysicalDeviceProperties2 p2{};
+                p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                p2.pNext = &m3;
+                vkGetPhysicalDeviceProperties2(phys, &p2);
+                max_alloc = m3.maxMemoryAllocationSize;
+            }
             const std::uint32_t rgz = g_row_groups_z_for_test.load();
             row_groups_z =
                 std::min(rgz != 0 ? rgz : 32768u, dev_groups[0]);
@@ -2713,8 +2735,16 @@ bool VulkanContext::staging_failed(Buffer b) const {
 }
 
 std::size_t VulkanContext::bound_range_for_test(Buffer b) const {
+    return bound_range(b);
+}
+
+std::size_t VulkanContext::bound_range(Buffer b) const {
     return static_cast<std::size_t>(
         static_cast<const Impl::HostBuffer*>(b.impl)->range);
+}
+
+std::uint64_t VulkanContext::max_alloc_bytes() const {
+    return impl_->max_alloc;
 }
 
 bool VulkanContext::cpu_device() const {
@@ -2878,6 +2908,16 @@ void VulkanContext::dispatch(Kernel k,
                              std::uint32_t groups_x,
                              std::uint32_t groups_y,
                              std::uint32_t groups_z) {
+    dispatch(k, buffers, push, BindSlice{}, groups_x, groups_y, groups_z);
+}
+
+void VulkanContext::dispatch(Kernel k,
+                             std::span<const Buffer> buffers,
+                             std::span<const std::uint32_t> push,
+                             const BindSlice& slice,
+                             std::uint32_t groups_x,
+                             std::uint32_t groups_y,
+                             std::uint32_t groups_z) {
     Impl& im = *impl_;
     const Impl::Pipe& p = im.pipes[static_cast<int>(k)];
     const KernelDesc& kd = kernel_desc(k);
@@ -2910,9 +2950,30 @@ void VulkanContext::dispatch(Kernel k,
         im.record_staged();
     }
 
-    Impl::SetKey key{static_cast<int>(k), {}};
+    Impl::SetKey key{static_cast<int>(k), {}, ~0u, 0, 0};
     for (std::size_t i = 0; i < buffers.size(); ++i) {
         key.bufs[i] = static_cast<Impl::HostBuffer*>(buffers[i].impl)->buf;
+    }
+    if (slice.index != ~0u) {
+        // A row slice of a weight past the limit (i#1845): within its
+        // buffer and the limit, at an offset a descriptor may take.
+        const Impl::HostBuffer* hb =
+            slice.index < buffers.size()
+                ? static_cast<const Impl::HostBuffer*>(
+                      buffers[slice.index].impl)
+                : nullptr;
+        if (hb == nullptr || slice.range == 0 ||
+            slice.offset > hb->range ||
+            slice.range > hb->range - slice.offset ||
+            slice.range > im.max_storage_range ||
+            (im.storage_align != 0 &&
+             (hb->desc_off + slice.offset) % im.storage_align != 0)) {
+            throw std::runtime_error(std::string("vulkan: kernel ") +
+                                     kd.name + ": bad buffer slice");
+        }
+        key.slice_index = slice.index;
+        key.slice_off = slice.offset;
+        key.slice_range = slice.range;
     }
     VkDescriptorSet ds;
     if (auto it = im.sets.find(key); it != im.sets.end()) {
@@ -2926,6 +2987,10 @@ void VulkanContext::dispatch(Kernel k,
                         static_cast<Impl::HostBuffer*>(buffers[i].impl)
                             ->desc_off,
                         VK_WHOLE_SIZE};
+            if (i == key.slice_index) {
+                infos[i].offset += key.slice_off;
+                infos[i].range = key.slice_range;
+            }
             writes[i] = {};
             writes[i].sType =
                 VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -3448,6 +3513,8 @@ bool VulkanContext::staging_failed(Buffer) const { no_kernels(); }
 std::size_t VulkanContext::bound_range_for_test(Buffer) const {
     no_kernels();
 }
+std::size_t VulkanContext::bound_range(Buffer) const { no_kernels(); }
+std::uint64_t VulkanContext::max_alloc_bytes() const { no_kernels(); }
 bool VulkanContext::cpu_device() const { no_kernels(); }
 void VulkanContext::fail_staging_for_test(int) { no_kernels(); }
 void VulkanContext::set_stage_cap_for_test(std::size_t) { no_kernels(); }
@@ -3473,6 +3540,12 @@ void VulkanContext::abandon_batch() { no_kernels(); }
 void VulkanContext::dispatch(Kernel, std::span<const Buffer>,
                              std::span<const std::uint32_t>,
                              std::uint32_t, std::uint32_t,
+                             std::uint32_t) {
+    no_kernels();
+}
+void VulkanContext::dispatch(Kernel, std::span<const Buffer>,
+                             std::span<const std::uint32_t>,
+                             const BindSlice&, std::uint32_t, std::uint32_t,
                              std::uint32_t) {
     no_kernels();
 }

@@ -6,8 +6,10 @@
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "locus/backend/cpu_ops.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
+#include "locus/backend/vulkan/context.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/model/transformer.hpp"
 #include "locus/model/transformer_vulkan.hpp"
@@ -295,12 +297,18 @@ TEST_CASE("a qwen2 multi pass matches its sequences' single passes",
     auto model = TransformerModel::load(g);
     model.use_backend(*locus::backend::find_backend("vulkan"));
     REQUIRE(model.layers()[0].has_qkv_bias());
-    if (!locus::backend::vulkan_forward_supported(model)) {
-        // The head (about 145 MB) is past this device's storage-buffer
-        // limit (llvmpipe: 128 MiB), so the GPU forwards decline it
-        // (i#1818); i#1845 keeps such a head on the GPU in row slices.
-        SKIP("the head passes this device's storage-buffer limit");
+    // The head (about 145 MB) passes llvmpipe's 128 MiB storage-buffer
+    // limit, but row slices keep it on the GPU (i#1845). Only a head
+    // whose one buffer also passes the allocation cap may decline.
+    const locus::backend::Mat& head = model.output_weight();
+    const std::uint64_t bound = locus::backend::vk::VulkanContext::bound_bytes(
+        locus::backend::mat_row_bytes(head) * head.rows);
+    const auto lim = locus::backend::vulkan_buffer_limits();
+    if (bound > lim.storage_range && bound > lim.max_alloc) {
+        SKIP("the head passes this device's storage-buffer and "
+             "allocation limits");
     }
+    REQUIRE(locus::backend::vulkan_forward_supported(model));
     const std::uint32_t E = model.hparams().n_embd;
     const std::uint32_t V = model.hparams().n_vocab;
     constexpr std::uint32_t n = 3;
