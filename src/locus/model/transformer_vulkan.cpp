@@ -480,6 +480,71 @@ void rec_attn_mla_layer(State& s, const KvGeom& g, const PagedPool& pp,
                  g.layer_off(rel), hp.kq_scale);
 }
 
+void rec_norm_rows(State& s, std::span<const float> w,
+                   VulkanContext::Buffer in, VulkanContext::Buffer out,
+                   std::uint32_t eps_bits, const NormRows& r) {
+    const VulkanContext::Buffer bufs[] = {
+        in, s.upload(w.data(), w.size() * 4), out};
+    const std::uint32_t push[] = {r.width,  eps_bits,    r.out_off,
+                                  r.in_off, r.in_stride, r.out_stride};
+    s.ctx.dispatch(Kernel::kRmsNormB, bufs, push, 1, r.rows);
+}
+
+void rec_bias_rows(State& s, std::span<const float> b,
+                   VulkanContext::Buffer o, std::uint32_t dim,
+                   std::uint32_t n, std::uint32_t off, std::uint32_t stride) {
+    const VulkanContext::Buffer bufs[] = {s.upload(b.data(), b.size() * 4),
+                                          o};
+    const std::uint32_t push[] = {dim, n, off, stride, 0};
+    s.ctx.dispatch(Kernel::kBiasRows, bufs, push,
+                   stride_groups(s.ctx,
+                                 (std::uint64_t{n} * dim + 255) / 256));
+}
+
+YarnBits yarn_bits(const model::Hparams& hp, bool mla) {
+    float corr_lo = 0.0f, corr_hi = 0.0f;
+    if (mla) {
+        yarn_corr_range(hp.qk_rope_dim, hp.rope_freq_base, hp.yarn,
+                        corr_lo, corr_hi);
+    }
+    return {fbits(hp.yarn.freq_scale), fbits(corr_lo), fbits(corr_hi)};
+}
+
+LayerRope layer_rope(const model::Hparams& hp, std::uint32_t l) {
+    // Sliding-window archs (kolibri1; hp.swa_layers): a sliding layer
+    // ropes at rope_freq_base_swa, a global layer does not rope.
+    const bool swa_l = hp.swa_window > 0 && hp.swa_layers[l];
+    LayerRope r;
+    r.on = !(hp.swa_window > 0 && !swa_l);
+    r.base_bits =
+        fbits(swa_l ? hp.rope_freq_base_swa : hp.rope_freq_base);
+    return r;
+}
+
+void rec_rope(State& s, bool neox, VulkanContext::Buffer buf,
+              VulkanContext::Buffer divisors, const RopeSpec& r,
+              std::uint32_t pos) {
+    const VulkanContext::Buffer bufs[] = {buf, divisors};
+    const std::uint32_t push[] = {r.heads,     r.dim,       pos,
+                                  r.off,       r.stride,    r.base_bits,
+                                  r.yarn.fs,   r.yarn.lo,   r.yarn.hi};
+    s.ctx.dispatch(neox ? Kernel::kRopeNeox : Kernel::kRope, bufs, push,
+                   r.heads);
+}
+
+void rec_rope_rows(State& s, bool neox, VulkanContext::Buffer buf,
+                   VulkanContext::Buffer divisors, const RopeSpec& r,
+                   std::uint32_t pos0, std::uint32_t row_stride,
+                   std::uint32_t n) {
+    const VulkanContext::Buffer bufs[] = {buf, divisors};
+    const std::uint32_t push[] = {r.heads,   r.dim,     pos0,
+                                  r.off,     r.stride,  r.base_bits,
+                                  r.yarn.fs, r.yarn.lo, r.yarn.hi,
+                                  row_stride};
+    s.ctx.dispatch(neox ? Kernel::kRopeNeoxB : Kernel::kRopeB, bufs, push,
+                   r.heads, n);
+}
+
 }  // namespace vkfwd
 
 bool vulkan_hparams_supported(const model::Hparams& hp) {
@@ -725,15 +790,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
     }
     const PagedPool pp = paged_pool(kg, pool, s.table);
     const std::uint32_t eps_bits = fbits(hp.rms_eps);
-    const std::uint32_t base_bits_all = fbits(hp.rope_freq_base);
-    float corr_lo = 0.0f, corr_hi = 0.0f;
-    if (mla) {
-        yarn_corr_range(rope_d, hp.rope_freq_base, hp.yarn,
-                        corr_lo, corr_hi);
-    }
-    const std::uint32_t fs_bits = fbits(hp.yarn.freq_scale);
-    const std::uint32_t lo_bits = fbits(corr_lo);
-    const std::uint32_t hi_bits = fbits(corr_hi);
+    const YarnBits yb = yarn_bits(hp, mla);
     const std::uint32_t block = seq.blocks[pos / geom.block_tokens];
     const std::uint32_t in_block = pos % geom.block_tokens;
     const GqaShape sh = gqa_shape(hp);
@@ -847,10 +904,9 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
         // layer ropes at rope_freq_base_swa and sees the window's last
         // swa_window positions (key t while pos - t < window, as the
         // CPU's), a global layer attends everything with no rope.
-        const bool swa_l = hp.swa_window > 0 && hp.swa_layers[l];
-        const bool no_rope = hp.swa_window > 0 && !swa_l;
-        const std::uint32_t base_bits =
-            swa_l ? fbits(hp.rope_freq_base_swa) : base_bits_all;
+        const LayerRope lr = layer_rope(hp, l);
+        const bool no_rope = !lr.on;
+        const std::uint32_t base_bits = lr.base_bits;
         const std::uint32_t window = attn_window(hp, l);
 
         norm(lay.attn_norm, s.x, s.xb, hp.n_embd, 0);
@@ -877,8 +933,6 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
             const bool epi_rope = (fused || n_q4k_seg > 0) &&
                                   !hp.rope_neox && !qk_norm && !bias &&
                                   !no_rope;
-            const Kernel rope_k =
-                hp.rope_neox ? Kernel::kRopeNeox : Kernel::kRope;
             // q-k-norm models norm and rope q and K in one dispatch,
             // once K has landed (below).
             const bool qk_fused = !epi_rope && qk_norm && !qblk &&
@@ -890,12 +944,17 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
             auto head_norm = [&](VulkanContext::Buffer buf,
                                  std::uint32_t off, std::uint32_t heads,
                                  std::span<const float> w) {
-                const VulkanContext::Buffer bufs[] = {
-                    buf, s.upload(w.data(), w.size() * 4), buf};
-                const std::uint32_t push[] = {
-                    hp.head_dim, eps_bits, off, off, hp.head_dim,
-                    hp.head_dim};
-                s.ctx.dispatch(Kernel::kRmsNormB, bufs, push, 1, heads);
+                rec_norm_rows(s, w, buf, buf, eps_bits,
+                              NormRows::heads_at(hp.head_dim, heads, off));
+            };
+            // q (from 0) or K (from k_at) roped whole heads at pos.
+            auto rope_heads = [&](VulkanContext::Buffer buf,
+                                  std::uint32_t heads, std::uint32_t off,
+                                  bool neox) {
+                rec_rope(s, neox, buf, divisors,
+                         RopeSpec{heads, hp.head_dim, off, hp.head_dim,
+                                  base_bits},
+                         pos);
             };
             // F32: K/V rows straight into the pool. F16: into F32
             // scratch (K then V in s.gate, free until the FFN), then
@@ -933,12 +992,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                     head_norm(s.q, 0, hp.n_heads, lay.attn_q_norm);
                 }
                 if (!no_rope) {
-                    const VulkanContext::Buffer bufs[] = {s.q,
-                                                          divisors};
-                    const std::uint32_t push[] = {
-                        hp.n_heads, hp.head_dim, pos, 0, hp.head_dim,
-                        base_bits,  fbits(1.0f), 0,   0};
-                    s.ctx.dispatch(rope_k, bufs, push, hp.n_heads);
+                    rope_heads(s.q, hp.n_heads, 0, hp.rope_neox);
                 }
             }
             if (!qblk) {
@@ -974,14 +1028,8 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                                   lay.attn_k_norm);
                     }
                     if (!no_rope) {
-                        const VulkanContext::Buffer bufs[] = {
-                            kv_dst, divisors};
-                        const std::uint32_t push[] = {
-                            hp.n_kv_heads, hp.head_dim, pos,
-                            k_at,          hp.head_dim, base_bits,
-                            fbits(1.0f),   0,           0};
-                        s.ctx.dispatch(rope_k, bufs, push,
-                                       hp.n_kv_heads);
+                        rope_heads(kv_dst, hp.n_kv_heads, k_at,
+                                   hp.rope_neox);
                     }
                 }
                 if (f16) {
@@ -998,16 +1046,9 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                 // attention decodes the quantized rows in-shader.
                 rec_matvec(s, lay.wk, s.xb, s.gate, 0, false);
                 rec_matvec(s, lay.wv, s.xb, s.up, 0, false);
-                {
-                    const VulkanContext::Buffer bufs[] = {
-                        s.gate, divisors};
-                    const std::uint32_t push[] = {
-                        hp.n_kv_heads, hp.head_dim, pos,
-                        0,             hp.head_dim, base_bits,
-                        fbits(1.0f),   0,           0};
-                    s.ctx.dispatch(Kernel::kRope, bufs, push,
-                                   hp.n_kv_heads);
-                }
+                // Interleaved pairs whatever rope_neox says, and a rope
+                // on every layer, as before the shared rope step.
+                rope_heads(s.gate, hp.n_kv_heads, 0, false);
                 rec_kv_store_q(s, kg, s.gate, pool, block, rel, in_block,
                                false);
                 rec_kv_store_q(s, kg, s.up, pool, block, rel, in_block,
@@ -1057,9 +1098,9 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                 rope.rd1 = rope_d;
                 rope.pos = pos;
                 rope.base_bits = base_bits;
-                rope.fs_bits = fs_bits;
-                rope.lo_bits = lo_bits;
-                rope.hi_bits = hi_bits;
+                rope.fs_bits = yb.fs;
+                rope.lo_bits = yb.lo;
+                rope.hi_bits = yb.hi;
                 rope.divisors = divisors;
                 rec_matvec_seg(s, qkv, s.xb, s.q, 0, s.kv_a, 0, 0, rope);
             } else if (hp.q_lora_rank == 0) {
@@ -1074,23 +1115,15 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
             const std::uint32_t lat_at = f16 ? 0 : row_off;
             norm(lay.kv_a_norm, s.kv_a, lat_dst, rank, lat_at, rope_d);
             if (!fused) {
-                {
-                    const VulkanContext::Buffer bufs[] = {lat_dst,
-                                                          divisors};
-                    const std::uint32_t push[] = {
-                        1,       rope_d,  pos,     lat_at + rank,
-                        0,       base_bits, fs_bits, lo_bits,
-                        hi_bits};
-                    s.ctx.dispatch(Kernel::kRope, bufs, push, 1);
-                }
-                const VulkanContext::Buffer bufs[] = {s.q,
-                                                      divisors};
-                const std::uint32_t push[] = {
-                    hp.n_heads, rope_d,  pos,     nope,
-                    qk,         base_bits, fs_bits, lo_bits,
-                    hi_bits};
-                s.ctx.dispatch(Kernel::kRope, bufs, push,
-                               hp.n_heads);
+                // k_pe then q_pe, interleaved pairs with yarn.
+                rec_rope(s, false, lat_dst, divisors,
+                         RopeSpec{1, rope_d, lat_at + rank, 0, base_bits,
+                                  yb},
+                         pos);
+                rec_rope(s, false, s.q, divisors,
+                         RopeSpec{hp.n_heads, rope_d, nope, qk, base_bits,
+                                  yb},
+                         pos);
             }
             if (f16) {
                 rec_kv_store(s, kg, pool, s.table, rel, pos, 1,
