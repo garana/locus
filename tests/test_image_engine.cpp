@@ -191,6 +191,7 @@ TEST_CASE("backend cuda_gemm_takes names the CUDA GEMM's types",
     CHECK(cuda_gemm_takes(TensorType::kQ8_0));
     CHECK(cuda_gemm_takes(TensorType::kQ4_K));
     CHECK(cuda_gemm_takes(TensorType::kIQ4_XS));
+    CHECK(cuda_gemm_takes(TensorType::kBF16));  // i#1642
     CHECK_FALSE(cuda_gemm_takes(TensorType::kF32));
     CHECK_FALSE(cuda_gemm_takes(TensorType::kQ4_0));
 }
