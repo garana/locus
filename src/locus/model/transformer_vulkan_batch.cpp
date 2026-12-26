@@ -161,14 +161,7 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
     const PagedPool pp = paged_pool(kg, pool, s.table);
     const std::uint32_t eps_bits = fbits(hp.rms_eps);
     const std::uint32_t base_bits = fbits(hp.rope_freq_base);
-    float corr_lo = 0.0f, corr_hi = 0.0f;
-    if (mla) {
-        yarn_corr_range(rope_d, hp.rope_freq_base, hp.yarn, corr_lo,
-                        corr_hi);
-    }
-    const std::uint32_t fs_bits = fbits(hp.yarn.freq_scale);
-    const std::uint32_t lo_bits = fbits(corr_lo);
-    const std::uint32_t hi_bits = fbits(corr_hi);
+    const YarnBits yb = yarn_bits(hp, mla);
     const GqaShape sh = gqa_shape(hp);
     // The chunk's n query tokens from base.
     const AttnIo gqa_io{bq, batt, batt_out, n, base};
@@ -178,32 +171,9 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
                          VulkanContext::Buffer out, std::uint32_t width,
                          std::uint32_t in_off, std::uint32_t in_stride,
                          std::uint32_t out_stride, std::uint32_t rows) {
-        const VulkanContext::Buffer bufs[] = {
-            in, s.upload(w.data(), w.size() * 4), out};
-        const std::uint32_t push[] = {width, eps_bits, 0,
-                                      in_off, in_stride, out_stride};
-        s.ctx.dispatch(Kernel::kRmsNormB, bufs, push, 1, rows);
-    };
-    auto rope_rows = [&](VulkanContext::Buffer buf,
-                         VulkanContext::Buffer divisors,
-                         std::uint32_t heads, std::uint32_t dim,
-                         std::uint32_t offset, std::uint32_t stride,
-                         std::uint32_t row_stride, bool yarn,
-                         std::uint32_t bb) {
-        const VulkanContext::Buffer bufs[] = {buf, divisors};
-        const std::uint32_t push[] = {
-            heads,  dim,
-            base,   offset,
-            stride, bb,
-            yarn ? fs_bits : fbits(1.0f),
-            yarn ? lo_bits : 0u,
-            yarn ? hi_bits : 0u,
-            row_stride};
-        // GQA rows of NEOX models (qwen3moe) rotate NEOX pairs; MLA's
-        // yarn rope is interleaved.
-        s.ctx.dispatch(!mla && hp.rope_neox ? Kernel::kRopeNeoxB
-                                             : Kernel::kRopeB,
-                       bufs, push, heads, n);
+        rec_norm_rows(s, w, in, out, eps_bits,
+                      NormRows{width, rows, in_off, in_stride, 0,
+                               out_stride});
     };
     auto silu_rows = [&](std::size_t count) {
         const VulkanContext::Buffer bufs[] = {bgate, bup, bgate};
@@ -243,18 +213,13 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
         rec_matmul(s, d2, s.upload_w(wd), bgate, bx,
                    MatmulRows{n, 0, ff, 0, E}, true);
     };
-    // q / k / v biases (qwen2): bias added to each of n rows, in place.
+    // q / k / v biases (qwen2): bias added to each of n rows, in place;
+    // an empty bias records nothing.
     auto bias_rows = [&](std::span<const float> b, VulkanContext::Buffer o,
                          std::uint32_t dim) {
-        if (b.empty()) {
-            return;
+        if (!b.empty()) {
+            rec_bias_rows(s, b, o, dim, n, 0, dim);
         }
-        const VulkanContext::Buffer bufs[] = {
-            s.upload(b.data(), b.size() * 4), o};
-        const std::uint32_t push[] = {dim, n, 0, dim, 0};
-        s.ctx.dispatch(Kernel::kBiasRows, bufs, push,
-                       stride_groups(s.ctx,
-                                     (std::uint64_t{n} * dim + 255) / 256));
     };
 
     // kolibri1's post norms: rows saved across a branch, zeros to clear
@@ -303,10 +268,7 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
         // Sliding-window archs (kolibri1), as the decode forward: a
         // sliding layer ropes at rope_freq_base_swa over the last
         // swa_window positions, a global one attends all with no rope.
-        const bool swa_l = hp.swa_window > 0 && hp.swa_layers[l];
-        const bool no_rope = hp.swa_window > 0 && !swa_l;
-        const std::uint32_t lbase =
-            swa_l ? fbits(hp.rope_freq_base_swa) : base_bits;
+        const LayerRope lr = layer_rope(hp, l);
         const std::uint32_t window = attn_window(hp, l);
 
         norm_rows(lay.attn_norm, bx, bxb, E, 0, E, E, n);
@@ -343,10 +305,15 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
                 norm_rows(lay.attn_k_norm, bk, bk, hd, 0, hd, hd,
                           n * hp.n_kv_heads);
             }
-            if (!no_rope) {
-                rope_rows(bq, divisors, H, hd, 0, hd, q_dim, false, lbase);
-                rope_rows(bk, divisors, hp.n_kv_heads, hd, 0, hd, kv_dim,
-                          false, lbase);
+            if (lr.on) {
+                // NEOX models (qwen3moe) rotate NEOX pairs.
+                rec_rope_rows(s, hp.rope_neox, bq, divisors,
+                              RopeSpec{H, hd, 0, hd, lr.base_bits}, base,
+                              q_dim, n);
+                rec_rope_rows(s, hp.rope_neox, bk, divisors,
+                              RopeSpec{hp.n_kv_heads, hd, 0, hd,
+                                       lr.base_bits},
+                              base, kv_dim, n);
             }
             if (qblk) {
                 // Q8 / Q4 (i#1827): the chunk's K and V rows quantized
@@ -400,12 +367,15 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
                        MatmulRows{n, 0, E, 0, kvw}, false,
                        cat ? weight_bytes(lay.wq) : 0);
             norm_rows(lay.kv_a_norm, bkva, bkva, rank, 0, kvw, kvw, n);
-            rope_rows(bkva, divisors, 1, rope_d, rank, 0, kvw, true,
-                      base_bits);
+            // MLA's yarn rope: interleaved pairs, at rope_freq_base.
+            rec_rope_rows(s, false, bkva, divisors,
+                          RopeSpec{1, rope_d, rank, 0, base_bits, yb}, base,
+                          kvw, n);
             rec_kv_store(s, kg, pool, s.table, rel, base, n,
                          KvSrc{bkva, kvw, 0, kvw}, KvPlane::kK);
-            rope_rows(bq, divisors, H, rope_d, nope, qk, q_dim, true,
-                      base_bits);
+            rec_rope_rows(s, false, bq, divisors,
+                          RopeSpec{H, rope_d, nope, qk, base_bits, yb}, base,
+                          q_dim, n);
 
             // Per-head absorption q_abs = W_uk^T q_nope, all heads
             // and tokens in one matmul (head = batch).

@@ -195,18 +195,16 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
         cache.poison_host();  // LOCUS_VK_KV_CHECK (i#1687)
     }
     const std::uint32_t eps_bits = fbits(hp.rms_eps);
+    // Every layer at rope_freq_base: multi declines the sliding-window
+    // (custom_layer) archs, so it does not call layer_rope.
     const std::uint32_t base_bits = fbits(hp.rope_freq_base);
-    const Kernel rope_k = hp.rope_neox ? Kernel::kRopeNeox : Kernel::kRope;
     const VulkanContext::Buffer divisors =
         s.rope_divisors(m.rope_factors(), hd / 2);
 
     // Every row of `in` RMS-normed into `out` (rows E apart).
     auto norm_rows = [&](std::span<const float> w, VulkanContext::Buffer in,
                          VulkanContext::Buffer out) {
-        const VulkanContext::Buffer bufs[] = {
-            in, s.upload(w.data(), w.size() * 4), out};
-        const std::uint32_t push[] = {E, eps_bits, 0, 0, E, E};
-        s.ctx.dispatch(Kernel::kRmsNormB, bufs, push, 1, n);
+        rec_norm_rows(s, w, in, out, eps_bits, NormRows::plain(E, n));
     };
     // out row i (+)= w x row i, every row in one weight read.
     auto proj = [&](const Mat& w, VulkanContext::Buffer x,
@@ -249,42 +247,28 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
         const VulkanContext::Buffer bk = qkv_cat ? bq : bkv;
         // q / k / v biases (qwen2), on every sequence's rows at once
         // (i#623): stacked [q | k | v] rows R apart, or one plane each.
-        auto bias = [&](std::span<const float> b, VulkanContext::Buffer o,
-                        std::uint32_t dim, std::uint32_t off,
-                        std::uint32_t stride) {
-            const VulkanContext::Buffer bufs[] = {
-                s.upload(b.data(), b.size() * 4), o};
-            const std::uint32_t push[] = {dim, n, off, stride, 0};
-            s.ctx.dispatch(Kernel::kBiasRows, bufs, push,
-                           stride_groups(s.ctx,
-                                         (std::uint64_t{n} * dim + 255) / 256));
-        };
+        // All three are recorded when any is set.
         if (lay.has_qkv_bias()) {
-            bias(lay.wq_bias, bq, q_dim, 0, qkv_cat ? R : q_dim);
-            bias(lay.wk_bias, bk, kv_dim, qkv_cat ? q_dim : 0,
-                 qkv_cat ? R : kv_dim);
-            bias(lay.wv_bias, bk, kv_dim,
-                 qkv_cat ? q_dim + kv_dim : n * kv_dim,
-                 qkv_cat ? R : kv_dim);
+            rec_bias_rows(s, lay.wq_bias, bq, q_dim, n, 0,
+                          qkv_cat ? R : q_dim);
+            rec_bias_rows(s, lay.wk_bias, bk, kv_dim, n,
+                          qkv_cat ? q_dim : 0, qkv_cat ? R : kv_dim);
+            rec_bias_rows(s, lay.wv_bias, bk, kv_dim, n,
+                          qkv_cat ? q_dim + kv_dim : n * kv_dim,
+                          qkv_cat ? R : kv_dim);
         }
         // Per-head q / k RMS norms (qwen3, qwen3moe) before rope: each
         // head's hd floats, in place, one dispatch per sequence and
         // matrix (the heads of a row are hd apart, the rows are not).
         if (lay.has_qk_norm()) {
-            auto head_norms = [&](std::span<const float> w,
-                                  VulkanContext::Buffer o, std::uint32_t at,
-                                  std::uint32_t heads) {
-                const VulkanContext::Buffer bufs[] = {
-                    o, s.upload(w.data(), w.size() * 4), o};
-                const std::uint32_t push[] = {hd, eps_bits, at, at, hd, hd};
-                s.ctx.dispatch(Kernel::kRmsNormB, bufs, push, 1, heads);
-            };
             for (std::uint32_t i = 0; i < n; ++i) {
-                head_norms(lay.attn_q_norm, bq, qkv_cat ? i * R : i * q_dim,
-                           H);
-                head_norms(lay.attn_k_norm, bk,
-                           qkv_cat ? i * R + q_dim : i * kv_dim,
-                           hp.n_kv_heads);
+                rec_norm_rows(s, lay.attn_q_norm, bq, bq, eps_bits,
+                              NormRows::heads_at(
+                                  hd, H, qkv_cat ? i * R : i * q_dim));
+                const std::uint32_t k_at =
+                    qkv_cat ? i * R + q_dim : i * kv_dim;
+                rec_norm_rows(s, lay.attn_k_norm, bk, bk, eps_bits,
+                              NormRows::heads_at(hd, hp.n_kv_heads, k_at));
             }
         }
         for (std::uint32_t i = 0; i < n; ++i) {
@@ -292,20 +276,10 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
             const std::uint32_t q_at = qkv_cat ? i * R : i * q_dim;
             const std::uint32_t k_at = qkv_cat ? i * R + q_dim : i * kv_dim;
             const std::uint32_t v_from_k = qkv_cat ? kv_dim : n * kv_dim;
-            {
-                const VulkanContext::Buffer bufs[] = {bq, divisors};
-                const std::uint32_t push[] = {
-                    H,         hd, pos, q_at, hd, base_bits,
-                    fbits(1.0f), 0, 0};
-                s.ctx.dispatch(rope_k, bufs, push, H);
-            }
-            {
-                const VulkanContext::Buffer bufs[] = {bk, divisors};
-                const std::uint32_t push[] = {
-                    hp.n_kv_heads, hd, pos, k_at, hd, base_bits,
-                    fbits(1.0f),   0,  0};
-                s.ctx.dispatch(rope_k, bufs, push, hp.n_kv_heads);
-            }
+            rec_rope(s, hp.rope_neox, bq, divisors,
+                     RopeSpec{H, hd, q_at, hd, base_bits}, pos);
+            rec_rope(s, hp.rope_neox, bk, divisors,
+                     RopeSpec{hp.n_kv_heads, hd, k_at, hd, base_bits}, pos);
             // This sequence's K and V rows into its own block, through
             // its own table (a float pool: multi declines the others).
             rec_kv_store(s, kg, pool, s.mtable[i], rel, pos, 1,
