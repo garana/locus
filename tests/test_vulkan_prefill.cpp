@@ -1050,10 +1050,18 @@ TEST_CASE("vulkan f16 prefill staging tracks the f32 prefill",
             continue;
         }
         DYNAMIC_SECTION(name) {
-            ++ran;
             auto g = locus::gguf::GgufFile::open(path);
             auto model = locus::model::TransformerModel::load(g);
             model.use_backend(*locus::backend::find_backend("vulkan"));
+            // i#1855: on a device whose storage-buffer limit the model
+            // passes (llama-3.2-1b's head and KV pool on llvmpipe's
+            // 128 MiB), the GPU forward declines, neither run stages
+            // f16, and the two logits match: nothing to check there.
+            if (!locus::backend::vulkan_forward_supported(model)) {
+                WARN(name << ": the GPU forward declines it on this "
+                             "device; the f16 staging cannot run");
+                continue;
+            }
             std::mt19937 rng(67);
             std::uniform_int_distribution<int> id(
                 100, static_cast<int>(model.hparams().n_vocab) - 100);
@@ -1064,14 +1072,24 @@ TEST_CASE("vulkan f16 prefill staging tracks the f32 prefill",
             locus::backend::vulkan_set_prefill_f16(false);
             const auto [f32_l, f32_gen] = prefill_run(model, prompt, 64, 0);
             locus::backend::vulkan_set_prefill_f16(true);
+            const std::uint64_t before = vulkan_per_token_declines();
             const auto [f16_l, f16_gen] = prefill_run(model, prompt, 64, 0);
             locus::backend::vulkan_set_prefill_f16(false);
+            if (vulkan_per_token_declines() != before) {
+                // The batched prefill declined (a KV pool refused to
+                // host memory, for one): no staging ran. Next model.
+                WARN(name << ": the batched prefill declined on this "
+                             "device; the f16 staging did not run");
+                continue;
+            }
+            ++ran;
             REQUIRE(cosine(f16_l, f32_l) > 0.999);
             REQUIRE(f16_l != f32_l);  // the staging really ran
         }
     }
     if (ran == 0) {
-        SKIP("no prefill test model present (llama-3.2-1b-q8_0.gguf)");
+        SKIP("no prefill test model present (llama-3.2-1b-q8_0.gguf), "
+             "or none staged f16 on this device");
     }
 }
 
