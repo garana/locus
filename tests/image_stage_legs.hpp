@@ -1,7 +1,8 @@
 #pragma once
 
-#include <exception>
 #include <optional>
+#include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #include "catch_amalgamated.hpp"
@@ -48,9 +49,22 @@ inline std::vector<Leg> legs() {
 }
 
 /**
- * Runs one leg. A GPU leg that throws (out of memory on a small card,
- * when an earlier leg still holds the device) is skipped with a WARN; a
- * CPU leg's exception fails the test as usual.
+ * Whether an exception's message is a backend's out-of-device-memory
+ * failure: CudaSeq's "device allocation failed" or Vulkan's "vulkan:
+ * allocate memory".
+ *
+ * @param what The exception's message.
+ * @returns true for a device allocation failure.
+ */
+inline bool is_device_oom(std::string_view what) {
+    return what.find("device allocation failed") != std::string_view::npos ||
+           what.find("vulkan: allocate memory") != std::string_view::npos;
+}
+
+/**
+ * Runs one leg. A GPU leg that runs out of device memory (a small card,
+ * when an earlier leg still holds the device) is skipped with a WARN;
+ * any other exception, and every CPU leg's, fails the test as usual.
  *
  * @param leg The leg.
  * @param run Makes the leg's output.
@@ -60,11 +74,11 @@ template <class F>
 auto try_run(const Leg& leg, F&& run) -> std::optional<decltype(run())> {
     try {
         return run();
-    } catch (const std::exception& e) {
-        if (!leg.gpu) {
+    } catch (const std::runtime_error& e) {
+        if (!leg.gpu || !is_device_oom(e.what())) {
             throw;
         }
-        WARN(leg.name << ": skipped, the GPU run failed: " << e.what());
+        WARN(leg.name << ": skipped, out of device memory: " << e.what());
         return std::nullopt;
     }
 }
