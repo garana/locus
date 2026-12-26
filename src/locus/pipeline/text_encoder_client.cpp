@@ -357,8 +357,9 @@ int TextEncoderLink::dial() const {
                                  ": cannot connect");
     }
     // The encode deadline, not kHandshakeTimeoutMs: while the encoder
-    // serves another image server, this connection waits in its listen
-    // backlog, and the encoder's hello comes only once it accepts.
+    // serves another image server and its queue of authenticated peers
+    // is full, this connection waits in its listen backlog, and the
+    // encoder's hello comes only once it accepts.
     if (!key_.empty() && !handshake_connect(fd, key_, timeout_ms_)) {
         ::close(fd);
         throw std::runtime_error("text encoder at " + addr_ +
