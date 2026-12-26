@@ -151,15 +151,22 @@ TEST_CASE("CUDA is the automatic image engine for a quantized DiT",
     CHECK(f32.engine == ImageEngine::kCpu);
     CHECK(f32.why.find("f32") != std::string::npos);
     CHECK(f32.why.find("LOCUS_IMAGE_ENGINE=cuda") != std::string::npos);
-    // A type the GEMM does not take (BF16 for the fake) stays on the
-    // CPU; one it adds (BF16 in a GEMM that takes it) moves to CUDA with
-    // no change here.
-    CHECK(pick_image_engine(cuda, nullptr, TensorType::kBF16).engine ==
-          ImageEngine::kCpu);
+    // A quantized type the GEMM adds (Q4_0 in a GEMM that takes all)
+    // moves to CUDA with no change here; BF16 and F16 stay on the CPU
+    // even when the GEMM takes them (not timed on CUDA yet), and a
+    // forced LOCUS_IMAGE_ENGINE=cuda still moves them.
     const ImageEngineHost all{false, false, true,
                               [](TensorType) { return true; }};
-    CHECK(pick_image_engine(all, nullptr, TensorType::kBF16).engine ==
+    CHECK(pick_image_engine(all, nullptr, TensorType::kQ4_0).engine ==
           ImageEngine::kCuda);
+    for (const auto t : {TensorType::kBF16, TensorType::kF16}) {
+        CAPTURE(static_cast<int>(t));
+        const auto w16 = pick_image_engine(all, nullptr, t);
+        CHECK(w16.engine == ImageEngine::kCpu);
+        CHECK(w16.why.find("not timed on CUDA") != std::string::npos);
+        CHECK(pick_image_engine(all, "cuda", t).engine ==
+              ImageEngine::kCuda);
+    }
     // No answer from the backend: the CPU.
     CHECK(pick_image_engine(ImageEngineHost{false, false, true}, nullptr,
                             TensorType::kQ8_0)

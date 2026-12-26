@@ -127,8 +127,9 @@ inline ImageEnginePick forced_image_engine(const ImageEngineHost& host,
  * The diffusion models' DiT engine: the one `forced` names when set
  * (the operator's LOCUS_IMAGE_ENGINE); else Vulkan when its device
  * imports host memory; else CUDA when a CUDA device is usable and its
- * GEMM takes the DiT's weights (i#1660: on a GT 1030 the Qwen-Image 2.1
- * q8_0 DiT ran 4.6x faster there); else the CPU. A discrete Vulkan
+ * GEMM takes the DiT's quantized weights (i#1660: on a GT 1030 the
+ * Qwen-Image 2.1 q8_0 DiT ran 4.6x faster there; BF16 and F16 stay on
+ * the CPU until timed); else the CPU. A discrete Vulkan
  * device is taken only when forced.
  *
  * @param host What the host has.
@@ -155,6 +156,16 @@ inline ImageEnginePick pick_image_engine(
                     "LOCUS_IMAGE_ENGINE=cuda uses the CUDA device"};
         }
         const std::string type(gguf::tensor_type_name(*dit_type));
+        // The GEMM takes BF16 and F16 (i#1642), but no such DiT is timed
+        // on CUDA yet, and at 2 bytes a weight one may not fit a small
+        // card's pool: only a quantized DiT moves by default.
+        if (*dit_type == gguf::TensorType::kBF16 ||
+            *dit_type == gguf::TensorType::kF16) {
+            return {ImageEngine::kCpu,
+                    "the CPU: a " + type +
+                        " DiT is not timed on CUDA yet; "
+                        "LOCUS_IMAGE_ENGINE=cuda uses the CUDA device"};
+        }
         // Without the GEMM a DiT's linears run the batch kernel, slower
         // than the CPU on a small card (PixArt F32 on a GTX 750 Ti:
         // 6071 s against 1204 s).
