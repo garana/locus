@@ -1470,7 +1470,12 @@ network path is not stopped. A stage refuses an input frame longer than
 one activation (n_embd floats) from its length prefix, and the serve
 loop drops a session whose partial frame makes no progress for
 `--frame-timeout` (30 s); a connection idle between frames stays, as a
-pooled one must (#854).
+pooled one must (#854). The listener is non-blocking: a failed
+accept() stops the stage only when the listen socket itself is broken;
+out of fds, the loop stops watching it for 100 ms and serves on. A new
+connection is closed at accept while `--max-sessions` (256) sessions
+are live, or `--max-pending` (16) have not finished the handshake
+(#1675).
 On Linux, every `--allow` (locus-stage and its metrics port,
 locus-experts, the driver's logits listen, and `http::Server`'s
 `allow`) is also a classic BPF socket filter on the listening socket:

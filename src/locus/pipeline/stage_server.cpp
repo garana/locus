@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
@@ -564,10 +565,18 @@ class MuxServer {
     /**
      * Watches the listener, the reload wake and the executors' wake pipe,
      * and starts one executor per stage.
-     * @returns false, with listen_fd closed, when the pipe cannot be made.
+     * @returns false, with listen_fd closed, when the pipe cannot be made
+     *     or the listener cannot be made non-blocking.
      */
     bool start(const std::vector<PipelineStage*>& stages,
                std::size_t max_batch) {
+        // Non-blocking (i#1675): an accept after a refused peer, or of a
+        // connection reset in the backlog, returns EAGAIN instead of
+        // blocking the loop until another peer connects.
+        if (!set_nonblocking(listen_fd)) {
+            ::close(listen_fd);
+            return false;
+        }
         poller.add(listen_fd);
         if (reload.wake_fd >= 0) {
             poller.add(reload.wake_fd);
@@ -1238,6 +1247,7 @@ class MuxServer {
             }
             fire_timers();
             metrics_timeouts();
+            resume_listener();
             if (metrics_ready) {
                 metrics_accept();
             }
@@ -1275,7 +1285,8 @@ class MuxServer {
     // those bound without a blocking sleep; -1 (forever) when none are
     // pending. Issue 39. A due peer report (i#21) bounds it too.
     int wait_timeout() const {
-        Clock::time_point earliest = next_report;
+        Clock::time_point earliest =
+            std::min(next_report, listen_paused_until);
         for (const auto& [efd, esp] : sessions) {
             (void)efd;
             const MuxSession& s = *esp;
@@ -1704,14 +1715,114 @@ class MuxServer {
         return Accept::kOk;
     }
 
-    // Accept at most one new session per wakeup (level-triggered, so a
-    // backlog re-fires). Each session dials its own downstream and gets
-    // its own KV sequence.
-    Accept accept_session() {
-        const int in_fd = accept_allowed(listen_fd, allow_live);
-        if (in_fd < 0) {
-            return Accept::kBroken;
+    /** Stops watching the listener for kAcceptPauseMs (i#1675): out of
+     *  fds, the pending connection stays in the backlog and a
+     *  level-triggered poll would report it at once again. */
+    void pause_listener() {
+        if (listen_watched) {
+            poller.remove(listen_fd);
+            listen_watched = false;
         }
+        listen_paused_until =
+            Clock::now() + std::chrono::milliseconds(sys::kAcceptPauseMs);
+    }
+
+    /** Watches the listener again once its pause is over. */
+    void resume_listener() {
+        if (!listen_watched && Clock::now() >= listen_paused_until) {
+            poller.add(listen_fd);
+            listen_watched = true;
+            listen_paused_until = Clock::time_point::max();
+        }
+    }
+
+    /** @returns Why a new connection is closed at accept, or nullptr:
+     *  max_sessions live, or max_pending before the key handshake. */
+    const char* over_cap() const {
+        if (conn_live.max_sessions > 0 &&
+            sessions.size() >=
+                static_cast<std::size_t>(conn_live.max_sessions)) {
+            return "--max-sessions";
+        }
+        if (conn_live.key.empty() || conn_live.max_pending <= 0) {
+            return nullptr;
+        }
+        std::size_t pending = 0;
+        for (const auto& [fd, s] : sessions) {
+            (void)fd;
+            pending += !s->in_authed && !s->cancelled ? 1 : 0;
+        }
+        return pending >= static_cast<std::size_t>(conn_live.max_pending)
+                   ? "--max-pending"
+                   : nullptr;
+    }
+
+    // Accepts what the backlog holds, up to kAcceptBurst connections per
+    // wakeup (the listener is non-blocking and level-triggered, so a
+    // longer backlog fires again). A failed accept() stops the loop only
+    // when the listener itself is broken (i#1675).
+    Accept accept_session() {
+        constexpr int kAcceptBurst = 16;
+        for (int i = 0; i < kAcceptBurst; ++i) {
+            std::string peer;
+            const int in_fd = accept_one(listen_fd, &peer);
+            if (in_fd < 0) {
+                const int err = errno;
+                if (err == EAGAIN || err == EWOULDBLOCK) {
+                    return Accept::kOk;  // the backlog is empty
+                }
+                if (err == EBADF || err == EINVAL || err == ENOTSOCK ||
+                    err == EFAULT) {
+                    return Accept::kBroken;
+                }
+                if (sys::accept_out_of_room(err)) {
+                    std::fprintf(stderr,
+                                 "serve_stage_mux: accept: %s; not "
+                                 "accepting for %d ms\n",
+                                 std::strerror(err), sys::kAcceptPauseMs);
+                    pause_listener();
+                    return Accept::kOk;
+                }
+                // ECONNABORTED (a peer reset before accept), EPROTO,
+                // EPERM (a firewall rule), and the network errors Linux
+                // passes on from the pending connection: that one is
+                // gone, the next may be fine.
+                continue;
+            }
+            if (!ip_allowed(peer, allow_live)) {
+                std::fprintf(stderr,
+                             "serve_stage: refused connection from %s "
+                             "(not in --allow)\n",
+                             peer.c_str());
+                ::close(in_fd);
+                continue;
+            }
+            if (const char* cap = over_cap(); cap != nullptr) {
+                // Logged at the 1st, 2nd, 4th, 8th... refusal, so a
+                // flood does not flood the log.
+                ++cap_refused;
+                if ((cap_refused & (cap_refused - 1)) == 0) {
+                    std::fprintf(stderr,
+                                 "serve_stage_mux: closed a connection from "
+                                 "%s at %s (%llu so far)\n",
+                                 peer.c_str(), cap,
+                                 static_cast<unsigned long long>(
+                                     cap_refused));
+                }
+                ::close(in_fd);
+                continue;
+            }
+            const Accept a = start_session(in_fd);
+            if (a != Accept::kOk) {
+                return a;
+            }
+        }
+        return Accept::kOk;
+    }
+
+    // A new session on an accepted, allowed connection. Each session
+    // dials its own downstream and gets its own KV sequence.
+    Accept start_session(int in_fd) {
         ++stats.sessions_accepted;
         set_keepalive(in_fd, conn_live.keepalive_idle_s,
                       conn_live.keepalive_intvl_s, conn_live.keepalive_count);
@@ -1720,8 +1831,9 @@ class MuxServer {
         // the loop never stalls on connect(2), so a slow or unreachable
         // downstream no longer delays accepting or serving others.
         if (!set_nonblocking(in_fd)) {
-            ::close(in_fd);
-            return Accept::kBroken;
+            // This connection only, not the listener: counted as an
+            // ended session, so serve_sessions still bounds the loop.
+            return drop_at_accept(in_fd, "cannot make it non-blocking");
         }
         // A SIGHUP can replace pool_live wholesale, and build_runtime
         // accepts a config with no downstream directives, so the pool
@@ -1943,6 +2055,12 @@ class MuxServer {
     StageStats stats;
     // i#21: when the next peer report is due (max(): none).
     Clock::time_point next_report = Clock::time_point::max();
+    /** The poller watches listen_fd (false while paused, i#1675). */
+    bool listen_watched = true;
+    /** When a paused listener is watched again (max: not paused). */
+    Clock::time_point listen_paused_until = Clock::time_point::max();
+    /** Connections closed at accept by a session cap. */
+    std::uint64_t cap_refused = 0;
 
     // i#22: GET /metrics on conn.metrics_fd. Each accepted scraper is a
     // LoopConnection on this poller. Capped so a flood of scrapers cannot

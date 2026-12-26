@@ -1,6 +1,8 @@
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -1449,6 +1451,245 @@ TEST_CASE("serve_stage_mux: SESSION_END with an emptied pool drops, no "
     ::close(wfds[0]);
     ::close(wfds[1]);
     REQUIRE(sres.load() == 0);  // ended unclean: nothing left to dial
+}
+
+namespace {
+
+/** A receive timeout, so a stalled stage fails the test, not hangs it. */
+void recv_timeout(int fd, int ms) {
+    timeval tv{ms / 1000, (ms % 1000) * 1000};
+    REQUIRE(::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) ==
+            0);
+}
+
+/** @returns A socket connected to 127.0.0.1:port from source address
+ *  `src`, or -1 when the host cannot bind that source. */
+int connect_from(const char* src, int port) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    ::inet_pton(AF_INET, src, &a.sin_addr);
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    // A bounded connect: a SYN the kernel filter drops (Linux --allow)
+    // would otherwise retry for about two minutes.
+    timeval tv{2, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    a.sin_port = htons(static_cast<std::uint16_t>(port));
+    ::inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+}  // namespace
+
+// i#1675: a refused peer (outside --allow) must not leave the loop
+// blocked in accept(): a live session keeps getting its logits.
+TEST_CASE("serve_stage_mux serves on after refusing a peer",
+          "[pipeline][mux][e2e]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    const std::uint32_t L = model.hparams().n_layers;
+    int pc = 0;
+    const int lc = locus::pipeline::listen_on("127.0.0.1", 0, &pc);
+    REQUIRE(lc >= 0);
+    int ps = 0;
+    const int ls = locus::pipeline::listen_on("127.0.0.1", 0, &ps);
+    REQUIRE(ls >= 0);
+    // A second loopback source the allowlist leaves out; hosts that
+    // cannot bind it (macOS without an lo0 alias) skip.
+    const int probe = connect_from("127.0.0.2", pc);
+    if (probe < 0) {
+        ::close(lc);
+        ::close(ls);
+        SKIP("cannot bind 127.0.0.2 as a source address");
+    }
+    ::close(::accept(lc, nullptr, nullptr));
+    ::close(probe);
+
+    PipelineStage stage(model, 0, L);
+    locus::pipeline::StageConn conn;
+    conn.serve_sessions = 1;
+    const auto allow = locus::pipeline::Cidr::parse("127.0.0.1/32");
+    REQUIRE(allow.has_value());
+    std::atomic<int> sres{-1};
+    std::jthread server([&] {
+        sres = locus::pipeline::serve_stage_mux(
+                   stage, ls, {*allow}, {{"127.0.0.1", pc}}, conn)
+                   ? 1
+                   : 0;
+    });
+    Client c;
+    c.to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    REQUIRE(c.to_stage >= 0);
+    c.from_stage = locus::pipeline::accept_one(lc, nullptr);
+    REQUIRE(c.from_stage >= 0);
+    recv_timeout(c.from_stage, 10000);
+    c.round_trip(1);
+    REQUIRE(c.ok);
+    // The refused peer: the stage closes it at accept.
+    // On Linux --allow is also a kernel filter on the listener, so the
+    // SYN is dropped and the connect fails; elsewhere the stage accepts
+    // it and closes it at once. Either way it is never served.
+    const int stranger = connect_from("127.0.0.2", ps);
+    if (stranger >= 0) {
+        recv_timeout(stranger, 10000);
+        char b = 0;
+        CHECK(::recv(stranger, &b, 1, 0) <= 0);
+        ::close(stranger);
+    }
+    // The live session still gets its logits (the old loop sat in a
+    // blocking accept() here until another peer connected).
+    c.round_trip(2);
+    CHECK(c.ok);
+    ::close(c.to_stage);
+    server.join();
+    ::close(c.from_stage);
+    ::close(lc);
+    CHECK(sres.load() == 1);
+}
+
+// i#1675: connections past --max-pending (sessions that have not
+// finished the key handshake) are closed at accept.
+TEST_CASE("serve_stage_mux closes connections past max_pending",
+          "[pipeline][mux]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    const std::uint32_t L = model.hparams().n_layers;
+    int ps = 0;
+    const int ls = locus::pipeline::listen_on("127.0.0.1", 0, &ps);
+    REQUIRE(ls >= 0);
+    PipelineStage stage(model, 0, L);
+    locus::pipeline::StageConn conn;
+    conn.key = std::string(32, 'k');
+    conn.max_pending = 2;
+    conn.handshake_timeout_ms = 1500;
+    conn.serve_sessions = 2;  // the two pending sessions time out
+    std::atomic<int> sres{-1};
+    std::jthread server([&] {
+        sres = locus::pipeline::serve_stage_mux(stage, ls, {},
+                                                {{"127.0.0.1", 1}}, conn)
+                   ? 1
+                   : 0;
+    });
+    // Two silent peers each get the stage's hello and are held.
+    int held[2];
+    for (int& fd : held) {
+        fd = locus::pipeline::connect_to("127.0.0.1", ps);
+        REQUIRE(fd >= 0);
+        recv_timeout(fd, 5000);
+        char hello[24];
+        REQUIRE(::recv(fd, hello, sizeof(hello), MSG_WAITALL) ==
+                static_cast<ssize_t>(sizeof(hello)));
+    }
+    // The third is closed at once: no hello, an EOF or a reset.
+    const int third = locus::pipeline::connect_to("127.0.0.1", ps);
+    REQUIRE(third >= 0);
+    recv_timeout(third, 1000);
+    char b = 0;
+    CHECK(::recv(third, &b, 1, 0) <= 0);
+    ::close(third);
+    server.join();  // both pending sessions hit the handshake timeout
+    for (const int fd : held) {
+        ::close(fd);
+    }
+    CHECK(sres.load() == 0);  // timed-out sessions end unclean
+}
+
+// i#1675: out of fds, accept() fails with EMFILE: the loop pauses the
+// listener, keeps serving the live session, and accepts again once fds
+// free up (it used to shut the stage down).
+TEST_CASE("serve_stage_mux keeps serving when accept runs out of fds",
+          "[pipeline][mux][e2e]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    const std::uint32_t L = model.hparams().n_layers;
+    int pc = 0;
+    const int lc = locus::pipeline::listen_on("127.0.0.1", 0, &pc);
+    REQUIRE(lc >= 0);
+    int ps = 0;
+    const int ls = locus::pipeline::listen_on("127.0.0.1", 0, &ps);
+    REQUIRE(ls >= 0);
+    PipelineStage stage(model, 0, L);
+    locus::pipeline::StageConn conn;
+    conn.serve_sessions = 2;
+    std::atomic<int> sres{-1};
+    std::jthread server([&] {
+        sres = locus::pipeline::serve_stage_mux(
+                   stage, ls, {}, {{"127.0.0.1", pc}}, conn)
+                   ? 1
+                   : 0;
+    });
+    Client a;
+    a.to_stage = locus::pipeline::connect_to("127.0.0.1", ps);
+    REQUIRE(a.to_stage >= 0);
+    a.from_stage = locus::pipeline::accept_one(lc, nullptr);
+    REQUIRE(a.from_stage >= 0);
+    recv_timeout(a.from_stage, 10000);
+    a.round_trip(1);
+    REQUIRE(a.ok);
+    // The next client's socket is made first; then no fd is left, so
+    // the stage's accept() of it fails with EMFILE.
+    const int b_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(b_fd >= 0);
+    rlimit old{};
+    REQUIRE(::getrlimit(RLIMIT_NOFILE, &old) == 0);
+    const int top = ::dup(0);
+    REQUIRE(top >= 0);
+    ::close(top);
+    rlimit low = old;
+    low.rlim_cur = static_cast<rlim_t>(top);  // every fd below is taken
+    REQUIRE(::setrlimit(RLIMIT_NOFILE, &low) == 0);
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(static_cast<std::uint16_t>(ps));
+    ::inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    const bool b_conn =
+        ::connect(b_fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0;
+    // The stage's accept fails while the limit holds; the live session
+    // is served meanwhile.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    a.round_trip(2);
+    REQUIRE(::setrlimit(RLIMIT_NOFILE, &old) == 0);
+    CHECK(a.ok);
+    REQUIRE(b_conn);
+    // fds free again: within the pause, the stage accepts b and dials
+    // its downstream. (macOS may have reset b's pending connection; a
+    // new client then shows the same.)
+    int b_to = b_fd;
+    pollfd pf{lc, POLLIN, 0};
+    if (::poll(&pf, 1, 3000) != 1) {
+        ::close(b_fd);
+        b_to = locus::pipeline::connect_to("127.0.0.1", ps);
+        REQUIRE(b_to >= 0);
+    }
+    const int b_from = locus::pipeline::accept_one(lc, nullptr, 5000);
+    CHECK(b_from >= 0);
+    ::close(a.to_stage);
+    ::close(b_to);
+    server.join();
+    ::close(a.from_stage);
+    if (b_from >= 0) {
+        ::close(b_from);
+    }
+    ::close(lc);
 }
 
 // i#557: on the any-host socket (IPv6 that also takes IPv4) an IPv4

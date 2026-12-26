@@ -88,6 +88,18 @@ struct StageConn {
      */
     int frame_timeout_ms = 30000;
     /**
+     * i#1675: serve_stage_mux closes a new connection at accept while
+     * this many sessions are live (0: no cap).
+     */
+    int max_sessions = 256;
+    /**
+     * i#1675: ... or while this many sessions have not finished the key
+     * handshake (0: no cap). Each such session holds an fd until its
+     * handshake_timeout_ms, so this bounds a peer that opens many
+     * connections and sends nothing. It counts in max_sessions too.
+     */
+    int max_pending = 16;
+    /**
      * i#21: serve_stage_mux calls on_peers on its loop thread, at most
      * every peer_report_ms (0 = never), with the stage's live peers:
      * each session's upstream and its downstream (idle pooled

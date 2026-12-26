@@ -46,6 +46,10 @@ struct StageOptions {
     int frame_timeout = 30000;            /**< --frame-timeout ms: drop a
                                            *   session whose partial
                                            *   frame stalls this long */
+    int max_sessions = 256;               /**< --max-sessions (0 = no
+                                           *   cap) */
+    int max_pending = 16;                 /**< --max-pending: sessions
+                                           *   before the handshake */
     int keepalive_idle = 5;               /**< --keepalive-idle s */
     int keepalive_interval = 2;           /**< --keepalive-interval s */
     int keepalive_count = 3;              /**< --keepalive-count */
@@ -128,6 +132,13 @@ inline Spec<StageOptions> stage_spec() {
                    "drop a session whose partial input frame makes no "
                    "progress for this many ms (default 30000; 0 = "
                    "never); an idle connection between frames stays"),
+        D::integer("max-sessions", &O::max_sessions,
+                   "close new connections while this many sessions are "
+                   "live (default 256; 0 = no cap)"),
+        D::integer("max-pending", &O::max_pending,
+                   "close new connections while this many sessions have "
+                   "not finished the key handshake (default 16; 0 = no "
+                   "cap)"),
         D::integer("keepalive-idle", &O::keepalive_idle,
                    "idle s before first keepalive probe (0 = disable)"),
         D::integer("keepalive-interval", &O::keepalive_interval,
@@ -456,6 +467,8 @@ inline std::string build_runtime(const StageOptions& opt,
     out.conn.reconnect_attempts = opt.reconnect_attempts;
     out.conn.recv_timeout_ms = opt.read_timeout;
     out.conn.frame_timeout_ms = opt.frame_timeout;
+    out.conn.max_sessions = opt.max_sessions;
+    out.conn.max_pending = opt.max_pending;
     out.conn.keepalive_idle_s = opt.keepalive_idle;
     out.conn.keepalive_intvl_s = opt.keepalive_interval;
     out.conn.keepalive_count = opt.keepalive_count;
