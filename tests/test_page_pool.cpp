@@ -457,3 +457,30 @@ TEST_CASE("page pool counts a repeated range and refuses an overlap",
     REQUIRE_FALSE(pool.unregister_range(buf, sizeof buf));
     REQUIRE(pool.resident() == Resident{1, sizeof buf});
 }
+
+TEST_CASE("page pool registered() answers for a whole range only",
+          "[pool]") {
+    Pool pool;
+    pool.dev().map_all = false;
+    char buf[96] = {};
+    REQUIRE(pool.register_range(buf + 16, 32));
+    CHECK(pool.registered(buf + 16, 32));       // the range itself
+    CHECK(pool.registered(buf + 20, 8));        // inside it
+    CHECK_FALSE(pool.registered(buf + 8, 16));  // starts before it
+    CHECK_FALSE(pool.registered(buf + 40, 16)); // ends past it
+    CHECK_FALSE(pool.registered(buf + 64, 8));  // past it
+    CHECK_FALSE(pool.registered(buf, 8));       // before it
+    // Two neighbours: a range over both is in neither one whole.
+    REQUIRE(pool.register_range(buf + 48, 32));
+    CHECK(pool.registered(buf + 48, 32));
+    CHECK_FALSE(pool.registered(buf + 40, 16));
+    REQUIRE(pool.unregister_range(buf + 16, 32));
+    CHECK_FALSE(pool.registered(buf + 16, 32));  // ended
+    CHECK(pool.registered(buf + 48, 32));
+    REQUIRE(pool.unregister_range(buf + 48, 32));
+    // A mapped range is not recorded, so it is not registered: the
+    // mapping, not the table, lets the pool keep it.
+    pool.dev().map(buf, sizeof buf);
+    REQUIRE_FALSE(pool.register_range(buf, sizeof buf));
+    CHECK_FALSE(pool.registered(buf, sizeof buf));
+}

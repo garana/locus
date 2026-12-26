@@ -469,6 +469,18 @@ class PagePool {
         return true;
     }
 
+    /**
+     * Whether [p, p + n) lies wholly in one registered range (i#1844);
+     * a range that overlaps one only in part is not. Takes mu_ and
+     * releases it, so a caller may then acquire().
+     * @returns Whether the pool may keep pages of these bytes as a
+     *  registered range.
+     */
+    bool registered(const void* p, std::size_t n) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return registered_locked(p, n);
+    }
+
     /** @returns The acquires refused because their bytes may not have
      *  a page (i#1837), since the pool was made. */
     std::uint64_t unpooled() {

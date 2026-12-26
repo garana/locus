@@ -125,6 +125,60 @@ TEST_CASE("qwen vae matches diffusers on a synthetic model",
     }
 }
 
+// i#1844: the conv weights are heap vectors that QwenVae registers with
+// the CUDA weight pool, so a decode uploads them once, a second decode
+// uploads nothing, none is refused (copied per call), and the VAE's end
+// drops their pages. Under a budget too small for them the decode still
+// works (the pool streams them or the per-forward scratch takes them).
+TEST_CASE("qwen vae keeps its conv weights in the CUDA pool",
+          "[qwen-vae][image][cuda]") {
+    namespace be = locus::backend;
+    if (!be::cuda_backend_usable()) {
+        SKIP("no CUDA device");
+    }
+    const auto g = locus::gguf::GgufFile::open(kGolden + "qwen_vae_synth.gguf");
+    const auto ref = read_f32(kGolden + "qwen_vae_synth.f32");
+    const std::size_t nz = std::size_t{kZ} * kLat * kLat;
+    REQUIRE(ref.size() == nz + std::size_t{3} * kSize * kSize);
+    const auto want = std::span<const float>(ref).subspan(nz);
+    auto z = lcg(999, nz);
+    for (float& x : z) x *= 4.0f;
+    const auto& op = be::cuda_image_ops();
+    be::cuda_pool_set_budget(0);
+    const auto pages0 = be::cuda_pool_resident().first;
+    {
+        const auto v = QwenVae::load(g);
+        const auto refused = be::cuda_pool_unpooled();
+        const auto up0 = be::cuda_pool_uploaded();
+        check_close(v.decode(z, kLat, kLat, op), want, 1e-4);
+        const auto up1 = be::cuda_pool_uploaded();
+        CHECK(up1 > up0);  // the conv weights and biases, once each
+        CHECK(be::cuda_pool_unpooled() == refused);
+        const auto pages1 = be::cuda_pool_resident().first;
+        CHECK(pages1 > pages0);
+        check_close(v.decode(z, kLat, kLat, op), want, 1e-4);
+        CHECK(be::cuda_pool_uploaded() == up1);  // all hits
+        CHECK(be::cuda_pool_unpooled() == refused);
+        CHECK(be::cuda_pool_resident().first == pages1);
+    }
+    CHECK(be::cuda_pool_resident().first == pages0);  // the claims ended
+    {
+        // A budget far under the weights: they are evicted, not pinned
+        // past the forward, and the decode stays right.
+        constexpr std::size_t kTight = 4096;
+        be::cuda_pool_set_budget(kTight);
+        const auto v = QwenVae::load(g);
+        const auto refused = be::cuda_pool_unpooled();
+        check_close(v.decode(z, kLat, kLat, op), want, 1e-4);
+        check_close(v.decode(z, kLat, kLat, op), want, 1e-4);
+        CHECK(be::cuda_pool_unpooled() == refused);
+        WARN("resident under a " << kTight << " B budget: "
+                                 << be::cuda_pool_resident().second
+                                 << " B");
+    }
+    be::cuda_pool_set_budget(0);
+}
+
 TEST_CASE("qwen vae latents normalize and back", "[qwen-vae][image]") {
     const auto g = locus::gguf::GgufFile::open(kGolden + "qwen_vae_synth.gguf");
     const auto v = QwenVae::load(g);
