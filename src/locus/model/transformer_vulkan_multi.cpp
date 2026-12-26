@@ -135,8 +135,7 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
     const std::uint32_t kv_dim = geom.kv_dim;
     const std::uint32_t q_dim = H * hd;
     const KvGeom kg = kv_geom(cache);
-    const std::uint32_t group =
-        hp.n_kv_heads > 0 ? H / hp.n_kv_heads : 1;
+    const GqaShape sh = gqa_shape(hp);
     const std::uint32_t n_rows = row_end - row_begin;
 
     // Rows of all the sequences side by side: residual, normed, q, K
@@ -315,16 +314,19 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
             // Sequence 0's q and output rows sit at offset 0 of the
             // batch planes, so its attention reads and writes them in
             // place; the others go through the scratch rows (copies
-            // only, so the math is the same either way).
-            const PagedPool pp{pool, s.mtable[i], geom.block_tokens,
-                               kg.block_stride, kv_dim, false};
+            // only, so the math is the same either way). A float pool
+            // (kg.f16 false: multi declines the others), and no window
+            // (multi declines custom_layer archs, the only ones with a
+            // sliding window).
+            const PagedPool pp = paged_pool(kg, pool, s.mtable[i]);
             if (i == 0) {
-                rec_attn_gqa(s, pp, bq, s.att, batt, 1, pos, H, group, hd,
-                             q_dim, kg.layer_off(rel), kg.v_plane());
+                rec_attn_gqa_layer(s, kg, pp, sh,
+                                   AttnIo{bq, s.att, batt, 1, pos}, rel, 0);
             } else {
                 copy(bq, q_at, s.q, 0, q_dim);
-                rec_attn_gqa(s, pp, s.q, s.att, s.attout, 1, pos, H, group,
-                             hd, q_dim, kg.layer_off(rel), kg.v_plane());
+                rec_attn_gqa_layer(s, kg, pp, sh,
+                                   AttnIo{s.q, s.att, s.attout, 1, pos},
+                                   rel, 0);
                 copy(s.attout, 0, batt, i * q_dim, q_dim);
             }
         }

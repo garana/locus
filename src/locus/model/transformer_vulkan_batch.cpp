@@ -158,8 +158,7 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
     if (pool_it->second.mirror.impl != nullptr && kv_check()) {
         cache.poison_host();  // LOCUS_VK_KV_CHECK (i#1687)
     }
-    const PagedPool pp{pool, s.table, geom.block_tokens, kg.block_stride,
-                       kv_dim, f16};
+    const PagedPool pp = paged_pool(kg, pool, s.table);
     const std::uint32_t eps_bits = fbits(hp.rms_eps);
     const std::uint32_t base_bits = fbits(hp.rope_freq_base);
     float corr_lo = 0.0f, corr_hi = 0.0f;
@@ -170,8 +169,9 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
     const std::uint32_t fs_bits = fbits(hp.yarn.freq_scale);
     const std::uint32_t lo_bits = fbits(corr_lo);
     const std::uint32_t hi_bits = fbits(corr_hi);
-    const std::uint32_t group =
-        hp.n_kv_heads > 0 ? hp.n_heads / hp.n_kv_heads : 1;
+    const GqaShape sh = gqa_shape(hp);
+    // The chunk's n query tokens from base.
+    const AttnIo gqa_io{bq, batt, batt_out, n, base};
 
     // Row-wise helpers over the chunk's n token rows.
     auto norm_rows = [&](std::span<const float> w, VulkanContext::Buffer in,
@@ -300,7 +300,6 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
         // The cache's layer index; the checks above keep it equal to l
         // (whole models only: layer_base 0).
         const std::uint32_t rel = kg.rel(l);
-        const std::uint32_t layer_off = kg.layer_off(rel);
         // Sliding-window archs (kolibri1), as the decode forward: a
         // sliding layer ropes at rope_freq_base_swa over the last
         // swa_window positions, a global one attends all with no rope.
@@ -308,7 +307,7 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
         const bool no_rope = hp.swa_window > 0 && !swa_l;
         const std::uint32_t lbase =
             swa_l ? fbits(hp.rope_freq_base_swa) : base_bits;
-        const std::uint32_t window = swa_l ? hp.swa_window : 0;
+        const std::uint32_t window = attn_window(hp, l);
 
         norm_rows(lay.attn_norm, bx, bxb, E, 0, E, E, n);
         mark(s, metrics::Stage::kNorm);
@@ -358,30 +357,13 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
                                 false);
                 rec_kv_store_qb(s, kg, bv, pool, s.table, rel, base, n,
                                 true);
-                const std::uint32_t mb =
-                    attn_block(n, H, n_pos, s.ctx.max_storage_range());
-                for (std::uint32_t t0 = 0; t0 < n; t0 += mb) {
-                    const std::uint32_t mq = std::min(mb, n - t0);
-                    const VulkanContext::Buffer bufs[] = {
-                        bq, pool, s.table, batt, batt_out};
-                    const std::uint32_t push[] = {
-                        H,         group,
-                        hd,        kv_dim,
-                        base + t0 + 1, geom.block_tokens,
-                        kg.q_block_b, kg.q_layer_off(rel),
-                        kg.q_v_plane(), kg.q_row_b,
-                        kg.kv_code, q_dim,
-                        n_pos,     t0 * q_dim};
-                    s.ctx.dispatch(Kernel::kAttnPagedQ, bufs, push, H, mq);
-                }
+                rec_attn_q_layer(s, kg, pp, sh, gqa_io, rel, q_dim);
             } else {
                 rec_kv_store(s, kg, pool, s.table, rel, base, n,
                              KvSrc{bk, kv_dim, 0, kv_dim}, KvPlane::kK);
                 rec_kv_store(s, kg, pool, s.table, rel, base, n,
                              KvSrc{bv, kv_dim, 0, kv_dim}, KvPlane::kV);
-                rec_attn_gqa(s, pp, bq, batt, batt_out, n, base, H, group,
-                             hd, q_dim, layer_off, kg.v_plane(),
-                             window);
+                rec_attn_gqa_layer(s, kg, pp, sh, gqa_io, rel, window);
             }
         } else {
             const bool split = lay.wk_b.rows > 0;
@@ -446,8 +428,8 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
                            s.upload_w(lay.wk_b),
                            bq, bqabs, absorb, false);
             }
-            rec_attn_mla(s, pp, bq, bqabs, batt, blat, n, base, H, rank, nope,
-                         rope_d, layer_off, hp.kq_scale);
+            rec_attn_mla_layer(s, kg, pp, hp, AttnIo{bq, batt, blat, n, base},
+                               bqabs, rel);
             // Per-head W_uv projection of the latents.
             MatmulRows uv_rows{n, 0, H * rank, 0, att_dim};
             uv_rows.n_batch = H;

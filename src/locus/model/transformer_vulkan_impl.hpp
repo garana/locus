@@ -181,4 +181,100 @@ void rec_kv_store_qb(State& s, const KvGeom& g, VulkanContext::Buffer src,
                      std::uint32_t rel, std::uint32_t pos0, std::uint32_t n,
                      bool v);
 
+/**
+ * @param g The pool layout.
+ * @param pool The pool buffer.
+ * @param table The sequence's block table.
+ * @returns The pool as the attention kernels read it: KV rows of
+ * g.kv_dim, F16 when g.f16.
+ */
+PagedPool paged_pool(const KvGeom& g, VulkanContext::Buffer pool,
+                     VulkanContext::Buffer table);
+
+/** The GQA attention shape of a model's layers. */
+struct GqaShape {
+    std::uint32_t heads = 0;
+    /** Query heads per KV head. */
+    std::uint32_t group = 1;
+    /** Floats per head. */
+    std::uint32_t hd = 0;
+    /** Floats of one token's q row: heads * hd. */
+    std::uint32_t q_dim = 0;
+};
+
+/**
+ * @param hp The model's hyperparameters.
+ * @returns The GQA attention shape (group 1 when n_kv_heads is 0).
+ */
+GqaShape gqa_shape(const model::Hparams& hp);
+
+/**
+ * @param hp The model's hyperparameters.
+ * @param l A model layer.
+ * @returns The layer's sliding window in positions: swa_window on a
+ * sliding layer, 0 (every position) otherwise.
+ */
+std::uint32_t attn_window(const model::Hparams& hp, std::uint32_t l);
+
+/**
+ * The query side of one layer's attention: n query tokens at positions
+ * base .. base + n - 1, their q rows in q, the scores scratch, and the
+ * output rows.
+ */
+struct AttnIo {
+    VulkanContext::Buffer q{}, scores{}, out{};
+    std::uint32_t n = 1, base = 0;
+};
+
+/**
+ * Records the GQA attention of one layer over a float or F16 pool
+ * (rec_attn_gqa: the decode kernels for one query, else the query
+ * sub-blocks of paged matmuls).
+ * @param s The device state.
+ * @param g The pool layout.
+ * @param pp The pool (paged_pool).
+ * @param sh The attention shape.
+ * @param io The queries and outputs.
+ * @param rel The cache's layer index (KvGeom::rel).
+ * @param window The layer's window (attn_window), or 0.
+ */
+void rec_attn_gqa_layer(State& s, const KvGeom& g, const PagedPool& pp,
+                        const GqaShape& sh, const AttnIo& io,
+                        std::uint32_t rel, std::uint32_t window);
+
+/**
+ * Records the GQA attention of one layer over a Q8 / Q4 pool
+ * (attn_paged_q), in query sub-blocks that keep the scores within
+ * attn_block's cap; one dispatch for one query. No window: the kernel
+ * reads from position 0.
+ * @param s The device state.
+ * @param g The pool layout.
+ * @param pp The pool (paged_pool); its pool and table are read.
+ * @param sh The attention shape.
+ * @param io The queries and outputs.
+ * @param rel The cache's layer index (KvGeom::rel).
+ * @param q_stride The push constant for the floats between two query
+ * tokens' q rows (decode passes 0: one token).
+ */
+void rec_attn_q_layer(State& s, const KvGeom& g, const PagedPool& pp,
+                      const GqaShape& sh, const AttnIo& io,
+                      std::uint32_t rel, std::uint32_t q_stride);
+
+/**
+ * Records the MLA attention of one layer over a float or F16 latent
+ * pool (rec_attn_mla), with the model's heads, latent rank, nope and
+ * rope widths and kq_scale. No window.
+ * @param s The device state.
+ * @param g The pool layout.
+ * @param pp The pool (paged_pool).
+ * @param hp The model's hyperparameters.
+ * @param io The queries (q rows of nope + rope floats a head), the
+ * scores scratch and the latent output rows.
+ * @param q_abs The absorbed queries (rank floats a head).
+ * @param rel The cache's layer index (KvGeom::rel).
+ */
+void rec_attn_mla_layer(State& s, const KvGeom& g, const PagedPool& pp,
+                        const model::Hparams& hp, const AttnIo& io,
+                        VulkanContext::Buffer q_abs, std::uint32_t rel);
+
 }  // namespace locus::backend::vkfwd

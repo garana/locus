@@ -422,6 +422,64 @@ void rec_kv_store_qb(State& s, const KvGeom& g, VulkanContext::Buffer src,
     s.ctx.dispatch(Kernel::kKvStoreQB, bufs, push, 1, n);
 }
 
+PagedPool paged_pool(const KvGeom& g, VulkanContext::Buffer pool,
+                     VulkanContext::Buffer table) {
+    return PagedPool{pool, table, g.block_tokens, g.block_stride, g.kv_dim,
+                     g.f16};
+}
+
+GqaShape gqa_shape(const model::Hparams& hp) {
+    GqaShape sh;
+    sh.heads = hp.n_heads;
+    sh.group = hp.n_kv_heads > 0 ? hp.n_heads / hp.n_kv_heads : 1;
+    sh.hd = hp.head_dim;
+    sh.q_dim = hp.n_heads * hp.head_dim;
+    return sh;
+}
+
+std::uint32_t attn_window(const model::Hparams& hp, std::uint32_t l) {
+    return hp.swa_window > 0 && hp.swa_layers[l] ? hp.swa_window : 0;
+}
+
+void rec_attn_gqa_layer(State& s, const KvGeom& g, const PagedPool& pp,
+                        const GqaShape& sh, const AttnIo& io,
+                        std::uint32_t rel, std::uint32_t window) {
+    rec_attn_gqa(s, pp, io.q, io.scores, io.out, io.n, io.base, sh.heads,
+                 sh.group, sh.hd, sh.q_dim, g.layer_off(rel), g.v_plane(),
+                 window);
+}
+
+void rec_attn_q_layer(State& s, const KvGeom& g, const PagedPool& pp,
+                      const GqaShape& sh, const AttnIo& io,
+                      std::uint32_t rel, std::uint32_t q_stride) {
+    const std::uint32_t n_pos = io.base + io.n;
+    // attn_block returns 1 for one query: decode's single dispatch.
+    const std::uint32_t mb =
+        attn_block(io.n, sh.heads, n_pos, s.ctx.max_storage_range());
+    for (std::uint32_t t0 = 0; t0 < io.n; t0 += mb) {
+        const std::uint32_t mq = std::min(mb, io.n - t0);
+        const VulkanContext::Buffer bufs[] = {io.q, pp.pool, pp.table,
+                                              io.scores, io.out};
+        const std::uint32_t push[] = {
+            sh.heads,         sh.group,
+            sh.hd,            g.kv_dim,
+            io.base + t0 + 1, g.block_tokens,
+            g.q_block_b,      g.q_layer_off(rel),
+            g.q_v_plane(),    g.q_row_b,
+            g.kv_code,        q_stride,
+            n_pos,            t0 * sh.q_dim};
+        s.ctx.dispatch(Kernel::kAttnPagedQ, bufs, push, sh.heads, mq);
+    }
+}
+
+void rec_attn_mla_layer(State& s, const KvGeom& g, const PagedPool& pp,
+                        const model::Hparams& hp, const AttnIo& io,
+                        VulkanContext::Buffer q_abs, std::uint32_t rel) {
+    rec_attn_mla(s, pp, io.q, q_abs, io.scores, io.out, io.n, io.base,
+                 hp.n_heads, hp.kv_lora_rank, hp.qk_nope_dim, hp.qk_rope_dim,
+                 g.layer_off(rel), hp.kq_scale);
+}
+
 }  // namespace vkfwd
 
 bool vulkan_hparams_supported(const model::Hparams& hp) {
@@ -665,8 +723,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
     if (pool_it->second.mirror.impl != nullptr && kv_check()) {
         cache.poison_host();  // LOCUS_VK_KV_CHECK (i#1687)
     }
-    const PagedPool pp{pool, s.table, geom.block_tokens, kg.block_stride,
-                       kv_dim, f16};
+    const PagedPool pp = paged_pool(kg, pool, s.table);
     const std::uint32_t eps_bits = fbits(hp.rms_eps);
     const std::uint32_t base_bits_all = fbits(hp.rope_freq_base);
     float corr_lo = 0.0f, corr_hi = 0.0f;
@@ -679,8 +736,10 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
     const std::uint32_t hi_bits = fbits(corr_hi);
     const std::uint32_t block = seq.blocks[pos / geom.block_tokens];
     const std::uint32_t in_block = pos % geom.block_tokens;
-    const std::uint32_t group =
-        hp.n_kv_heads > 0 ? hp.n_heads / hp.n_kv_heads : 1;
+    const GqaShape sh = gqa_shape(hp);
+    // One query token at pos (decode).
+    const AttnIo gqa_io{s.q, s.att, s.attout, 1, pos};
+    const AttnIo mla_io{s.q, s.att, s.latent, 1, pos};
 
     // out[out_off..] = rmsnorm(in[0, n)) then in[n, n + tail) as is.
     auto norm = [&](std::span<const float> w,
@@ -792,7 +851,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
         const bool no_rope = hp.swa_window > 0 && !swa_l;
         const std::uint32_t base_bits =
             swa_l ? fbits(hp.rope_freq_base_swa) : base_bits_all;
-        const std::uint32_t window = swa_l ? hp.swa_window : 0;
+        const std::uint32_t window = attn_window(hp, l);
 
         norm(lay.attn_norm, s.x, s.xb, hp.n_embd, 0);
         mark(s, metrics::Stage::kNorm);
@@ -931,10 +990,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                                  KvSrc{s.gate, kv_dim, 0, kv_dim, kv_dim},
                                  KvPlane::kKV);
                 }
-                rec_attn_gqa(s, pp, s.q, s.att, s.attout, 1, pos,
-                             hp.n_heads, group, hp.head_dim,
-                             hp.n_heads * hp.head_dim, kg.layer_off(rel),
-                             kg.v_plane(), window);
+                rec_attn_gqa_layer(s, kg, pp, sh, gqa_io, rel, window);
             } else {
                 // R14 #45: K/V into F32 scratch (reuse the FFN
                 // gate/up buffers -- free until this layer's FFN),
@@ -956,21 +1012,8 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                                false);
                 rec_kv_store_q(s, kg, s.up, pool, block, rel, in_block,
                                true);
-                {
-                    const VulkanContext::Buffer bufs[] = {
-                        s.q, pool, s.table, s.att, s.attout};
-                    const std::uint32_t push[] = {
-                        hp.n_heads,   group,
-                        hp.head_dim,  kv_dim,
-                        pos + 1,      geom.block_tokens,
-                        kg.q_block_b, kg.q_layer_off(rel),
-                        kg.q_v_plane(),
-                        kg.q_row_b,   kg.kv_code,
-                        0,            pos + 1,   // one query: y = 1
-                        0};
-                    s.ctx.dispatch(Kernel::kAttnPagedQ, bufs, push,
-                                   hp.n_heads);
-                }
+                // One query: a q stride of 0, one workgroup row.
+                rec_attn_q_layer(s, kg, pp, sh, gqa_io, rel, 0);
             }
         } else {
             const bool split = lay.wk_b.rows > 0;
@@ -1091,9 +1134,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                         h * qk, 1.0f);
                 }
             }
-            rec_attn_mla(s, pp, s.q, s.q_abs, s.att, s.latent, 1, pos,
-                         hp.n_heads, rank, nope, rope_d, kg.layer_off(rel),
-                         hp.kq_scale);
+            rec_attn_mla_layer(s, kg, pp, hp, mla_io, s.q_abs, rel);
             if (kv_q8) {
                 // W_uv: head h's vd rows start at row h * (nope + vd)
                 // + nope of wkv_b.
