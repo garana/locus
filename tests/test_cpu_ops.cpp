@@ -1597,18 +1597,21 @@ TEST_CASE("matvec_batch_cuda (K-quants / Q8_0 / IQ4 / Q4_0 / Q5_0 / BF16 / "
                                 {&ref, 1});
                     INFO("type " << static_cast<int>(t) << " n " << n
                                  << " row " << r << " tok " << tk);
-                    // From 32 tokens Q4_K, Q5_K, Q6_K, Q8_0 and IQ4_XS
-                    // run a GEMM (i#1200, i#1422; where cuBLAS is built
-                    // in): its own sum order, so close, not exact. The
-                    // random rows sum terms near 1 to results near 0.1
-                    // (Q6_K's int8 scales), so the order moves them by
-                    // about 1e-4; a wrong dequantize would by about 1.
+                    // From 32 tokens Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS,
+                    // BF16 and F16 run a GEMM (i#1200, i#1422, i#1642;
+                    // where cuBLAS is built in): its own sum order, so
+                    // close, not exact. The random rows sum terms near
+                    // 1 to results near 0.1 (Q6_K's int8 scales), so
+                    // the order moves them by about 1e-4; a wrong
+                    // dequantize would by about 1.
                     const bool gemm =
                         n >= 32 && (t == TensorType::kQ4_K ||
                                     t == TensorType::kQ5_K ||
                                     t == TensorType::kQ6_K ||
                                     t == TensorType::kQ8_0 ||
-                                    t == TensorType::kIQ4_XS);
+                                    t == TensorType::kIQ4_XS ||
+                                    t == TensorType::kBF16 ||
+                                    t == TensorType::kF16);
                     const float g = got[static_cast<std::size_t>(r) * n + tk];
                     if (gemm) {
                         // Q8_0's per-token kernel runs Q8_0 activations
