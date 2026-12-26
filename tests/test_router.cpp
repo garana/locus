@@ -67,6 +67,7 @@ struct FakeInstance {
         c.host = "127.0.0.1";
         c.port = 0;
         c.worker_threads = 4;
+        c.limits.max_body_bytes = 64 << 20;  // the 20 MiB body tests
         server = std::make_unique<locus::http::Server>(
             c, [this, kinds, model](const locus::http::Request& req,
                                     locus::http::ServerResponse& res,
@@ -645,6 +646,89 @@ TEST_CASE("router: a loaded or busy instance passes requests on",
         CHECK(r.head.status == 503);
         CHECK(r.head.get_header_value("Retry-After") == "7");
     }
+}
+
+// i#1699: handle() parses each body once, for the route and the session
+// key, with or without X-Session-Id.
+TEST_CASE("router: one body parse per proxied request", "[router]") {
+    using locus::router::body_parses;
+    FakeInstance a("A", {"text"}, "m");
+    RouterFixture rf({a.addr()});
+    const json body = {{"model", "m"},
+                       {"messages", json::array({{{"role", "user"},
+                                                  {"content", "hi"}}})}};
+    auto before = body_parses();
+    REQUIRE(rf.post("/v1/chat/completions", body).head.status == 200);
+    CHECK(body_parses() - before == 1);
+    before = body_parses();
+    REQUIRE(rf.post("/v1/chat/completions", body, {{"X-Session-Id", "s"}})
+                .head.status == 200);
+    CHECK(body_parses() - before == 1);
+}
+
+// i#1699: the body goes upstream from the request, with no copy, byte for
+// byte; through a retry over candidates too.
+TEST_CASE("router: a large body is proxied byte for byte", "[router]") {
+    FakeInstance a("A", {"text"}, "m"), b("B", {"text"}, "m");
+    FakeInstance* by_addr[] = {&a, &b};
+    RouterConfig cfg;
+    cfg.max_body_bytes = 64 << 20;
+    RouterFixture rf({a.addr(), b.addr()}, cfg);
+    std::string text(20 << 20, 'a');
+    for (std::size_t k = 0; k < text.size(); ++k) {
+        text[k] = static_cast<char>('a' + (k * 7 + k / 4096) % 26);
+    }
+    const json body = {{"prompt", text}};
+    const std::string raw = body.dump();
+    locus::router::Route route;
+    route.session = "h:big";
+    const auto order = rf.router->candidates(route);
+    REQUIRE(order.size() == 2);
+    FakeInstance& first = *by_addr[order[0]];
+    FakeInstance& second = *by_addr[order[1]];
+
+    SECTION("to one instance") {
+        const auto r =
+            rf.post("/v1/completions", body, {{"X-Session-Id", "big"}});
+        REQUIRE(r.ok);
+        REQUIRE(r.head.status == 200);
+        const std::string want = first.name + " /v1/completions " + raw;
+        CHECK(r.body.size() == want.size());
+        CHECK((r.body == want));  // not printed: 20 MiB
+    }
+    SECTION("after the first candidate answers 503 with Retry-After") {
+        first.busy = true;
+        const auto r =
+            rf.post("/v1/completions", body, {{"X-Session-Id", "big"}});
+        REQUIRE(r.ok);
+        REQUIRE(r.head.status == 200);
+        CHECK(first.hits.load() == 1);
+        const std::string want = second.name + " /v1/completions " + raw;
+        CHECK(r.body.size() == want.size());
+        CHECK((r.body == want));
+    }
+}
+
+// i#1699: head and body leave in one gathered write, so small requests
+// never wait on a delayed ACK (40 ms each with Nagle).
+TEST_CASE("router: small proxied requests have no per-request stall",
+          "[router]") {
+    FakeInstance a("A", {"text"}, "m");
+    RouterFixture rf({a.addr()});
+    Client c("127.0.0.1", rf.port);
+    const std::string body = json{{"prompt", "x"}, {"max_tokens", 1}}.dump();
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int k = 0; k < 100; ++k) {
+        const auto r = c.send(ClientRequest{
+            "POST", "/v1/completions",
+            {{"Content-Type", "application/json"}}, body});
+        REQUIRE(r.ok);
+        REQUIRE(r.head.status == 200);
+    }
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    CHECK(ms < 4000);  // 100 x 40 ms would be 4 s
 }
 
 // i#388: "srv:NAME" lists the lowest priority's SRV targets, looked up

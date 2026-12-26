@@ -121,6 +121,10 @@ struct ClientRequest {
     std::string target = "/";
     std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
+    /** When its data() is set, sent instead of `body`, with no copy.
+     *  The caller keeps the bytes alive until the Client call returns
+     *  (begin() sends the whole body before it returns). */
+    std::string_view body_ref{};
 };
 
 /** A buffered response, or how a request failed. */
@@ -220,9 +224,16 @@ class Client {
     /** @returns whether the kept-alive connection is closed (or has
      * stray bytes) on the server's side, without blocking. */
     bool stale() const;
-    /** Sends all of `data`, waiting at most write_timeout_ms each time
-     * the server takes no more. */
-    bool write_all(std::string_view data, std::string& err);
+    /**
+     * Sends all of `head` then `body` with gathered writes (sendmsg), so
+     * a small request leaves in one segment and a large body is not
+     * copied, waiting at most write_timeout_ms each time the server
+     * takes no more.
+     * @param[out] err Set on failure.
+     * @returns Whether every byte was sent.
+     */
+    bool write_all(std::string_view head, std::string_view body,
+                   std::string& err);
     /** Reads into buf_; @returns bytes read, 0 at EOF, -1 on error or
      * timeout (err set). */
     long read_some(std::string& err);

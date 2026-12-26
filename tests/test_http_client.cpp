@@ -119,7 +119,74 @@ struct RawServer {
     bool ok() const { return listen_fd >= 0; }
 };
 
+/**
+ * @returns The bytes `req` puts on the wire, without its Host line (the
+ *     port differs per call): a listener reads the head and the
+ *     Content-Length body, answers 204 and closes.
+ */
+std::string wire_bytes(const ClientRequest& req) {
+    int port = 0;
+    const int lfd = locus::pipeline::listen_on("127.0.0.1", 0, &port);
+    REQUIRE(lfd >= 0);
+    std::string got;
+    std::jthread th([&] {
+        const int c = locus::pipeline::accept_one(lfd, nullptr, 3000);
+        if (c < 0) return;
+        std::size_t want = std::string::npos;
+        char buf[64 * 1024];
+        while (got.size() < want) {
+            const ssize_t n = ::read(c, buf, sizeof(buf));
+            if (n <= 0) break;
+            got.append(buf, static_cast<std::size_t>(n));
+            const std::size_t end = got.find("\r\n\r\n");
+            if (want == std::string::npos && end != std::string::npos) {
+                std::size_t len = 0;
+                const std::size_t cl = got.find("Content-Length: ");
+                if (cl != std::string::npos && cl < end) {
+                    len = std::stoul(got.substr(cl + 16, 20));
+                }
+                want = end + 4 + len;
+            }
+        }
+        const std::string reply =
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+        [[maybe_unused]] const ssize_t put =
+            ::write(c, reply.data(), reply.size());
+        ::close(c);
+    });
+    Client client("127.0.0.1", port);
+    const auto r = client.send(req);
+    th.join();
+    ::close(lfd);
+    CHECK(r.ok);
+    const std::size_t host = got.find("Host: ");
+    if (host != std::string::npos) {
+        got.erase(host, got.find("\r\n", host) + 2 - host);
+    }
+    return got;
+}
+
 }  // namespace
+
+// i#1699: ClientRequest::body_ref sends the caller's bytes with no copy;
+// the wire is the same as with `body`.
+TEST_CASE("http client: a body_ref request sends what a body one does",
+          "[http_client]") {
+    std::string payload(300 * 1024, 'a');
+    for (std::size_t k = 0; k < payload.size(); ++k) {
+        payload[k] = static_cast<char>('a' + k % 26);
+    }
+    const ClientRequest by_copy{"POST", "/x", {{"X-A", "1"}}, payload};
+    ClientRequest by_ref{"POST", "/x", {{"X-A", "1"}}, "not sent"};
+    by_ref.body_ref = payload;
+    const std::string a = wire_bytes(by_copy);
+    const std::string b = wire_bytes(by_ref);
+    REQUIRE(a.size() > payload.size());
+    CHECK(a.size() == b.size());
+    CHECK((a == b));  // not printed: 300 KiB
+    CHECK((a.substr(a.size() - payload.size()) == payload));
+    CHECK(b.find("not sent") == std::string::npos);
+}
 
 TEST_CASE("http client: response heads and their body framing",
           "[http_client]") {
