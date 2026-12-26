@@ -11,6 +11,7 @@
 #include <string_view>
 #include <vector>
 
+#include "locus/backend/pool_claim.hpp"
 #include "locus/sys/mmap_file.hpp"
 
 namespace locus::gguf {
@@ -211,9 +212,13 @@ class GgufFile {
     static GgufFile open(const std::string& path);
 
     /**
-     * Parses an in-memory image (used by tests and fuzzing).
+     * Parses an in-memory image (used by tests and fuzzing). The image
+     * is registered with the CUDA weight pool for the GgufFile's life
+     * (a PoolClaim, i#1837), so its weights get device pages as a
+     * mapped file's do.
      *
-     * @param buf The full file image; must outlive the GgufFile.
+     * @param buf The full file image; must outlive the GgufFile and
+     *     not change while it lives.
      * @param lim The metadata array caps (smaller ones in tests).
      */
     static GgufFile parse(std::span<const std::byte> buf,
@@ -314,6 +319,8 @@ class GgufFile {
 
     sys::MappedFile file_;
     std::span<const std::byte> buf_;
+    /** parse()'s image registered with the CUDA weight pool. */
+    backend::PoolClaim claim_;
     std::span<const std::byte> data_;
     std::uint32_t version_ = 0;
     std::uint32_t alignment_ = 32;

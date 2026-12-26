@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "locus/backend/cpu_ops.hpp"
+#include "locus/backend/pool_claim.hpp"
 
 namespace locus::backend {
 
@@ -741,8 +742,8 @@ void cuda_set_device(int ordinal);
  * live; tests reset it between cases so transient weight buffers whose
  * addresses get recycled do not alias a stale device page. No-op on
  * non-CUDA builds. A model file's unmap drops that file's pages on
- * its own (an unmap hook, i#1164); weights in buffers of their own
- * still need this or cuda_evict before their address is reused.
+ * its own (an unmap hook, i#1164), and so does the end of a registered
+ * range (cuda_pool_unregister); other weights get no page (i#1837).
  */
 void cuda_pool_reset();
 
@@ -771,6 +772,11 @@ void cuda_pool_set_budget(std::size_t bytes);
 /** @returns The bytes the CUDA weight pool has uploaded into its pages
  *  (0 on non-CUDA builds); for tests. */
 std::uint64_t cuda_pool_uploaded();
+
+/** @returns The CUDA weight pool's refused acquires so far: weights not
+ *  in a model file nor a registered range (cuda_pool_register), copied
+ *  for each call instead (i#1837); 0 on non-CUDA builds. */
+std::uint64_t cuda_pool_unpooled();
 
 /** @returns Free device memory in bytes (cudaMemGetInfo); 0 on
  *  non-CUDA builds or on an error. For tests that fill the card. */
@@ -969,7 +975,8 @@ bool cuda_dev_download(float* h, const float* d, std::size_t n);
  *     it does not fit. A vector inside one live file mapping is a weight
  *     pool page (uploaded once, pinned until cuda_dev_finish); any other
  *     is copied for this forward into a per-thread scratch, as a heap
- *     buffer may be freed and its address reused (i#1830).
+ *     buffer may be freed and its address reused (i#1830), so the pool's
+ *     mapped-or-registered rule (i#1837) never refuses it.
  */
 const float* cuda_dev_const(const float* h, std::size_t n);
 /** @returns The bytes this thread's cuda_dev_const scratch holds; 0 on

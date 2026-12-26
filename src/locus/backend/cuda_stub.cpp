@@ -142,6 +142,12 @@ void cuda_pool_set_budget(std::size_t) {}
 
 std::uint64_t cuda_pool_uploaded() { return 0; }
 
+bool cuda_pool_register(const void*, std::size_t) { return false; }
+
+void cuda_pool_unregister(const void*, std::size_t) {}
+
+std::uint64_t cuda_pool_unpooled() { return 0; }
+
 std::size_t cuda_free_bytes() { return 0; }
 
 void conv1d_cuda(std::span<const float> in, std::uint32_t in_ch,

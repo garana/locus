@@ -1697,6 +1697,7 @@ TEST_CASE("cuda prefetch then matvec is token-exact", "[backend]") {
         v = dist(rng);
     }
     Mat m{locus::gguf::TensorType::kQ8_0, w.data(), rows, cols};
+    const PoolClaim claim(w.data(), w.size());  // a heap weight: i#1837
     std::vector<float> a(rows), b(rows);
     // Q8_0 activations on CUDA (i#1254): the scalar q8k dot.
     if (cuda_q8_int8_on()) {
@@ -1740,6 +1741,7 @@ TEST_CASE("cuda device matvec of a weight the pool cannot hold keeps "
         v = dist(rng);
     }
     const Mat m{locus::gguf::TensorType::kQ8_0, w.data(), rows, cols};
+    const PoolClaim claim(w.data(), w.size());  // pooled when it fits
     float* dx = cuda_dev_alloc(x.size());
     float* dout = cuda_dev_alloc(std::size_t{rows} * n);
     float* scratch = cuda_dev_alloc(std::size_t{rows} * n);
@@ -1815,6 +1817,7 @@ TEST_CASE("cuda pool keeps a pinned page when a row view of it comes",
     }
     const Mat full{locus::gguf::TensorType::kQ8_0, w.data(), rows, cols};
     const Mat view{locus::gguf::TensorType::kQ8_0, w.data(), 1, cols};
+    const PoolClaim claim(w.data(), w.size());  // a heap weight: i#1837
     float* dx = cuda_dev_alloc(x.size());
     float* dfull = cuda_dev_alloc(rows);
     float* dview = cuda_dev_alloc(1);
@@ -1950,6 +1953,8 @@ TEST_CASE("cuda pool serves a resident weight during another's upload",
     }
     const Mat m1{locus::gguf::TensorType::kQ8_0, w1.data(), rows, cols};
     const Mat m2{locus::gguf::TensorType::kQ8_0, w2.data(), rows, cols};
+    const PoolClaim c1(w1.data(), w1.size());  // heap weights: i#1837
+    const PoolClaim c2(w2.data(), w2.size());
     PoolCase pc;
     float* dx = pc.make(cols);
     float* d1 = pc.make(rows);
@@ -2015,6 +2020,7 @@ TEST_CASE("cuda pool drops a page whose upload fails", "[backend][cuda]") {
     const auto w = random_q8(rows, cols, 17513);
     const std::vector<float> x(cols, 0.5f);
     const Mat m{locus::gguf::TensorType::kQ8_0, w.data(), rows, cols};
+    const PoolClaim claim(w.data(), w.size());  // a heap weight: i#1837
     PoolCase pc;
     float* dx = pc.make(cols);
     float* dy = pc.make(rows);
@@ -2045,6 +2051,7 @@ TEST_CASE("cuda pool shares one upload among first users",
     const auto w = random_q8(rows, cols, 17514);
     const std::vector<float> x(cols, 0.25f);
     const Mat m{locus::gguf::TensorType::kQ8_0, w.data(), rows, cols};
+    const PoolClaim claim(w.data(), w.size());  // a heap weight: i#1837
     PoolCase pc;
     float* dx = pc.make(cols);
     REQUIRE(dx != nullptr);
@@ -2097,6 +2104,7 @@ TEST_CASE("cuda pool serves a row view from the whole weight's page",
     const std::vector<float> x(cols, 0.5f);
     const Mat full{locus::gguf::TensorType::kQ8_0, w.data(), rows, cols};
     const Mat view{locus::gguf::TensorType::kQ8_0, w.data(), 1, cols};
+    const PoolClaim claim(w.data(), w.size());  // a heap weight: i#1837
     PoolCase pc;
     float* dx = pc.make(cols);
     float* dfull = pc.make(rows);
@@ -2175,6 +2183,7 @@ TEST_CASE("cuda pool frees a file's pages of every size when it unmaps",
                 static_cast<std::streamsize>(bytes.size()));
     }
     const auto other = random_q8(rows, cols, 17692);  // heap, not mapped
+    const PoolClaim claim(other.data(), other.size());  // pooled: i#1837
     const std::vector<float> x(cols, 0.25f);
     PoolCase pc;
     float* dx = pc.make(cols);
@@ -2303,6 +2312,101 @@ TEST_CASE("cuda_dev_const copies heap vectors and pools mapped ones",
     }
 }
 
+// i#1837: a heap weight nobody registered gets no page, as its buffer
+// may be freed and its address reused: each call copies it (the same
+// kernel, so the same bits) and cuda_pool_unpooled counts the refusals.
+// Registered (a PoolClaim), it is pooled, and the claim's end frees the
+// page.
+TEST_CASE("cuda pool copies an unregistered heap weight for each call",
+          "[backend][cuda]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    const std::uint32_t rows = 256, cols = 2048;
+    const auto w = random_q8(rows, cols, 18371);
+    const std::vector<float> x(cols, 0.5f);
+    const Mat m{locus::gguf::TensorType::kQ8_0, w.data(), rows, cols};
+    PoolCase pc;
+    float* dx = pc.make(cols);
+    float* dy = pc.make(rows);
+    REQUIRE(dx != nullptr);
+    REQUIRE(dy != nullptr);
+    REQUIRE(cuda_dev_upload(dx, x.data(), x.size()));
+    cuda_pool_reset();
+    // The host path (a per-call upload): right, and no page.
+    std::vector<float> want(rows), got(rows);
+    if (cuda_q8_int8_on()) {
+        matvec_q8k(m, x, want);
+    } else {
+        matvec(m, x, want);
+    }
+    const std::uint64_t before = cuda_pool_unpooled();
+    matvec_cuda(m, x, got);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        REQUIRE(got[r] == Catch::Approx(want[r]).margin(1e-3));
+    }
+    CHECK(cuda_pool_resident().first == 0);
+    CHECK(cuda_pool_unpooled() > before);
+    // The device path (the demand buffer): no page, one refusal.
+    const std::uint64_t mid = cuda_pool_unpooled();
+    const auto copied = dev_matvec_once(m, dx, dy);
+    REQUIRE(copied.size() == rows);
+    CHECK(cuda_pool_resident().first == 0);
+    CHECK(cuda_pool_unpooled() == mid + 1);
+    {
+        const PoolClaim claim(w.data(), w.size());
+        REQUIRE(claim.active());
+        const auto pooled = dev_matvec_once(m, dx, dy);
+        CHECK(pooled == copied);
+        CHECK(cuda_pool_resident() ==
+              std::pair<std::size_t, std::size_t>{1, w.size()});
+        CHECK(cuda_pool_unpooled() == mid + 1);
+    }
+    // The claim ended: its page is gone.
+    CHECK(cuda_pool_resident() == std::pair<std::size_t, std::size_t>{0, 0});
+}
+
+// i#1837: a weight in a mapped file needs no registration: it is pooled
+// as before, and its unmap frees the page.
+TEST_CASE("cuda pool keeps a page of a weight in a mapped file",
+          "[backend][cuda]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    const std::uint32_t rows = 128, cols = 1024;
+    const auto bytes = random_q8(rows, cols, 18372);
+    const std::string path =
+        (std::filesystem::temp_directory_path() / "locus_i1837_pool.bin")
+            .string();
+    {
+        std::ofstream f(path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(bytes.data()),
+                static_cast<std::streamsize>(bytes.size()));
+    }
+    const std::vector<float> x(cols, 0.25f);
+    PoolCase pc;
+    float* dx = pc.make(cols);
+    float* dy = pc.make(rows);
+    REQUIRE(dx != nullptr);
+    REQUIRE(dy != nullptr);
+    REQUIRE(cuda_dev_upload(dx, x.data(), x.size()));
+    cuda_pool_reset();
+    const std::uint64_t before = cuda_pool_unpooled();
+    {
+        locus::sys::MappedFile mf(path);
+        const Mat m{locus::gguf::TensorType::kQ8_0, mf.bytes().data(), rows,
+                    cols};
+        const PoolClaim claim(mf.bytes().data(), mf.bytes().size());
+        CHECK_FALSE(claim.active());  // a mapping needs none
+        REQUIRE(dev_matvec_once(m, dx, dy).size() == rows);
+        CHECK(cuda_pool_resident() ==
+              std::pair<std::size_t, std::size_t>{1, bytes.size()});
+    }  // unmapped here: the hook frees the page
+    CHECK(cuda_pool_resident() == std::pair<std::size_t, std::size_t>{0, 0});
+    CHECK(cuda_pool_unpooled() == before);
+    std::filesystem::remove(path);
+}
+
 // i#1407: a model a little over the 80% budget, on a card that holds it
 // and the scratch floor, gets a budget that covers it; one the card
 // cannot hold keeps the 80% budget. A fit too tight for the prefill GEMM
@@ -2399,6 +2503,10 @@ TEST_CASE("cuda pool one page short of a cyclic pass keeps its pages",
     std::vector<float> x(cols);
     for (auto& v : x) {
         v = dist(rng);
+    }
+    std::vector<PoolClaim> claims;  // heap weights: i#1837
+    for (const auto& w : ws) {
+        claims.emplace_back(w.data(), w.size());
     }
     cuda_pool_set_budget(bytes * (n_w - 1) + bytes / 2);
     std::vector<float> a(rows), b(rows);

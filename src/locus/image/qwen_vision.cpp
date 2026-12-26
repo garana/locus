@@ -6,7 +6,6 @@
 #include <stdexcept>
 #include <string>
 
-#include "locus/backend/variants.hpp"
 #include "locus/image/dense.hpp"
 #include "locus/image/tensor_read.hpp"
 
@@ -21,15 +20,6 @@ using dense::parallel;
 using dense::rms_norm;
 
 }  // namespace
-
-QwenVision::~QwenVision() {
-    // A moved-from tower has an empty patch_w_ (its buffer moved on).
-    // encode() unpins its weights before it returns, so the page is
-    // free to drop here.
-    if (!patch_w_.empty()) {
-        backend::cuda_evict(patch_mat_);
-    }
-}
 
 QwenVision QwenVision::load(const gguf::GgufFile& g) {
     QwenVision v;
@@ -150,6 +140,10 @@ QwenVision QwenVision::load(const gguf::GgufFile& g) {
         gguf::TensorType::kF32,
         reinterpret_cast<const std::byte*>(v.patch_w_.data()), w,
         v.patch_dim()};
+    // The last change to patch_w_: claim it, so the CUDA pool keeps its
+    // page (a heap buffer, i#1837); the claim's end drops it (i#1835).
+    v.patch_claim_ = backend::PoolClaim(
+        v.patch_w_.data(), v.patch_w_.size() * sizeof(float));
 
     for (std::uint32_t i = 0; i < layers; ++i) {
         const std::string b = "v.blk." + std::to_string(i) + ".";

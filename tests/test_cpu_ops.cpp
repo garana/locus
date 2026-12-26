@@ -3685,9 +3685,12 @@ TEST_CASE("conv2d_cuda makes room on a card the weight pool fills",
     // 8 unpinned pool pages of 64 MB (F32 weights)...
     const std::uint32_t wr = 2048, wc = 8192;
     std::vector<std::vector<float>> fill;
+    std::vector<PoolClaim> claims;  // heap weights get pages: i#1837
     std::vector<float> fx(wc, 0.5f), fo(wr);
     for (int i = 0; i < 8; ++i) {
         fill.emplace_back(std::size_t{wr} * wc, 0.001f);
+        claims.emplace_back(fill.back().data(),
+                            fill.back().size() * sizeof(float));
         const Mat fw{TensorType::kF32,
                      reinterpret_cast<const std::byte*>(fill.back().data()),
                      wr, wc};
@@ -3720,6 +3723,9 @@ TEST_CASE("conv2d_cuda makes room on a card the weight pool fills",
     std::vector<float> wt(std::size_t{ch} * ch * 9), bias(ch);
     for (auto& v : wt) v = d(rng);
     for (auto& v : bias) v = d(rng);
+    // The conv's weight and bias pooled (pinned while make_room runs).
+    const PoolClaim wt_claim(wt.data(), wt.size() * sizeof(float));
+    const PoolClaim bias_claim(bias.data(), bias.size() * sizeof(float));
     std::vector<float> ref(in.size()), got(in.size(), -1.0f);
     conv2d(in, ch, h, w, wt, ch, 3, 3, bias, 1, 1, 1, ref);
     conv2d_cuda(in, ch, h, w, wt, ch, 3, 3, bias, 1, 1, 1, got);
