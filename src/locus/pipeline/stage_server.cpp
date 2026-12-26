@@ -199,7 +199,9 @@ using Clock = std::chrono::steady_clock;
 // yet accepted by the downstream (so a stalled downstream parks its
 // backlog here instead of blocking the whole loop). `out_watched` is
 // true while out_fd is registered for write-readiness -- only while
-// outbuf has unsent bytes.
+// outbuf has unsent bytes. The first `out_off` bytes of outbuf are
+// already sent (send_pending); the unsent ones are outbuf.size() -
+// out_off.
 struct MuxSession {
     int in_fd = -1;
     int out_fd = -1;
@@ -213,6 +215,7 @@ struct MuxSession {
     kv::PagedKvCache::Seq seq;
     std::string inbuf;
     std::string outbuf;
+    std::size_t out_off = 0;
     bool out_watched = false;
     // Async-step state (executor seam, i#24 increment 1). A session has
     // at most one step in flight on the executor at a time (the loop
@@ -396,6 +399,37 @@ std::string render_stage_metrics(
 }
 
 }  // namespace
+
+int send_pending(int fd, std::string& buf, std::size_t& off,
+                 SendCounts& counts) {
+    while (off < buf.size()) {
+        const ssize_t n =
+            ::send(fd, buf.data() + off, buf.size() - off, kSendFlags);
+        if (n > 0) {
+            counts.bytes += static_cast<std::uint64_t>(n);
+            off += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            // Past half: move the tail (shorter than what was sent
+            // since the last move) to the front, once.
+            if (off > buf.size() / 2) {
+                counts.moved += buf.size() - off;
+                ++counts.compactions;
+                buf.erase(0, off);
+                off = 0;
+            }
+            return 1;
+        }
+        return -1;
+    }
+    buf.clear();  // keeps the capacity for the next frame
+    off = 0;
+    return 0;
+}
 
 bool serve_stage(PipelineStage& stage, int listen_fd,
                  const std::vector<Cidr>& allow,
@@ -641,25 +675,18 @@ class MuxServer {
     // @returns 0 fully flushed, 1 partial (bytes still pending), -1 the
     //     downstream errored and the session must be dropped.
     int flush_out(MuxSession& s) {
-        while (!s.outbuf.empty()) {
-            const ssize_t n = ::send(s.out_fd, s.outbuf.data(),
-                                     s.outbuf.size(), kSendFlags);
-            if (n > 0) {
-                stats.bytes_out += static_cast<std::uint64_t>(n);
-                s.outbuf.erase(0, static_cast<std::size_t>(n));
-                continue;
-            }
-            if (n < 0 && errno == EINTR) {
-                continue;
-            }
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                if (!s.out_watched) {
-                    poller.add(s.out_fd, sys::Poller::Dir::kWrite);
-                    s.out_watched = true;
-                }
-                return 1;  // backpressured; resume on the writable event
-            }
+        SendCounts sent;
+        const int r = send_pending(s.out_fd, s.outbuf, s.out_off, sent);
+        stats.bytes_out += sent.bytes;
+        if (r < 0) {
             return -1;  // EPIPE / ECONNRESET etc: downstream is gone
+        }
+        if (r == 1) {
+            if (!s.out_watched) {
+                poller.add(s.out_fd, sys::Poller::Dir::kWrite);
+                s.out_watched = true;
+            }
+            return 1;  // backpressured; resume on the writable event
         }
         if (s.out_watched) {
             poller.remove(s.out_fd);  // nothing left to send
@@ -1079,6 +1106,7 @@ class MuxServer {
         // the pool: same-connection reuse.)
         release_downstream(s);
         s.outbuf.clear();
+        s.out_off = 0;
         s.seq = kv::PagedKvCache::Seq{};  // old blocks freed by the release
         s.in_flight = false;
         s.releasing = false;
