@@ -22,6 +22,7 @@
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
 #include "locus/backend/vulkan/context.hpp"
+#include "locus/backend/vulkan/forward_state.hpp"
 #include "locus/backend/vulkan/limits.hpp"
 #include "locus/backend/vulkan/mem_fit.hpp"
 #include "locus/backend/vulkan/q8_layout.hpp"
@@ -37,14 +38,9 @@
 
 namespace locus::backend {
 
-namespace {
+using namespace vkf;
 
-using vk::Kernel;
-using vk::VulkanContext;
-
-std::uint32_t fbits(float v) {
-    return std::bit_cast<std::uint32_t>(v);
-}
+namespace vkf {
 
 /** @returns On-disk bytes of one weight matrix (exact). */
 std::size_t weight_bytes(const Mat& w) {
@@ -167,21 +163,7 @@ std::uint32_t w_off_units(const Mat& w, std::uint64_t bytes) {
     }
 }
 
-using WeightPool = WeightPoolT<VulkanContext::Buffer>;
-
 void on_unmap(const void* p, std::size_t n);
-
-/**
- * Process-lifetime GPU state: one context, a weight pager for
- * weights and norm vectors (keyed by their mmap pointers, stable
- * for the model's lifetime), grow-only activation scratch, and
- * the GPU-mapped KV pools handed to PagedKvCache.
- *
- * Single-threaded by contract: ops are called only from the
- * engine/model thread.
- */
-/** One State per Vulkan device (i#573), up to this many devices. */
-constexpr int kMaxDevices = 8;
 
 /** Whether device d's State exists: set by its constructor, cleared
  *  by its destructor, so a cache destroyed after it at exit does not
@@ -295,574 +277,147 @@ std::vector<const void*>* kv_frees() {
 /** Prints each live State's reports at exit (defined after states()). */
 void report_states();
 
-struct State {
-    VulkanContext ctx;
-    /** The device index this State runs on. */
-    int device = 0;
-    WeightPool pool;
-    std::unordered_map<const void*, VulkanContext::Buffer>
-        kv_pools;
-    /** --prefill-f16: matmuls take their f16-staging variants. */
-    bool prefill_f16 = false;
-    /** Per-model GPU-routing verdict (memory fit), decided once. */
-    std::unordered_map<const void*, bool> moe_gpu_fits;
-    /** vulkan_moe_misfit_for_test: every model's experts misfit. */
-    bool moe_misfit_for_test = false;
-
-    explicit State(int d) : ctx(d), device(d) {
-        g_bind_limit[d].store(ctx.max_storage_range());
-        pool.create = [this](std::size_t n) {
-            return ctx.create_buffer(n, MemKind::kWeights);
+State::State(int d) : ctx(d), device(d) {
+    g_bind_limit[d].store(ctx.max_storage_range());
+    pool.create = [this](std::size_t n) {
+        return ctx.create_buffer(n, MemKind::kWeights);
+    };
+    pool.destroy = [this](VulkanContext::Buffer b) {
+        ctx.destroy_buffer(b);
+    };
+    // A discrete GPU (i#1164): a weight that missed the device heap
+    // fell back to pinned system memory. The pool keeps such spills
+    // under a quarter of the host's RAM (LOCUS_GPU_SPILL_MB
+    // overrides), so a model a little larger than the device stays
+    // resident and an MoE's experts never pin the whole model.
+    // Unified memory has nothing to spill.
+    if (ctx.device_local_weights()) {
+        // A weight whose staging buffer failed (host memory short,
+        // i#1686) is in system memory too, but the device is not
+        // full: it counts as a device entry, so the pool neither
+        // clamps its budget nor spills the weights after it.
+        pool.spilled = [this](VulkanContext::Buffer b) {
+            return !ctx.device_local(b) && !ctx.staging_failed(b);
         };
-        pool.destroy = [this](VulkanContext::Buffer b) {
-            ctx.destroy_buffer(b);
-        };
-        // A discrete GPU (i#1164): a weight that missed the device heap
-        // fell back to pinned system memory. The pool keeps such spills
-        // under a quarter of the host's RAM (LOCUS_GPU_SPILL_MB
-        // overrides), so a model a little larger than the device stays
-        // resident and an MoE's experts never pin the whole model.
-        // Unified memory has nothing to spill.
-        if (ctx.device_local_weights()) {
-            // A weight whose staging buffer failed (host memory short,
-            // i#1686) is in system memory too, but the device is not
-            // full: it counts as a device entry, so the pool neither
-            // clamps its budget nor spills the weights after it.
-            pool.spilled = [this](VulkanContext::Buffer b) {
-                return !ctx.device_local(b) && !ctx.staging_failed(b);
-            };
+        pool.spill_cap_ =
+            static_cast<std::size_t>(sys::total_ram_bytes() / 4);
+        if (const char* mb = std::getenv("LOCUS_GPU_SPILL_MB")) {
             pool.spill_cap_ =
-                static_cast<std::size_t>(sys::total_ram_bytes() / 4);
-            if (const char* mb = std::getenv("LOCUS_GPU_SPILL_MB")) {
-                pool.spill_cap_ =
-                    static_cast<std::size_t>(std::strtoull(mb, nullptr, 10))
-                    << 20;
-            }
+                static_cast<std::size_t>(std::strtoull(mb, nullptr, 10))
+                << 20;
         }
-        // A model file unmapped drops the buffers over its pages.
-        if (g_states_live.fetch_add(1) == 0) {
-            sys::set_unmap_hook(&on_unmap);
-        }
-        g_state_alive[device].store(true);
-        // The States are never destroyed (states()), so their reports
-        // print from here at exit. Registered after ctx loaded the
-        // driver, it runs before the driver's own exit handlers.
-        static std::once_flag report_once;
-        std::call_once(report_once, [] { std::atexit(report_states); });
     }
-    ~State() {
-        g_state_alive[device].store(false);
-        if (g_states_live.fetch_sub(1) == 1) {
-            sys::set_unmap_hook(nullptr);
-        }
-        pool.report();
-        ctx.report_profile();
-        // Free every GPU buffer while ctx (and its VkDevice) is still
-        // alive: ctx is the first member, so it is destroyed last. The
-        // tools (locus-run / locus-server) keep this singleton for the
-        // whole process, so without this the device was destroyed with
-        // buffers still live (VUID-vkDestroyDevice-device-00378, i#124).
-        free_buffers();
+    // A model file unmapped drops the buffers over its pages.
+    if (g_states_live.fetch_add(1) == 0) {
+        sys::set_unmap_hook(&on_unmap);
     }
+    g_state_alive[device].store(true);
+    // The States are never destroyed (states()), so their reports
+    // print from here at exit. Registered after ctx loaded the
+    // driver, it runs before the driver's own exit handlers.
+    static std::once_flag report_once;
+    std::call_once(report_once, [] { std::atexit(report_states); });
+}
 
-    /**
-     * Destroys every GPU buffer this owns (weight pool, activation and
-     * chunk scratch, buffers retired mid-batch, the IQ grid tables,
-     * and with kv the KV pools), leaving ctx untouched. A reset between
-     * models keeps the KV pools: each belongs to a live cache, which
-     * frees it (i#428), so a cache that outlives the reset still owns a
-     * valid pool and cannot free a newer one at the same address
-     * (i#445). ~State frees them too, before ctx destroys the VkDevice.
-     */
-    void free_buffers(bool kv = true) {
-        // Weight pool: every model's weights are uploaded once and kept
-        // resident (unbounded by default) -- the unbounded accumulator
-        // across a multi-model test process. Free them all, and the
-        // spill state with them (i#1164): the next model starts with
-        // an empty spill cache and the full budget.
-        pool.reset();
-        // GPU-mapped KV pools still live (vulkan_free_kv frees one when
-        // its cache goes): only at teardown.
-        if (kv) {
-            std::lock_guard ok(pool_owner_mu());
-            for (auto& [map, buf] : kv_pools) {
-                ctx.destroy_buffer(buf);
-                pool_owner().erase(map);  // gone with this device
-            }
-            kv_pools.clear();
-            // Queued frees named pools just destroyed: a later State
-            // here must not free a new pool at the same address.
-            std::lock_guard fk(kv_free_mu());
-            kv_frees()[device].clear();
+State::~State() {
+    g_state_alive[device].store(false);
+    if (g_states_live.fetch_sub(1) == 1) {
+        sys::set_unmap_hook(nullptr);
+    }
+    pool.report();
+    ctx.report_profile();
+    // Free every GPU buffer while ctx (and its VkDevice) is still
+    // alive: ctx is the first member, so it is destroyed last. The
+    // tools (locus-run / locus-server) keep this singleton for the
+    // whole process, so without this the device was destroyed with
+    // buffers still live (VUID-vkDestroyDevice-device-00378, i#124).
+    free_buffers();
+}
+
+void State::free_buffers(bool kv) {
+    // Weight pool: every model's weights are uploaded once and kept
+    // resident (unbounded by default) -- the unbounded accumulator
+    // across a multi-model test process. Free them all, and the
+    // spill state with them (i#1164): the next model starts with
+    // an empty spill cache and the full budget.
+    pool.reset();
+    // GPU-mapped KV pools still live (vulkan_free_kv frees one when
+    // its cache goes): only at teardown.
+    if (kv) {
+        std::lock_guard ok(pool_owner_mu());
+        for (auto& [map, buf] : kv_pools) {
+            ctx.destroy_buffer(buf);
+            pool_owner().erase(map);  // gone with this device
         }
-        moe_gpu_fits.clear();
-        // Buffers retired by grow() mid-batch; end_batch frees these,
-        // but free them here too in case a batch never closed.
-        for (auto b : retired) {
+        kv_pools.clear();
+        // Queued frees named pools just destroyed: a later State
+        // here must not free a new pool at the same address.
+        std::lock_guard fk(kv_free_mu());
+        kv_frees()[device].clear();
+    }
+    moe_gpu_fits.clear();
+    // Buffers retired by grow() mid-batch; end_batch frees these,
+    // but free them here too in case a batch never closed.
+    for (auto b : retired) {
+        ctx.destroy_buffer(b);
+    }
+    retired.clear();
+    // Activation scratch: bounded, but release it too so a large
+    // model's buffers are not held across the rest of the run; each
+    // regrows on next use.
+    auto drop = [&](VulkanContext::Buffer& b, std::size_t& cap) {
+        if (cap != 0) {
             ctx.destroy_buffer(b);
-        }
-        retired.clear();
-        // Activation scratch: bounded, but release it too so a large
-        // model's buffers are not held across the rest of the run; each
-        // regrows on next use.
-        auto drop = [&](VulkanContext::Buffer& b, std::size_t& cap) {
-            if (cap != 0) {
-                ctx.destroy_buffer(b);
-                b = VulkanContext::Buffer{};
-                cap = 0;
-            }
-        };
-        drop(x, x_n);
-        drop(xb, xb_n);
-        drop(img_q, img_q_n);
-        drop(img_k, img_k_n);
-        drop(img_v, img_v_n);
-        drop(img_s, img_s_n);
-        drop(img_o, img_o_n);
-        drop(conv_in, conv_in_n);
-        drop(conv_out, conv_out_n);
-        drop(q, q_n);
-        drop(gate, gate_n);
-        drop(up, up_n);
-        drop(attout, attout_n);
-        drop(att, att_n);
-        drop(logits, logits_n);
-        drop(table, table_n);
-        drop(ones, ones_n);
-        drop(kv_a, kv_a_n);
-        drop(q_abs, q_abs_n);
-        drop(latent, latent_n);
-        drop(q_a, q_a_n);
-        drop(router, router_n);
-        drop(route, route_n);
-        drop(attn_part, attn_part_n);
-        drop(attn_round, attn_round_n);
-        drop(res, res_n);
-        drop(zeros, zeros_n);
-        for (int c = 0; c < kChunkCount_; ++c) {
-            drop(chunk[c], chunk_n[c]);
-        }
-        for (std::size_t i = 0; i < kMultiMax; ++i) {
-            drop(mtable[i], mtable_n[i]);
-        }
-        // IQ grid+signs tables: uploaded once, resident; re-created
-        // lazily after a reset (the ready flag drives grid_table).
-        auto drop_tbl = [&](VulkanContext::Buffer& b, bool& ready) {
-            if (ready) {
-                ctx.destroy_buffer(b);
-                b = VulkanContext::Buffer{};
-                ready = false;
-            }
-        };
-        drop_tbl(iq2xxs_tbl, iq2xxs_tbl_ready);
-        drop_tbl(iq3xxs_tbl, iq3xxs_tbl_ready);
-        drop_tbl(iq2s_tbl, iq2s_tbl_ready);
-    }
-
-    /** Image-model attention (vulkan_attention): Q, per-head K, per-head
-     *  V^T, scores and output. Scratch rewritten every call, never in
-     *  the weight pool. */
-    VulkanContext::Buffer img_q{}, img_k{}, img_v{}, img_s{}, img_o{};
-    std::size_t img_q_n = 0, img_k_n = 0, img_v_n = 0, img_s_n = 0,
-                img_o_n = 0;
-    /** VulkanSeq's activation slots, and its per-batch copies of
-     *  biases and norm weights (scratch). */
-    VulkanContext::Buffer seq[VulkanSeq::kSlots]{}, seq_consts{};
-    std::size_t seq_n[VulkanSeq::kSlots]{}, seq_consts_n = 0;
-    /** conv2d_vulkan's input and output (scratch). */
-    VulkanContext::Buffer conv_in{}, conv_out{};
-    std::size_t conv_in_n = 0, conv_out_n = 0;
-
-    /** kolibri1's post norms (i#714): the residual saved across a
-     *  normed branch, and zeros to clear the stream with. */
-    VulkanContext::Buffer res{}, zeros{};
-    std::size_t res_n = 0, zeros_n = 0;
-
-    /** Activation buffers, sized on first use per model dims. */
-    VulkanContext::Buffer x{}, xb{}, q{}, gate{}, up{}, attout{},
-        att{}, logits{}, table{}, ones{}, kv_a{}, q_abs{},
-        latent{}, q_a{}, router{}, route{}, attn_part{}, attn_round{};
-    std::size_t x_n = 0, xb_n = 0, q_n = 0, gate_n = 0, up_n = 0,
-                attout_n = 0, att_n = 0, logits_n = 0,
-                table_n = 0, ones_n = 0, kv_a_n = 0, q_abs_n = 0,
-                latent_n = 0, q_a_n = 0, router_n = 0, route_n = 0,
-                attn_part_n = 0, attn_round_n = 0;
-
-    /**
-     * Uploads a whole stacked expert tensor (every expert) as one
-     * buffer, keyed by the ExpertMat itself: its base pointer is
-     * also expert 0's key on the per-expert (CPU-routed) path.
-     */
-    VulkanContext::Buffer upload_experts(
-        const model::TransformerModel::ExpertMat& em,
-        std::uint32_t n_expert) {
-        const std::uint64_t bytes = em.expert_bytes * n_expert;
-        return upload_rows(&em, em.base, bytes);
-    }
-
-    /**
-     * Uploads the first w.rows rows of weight matrix w, keyed by
-     * w.data. Q8_0 rows go up in the split GPU layout
-     * (q8_layout.hpp), other types as stored.
-     */
-    VulkanContext::Buffer upload_w(const Mat& w) {
-        return upload_rows(w.data, w, weight_bytes(w));
-    }
-
-    /**
-     * Uploads same-width Q8_0 matrices stacked by rows (each row in
-     * the split GPU layout) as one buffer, keyed three bytes into the
-     * first one's tensor (upload_kb_t and upload_f32 own +1 and +2).
-     * Matrix i starts at the sum of the earlier weight_bytes.
-     */
-    VulkanContext::Buffer upload_cat(std::span<const Mat* const> ms) {
-        std::uint64_t total = 0;
-        for (const Mat* w : ms) {
-            total += weight_bytes(*w);
-        }
-        const std::size_t n = static_cast<std::size_t>(total);
-        const std::size_t alloc = vk::gpu_alloc_bytes(n);
-        return pool.acquire(
-            static_cast<const std::byte*>(ms[0]->data) + 3, alloc,
-            [&](VulkanContext::Buffer b) {
-                auto* dst = static_cast<std::byte*>(ctx.mapped(b));
-                for (const Mat* w : ms) {
-                    vk::q8_0_split_rows(
-                        static_cast<const std::byte*>(w->data), dst,
-                        w->rows, w->cols);
-                    dst += weight_bytes(*w);
-                }
-                std::memset(dst, 0, alloc - n);
-            });
-    }
-
-    /**
-     * Uploads exactly `bytes` of w's rows from w.data under pool key
-     * `key`, repacking whole Q8_0 rows, into a gpu_alloc_bytes(bytes)
-     * buffer with the tail zeroed. Rows stored as the GPU reads them
-     * (every type but Q8_0) of at least kImportMin bytes, inside a
-     * model file's mapping, are imported in place instead where the
-     * device can (#317): the mmap'd weights are not copied. Only
-     * tensors whose size is already a multiple of 16 import, so an
-     * imported buffer is exactly the tensor, with no padding tail that
-     * would hold the next tensor's bytes instead of zeros. The unmap
-     * hook drops imports before their mapping goes away.
-     */
-    VulkanContext::Buffer upload_rows(const void* key, const Mat& w,
-                                      std::uint64_t bytes) {
-        const std::size_t n = static_cast<std::size_t>(bytes);
-        const std::size_t alloc = vk::gpu_alloc_bytes(n);
-        constexpr std::size_t kImportMin = std::size_t{64} << 10;
-        if (w.type != gguf::TensorType::kQ8_0 && n >= kImportMin &&
-            alloc == n && ctx.host_import() &&
-            sys::in_file_mapping(w.data, n)) {
-            auto b = pool.acquire_external(
-                key, w.data, [&]() -> std::optional<VulkanContext::Buffer> {
-                    auto ib = ctx.import_host(w.data, alloc, n);
-                    if (ib.impl == nullptr) {
-                        return std::nullopt;
-                    }
-                    return ib;
-                });
-            if (b) {
-                return *b;
-            }
-        }
-        return pool.acquire(
-            key, alloc,
-            [&](VulkanContext::Buffer b) {
-                const auto* src = static_cast<const std::byte*>(w.data);
-                auto* dst = static_cast<std::byte*>(ctx.mapped(b));
-                if (w.type == gguf::TensorType::kQ8_0) {
-                    const std::size_t row_bytes = (w.cols / 32) * 34;
-                    vk::q8_0_split_rows(src, dst, n / row_bytes, w.cols);
-                } else {
-                    std::memcpy(dst, src, n);
-                }
-                std::memset(dst + n, 0, alloc - n);
-            },
-            w.data);
-    }
-
-    VulkanContext::Buffer upload(const void* ptr,
-                                 std::size_t bytes) {
-        return upload_keyed(ptr, ptr, bytes);
-    }
-
-    /**
-     * Uploads exactly `bytes` from src into a pooled buffer keyed by
-     * `key`, allocated gpu_alloc_bytes(bytes) with the tail zeroed
-     * (never reads past the tensor on the host or the buffer on the
-     * GPU).
-     */
-    VulkanContext::Buffer upload_keyed(const void* key, const void* src,
-                                       std::size_t bytes) {
-        const std::size_t alloc = vk::gpu_alloc_bytes(bytes);
-        return pool.acquire(key, alloc, [&](VulkanContext::Buffer b) {
-            auto* dst = static_cast<std::byte*>(ctx.mapped(b));
-            std::memcpy(dst, src, bytes);
-            std::memset(dst + bytes, 0, alloc - bytes);
-        });
-    }
-
-    /**
-     * Uploads w dequantized to F32 (any CPU-supported type), keyed
-     * apart from w.data (upload_w's key for the same matrix as
-     * stored) -- like upload_kb_t's +1 key.
-     */
-    VulkanContext::Buffer upload_f32(const Mat& w) {
-        const std::size_t bytes =
-            static_cast<std::size_t>(w.rows) * w.cols * 4;
-        return pool.acquire(
-            static_cast<const std::byte*>(w.data) + 2, bytes,
-            [&](VulkanContext::Buffer b) {
-                std::vector<float> host(
-                    static_cast<std::size_t>(w.rows) * w.cols);
-                for (std::uint32_t r = 0; r < w.rows; ++r) {
-                    dequant_row(
-                        w, r,
-                        {host.data() +
-                             static_cast<std::size_t>(r) * w.cols,
-                         w.cols});
-                }
-                ctx.write_buffer(
-                    b, std::as_bytes(
-                           std::span<const float>(host)));
-            });
-    }
-
-    /**
-     * Uploads MLA's fused wkv_b dequantized to F32 with each head's
-     * W_uk block transposed to rank x nope (row-major), so the
-     * batched absorption q_abs = W_uk^T q_nope is a plain matmul.
-     * Keyed one byte into the tensor: no weight starts there, and
-     * upload_f32 already owns the tensor's own address.
-     */
-    VulkanContext::Buffer upload_kb_t(const Mat& w, std::uint32_t heads,
-                                      std::uint32_t nope, std::uint32_t vd,
-                                      std::uint32_t rank) {
-        const std::size_t n =
-            static_cast<std::size_t>(heads) * rank * nope;
-        return pool.acquire(
-            static_cast<const std::byte*>(w.data) + 1, n * 4,
-            [&](VulkanContext::Buffer b) {
-                std::vector<float> host(n);
-                std::vector<float> row(rank);
-                for (std::uint32_t h = 0; h < heads; ++h) {
-                    for (std::uint32_t j = 0; j < nope; ++j) {
-                        dequant_row(w, h * (nope + vd) + j, row);
-                        for (std::uint32_t i = 0; i < rank; ++i) {
-                            host[(static_cast<std::size_t>(h) * rank +
-                                  i) * nope + j] = row[i];
-                        }
-                    }
-                }
-                ctx.write_buffer(
-                    b, std::as_bytes(std::span<const float>(host)));
-            });
-    }
-
-    /** Scratch for the batched (prefill) forward, per chunk. */
-    enum Chunk {
-        kCX,       // residual rows, n x n_embd
-        kCXb,      // normed rows
-        kCQ,       // queries
-        kCK,       // llama: roped K rows before the pool scatter
-        kCV,
-        kCGate,    // FFN gate (routed: one row per token, slot)
-        kCUp,
-        kCAttOut,  // attention output rows (wo input)
-        kCAtt,     // attention scores, n x heads x n_pos
-        kCQa,      // MLA: q_a rows (q_lora_rank > 0)
-        kCKva,     // MLA: kv_a rows, normed + roped in place
-        kCQAbs,    // MLA: absorbed queries, n x heads x rank
-        kCLat,     // MLA: attention latents, n x heads x rank
-        kCRouter,  // MoE: logits + selection scratch, n x 2E
-        kCRoute,   // MoE: ids + weights, n x 2k
-        kCIds,     // MoE: per-expert pair lists (moe_group)
-        kCDown,    // MoE: routed down outputs, n*k x n_embd
-        kCLogits,
-        kCSplit,   // split-K partial planes (decode attention)
-        kCRes,     // kolibri1: the residual rows saved across a branch
-        kChunkCount_
-    };
-    VulkanContext::Buffer chunk[kChunkCount_]{};
-    std::size_t chunk_n[kChunkCount_]{};
-
-    /** vulkan_forward_multi: one block table per sequence. */
-    static constexpr std::size_t kMultiMax = 8;
-    VulkanContext::Buffer mtable[kMultiMax]{};
-    std::size_t mtable_n[kMultiMax]{};
-
-    /** @returns Chunk buffer c, grown to at least n_floats. */
-    VulkanContext::Buffer chunk_buf(Chunk c, std::size_t n_floats) {
-        grow(chunk[c], chunk_n[c], std::max<std::size_t>(n_floats, 1));
-        return chunk[c];
-    }
-
-    /**
-     * Grows scratch buffer b to n_floats. The old buffer is retired,
-     * not destroyed: dispatches already recorded in the open batch
-     * may still reference it (e.g. a later, larger split-K plane in
-     * the same batch). end_batch() frees retired buffers.
-     */
-    void grow(VulkanContext::Buffer& b, std::size_t& cap,
-              std::size_t n_floats) {
-        if (n_floats > cap) {
-            // Allocate first: when it throws (the device is out of
-            // memory), b and cap still name the live old buffer. Retired
-            // before the allocation, the old one was freed by the
-            // abandoned batch while b kept it, and the next grow retired
-            // it again: a double free (i#976).
-            VulkanContext::Buffer nb = ctx.create_buffer(n_floats * 4);
-            if (cap != 0) {
-                retired.push_back(b);
-            }
-            b = nb;
-            cap = n_floats;
-        }
-    }
-
-    std::vector<VulkanContext::Buffer> retired;
-
-    /**
-     * Drops the open batch unsubmitted and releases what it pinned,
-     * as end_batch would (an exception escaped mid-forward).
-     */
-    void abandon_batch() {
-        ctx.abandon_batch();
-        pool.on_batch_end();
-        for (auto b : retired) {
-            ctx.destroy_buffer(b);
-        }
-        retired.clear();
-    }
-
-    /**
-     * Abandons the batch still open when the scope unwinds, so an
-     * exception escaping a forward never leaves a batch open with its
-     * weights pinned (on_unmap would then abort when the model
-     * unloads). A no-op once end_batch has run.
-     */
-    struct BatchScope {
-        State& s;
-        explicit BatchScope(State& st) : s(st) {}
-        BatchScope(const BatchScope&) = delete;
-        BatchScope& operator=(const BatchScope&) = delete;
-        ~BatchScope() {
-            if (s.ctx.batch_open()) {
-                s.abandon_batch();
-            }
+            b = VulkanContext::Buffer{};
+            cap = 0;
         }
     };
-
-    /** Submits the open batch, then releases what it no longer needs. */
-    void end_batch() {
-        ctx.end_batch();
-        pool.on_batch_end();
-        for (auto b : retired) {
+    drop(x, x_n);
+    drop(xb, xb_n);
+    drop(img_q, img_q_n);
+    drop(img_k, img_k_n);
+    drop(img_v, img_v_n);
+    drop(img_s, img_s_n);
+    drop(img_o, img_o_n);
+    drop(conv_in, conv_in_n);
+    drop(conv_out, conv_out_n);
+    drop(q, q_n);
+    drop(gate, gate_n);
+    drop(up, up_n);
+    drop(attout, attout_n);
+    drop(att, att_n);
+    drop(logits, logits_n);
+    drop(table, table_n);
+    drop(ones, ones_n);
+    drop(kv_a, kv_a_n);
+    drop(q_abs, q_abs_n);
+    drop(latent, latent_n);
+    drop(q_a, q_a_n);
+    drop(router, router_n);
+    drop(route, route_n);
+    drop(attn_part, attn_part_n);
+    drop(attn_round, attn_round_n);
+    drop(res, res_n);
+    drop(zeros, zeros_n);
+    for (int c = 0; c < kChunkCount_; ++c) {
+        drop(chunk[c], chunk_n[c]);
+    }
+    for (std::size_t i = 0; i < kMultiMax; ++i) {
+        drop(mtable[i], mtable_n[i]);
+    }
+    // IQ grid+signs tables: uploaded once, resident; re-created
+    // lazily after a reset (the ready flag drives grid_table).
+    auto drop_tbl = [&](VulkanContext::Buffer& b, bool& ready) {
+        if (ready) {
             ctx.destroy_buffer(b);
+            b = VulkanContext::Buffer{};
+            ready = false;
         }
-        retired.clear();
-    }
-
-    // IQ grid+signs tables (SSBO 3), uploaded once: the grid then
-    // ksigns_iq2xs (128 B) at the grid's end. iq2xxs_grid is 2048 B
-    // (256 u64), iq3xxs_grid is 1024 B (256 u32).
-    VulkanContext::Buffer iq2xxs_tbl{}, iq3xxs_tbl{}, iq2s_tbl{};
-    bool iq2xxs_tbl_ready = false, iq3xxs_tbl_ready = false,
-         iq2s_tbl_ready = false;
-
-    template <typename Grid>
-    VulkanContext::Buffer grid_table(VulkanContext::Buffer& buf,
-                                     bool& ready, const Grid& grid) {
-        if (!ready) {
-            const std::size_t gsz = sizeof(grid);
-            const std::size_t ssz = sizeof(::ksigns_iq2xs);
-            buf = ctx.create_buffer(gsz + ssz, MemKind::kTable);
-            auto* p = static_cast<std::byte*>(ctx.mapped(buf));
-            std::memcpy(p, &grid[0], gsz);
-            std::memcpy(p + gsz, ::ksigns_iq2xs, ssz);
-            ready = true;
-        }
-        return buf;
-    }
-
-    /** The extra SSBO an IQ kernel binds (grid+signs), or null. */
-    VulkanContext::Buffer grid_for(Kernel k) {
-        if (k == Kernel::kMatvecIQ2_XXS || k == Kernel::kMatvecIQ2_XXSB ||
-            k == Kernel::kMatmulIQ2_XXS || k == Kernel::kMatmulIQ2_XXSId) {
-            return grid_table(iq2xxs_tbl, iq2xxs_tbl_ready,
-                              ::iq2xxs_grid);
-        }
-        if (k == Kernel::kMatvecIQ2_S || k == Kernel::kMatvecIQ2_SB ||
-            k == Kernel::kMatmulIQ2_S || k == Kernel::kMatmulIQ2_SId) {
-            // The grid alone is read (signs are inline); grid_table
-            // appends ksigns_iq2xs regardless.
-            return grid_table(iq2s_tbl, iq2s_tbl_ready, ::iq2s_grid);
-        }
-        if (k == Kernel::kMatvecIQ3_XXS) {
-            return grid_table(iq3xxs_tbl, iq3xxs_tbl_ready,
-                              ::iq3xxs_grid);
-        }
-        return {};
-    }
-
-    /** Rope divisor buffer: factors when scaled, else 1.0s. */
-    VulkanContext::Buffer rope_divisors(
-        std::span<const float> factors, std::uint32_t half_dim) {
-        if (!factors.empty()) {
-            return upload(factors.data(), factors.size() * 4);
-        }
-        if (half_dim > ones_n) {
-            if (ones_n != 0) {
-                ctx.destroy_buffer(ones);
-            }
-            ones = ctx.create_buffer(half_dim * 4, MemKind::kTable);
-            auto* p = static_cast<float*>(ctx.mapped(ones));
-            for (std::uint32_t i = 0; i < half_dim; ++i) {
-                p[i] = 1.0f;
-            }
-            ones_n = half_dim;
-        }
-        return ones;
-    }
-};
-
-/**
- * A device's state lock: recursive, and counting per thread which
- * devices that thread holds, so the paths that reach another device's
- * State (vulkan_free_kv, on_unmap) can see whether taking its lock
- * could cross with a thread doing the same the other way round (i#620).
- */
-class DeviceMutex {
-  public:
-    void lock() {
-        mu_.lock();
-        ++held()[index()];
-    }
-    void unlock() {
-        --held()[index()];
-        mu_.unlock();
-    }
-
-    /** @returns Whether the calling thread holds a device lock other
-     *  than device d's. */
-    static bool holds_other(int d) {
-        for (int e = 0; e < kMaxDevices; ++e) {
-            if (e != d && held()[e] > 0) return true;
-        }
-        return false;
-    }
-
-  private:
-    static int* held() {
-        thread_local int h[kMaxDevices] = {};
-        return h;
-    }
-    int index() const;
-    std::recursive_mutex mu_;
-};
+    };
+    drop_tbl(iq2xxs_tbl, iq2xxs_tbl_ready);
+    drop_tbl(iq3xxs_tbl, iq3xxs_tbl_ready);
+    drop_tbl(iq2s_tbl, iq2s_tbl_ready);
+}
 
 /** Device d's state lock (state_mu() is the calling thread's). */
 DeviceMutex& device_mu(int d);
@@ -1004,7 +559,7 @@ void make_state() {
 void dispatch_rows(VulkanContext& ctx, Kernel k,
                    std::span<const VulkanContext::Buffer> bufs,
                    std::span<const std::uint32_t> push, std::uint32_t rows,
-                   std::uint32_t gy = 1) {
+                   std::uint32_t gy) {
     const std::array<std::uint32_t, 2> g = ctx.matvec_grid(k, rows);
     ctx.dispatch(k, bufs, push, g[0], gy, g[1]);
 }
@@ -1013,9 +568,9 @@ void dispatch_rows(VulkanContext& ctx, Kernel k,
 void rec_matvec(State& s, const Mat& w, VulkanContext::Buffer x,
                 VulkanContext::Buffer out,
                 std::uint32_t out_offset, bool accumulate,
-                std::uint64_t w_byte_off = 0,
-                std::uint32_t x_off = 0, float scale = 1.0f,
-                VulkanContext::Buffer* whole = nullptr) {
+                std::uint64_t w_byte_off,
+                std::uint32_t x_off, float scale,
+                VulkanContext::Buffer* whole) {
     const VulkanContext::Buffer wb =
         whole != nullptr ? *whole
                          : s.upload_w(w);
@@ -1049,20 +604,6 @@ bool seg_ok(std::span<const Mat* const> ms) {
     }
     return (ms.size() == 2 || ms.size() == 3) && gpu_bytes_fit(total);
 }
-
-/**
- * Epilogue rope for rec_matvec_seg (matvec_q8_0.comp SEGMENTS): rows
- * of ms[0] (seg 0) and ms[1] (seg 1) are heads of hs rows whose rd
- * rows from ro on rotate at pos, rope.comp style. rd 0 = no rope;
- * hs, ro and rd must be even.
- */
-struct SegRope {
-    std::uint32_t hs0 = 1, ro0 = 0, rd0 = 0;
-    std::uint32_t hs1 = 1, ro1 = 0, rd1 = 0;
-    std::uint32_t pos = 0;
-    std::uint32_t base_bits = 0, fs_bits = 0, lo_bits = 0, hi_bits = 0;
-    VulkanContext::Buffer divisors{};
-};
 
 /**
  * The dispatch matvec_q8_0_seg and matvec_q4_k_seg share: checks the
@@ -1113,7 +654,7 @@ void rec_matvec_seg(State& s, std::span<const Mat* const> ms,
                     VulkanContext::Buffer x, VulkanContext::Buffer out,
                     std::uint32_t out_off, VulkanContext::Buffer out2,
                     std::uint32_t off1, std::uint32_t off2,
-                    const SegRope& rope = {}) {
+                    const SegRope& rope) {
     const VulkanContext::Buffer bufs[] = {
         s.upload_cat(ms), x, out, out2,
         rope.divisors.impl != nullptr ? rope.divisors : x};
@@ -1146,7 +687,7 @@ void rec_matvec_q4k_seg(State& s, std::span<const Mat* const> ms,
                         VulkanContext::Buffer x, VulkanContext::Buffer out,
                         std::uint32_t out_off, VulkanContext::Buffer out2,
                         std::uint32_t off1, std::uint32_t off2,
-                        const SegRope& rope = {}) {
+                        const SegRope& rope) {
     // Each matrix from its own upload; the pairs are two rows of one
     // 8-row workgroup, under rec_seg_dispatch's checks.
     const VulkanContext::Buffer w1 = s.upload_w(*ms[1]);
@@ -1160,6 +701,10 @@ void rec_matvec_q4k_seg(State& s, std::span<const Mat* const> ms,
                      q3 ? "matvec_q3_k_seg" : "matvec_q4_k_seg", ms, bufs,
                      out_off, off1, off2, rope);
 }
+
+}  // namespace vkf
+
+namespace {
 
 /**
  * @returns Whether a GPU-routed MoE layer's shared experts can ride
@@ -1193,9 +738,9 @@ std::uint32_t shexp_ff(const model::Hparams& hp) {
                              : hp.n_ff_exp * hp.n_expert_shared;
 }
 
-/** Batched matvec mode bits (matvec*.comp, -DBATCHED). */
-constexpr std::uint32_t kRouteIds = 1;  // slot -> route[slot] id
-constexpr std::uint32_t kSlotSum = 2;   // weighted sum of slots
+}  // namespace
+
+namespace vkf {
 
 /**
  * Records one batched matvec: `slots` matrices of w's shape in
@@ -1214,7 +759,7 @@ void rec_matvec_b(State& s, const Mat& w, VulkanContext::Buffer wb,
                   std::uint64_t w_stride_bytes, std::uint32_t x_stride,
                   std::uint32_t out_stride, std::uint32_t slots,
                   std::uint32_t mode, VulkanContext::Buffer route,
-                  std::uint32_t row_stride = 0) {
+                  std::uint32_t row_stride) {
     const Kernel k = batched_kernel(w);
     // IQ kernels bind their grid table after the route (binding 4).
     const VulkanContext::Buffer grid = s.grid_for(k);
@@ -1236,16 +781,6 @@ void rec_matvec_b(State& s, const Mat& w, VulkanContext::Buffer wb,
     dispatch_rows(s.ctx, k, {bufs, nbuf}, push, w.rows,
                   (mode & kSlotSum) != 0 ? 1u : slots);
 }
-
-/** Token rows up to which a batched forward takes matvec-style
- * kernels (matvec_q8_0_n.comp NT; MoE pair matvecs) over matmuls. */
-constexpr std::uint32_t kSmallBatch = 8;
-
-/** matmul.comp tile sizes: weight rows and tokens per workgroup
- * (the MOE_ID variant's token tile is narrower). */
-constexpr std::uint32_t kMatmulRows = VulkanContext::kMatmulTileRows;
-constexpr std::uint32_t kMatmulToks = VulkanContext::kMatmulTileToks;
-constexpr std::uint32_t kMatmulToksId = VulkanContext::kMatmulTileToks;
 
 /** @returns k's f16-staging variant under --prefill-f16, else k
  * (the K-quant matmuls have none: they always stage f32). */
@@ -1397,22 +932,6 @@ Kernel q8n_variant(const VulkanContext& ctx, Kernel k, std::uint32_t n) {
     return k;
 }
 
-/** Token-row layout of one prefill matmul operand set. */
-struct MatmulRows {
-    std::uint32_t n_tok;
-    std::uint32_t x_off = 0, x_stride = 0;
-    std::uint32_t out_off = 0, out_stride = 0;
-    /** Batches (MLA heads): each shifts W / X / out by these. */
-    std::uint32_t n_batch = 1;
-    std::uint64_t w_bstride_bytes = 0;
-    std::uint32_t x_bstride = 0, out_bstride = 0;
-    /** Batches sharing one weight slice (W moves every w_bdiv). */
-    std::uint32_t w_bdiv = 1;
-    /** Two-level token rows (GQA): token t is (t / div, t % div),
-     * the inner index stepping X / out by these. */
-    std::uint32_t div = 1, x_inner = 0, out_inner = 0;
-};
-
 /**
  * Records out[t] (+)= scale * W x[t] for every token row t (and
  * batch b) in one matmul dispatch, reading each weight tile once per
@@ -1427,7 +946,7 @@ struct MatmulRows {
 void rec_matmul(State& s, const Mat& w, VulkanContext::Buffer wb,
                 VulkanContext::Buffer x, VulkanContext::Buffer out,
                 const MatmulRows& r, bool accumulate,
-                std::uint64_t w_byte_off = 0, float scale = 1.0f) {
+                std::uint64_t w_byte_off, float scale) {
     // A short batch (a speculative verify, a tiny chunk, the CFG pair of
     // vulkan_forward_multi): one weight read for all its tokens
     // (matvec_*_n, bandwidth-bound) instead of a mostly-padding matmul
@@ -1623,14 +1142,6 @@ void rec_matmul_id(State& s, const Mat& w, VulkanContext::Buffer wb,
                    moe_tiles_max(n_tok, k, n_expert));
 }
 
-/** The paged KV pool as a matmul weight operand. */
-struct PagedPool {
-    VulkanContext::Buffer pool, table;
-    std::uint32_t block_tokens, block_stride, row_w;
-    /** F16 pool (opt-in, #105): same layout, halves for floats. */
-    bool f16 = false;
-};
-
 /**
  * Records a matmul whose weight is the paged pool (kMatmulPagedF32:
  * row r = cache position r; kMatmulPagedTF32: column c = cache
@@ -1726,7 +1237,7 @@ std::atomic<std::uint32_t> attn_part_blocks{kAttnPartBlocks};
  */
 std::uint32_t attn_block(std::uint32_t n, std::uint32_t heads,
                          std::uint32_t n_pos,
-                         std::uint64_t limit_bytes = UINT64_MAX) {
+                         std::uint64_t limit_bytes) {
     const std::size_t per = std::size_t{heads} * n_pos;
     std::size_t cap = attn_scratch_floats.load();
     if (limit_bytes != UINT64_MAX) {
@@ -1746,7 +1257,7 @@ std::uint32_t attn_block(std::uint32_t n, std::uint32_t heads,
  * at most `cap` and the device's x limit (i#1685).
  */
 std::uint32_t stride_groups(const VulkanContext& ctx, std::uint64_t groups,
-                            std::uint32_t cap = 65535) {
+                            std::uint32_t cap) {
     return static_cast<std::uint32_t>(std::min<std::uint64_t>(
         {groups, cap, ctx.max_groups()[0]}));
 }
@@ -1887,7 +1398,7 @@ void rec_attn_gqa(State& s, const PagedPool& pp, VulkanContext::Buffer q,
                   std::uint32_t n, std::uint32_t base, std::uint32_t heads,
                   std::uint32_t group, std::uint32_t hd, std::uint32_t q_dim,
                   std::uint32_t layer_off, std::uint32_t v_offset,
-                  std::uint32_t window = 0) {
+                  std::uint32_t window) {
     const std::uint32_t n_pos = base + n;
     // The lone decode query sits at base: its window's first position.
     const std::uint32_t first =
@@ -1994,7 +1505,7 @@ void rec_attn_mla(State& s, const PagedPool& pp, VulkanContext::Buffer q,
     }
 }
 
-}  // namespace
+}  // namespace vkf
 
 void vulkan_set_prefill_f16(bool on) {
     // Tools call this unconditionally: on a box without a usable
@@ -2209,7 +1720,7 @@ void vulkan_bind_thread(int index) {
 
 int vulkan_thread_device() { return current_device(); }
 
-namespace {
+namespace vkf {
 // -1: not read from the env yet; 0 off; 1 on, set (env or
 // vulkan_set_batch_invariant); 2 on by the device default.
 std::atomic<int> g_batch_invariant{-1};
@@ -2239,7 +1750,9 @@ int batch_invariant_state() {
     }
     return v;
 }
+}  // namespace vkf
 
+namespace {
 // LOCUS_VK_TRACE (i#682): each forward step prints the path it took,
 // the batch-invariant state, the weight uploads and evictions since the
 // last line, the kernels it dispatched and a hash of each sequence's
@@ -2674,6 +2187,18 @@ static_assert(static_cast<std::size_t>(metrics::Stage::kCount) <=
 /** Ends stage st of the open batch (its device time, i#391). */
 void mark(State& s, metrics::Stage st) {
     s.ctx.mark_stage(static_cast<std::uint32_t>(st));
+}
+
+/**
+ * Uploads a whole stacked expert tensor (every expert) as one
+ * buffer, keyed by the ExpertMat itself: its base pointer is
+ * also expert 0's key on the per-expert (CPU-routed) path.
+ */
+VulkanContext::Buffer upload_experts(
+    State& s, const model::TransformerModel::ExpertMat& em,
+    std::uint32_t n_expert) {
+    const std::uint64_t bytes = em.expert_bytes * n_expert;
+    return s.upload_rows(&em, em.base, bytes);
 }
 
 /**
@@ -3724,9 +3249,9 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                 // Routed and shared experts in one dispatch: slots
                 // k_used.. run the shared gate / up, ff rows each.
                 const VulkanContext::Buffer bufs[] = {
-                    s.upload_experts(lay.gate_exps, hp.n_expert), s.xb,
+                    upload_experts(s, lay.gate_exps, hp.n_expert), s.xb,
                     s.gate, s.route,
-                    s.upload_experts(lay.up_exps, hp.n_expert),
+                    upload_experts(s, lay.up_exps, hp.n_expert),
                     s.upload_w(gs), s.upload_w(us)};
                 const std::uint32_t push[] = {
                     ff, g.cols, 0, 0, 0, 0, fbits(1.0f),
@@ -3749,9 +3274,9 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                                        ? Kernel::kMatvecQ8_0GluB
                                        : Kernel::kMatvecQ4_KGluB;
                 const VulkanContext::Buffer bufs[] = {
-                    s.upload_experts(lay.gate_exps, hp.n_expert), s.xb,
+                    upload_experts(s, lay.gate_exps, hp.n_expert), s.xb,
                     s.gate, s.route,
-                    s.upload_experts(lay.up_exps, hp.n_expert)};
+                    upload_experts(s, lay.up_exps, hp.n_expert)};
                 const std::uint32_t push[] = {
                     ff, g.cols, 0, 0, 0, 0, fbits(1.0f),
                     w_off_units(g, lay.gate_exps.expert_bytes), 0, ff,
@@ -3759,12 +3284,12 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                 dispatch_rows(s.ctx, glu, bufs, push, ff, k_used);
             } else {
                 rec_matvec_b(s, g,
-                             s.upload_experts(lay.gate_exps, hp.n_expert),
+                             upload_experts(s, lay.gate_exps, hp.n_expert),
                              s.xb, s.gate, 0, false, 0, 0,
                              lay.gate_exps.expert_bytes, 0, ff, k_used,
                              kRouteIds, s.route);
                 rec_matvec_b(s, u,
-                             s.upload_experts(lay.up_exps, hp.n_expert),
+                             upload_experts(s, lay.up_exps, hp.n_expert),
                              s.xb, s.up, 0, false, 0, 0,
                              lay.up_exps.expert_bytes, 0, ff, k_used,
                              kRouteIds, s.route);
@@ -3777,7 +3302,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
             if (sh) {
                 // Weighted routed sum plus the shared down row.
                 const VulkanContext::Buffer bufs[] = {
-                    s.upload_experts(lay.down_exps, hp.n_expert), s.gate,
+                    upload_experts(s, lay.down_exps, hp.n_expert), s.gate,
                     s.x, s.route, s.upload_w(ds)};
                 const std::uint32_t push[] = {
                     d.rows, ff, 0, 1, 0, 0, fbits(1.0f),
@@ -3788,7 +3313,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                               d.rows);
             } else {
                 rec_matvec_b(s, d,
-                             s.upload_experts(lay.down_exps, hp.n_expert),
+                             upload_experts(s, lay.down_exps, hp.n_expert),
                              s.gate, s.x, 0, true, 0, 0,
                              lay.down_exps.expert_bytes, ff, 0, k_used,
                              kRouteIds | kSlotSum, s.route);
@@ -4033,8 +3558,8 @@ void rec_moe_routed(State& s, const model::Hparams& hp,
         const std::uint32_t r_stride = 2 * k_used;
         {
             const VulkanContext::Buffer bufs[] = {
-                s.upload_experts(lay.gate_exps, ne), bxb, bgate, broute,
-                s.upload_experts(lay.up_exps, ne)};
+                upload_experts(s, lay.gate_exps, ne), bxb, bgate, broute,
+                upload_experts(s, lay.up_exps, ne)};
             const std::uint32_t push[] = {
                 ff, g.cols, 0, 0, 0, 0, fbits(1.0f),
                 w_off_units(g, lay.gate_exps.expert_bytes), E, ff,
@@ -4043,7 +3568,7 @@ void rec_moe_routed(State& s, const model::Hparams& hp,
         }
         {
             const VulkanContext::Buffer bufs[] = {
-                s.upload_experts(lay.down_exps, ne), bgate, bx, broute};
+                upload_experts(s, lay.down_exps, ne), bgate, bx, broute};
             const std::uint32_t push[] = {
                 d.rows, ff, 0, 1, 0, 0, fbits(1.0f),
                 w_off_units(d, lay.down_exps.expert_bytes), ff, E,
@@ -4057,10 +3582,10 @@ void rec_moe_routed(State& s, const model::Hparams& hp,
         const std::uint32_t push[] = {n, k_used, ne, n, kMatmulToksId};
         s.ctx.dispatch(Kernel::kMoeGroup, bufs, push, 1);
     }
-    rec_matmul_id(s, g, s.upload_experts(lay.gate_exps, ne), bxb, bgate,
+    rec_matmul_id(s, g, upload_experts(s, lay.gate_exps, ne), bxb, bgate,
                   bids, n, k_used, ne, lay.gate_exps.expert_bytes, E, k_used,
                   ff);
-    rec_matmul_id(s, u, s.upload_experts(lay.up_exps, ne), bxb, bup, bids, n,
+    rec_matmul_id(s, u, upload_experts(s, lay.up_exps, ne), bxb, bup, bids, n,
                   k_used, ne, lay.up_exps.expert_bytes, E, k_used, ff);
     {
         const std::size_t count = std::size_t{n} * k_used * ff;
@@ -4069,7 +3594,7 @@ void rec_moe_routed(State& s, const model::Hparams& hp,
         s.ctx.dispatch(Kernel::kSiluMul, bufs, push,
                        stride_groups(s.ctx, (count + 63) / 64));
     }
-    rec_matmul_id(s, d, s.upload_experts(lay.down_exps, ne), bgate, bdown,
+    rec_matmul_id(s, d, upload_experts(s, lay.down_exps, ne), bgate, bdown,
                   bids, n, k_used, ne, lay.down_exps.expert_bytes, ff, 1, E);
     const VulkanContext::Buffer bufs[] = {bdown, broute, bx};
     const std::uint32_t push[] = {E, k_used};
