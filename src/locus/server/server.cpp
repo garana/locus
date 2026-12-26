@@ -192,9 +192,12 @@ EngineChoice diffusion_engine() {
  *  waits at most one block. M4 Max, Kontext Q8_0 DiT step, Metal
  *  against Vulkan (docs/HOSTS.md, #1044): 512 px 4.30 s against 4.88 s,
  *  1024 px 16.4 s against 17.6 s.
- *  LOCUS_FLUX_METAL=0, or no Metal device: diffusion_engine(). */
+ *  LOCUS_FLUX_METAL=0, a set LOCUS_IMAGE_ENGINE (i#1665), or no Metal
+ *  device: diffusion_engine(). */
 EngineChoice flux_engine() {
-    static const bool on = sys::env_flag("LOCUS_FLUX_METAL", true);
+    static const bool on =
+        dit_wants_metal(sys::env_flag("LOCUS_FLUX_METAL", true),
+                        sys::env_str("LOCUS_IMAGE_ENGINE").has_value());
     if (on && backend::metal::Context::usable()) {
         return {"metal", &backend::metal::image_ops()};
     }
@@ -203,10 +206,12 @@ EngineChoice flux_engine() {
 
 /** PixArt's DiT engine: as flux_engine (i#1057), the Metal image ops
  *  where a Metal device is usable; T5 and the VAE stay on
- *  diffusion_engine(). LOCUS_PIXART_METAL=0 keeps diffusion_engine()
- *  for the DiT too. */
+ *  diffusion_engine(). LOCUS_PIXART_METAL=0 or a set LOCUS_IMAGE_ENGINE
+ *  keeps diffusion_engine() for the DiT too. */
 EngineChoice pixart_engine() {
-    static const bool on = sys::env_flag("LOCUS_PIXART_METAL", true);
+    static const bool on =
+        dit_wants_metal(sys::env_flag("LOCUS_PIXART_METAL", true),
+                        sys::env_str("LOCUS_IMAGE_ENGINE").has_value());
     if (on && backend::metal::Context::usable()) {
         return {"metal", &backend::metal::image_ops()};
     }
@@ -218,11 +223,12 @@ EngineChoice pixart_engine() {
  *  diffusion_engine() and the text encoder on the CPU. M4 Max, one DiT
  *  step, Metal against Vulkan: Q8_0 512 px 2.54 s against 4.03 s,
  *  1024 px 15.2 s against 16.3 s; the VAE decode at 1024 px is faster
- *  on Vulkan (4.27 s against 5.25 s). LOCUS_IDEOGRAM_METAL=0 keeps
- *  diffusion_engine() for the DiT too. A CUDA branch (i#1617) would go
- *  between Metal and diffusion_engine(). */
+ *  on Vulkan (4.27 s against 5.25 s). LOCUS_IDEOGRAM_METAL=0 or a set
+ *  LOCUS_IMAGE_ENGINE keeps diffusion_engine() for the DiT too. */
 EngineChoice ideogram_engine() {
-    static const bool on = sys::env_flag("LOCUS_IDEOGRAM_METAL", true);
+    static const bool on =
+        dit_wants_metal(sys::env_flag("LOCUS_IDEOGRAM_METAL", true),
+                        sys::env_str("LOCUS_IMAGE_ENGINE").has_value());
     if (on && backend::metal::Context::usable()) {
         return {"metal", &backend::metal::image_ops()};
     }

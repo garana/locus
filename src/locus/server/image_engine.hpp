@@ -100,4 +100,20 @@ inline ImageEnginePick pick_image_engine(const ImageEngineHost& host,
     return {ImageEngine::kCpu, "no unified-memory Vulkan device"};
 }
 
+/**
+ * Whether a DiT with a Metal path (FLUX.1, PixArt, Ideogram 4.6) asks
+ * for Metal before the shared pick (i#1665): only when the model's own
+ * switch is on and LOCUS_IMAGE_ENGINE is unset. A forced engine wins,
+ * so `cpu` puts every stage on the CPU. The caller still checks that a
+ * Metal device is usable.
+ *
+ * @param model_on LOCUS_FLUX_METAL, LOCUS_PIXART_METAL or
+ *     LOCUS_IDEOGRAM_METAL read as a flag (on when unset).
+ * @param forced Whether LOCUS_IMAGE_ENGINE is set.
+ * @returns true when the DiT should run on Metal if it can.
+ */
+inline bool dit_wants_metal(bool model_on, bool forced) {
+    return model_on && !forced;
+}
+
 }  // namespace locus::server

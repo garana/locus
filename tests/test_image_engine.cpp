@@ -67,3 +67,15 @@ TEST_CASE("LOCUS_IMAGE_ENGINE refuses what the host cannot run",
                       "cuda");
     CHECK_THROWS_AS(pick_image_engine(none, ""), std::invalid_argument);
 }
+
+// i#1665: a DiT with a Metal path (FLUX.1, PixArt, Ideogram 4.6) asks
+// for Metal only when its own switch is on and LOCUS_IMAGE_ENGINE is
+// unset; a forced engine wins, so `cpu` keeps every stage off Metal.
+TEST_CASE("a forced LOCUS_IMAGE_ENGINE wins over the Metal DiT picks",
+          "[server]") {
+    using locus::server::dit_wants_metal;
+    CHECK(dit_wants_metal(true, false));
+    CHECK_FALSE(dit_wants_metal(false, false));
+    CHECK_FALSE(dit_wants_metal(true, true));
+    CHECK_FALSE(dit_wants_metal(false, true));
+}
