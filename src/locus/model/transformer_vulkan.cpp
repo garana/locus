@@ -354,6 +354,71 @@ bool gpu_weights_ok(const model::TransformerModel& m) {
             gpu_weight_fits(m.output_weight()));
 }
 
+KvGeom kv_geom(const kv::PagedKvCache& cache) {
+    const auto& geom = cache.geometry();
+    KvGeom g;
+    g.block_tokens = geom.block_tokens;
+    g.kv_dim = geom.kv_dim;
+    g.layer_base = geom.layer_base;
+    g.layer_stride = geom.block_tokens * geom.kv_dim * 2;
+    g.block_stride = geom.n_layers * g.layer_stride;
+    // F16 keeps the F32 pool layout (the strides above count halves);
+    // only Q8 / Q4 take the block-codec byte layout.
+    g.f16 = geom.kv_type == kv::KvType::kF16;
+    g.qblk = cache.quantized() && !g.f16;
+    if (g.qblk) {
+        g.q_row_b = static_cast<std::uint32_t>(cache.q_row_bytes());
+        g.q_layer_b = static_cast<std::uint32_t>(cache.q_layer_stride());
+        g.q_block_b = static_cast<std::uint32_t>(cache.q_block_stride());
+    }
+    g.kv_code = geom.kv_type == kv::KvType::kQ8 ? 1u : 2u;
+    return g;
+}
+
+void rec_kv_store(State& s, const KvGeom& g, VulkanContext::Buffer pool,
+                  VulkanContext::Buffer table, std::uint32_t rel,
+                  std::uint32_t pos0, std::uint32_t n, const KvSrc& src,
+                  KvPlane which) {
+    const bool both = which == KvPlane::kKV;
+    const VulkanContext::Buffer bufs[] = {src.buf, pool, table};
+    const std::uint32_t push[] = {
+        src.width,
+        pos0,
+        g.block_tokens,
+        g.block_stride,
+        g.kv_dim,
+        g.layer_off(rel) + (which == KvPlane::kV ? g.v_plane() : 0),
+        src.off,
+        src.stride,
+        both ? src.plane : 0,
+        both ? g.v_plane() : 0};
+    rec_kv_scatter(s, g.f16, bufs, push, n, both ? 2 : 1);
+}
+
+void rec_kv_store_q(State& s, const KvGeom& g, VulkanContext::Buffer src,
+                    VulkanContext::Buffer pool, std::uint32_t block,
+                    std::uint32_t rel, std::uint32_t in_block, bool v) {
+    const std::uint32_t dst =
+        g.q_row_off(block, rel, in_block) + (v ? g.q_v_plane() : 0);
+    const VulkanContext::Buffer bufs[] = {src, pool};
+    const std::uint32_t push[] = {g.kv_dim, dst, g.kv_code, 0};
+    s.ctx.dispatch(Kernel::kKvStoreQ, bufs, push, 1);
+}
+
+void rec_kv_store_qb(State& s, const KvGeom& g, VulkanContext::Buffer src,
+                     VulkanContext::Buffer pool, VulkanContext::Buffer table,
+                     std::uint32_t rel, std::uint32_t pos0, std::uint32_t n,
+                     bool v) {
+    const std::uint32_t off =
+        g.q_layer_off(rel) + (v ? g.q_v_plane() : 0);
+    const VulkanContext::Buffer bufs[] = {src, pool, table};
+    const std::uint32_t push[] = {
+        g.kv_dim,    g.kv_code, pos0, g.block_tokens,
+        g.q_block_b, g.q_row_b, off,  0,
+        0,           g.kv_dim,  0};
+    s.ctx.dispatch(Kernel::kKvStoreQB, bufs, push, 1, n);
+}
+
 }  // namespace vkfwd
 
 bool vulkan_hparams_supported(const model::Hparams& hp) {
@@ -475,13 +540,11 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
     const std::uint32_t pos = seq.n_tokens;
     const auto& geom = cache.geometry();
     const std::uint32_t kv_dim = geom.kv_dim;
-    const std::uint32_t layer_stride =
-        geom.block_tokens * kv_dim * 2;
-    // Derive the block stride from the CACHE's layer count, not the
-    // model's: under slice-only loading (DESIGN.md R15+) they differ,
-    // and this stride must match the pool the offsets below index into.
-    // A stage's cache holds only its slice: the loop runs absolute
-    // layer l and indexes the cache at l - layer_base (i#565).
+    // The pool layout (block stride from the CACHE's layer count, not
+    // the model's: under slice-only loading, DESIGN.md R15+, they
+    // differ). A stage's cache holds only its slice: the loop runs
+    // absolute layer l and indexes the cache at l - layer_base (i#565).
+    const KvGeom kg = kv_geom(cache);
     if (layer_begin > layer_end || layer_end > hp.n_layers ||
         layer_begin < geom.layer_base ||
         layer_end > geom.layer_base + geom.n_layers ||
@@ -493,23 +556,8 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
     if (out.size() != (layer_end == hp.n_layers ? hp.n_vocab : hp.n_embd)) {
         throw std::invalid_argument("vulkan_forward_layers: wrong out size");
     }
-    const std::uint32_t block_stride =
-        geom.n_layers * layer_stride;
-    // Quantized byte strides (R14 #45); unused on the F32 path.
-    const std::uint32_t q_row_b =
-        quant ? static_cast<std::uint32_t>(cache.q_row_bytes()) : 0;
-    const std::uint32_t q_layer_b =
-        quant ? static_cast<std::uint32_t>(cache.q_layer_stride())
-              : 0;
-    const std::uint32_t q_block_b =
-        quant ? static_cast<std::uint32_t>(cache.q_block_stride())
-              : 0;
-    const std::uint32_t kv_code =
-        geom.kv_type == kv::KvType::kQ8 ? 1u : 2u;
-    // F16 keeps the F32 pool layout (strides above count halves);
-    // only Q8/Q4 take the block-codec path.
-    const bool f16 = geom.kv_type == kv::KvType::kF16;
-    const bool qblk = quant && !f16;
+    const bool f16 = kg.f16;
+    const bool qblk = kg.qblk;
     if (qblk && (hp.rope_neox ||
                  std::ranges::any_of(m.layers(), [](const auto& l) {
                      return l.has_qk_norm() || l.has_qkv_bias();
@@ -614,7 +662,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
     if (pool_it->second.mirror.impl != nullptr && kv_check()) {
         cache.poison_host();  // LOCUS_VK_KV_CHECK (i#1687)
     }
-    const PagedPool pp{pool, s.table, geom.block_tokens, block_stride,
+    const PagedPool pp{pool, s.table, geom.block_tokens, kg.block_stride,
                        kv_dim, f16};
     const std::uint32_t eps_bits = fbits(hp.rms_eps);
     const std::uint32_t base_bits_all = fbits(hp.rope_freq_base);
@@ -731,10 +779,8 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
     for (std::uint32_t l = layer_begin; l < layer_end; ++l) {
         const auto& lay = m.layers()[l];
         // The cache's own layer index: a stage holds only its slice.
-        const std::uint32_t rel = l - geom.layer_base;
-        const std::uint32_t row_off = block * block_stride +
-                                      rel * layer_stride +
-                                      in_block * kv_dim;
+        const std::uint32_t rel = kg.rel(l);
+        const std::uint32_t row_off = kg.row_off(block, rel, in_block);
         // Sliding-window archs (kolibri1; hp.swa_layers): a sliding
         // layer ropes at rope_freq_base_swa and sees the window's last
         // swa_window positions (key t while pos - t < window, as the
@@ -797,7 +843,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
             const VulkanContext::Buffer kv_dst = f16 ? s.gate : pool;
             const std::uint32_t k_at = f16 ? 0 : row_off;
             const std::uint32_t v_at =
-                f16 ? kv_dim : row_off + layer_stride / 2;
+                f16 ? kv_dim : row_off + kg.v_plane();
             SegRope rope;  // rd 0: no epilogue rope
             if (epi_rope) {
                 // q and k roped in the epilogue (whole heads).
@@ -878,19 +924,14 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                 }
                 if (f16) {
                     // K and V rows (planes kv_dim apart) in one go.
-                    const VulkanContext::Buffer bufs[] = {s.gate, pool,
-                                                          s.table};
-                    const std::uint32_t push[] = {
-                        kv_dim, pos,           geom.block_tokens,
-                        block_stride, kv_dim,  rel * layer_stride,
-                        0,      kv_dim,        kv_dim,
-                        layer_stride / 2};
-                    rec_kv_scatter(s, true, bufs, push, 1, 2);
+                    rec_kv_store(s, kg, pool, s.table, rel, pos, 1,
+                                 KvSrc{s.gate, kv_dim, 0, kv_dim, kv_dim},
+                                 KvPlane::kKV);
                 }
                 rec_attn_gqa(s, pp, s.q, s.att, s.attout, 1, pos,
                              hp.n_heads, group, hp.head_dim,
-                             hp.n_heads * hp.head_dim, rel * layer_stride,
-                             layer_stride / 2, window);
+                             hp.n_heads * hp.head_dim, kg.layer_off(rel),
+                             kg.v_plane(), window);
             } else {
                 // R14 #45: K/V into F32 scratch (reuse the FFN
                 // gate/up buffers -- free until this layer's FFN),
@@ -908,27 +949,10 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                     s.ctx.dispatch(Kernel::kRope, bufs, push,
                                    hp.n_kv_heads);
                 }
-                const std::uint32_t dst_k = block * q_block_b +
-                                            rel * q_layer_b +
-                                            in_block * q_row_b;
-                const std::uint32_t dst_v =
-                    dst_k + geom.block_tokens * q_row_b;
-                {
-                    const VulkanContext::Buffer bufs[] = {s.gate,
-                                                          pool};
-                    const std::uint32_t push[] = {kv_dim, dst_k,
-                                                  kv_code, 0};
-                    s.ctx.dispatch(Kernel::kKvStoreQ, bufs, push,
-                                   1);
-                }
-                {
-                    const VulkanContext::Buffer bufs[] = {s.up,
-                                                          pool};
-                    const std::uint32_t push[] = {kv_dim, dst_v,
-                                                  kv_code, 0};
-                    s.ctx.dispatch(Kernel::kKvStoreQ, bufs, push,
-                                   1);
-                }
+                rec_kv_store_q(s, kg, s.gate, pool, block, rel, in_block,
+                               false);
+                rec_kv_store_q(s, kg, s.up, pool, block, rel, in_block,
+                               true);
                 {
                     const VulkanContext::Buffer bufs[] = {
                         s.q, pool, s.table, s.att, s.attout};
@@ -936,9 +960,9 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                         hp.n_heads,   group,
                         hp.head_dim,  kv_dim,
                         pos + 1,      geom.block_tokens,
-                        q_block_b,    rel * q_layer_b,
-                        geom.block_tokens * q_row_b,
-                        q_row_b,      kv_code,
+                        kg.q_block_b, kg.q_layer_off(rel),
+                        kg.q_v_plane(),
+                        kg.q_row_b,   kg.kv_code,
                         0,            pos + 1,   // one query: y = 1
                         0};
                     s.ctx.dispatch(Kernel::kAttnPagedQ, bufs, push,
@@ -1023,14 +1047,8 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                                hp.n_heads);
             }
             if (f16) {
-                const VulkanContext::Buffer bufs[] = {s.gate, pool,
-                                                      s.table};
-                const std::uint32_t push[] = {
-                    rank + rope_d, pos,      geom.block_tokens,
-                    block_stride,  kv_dim,   rel * layer_stride,
-                    0,             0,        0,
-                    0};
-                rec_kv_scatter(s, true, bufs, push, 1, 1);
+                rec_kv_store(s, kg, pool, s.table, rel, pos, 1,
+                             KvSrc{s.gate, rank + rope_d}, KvPlane::kK);
             }
             // Per-head weight absorption, all heads per dispatch
             // where a batched kernel exists (head h = slot h).
@@ -1071,7 +1089,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                 }
             }
             rec_attn_mla(s, pp, s.q, s.q_abs, s.att, s.latent, 1, pos,
-                         hp.n_heads, rank, nope, rope_d, rel * layer_stride,
+                         hp.n_heads, rank, nope, rope_d, kg.layer_off(rel),
                          hp.kq_scale);
             if (kv_q8) {
                 // W_uv: head h's vd rows start at row h * (nope + vd)
