@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -130,6 +131,9 @@ TEST_CASE("vulkan kv mirror decodes as the host pool does",
           "[vulkan][kv-mirror][e2e]") {
     if (!lb::vulkan_backend_usable()) {
         SKIP("no usable Vulkan device");
+    }
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("stories260K model not present");
     }
     auto g = locus::gguf::GgufFile::open(model_path());
     auto m = locus::model::TransformerModel::load(g);
