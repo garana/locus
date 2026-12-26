@@ -64,6 +64,7 @@ add_library(locus
     src/locus/backend/registry.cpp
     src/locus/backend/repack.cpp
     src/locus/backend/vulkan/context.cpp
+    src/locus/backend/vulkan/pipeline_cache.cpp
     src/locus/chat/template.cpp
     src/locus/config/config_file.cpp
     src/locus/engine/disk_prefix_key.cpp

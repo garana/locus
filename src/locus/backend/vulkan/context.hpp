@@ -459,6 +459,13 @@ class VulkanContext {
     /** @returns true when the driver is MoltenVK (Vulkan on Metal). */
     bool moltenvk() const;
 
+    /** @returns true when the pipelines were built from the on-disk
+     *  pipeline cache's data (i#1704). */
+    bool pipeline_cache_loaded() const;
+
+    /** @returns true when init wrote the on-disk pipeline cache. */
+    bool pipeline_cache_saved() const;
+
     /** @returns true when kernel k was built from its smaller-shared-
      *  memory variant (the device's limit, or LOCUS_VK_MATMUL_SMALL). */
     bool small_variant(Kernel k) const;
