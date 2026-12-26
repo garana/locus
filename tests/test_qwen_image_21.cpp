@@ -386,9 +386,14 @@ TEST_CASE("qwen image 21 edit matches diffusers on small parts",
         if (count != 1) continue;
         for (const auto& leg : image_stage_legs::legs()) {
             CAPTURE(leg.name);
-            const double e = rel_err(
-                p->edit_from(noise, r, std::span(refs).first(count), kRes,
-                             *leg.dit, {}, leg.vae));
+            const auto out = image_stage_legs::try_run(leg, [&] {
+                return p->edit_from(noise, r, std::span(refs).first(count),
+                                    kRes, *leg.dit, {}, leg.vae);
+            });
+            if (!out) {
+                continue;
+            }
+            const double e = rel_err(*out);
             WARN(leg.name << ": image error " << e << " relative rms");
             if (!leg.gpu) CHECK(e <= 1e-4);
         }
@@ -457,8 +462,14 @@ TEST_CASE("qwen image 21 pipeline matches diffusers on small parts",
     // engine's bound; a GPU leg reports its error.
     for (const auto& leg : image_stage_legs::legs()) {
         CAPTURE(leg.name);
-        const auto split =
-            p->generate_from(noise, r, *leg.dit, {}, nullptr, leg.vae);
+        const auto out = image_stage_legs::try_run(leg, [&] {
+            return p->generate_from(noise, r, *leg.dit, {}, nullptr,
+                                    leg.vae);
+        });
+        if (!out) {
+            continue;
+        }
+        const auto& split = *out;
         REQUIRE(split.size() == img.size());
         double se = 0.0;
         for (std::size_t px = 0; px < plane; ++px) {

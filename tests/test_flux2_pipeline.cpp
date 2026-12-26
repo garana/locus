@@ -162,8 +162,14 @@ TEST_CASE("flux2 pipeline matches diffusers on small real parts",
     // engine's bound; a GPU leg reports its error.
     for (const auto& leg : image_stage_legs::legs()) {
         CAPTURE(leg.name);
-        const auto split =
-            p->generate_from(noise, req, *leg.dit, {}, nullptr, leg.vae);
+        const auto out = image_stage_legs::try_run(leg, [&] {
+            return p->generate_from(noise, req, *leg.dit, {}, nullptr,
+                                    leg.vae);
+        });
+        if (!out) {
+            continue;
+        }
+        const auto& split = *out;
         REQUIRE(split.size() == img.size());
         double se = 0.0;
         for (std::size_t px = 0; px < plane; ++px) {

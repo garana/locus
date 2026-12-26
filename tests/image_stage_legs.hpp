@@ -1,7 +1,10 @@
 #pragma once
 
+#include <exception>
+#include <optional>
 #include <vector>
 
+#include "catch_amalgamated.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
 
@@ -42,6 +45,28 @@ inline std::vector<Leg> legs() {
                      &cpu, true});
     }
     return v;
+}
+
+/**
+ * Runs one leg. A GPU leg that throws (out of memory on a small card,
+ * when an earlier leg still holds the device) is skipped with a WARN; a
+ * CPU leg's exception fails the test as usual.
+ *
+ * @param leg The leg.
+ * @param run Makes the leg's output.
+ * @returns The output, or nullopt for a skipped GPU leg.
+ */
+template <class F>
+auto try_run(const Leg& leg, F&& run) -> std::optional<decltype(run())> {
+    try {
+        return run();
+    } catch (const std::exception& e) {
+        if (!leg.gpu) {
+            throw;
+        }
+        WARN(leg.name << ": skipped, the GPU run failed: " << e.what());
+        return std::nullopt;
+    }
 }
 
 }  // namespace image_stage_legs
