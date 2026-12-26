@@ -529,8 +529,8 @@ std::vector<std::pair<std::string, std::string>> Router::upstream_headers(
     return h;
 }
 
-std::shared_ptr<http::Client> Router::take(std::size_t i) {
-    Slot& s = slots_[i];
+std::shared_ptr<http::Client> Router::take(const Pick& p) {
+    Slot& s = slots_[p.i];
     {
         std::lock_guard lk(s.mu);
         if (!s.idle.empty()) {
@@ -539,24 +539,33 @@ std::shared_ptr<http::Client> Router::take(std::size_t i) {
             return c;
         }
     }
-    std::string host;
-    int port = 0;
-    {
-        std::lock_guard lk(mu_);
-        host = inst_[i].host;
-        port = inst_[i].port;
-    }
-    return std::make_shared<http::Client>(host, port, cfg_.upstream);
+    return std::make_shared<http::Client>(p.in.host, p.in.port,
+                                          cfg_.upstream);
 }
 
-void Router::give(std::size_t i, std::shared_ptr<http::Client> c) {
+void Router::give(std::size_t i, std::shared_ptr<http::Client> c,
+                  std::uint64_t gen) {
     // A client whose server closed the connection reconnects on its
-    // next request, so it is kept either way.
+    // next request, so it is kept either way; one to an address the
+    // slot no longer holds is closed (dropped here).
     Slot& s = slots_[i];
     std::lock_guard lk(s.mu);
-    if (static_cast<int>(s.idle.size()) < cfg_.pool_size) {
+    if (s.gen.load() == gen &&
+        static_cast<int>(s.idle.size()) < cfg_.pool_size) {
         s.idle.push_back(std::move(c));
     }
+}
+
+Router::Pick Router::pick_of(std::size_t i) const {
+    Pick p;
+    p.i = i;
+    p.gen = slots_[i].gen.load();
+    const Instance& in = inst_[i];
+    p.in.host = in.host;
+    p.in.port = in.port;
+    p.in.from_srv = in.from_srv;
+    p.in.from_reg = in.from_reg;
+    return p;
 }
 
 Router::~Router() { stop(); }
@@ -631,6 +640,40 @@ bool lapsed(const Instance& in, std::chrono::steady_clock::time_point now) {
 
 }  // namespace
 
+std::size_t Router::add_instance(Instance in,
+                                 std::chrono::steady_clock::time_point now) {
+    for (std::size_t i = 0; i < inst_.size(); ++i) {
+        Instance& old = inst_[i];
+        // A registration can run out between refreshes (as candidates
+        // checks): that entry is gone now.
+        if (!old.gone && lapsed(old, now)) {
+            old.gone = true;
+            old.healthy = false;
+        }
+        Slot& s = slots_[i];
+        // A request in flight there holds the old address; the slot
+        // waits until it is done. handle() raises inflight under mu_,
+        // so none can start between this check and the gen bump.
+        if (!old.gone || s.inflight.load() != 0) continue;
+        ++s.gen;
+        std::vector<std::shared_ptr<http::Client>> idle;
+        {
+            std::lock_guard lk(s.mu);
+            idle.swap(s.idle);
+        }
+        idle.clear();  // closes the connections to the old address
+        s.requests = 0;
+        s.errors = 0;
+        s.client_left = 0;
+        s.busy_ns = 0;
+        old = std::move(in);
+        return i;
+    }
+    if (inst_.size() == kMaxInstances) return kMaxInstances;
+    inst_.push_back(std::move(in));
+    return inst_.size() - 1;
+}
+
 void Router::expand_srv() {
     for (const auto& name : srv_names_) {
         auto all = cfg_.srv_lookup ? cfg_.srv_lookup(name)
@@ -701,20 +744,20 @@ void Router::merge_listing(
             inst_.begin(), inst_.end(), [&](const Instance& in) {
                 return in.host == host && in.port == port;
             });
-        if (known) continue;  // a static entry, or one listed above
-        if (inst_.size() == kMaxInstances) {
-            std::fprintf(stderr,
-                         "locus-router: %s lists more than %zu "
-                         "instances; %s:%d left out\n",
-                         name.c_str(), kMaxInstances, host.c_str(), port);
-            continue;
-        }
+        // A static entry, or one listed above (a gone one at this
+        // address is listed again and keeps its slot).
+        if (known) continue;
         Instance in;
         in.host = host;
         in.port = port;
         in.from_srv = true;
         in.srv = {name};
-        inst_.push_back(std::move(in));
+        if (add_instance(std::move(in), now) == kMaxInstances) {
+            std::fprintf(stderr,
+                         "locus-router: %s lists more than %zu "
+                         "instances; %s:%d left out\n",
+                         name.c_str(), kMaxInstances, host.c_str(), port);
+        }
     }
 }
 
@@ -851,6 +894,7 @@ void Router::refresh() {
         scan();
     }
     std::vector<Instance> seen;
+    std::vector<std::uint64_t> gens;  // each slot's gen when copied
     {
         std::lock_guard lk(mu_);
         // A registration that ran out since the last refresh.
@@ -862,6 +906,9 @@ void Router::refresh() {
             }
         }
         seen = inst_;
+        for (std::size_t i = 0; i < seen.size(); ++i) {
+            gens.push_back(slots_[i].gen.load());
+        }
     }
     // In parallel, 64 at a time: a slow instance delays its own poll,
     // not the others'. A reply that makes a poll throw marks only that
@@ -894,11 +941,15 @@ void Router::refresh() {
         for (auto& t : pool) t.join();
     }
     // Field by field and by index: inst_ may have grown meanwhile (it
-    // only grows), and a name may have dropped one of these since.
+    // never shrinks), a name may have dropped one of these since, and a
+    // slot may have gone to another address (its gen moved).
     std::lock_guard lk(mu_);
     for (std::size_t i = 0; i < seen.size(); ++i) {
         Instance& in = inst_[i];
-        if (in.gone || seen[i].gone) continue;
+        if (in.gone || seen[i].gone || slots_[i].gen.load() != gens[i] ||
+            in.host != seen[i].host || in.port != seen[i].port) {
+            continue;
+        }
         in.healthy = seen[i].healthy;
         in.kinds = std::move(seen[i].kinds);
         in.models = std::move(seen[i].models);
@@ -912,7 +963,15 @@ std::vector<Instance> Router::instances() const {
 }
 
 std::vector<int> Router::candidates(const Route& route) const {
+    std::vector<int> out;
+    for (const Pick& p : pick(route)) out.push_back(static_cast<int>(p.i));
+    return out;
+}
+
+std::vector<Router::Pick> Router::pick(const Route& route) const {
     std::vector<int> of_kind, of_model;
+    // Each candidate's copy, taken with the choice under one lock.
+    std::map<int, Pick> copies;
     {
         std::lock_guard lk(mu_);
         // A registration can run out between refreshes: checked here
@@ -953,25 +1012,28 @@ std::vector<int> Router::candidates(const Route& route) const {
             }
             if (of) of_kind.push_back(static_cast<int>(i));
             if (listed) of_model.push_back(static_cast<int>(i));
+            if (of || listed) copies.emplace(static_cast<int>(i), pick_of(i));
         }
     }
     // A model no instance lists (clients often send their own name for
     // it) goes to any instance of the kind.
     std::vector<int> c = of_model.empty() ? of_kind : of_model;
-    if (c.empty()) return c;
+    const auto picks = [&] {
+        std::vector<Pick> out;
+        for (const int i : c) out.push_back(copies.at(i));
+        return out;
+    };
+    if (c.empty()) return {};
     if (!route.session.empty()) {
         // Rendezvous hashing: every router orders the same instances
         // the same way for a key, with no table to share.
         std::vector<std::pair<std::uint64_t, int>> scored;
-        {
-            std::lock_guard lk(mu_);
-            for (const int i : c) {
-                const Instance& in = inst_[static_cast<std::size_t>(i)];
-                scored.emplace_back(
-                    rendezvous_score(route.session,
-                                     in.host + ":" + std::to_string(in.port)),
-                    i);
-            }
+        for (const int i : c) {
+            const Instance& in = copies.at(i).in;
+            scored.emplace_back(
+                rendezvous_score(route.session,
+                                 in.host + ":" + std::to_string(in.port)),
+                i);
         }
         std::sort(scored.begin(), scored.end(),
                   [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -992,7 +1054,7 @@ std::vector<int> Router::candidates(const Route& route) const {
     std::stable_partition(c.begin(), c.end(), [&](int i) {
         return slots_[static_cast<std::size_t>(i)].inflight.load() < cap;
     });
-    return c;
+    return picks();
 }
 
 void Router::models(http::ServerResponse& res) const {
@@ -1204,21 +1266,23 @@ void Router::registration(const http::Request& req,
         } else if (it != inst_.end() && !it->from_srv && !it->from_reg) {
             status = "static";  // given as host:port: always listed
         } else if (it != inst_.end()) {
+            // A gone entry at this address takes its old slot back.
             probe = it->gone || !it->healthy;
             it->from_reg = true;
             it->reg_until = now + std::chrono::seconds(ttl);
             it->gone = false;
             idx = static_cast<std::size_t>(it - inst_.begin());
-        } else if (inst_.size() == kMaxInstances) {
-            fail(503, "the router keeps at most " +
-                          std::to_string(kMaxInstances) + " instances",
-                 "server_error");
-            return;
         } else {
-            want.from_reg = true;
-            want.reg_until = now + std::chrono::seconds(ttl);
-            inst_.push_back(want);
-            idx = inst_.size() - 1;
+            Instance in = want;
+            in.from_reg = true;
+            in.reg_until = now + std::chrono::seconds(ttl);
+            idx = add_instance(std::move(in), now);
+            if (idx == kMaxInstances) {
+                fail(503, "the router keeps at most " +
+                              std::to_string(kMaxInstances) + " instances",
+                     "server_error");
+                return;
+            }
             probe = true;
         }
     }
@@ -1227,14 +1291,18 @@ void Router::registration(const http::Request& req,
     // heartbeat of a healthy one does not poll.
     if (probe) {
         Instance seen;
+        std::uint64_t gen = 0;
         {
             std::lock_guard lk(mu_);
             seen = inst_[idx];
+            gen = slots_[idx].gen.load();
         }
         poll(seen);
         std::lock_guard lk(mu_);
         Instance& in = inst_[idx];
-        if (!in.gone) {
+        // Only when the slot still holds the polled address.
+        if (!in.gone && slots_[idx].gen.load() == gen &&
+            in.host == seen.host && in.port == seen.port) {
             in.healthy = seen.healthy;
             in.kinds = std::move(seen.kinds);
             in.models = std::move(seen.models);
@@ -1410,7 +1478,7 @@ void Router::handle(const http::Request& req, http::ServerResponse& res,
         return;
     }
     std::string target = req.target;
-    std::vector<int> cands;
+    std::vector<Pick> cands;
     // GET /v1/videos/{id}[/content]: the id names the instance that made
     // the job (router_video_id), so only that one can answer.
     constexpr std::string_view kVideos = "/v1/videos/";
@@ -1425,7 +1493,7 @@ void Router::handle(const http::Request& req, http::ServerResponse& res,
                 for (std::size_t i = 0; i < inst_.size(); ++i) {
                     if (inst_[i].host + ":" + std::to_string(inst_[i].port) ==
                         inst) {
-                        cands.push_back(static_cast<int>(i));
+                        cands.push_back(pick_of(i));
                     }
                 }
             }
@@ -1439,7 +1507,7 @@ void Router::handle(const http::Request& req, http::ServerResponse& res,
             target.replace(kVideos.size(), rid.size(), id);
         }
     }
-    if (cands.empty()) cands = candidates(rt);
+    if (cands.empty()) cands = pick(rt);
     if (cands.empty()) {
         res.status = 503;
         res.set_header("Retry-After", "5");
@@ -1470,41 +1538,51 @@ void Router::handle(const http::Request& req, http::ServerResponse& res,
     bool busy = false;
     std::string busy_type, busy_body;
     http::ResponseHead busy_head;
-    for (const int ci : cands) {
-        const auto i = static_cast<std::size_t>(ci);
+    for (const Pick& p : cands) {
+        const std::size_t i = p.i;
+        const std::uint64_t gen = p.gen;
+        const std::string addr = p.in.host + ":" + std::to_string(p.in.port);
         Slot& slot = slots_[i];
-        ++slot.inflight;
+        {
+            // Under mu_, so add_instance() cannot reuse the slot between
+            // this check and the increment; once inflight is up, the
+            // slot stays this address until the request is done.
+            std::lock_guard lk(mu_);
+            if (slot.gen.load() != gen) continue;  // reused since picked
+            ++slot.inflight;
+            up.headers = upstream_headers(req, p.in, caller);
+        }
         // Released when the request is done here, or when the stream
         // provider that holds it is gone; it also adds the wall time.
         const auto t0 = std::chrono::steady_clock::now();
+        // The time goes on before the slot is released: with inflight
+        // above 0 the slot cannot be reused, so the time lands on this
+        // instance's counter, not a new one's.
         std::shared_ptr<void> guard(nullptr, [&slot, t0](void*) {
-            --slot.inflight;
             slot.busy_ns += static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - t0)
                     .count());
+            --slot.inflight;
         });
-        std::shared_ptr<http::Client> client = take(i);
+        std::shared_ptr<http::Client> client = take(p);
         const bool media = rt.kind == Kind::kImage ||
                            rt.kind == Kind::kImageEdit ||
                            rt.kind == Kind::kSpeech ||
                            rt.kind == Kind::kVideo;
         client->set_read_timeout_ms(media ? cfg_.media_read_timeout_ms
                                           : cfg_.text_read_timeout_ms);
-        {
-            std::lock_guard lk(mu_);
-            up.headers = upstream_headers(req, inst_[i], caller);
-        }
         const auto head = client->begin(up);
         if (!head.ok) {
             // A refused or timed-out connect means the instance is down
             // until the next poll answers; any other failure (a reply
             // cut short, a bad head) only moves on to the next one.
             ++slot.errors;
-            std::lock_guard lk(mu_);
-            if (!head.connected) inst_[i].healthy = false;
-            last_error = inst_[i].host + ":" + std::to_string(inst_[i].port) +
-                         ": " + head.error;
+            last_error = addr + ": " + head.error;
+            if (!head.connected) {
+                std::lock_guard lk(mu_);
+                if (slot.gen.load() == gen) inst_[i].healthy = false;
+            }
             continue;
         }
         ++slot.requests;
@@ -1520,7 +1598,7 @@ void Router::handle(const http::Request& req, http::ServerResponse& res,
                         return true;
                     },
                     err)) {
-                give(i, std::move(client));
+                give(i, std::move(client), gen);
             }
             busy = true;
             busy_head = head.head;
@@ -1536,7 +1614,7 @@ void Router::handle(const http::Request& req, http::ServerResponse& res,
             // work.
             res.set_chunked_content_provider(
                 content_type,
-                [this, i, client, guard](http::Sink& sink) mutable {
+                [this, i, gen, client, guard](http::Sink& sink) mutable {
                     std::string err;
                     bool left = false;
                     if (client->read_body(
@@ -1545,7 +1623,7 @@ void Router::handle(const http::Request& req, http::ServerResponse& res,
                                 return !left;
                             },
                             err)) {
-                        give(i, std::move(client));
+                        give(i, std::move(client), gen);
                     } else if (left) {
                         ++slots_[i].client_left;
                     } else {
@@ -1568,16 +1646,13 @@ void Router::handle(const http::Request& req, http::ServerResponse& res,
                             "application/json");
             return;
         }
-        give(i, std::move(client));
+        give(i, std::move(client), gen);
         if (rt.kind == Kind::kVideo &&
             content_type.find("json") != std::string::npos) {
             // A job: give it the router's id, which names this instance.
             json j = http::parse_json_or_discarded(body);
             if (j.is_object() && j.contains("id") && j["id"].is_string()) {
-                std::lock_guard lk(mu_);
-                j["id"] = router_video_id(
-                    inst_[i].host + ":" + std::to_string(inst_[i].port),
-                    j["id"].get<std::string>());
+                j["id"] = router_video_id(addr, j["id"].get<std::string>());
                 body = j.dump();
             }
         }

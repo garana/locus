@@ -138,7 +138,8 @@ struct Instance {
     bool gone = false;
 };
 
-/** The most instances a router keeps, SRV targets included. */
+/** The most instances a router keeps at once, SRV targets and gone
+ *  entries included; a new address reuses a gone entry's slot. */
 inline constexpr std::size_t kMaxInstances = 1024;
 
 /** Router settings. */
@@ -311,6 +312,9 @@ class Router {
      * idle connections. */
     struct Slot {
         std::atomic<int> inflight{0};
+        /** Bumped (under mu_) when the slot is given to a new address,
+         *  so a request or poll that copied the old address can tell. */
+        std::atomic<std::uint64_t> gen{0};
         std::mutex mu;
         std::vector<std::shared_ptr<http::Client>> idle;
         // For /metrics: requests answered from this instance, the ones
@@ -351,10 +355,42 @@ class Router {
     std::vector<std::pair<std::string, int>> guard_targets() const;
     /** @returns gstats_[key], made on first use. */
     GuardStats& guard_stats(const std::string& key);
-    /** An idle connection to instance i, or a new client. */
-    std::shared_ptr<http::Client> take(std::size_t i);
-    /** Returns a client to instance i's pool (up to pool_size). */
-    void give(std::size_t i, std::shared_ptr<http::Client> c);
+
+    /** One candidate instance, copied under mu_ when it was picked: a
+     *  request reads only this copy, never inst_[i] without mu_. */
+    struct Pick {
+        std::size_t i = 0;      ///< its slot
+        std::uint64_t gen = 0;  ///< slots_[i].gen when picked
+        /** host, port, from_srv and from_reg only (for the
+         *  connection and instance_key). */
+        Instance in;
+    };
+    /** @returns candidates(), with each instance's copy. */
+    std::vector<Pick> pick(const Route& route) const;
+    /** @returns The copy of inst_[i] a Pick holds (mu_ held). */
+    Pick pick_of(std::size_t i) const;
+
+    /**
+     * An idle connection to the instance in p's slot, or a new client to
+     * p's address. The caller holds a request in flight on the slot, so
+     * the slot is not reused meanwhile.
+     */
+    std::shared_ptr<http::Client> take(const Pick& p);
+    /**
+     * Returns a client to slot i's pool (up to pool_size), or closes it
+     * when the slot went to another address since (its gen is not
+     * `gen`).
+     */
+    void give(std::size_t i, std::shared_ptr<http::Client> c,
+              std::uint64_t gen);
+    /**
+     * Puts a new address in the table (mu_ held): in the first gone
+     * slot with no request in flight (its gen bumped, idle pool closed
+     * and counters zeroed), else in a new slot.
+     * @returns Its index, or kMaxInstances when the table is full.
+     */
+    std::size_t add_instance(Instance in,
+                             std::chrono::steady_clock::time_point now);
 
     /** The head stage: the client key check (cfg_.auth_helper_argv);
      * a good key's identity goes to ctx.identity (i#1791).
@@ -425,7 +461,9 @@ class Router {
     /** Each guard srv: name's last answer (gmu_). */
     std::map<std::string, std::vector<std::pair<std::string, int>>>
         guard_srv_;
-    /** Only grows (under mu_), so an index stays the same instance. */
+    /** The instances (under mu_). It never shrinks; a new address takes
+     *  a gone entry's slot when no request is in flight there, and that
+     *  bumps slots_[i].gen, so a copied index is checked with its gen. */
     std::vector<Instance> inst_;
     /** One per instance, kMaxInstances allocated up front: adding an
      *  instance never moves a Slot a request is using. */
