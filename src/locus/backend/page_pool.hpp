@@ -721,7 +721,7 @@ class PagePool {
     }
 
     void init_budget() {
-        if (const auto b = gpu_pool_mb_env(PoolMbParse::kUnsigned)) {
+        if (const auto b = gpu_pool_mb_env()) {
             budget_ = *b;
         }
         if (budget_ == 0) {

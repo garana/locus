@@ -78,7 +78,7 @@ struct WeightPoolT {
 
     /** Reads LOCUS_GPU_POOL_MB; unbounded when unset/zero. */
     void init_budget() {
-        if (const auto b = gpu_pool_mb_env(PoolMbParse::kSigned)) {
+        if (const auto b = gpu_pool_mb_env()) {
             budget_ = *b;
         }
         if (budget_ == 0) {
