@@ -277,4 +277,134 @@ void rec_attn_mla_layer(State& s, const KvGeom& g, const PagedPool& pp,
                         const model::Hparams& hp, const AttnIo& io,
                         VulkanContext::Buffer q_abs, std::uint32_t rel);
 
+/**
+ * Rows of one RMS norm (rmsnorm_b): row r reads width floats from
+ * in_off + r * in_stride and writes them at out_off + r * out_stride.
+ */
+struct NormRows {
+    std::uint32_t width = 0;
+    std::uint32_t rows = 1;
+    std::uint32_t in_off = 0, in_stride = 0;
+    std::uint32_t out_off = 0, out_stride = 0;
+
+    /**
+     * @param width Floats per row.
+     * @param rows The row count.
+     * @returns Rows packed width apart, from offset 0.
+     */
+    static NormRows plain(std::uint32_t width, std::uint32_t rows) {
+        return {width, rows, 0, width, 0, width};
+    }
+    /**
+     * @param hd Floats per head.
+     * @param heads The head count.
+     * @param at The first head's offset.
+     * @returns The heads of one q or k row, hd apart from at, in place.
+     */
+    static NormRows heads_at(std::uint32_t hd, std::uint32_t heads,
+                             std::uint32_t at) {
+        return {hd, heads, at, hd, at, hd};
+    }
+};
+
+/**
+ * Records the RMS norm of r.rows rows (rmsnorm_b, one workgroup row
+ * per row), each scaled by w.
+ * @param s The device state.
+ * @param w The norm weights (width floats).
+ * @param in The input rows.
+ * @param out The output rows (may be in).
+ * @param eps_bits The bits of the norm epsilon (fbits).
+ * @param r Where the rows sit.
+ */
+void rec_norm_rows(State& s, std::span<const float> w,
+                   VulkanContext::Buffer in, VulkanContext::Buffer out,
+                   std::uint32_t eps_bits, const NormRows& r);
+
+/**
+ * Records the add of bias b to n rows in place (bias_rows): row t has
+ * dim floats from off + t * stride.
+ * @param s The device state.
+ * @param b The bias (dim floats). The call records it even when empty.
+ * @param o The rows' buffer.
+ * @param dim Floats per row.
+ * @param n The row count.
+ * @param off The offset of row 0.
+ * @param stride The floats between two rows.
+ */
+void rec_bias_rows(State& s, std::span<const float> b,
+                   VulkanContext::Buffer o, std::uint32_t dim,
+                   std::uint32_t n, std::uint32_t off, std::uint32_t stride);
+
+/** The yarn push constants of a rope: none (freq scale 1) by default. */
+struct YarnBits {
+    std::uint32_t fs = fbits(1.0f), lo = 0, hi = 0;
+};
+
+/**
+ * @param hp The model's hyperparameters.
+ * @param mla true for an MLA model.
+ * @returns The bits of hp.yarn.freq_scale, and of the yarn correction
+ * range over qk_rope_dim for MLA (zeros otherwise).
+ */
+YarnBits yarn_bits(const model::Hparams& hp, bool mla);
+
+/** How one layer ropes its q and k rows. */
+struct LayerRope {
+    /** false on a global layer of a sliding-window arch: no rope. */
+    bool on = true;
+    /** The rope base bits: rope_freq_base_swa on a sliding layer. */
+    std::uint32_t base_bits = 0;
+};
+
+/**
+ * @param hp The model's hyperparameters.
+ * @param l A model layer.
+ * @returns The layer's rope. With swa_window 0 every layer ropes at
+ * rope_freq_base.
+ */
+LayerRope layer_rope(const model::Hparams& hp, std::uint32_t l);
+
+/**
+ * The heads one rope dispatch rotates: head h has dim rotated floats
+ * from off + h * stride, at base base_bits, with yarn.
+ */
+struct RopeSpec {
+    std::uint32_t heads = 0, dim = 0, off = 0, stride = 0;
+    std::uint32_t base_bits = 0;
+    YarnBits yarn{};
+};
+
+/**
+ * Records the rope of one token's heads (rope or rope_neox, one
+ * workgroup a head).
+ * @param s The device state.
+ * @param neox true for NEOX pairs, false for interleaved pairs.
+ * @param buf The rows to rotate in place.
+ * @param divisors The rope divisors (State::rope_divisors).
+ * @param r The heads and the base.
+ * @param pos The token's position.
+ */
+void rec_rope(State& s, bool neox, VulkanContext::Buffer buf,
+              VulkanContext::Buffer divisors, const RopeSpec& r,
+              std::uint32_t pos);
+
+/**
+ * Records the rope of n tokens' heads (rope_b or rope_neox_b, one
+ * workgroup a head and token): token t at position pos0 + t, its row
+ * row_stride floats after token t - 1's.
+ * @param s The device state.
+ * @param neox true for NEOX pairs, false for interleaved pairs.
+ * @param buf The rows to rotate in place.
+ * @param divisors The rope divisors (State::rope_divisors).
+ * @param r The heads of one token and the base.
+ * @param pos0 The position of token 0.
+ * @param row_stride The floats between two tokens' rows.
+ * @param n The token count.
+ */
+void rec_rope_rows(State& s, bool neox, VulkanContext::Buffer buf,
+                   VulkanContext::Buffer divisors, const RopeSpec& r,
+                   std::uint32_t pos0, std::uint32_t row_stride,
+                   std::uint32_t n);
+
 }  // namespace locus::backend::vkfwd
