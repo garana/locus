@@ -964,11 +964,17 @@ void cuda_dev_free(float* p);
 bool cuda_dev_upload(float* d, const float* h, std::size_t n);
 bool cuda_dev_download(float* h, const float* d, std::size_t n);
 /**
- * @returns A device copy of host vector h (a norm weight), kept in the
- *     weight pool by its host pointer and pinned until cuda_dev_finish;
- *     nullptr when it does not fit.
+ * @returns A device copy of host vector h (a norm weight, a conv weight
+ *     or bias), valid until this thread's cuda_dev_finish; nullptr when
+ *     it does not fit. A vector inside one live file mapping is a weight
+ *     pool page (uploaded once, pinned until cuda_dev_finish); any other
+ *     is copied for this forward into a per-thread scratch, as a heap
+ *     buffer may be freed and its address reused (i#1830).
  */
 const float* cuda_dev_const(const float* h, std::size_t n);
+/** @returns The bytes this thread's cuda_dev_const scratch holds; 0 on
+ *  non-CUDA builds. For tests. */
+std::size_t cuda_dev_const_arena_bytes();
 /** dout = w dx: matvec_cuda's kernel, so the same bits. */
 bool cuda_dev_matvec(const Mat& w, const float* dx, float* dout);
 /**

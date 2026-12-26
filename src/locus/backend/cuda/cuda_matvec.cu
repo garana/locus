@@ -5934,6 +5934,134 @@ DemandBuf& dev_demand() {
 }
 
 /**
+ * The device copies of heap vectors for cuda_dev_const (i#1830): a heap
+ * buffer may be freed, and its address reused by another of the same
+ * size, without telling the pool, so such a vector is copied here for
+ * its forward instead of kept as a page. One per thread: the thread
+ * that calls cuda_dev_const is the one whose cuda_dev_finish ends the
+ * forward. Blocks are 256 B aligned bump offsets in chunks; a chunk is
+ * never moved or freed while its blocks may be read, so a pointer
+ * handed out stays valid until cuda_dev_finish. That reset runs after
+ * the device sync, so no queued kernel still reads a block the next
+ * forward's copies overwrite. A forward that took more than one chunk
+ * frees them all at the reset, and the next one makes one chunk of
+ * that total. Every caller's forward ends in cuda_dev_finish on all its
+ * paths (transformer_cuda.cpp: "every exit goes through
+ * cuda_dev_finish"; conv2d_cuda the same), so the reset always runs;
+ * an exception past both would only defer it to that thread's next
+ * finish, which resets whatever was taken. The chunks are on the
+ * device the thread had when they were made: a thread that moves to
+ * another device frees them on the old one first (get()).
+ */
+struct ConstArena {
+    struct Chunk {
+        void* p = nullptr;
+        std::size_t cap = 0;
+    };
+    std::vector<Chunk> chunks;
+    std::size_t used = 0;  // in the last chunk
+    std::size_t want = 0;  // the next first chunk's size
+    int device = -1;       // the device the chunks are on
+
+    /** @returns Room for `bytes`, 256 B aligned, on the thread's current
+     *  device; nullptr when cudaMalloc fails or bytes is 0. */
+    void* get(std::size_t bytes) {
+        if (bytes == 0) {
+            return nullptr;
+        }
+        // The thread moved to another device (cuda_set_device): the old
+        // chunks are that device's memory, so they go (after a sync of
+        // that device, in free_all) and new ones come on this one.
+        int cur = 0;
+        if (!cuda_ok(cudaGetDevice(&cur))) {
+            return nullptr;
+        }
+        if (!chunks.empty() && cur != device) {
+            free_all();
+        }
+        device = cur;
+        const std::size_t need = (bytes + 255) & ~std::size_t{255};
+        if (chunks.empty() || used + need > chunks.back().cap) {
+            const std::size_t last = chunks.empty() ? 0 : chunks.back().cap;
+            const std::size_t cap = std::max(
+                {need, want, 2 * last, std::size_t{1} << 20});
+            Chunk c;
+            if (!cuda_ok(cudaMalloc(&c.p, cap))) {
+                return nullptr;
+            }
+            c.cap = cap;
+            gpu_metrics(GpuApi::kCuda)
+                .add_bytes(MemKind::kScratch, static_cast<std::int64_t>(cap));
+            chunks.push_back(c);
+            used = 0;
+        }
+        void* out = static_cast<std::byte*>(chunks.back().p) + used;
+        used += need;
+        return out;
+    }
+
+    /** Back to empty. Only after the device sync (cuda_dev_finish). */
+    void reset() {
+        if (chunks.size() > 1) {
+            want = free_all();
+        }
+        used = 0;
+    }
+
+    /** Frees every chunk (taking its bytes off the scratch metric).
+     *  @returns The bytes they held. */
+    std::size_t free_all() {
+        if (chunks.empty()) {
+            return 0;
+        }
+        // On the chunks' device, after its queued work (a kernel may
+        // still read a block when the thread switched devices mid-step);
+        // then back to the thread's current one.
+        int cur = device;
+        cudaGetDevice(&cur);
+        if (cur != device) {
+            cudaSetDevice(device);
+            cudaDeviceSynchronize();
+        }
+        std::size_t total = 0;
+        for (const Chunk& c : chunks) {
+            total += c.cap;
+            cudaFree(c.p);  // cudartUnloading at process exit: harmless
+            gpu_metrics(GpuApi::kCuda)
+                .add_bytes(MemKind::kScratch,
+                           -static_cast<std::int64_t>(c.cap));
+        }
+        chunks.clear();
+        used = 0;
+        if (cur != device) {
+            cudaSetDevice(cur);
+        }
+        return total;
+    }
+
+    ConstArena() = default;
+    ConstArena(const ConstArena&) = delete;
+    ConstArena& operator=(const ConstArena&) = delete;
+    /** A thread that ends gives its chunks back. Its forwards ended in
+     *  cuda_dev_finish (the device sync), so no kernel reads them. */
+    ~ConstArena() { free_all(); }
+
+    /** The bytes its chunks hold (for tests). */
+    std::size_t bytes() const {
+        std::size_t total = 0;
+        for (const Chunk& c : chunks) {
+            total += c.cap;
+        }
+        return total;
+    }
+};
+
+ConstArena& dev_consts() {
+    thread_local ConstArena a;
+    return a;
+}
+
+/**
  * @returns w's device copy for one device-forward matvec: its pool page
  *     (pinned until cuda_dev_finish), or, when the pool cannot hold it,
  *     a copy in the demand buffer for this call (i#1291), so the token
@@ -6143,13 +6271,27 @@ bool cuda_dev_download(float* h, const float* d, std::size_t n) {
 
 const float* cuda_dev_const(const float* h, std::size_t n) {
     ensure_device();
-    PageKey pinned;
-    const void* p = pool().acquire(h, n * sizeof(float), pinned);
-    if (p != nullptr) {
-        dev_pins().push_back(pinned);
+    const std::size_t bytes = n * sizeof(float);
+    // A vector inside one live mapping: a pool page, uploaded once and
+    // dropped by the unmap hook. Any other (a heap vector) is copied
+    // for this forward (i#1830).
+    if (sys::in_file_mapping(h, bytes)) {
+        PageKey pinned;
+        const void* p = pool().acquire(h, bytes, pinned);
+        if (p != nullptr) {
+            dev_pins().push_back(pinned);
+        }
+        return static_cast<const float*>(p);
     }
-    return static_cast<const float*>(p);
+    void* d = dev_consts().get(bytes);
+    if (d == nullptr ||
+        !cuda_ok(cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice))) {
+        return nullptr;
+    }
+    return static_cast<const float*>(d);
 }
+
+std::size_t cuda_dev_const_arena_bytes() { return dev_consts().bytes(); }
 
 bool cuda_dev_matvec(const Mat& w, const float* dx, float* dout) {
     ensure_device();
@@ -6322,6 +6464,7 @@ bool cuda_dev_finish() {
     // After the sync, so its cudaFree waits for nothing; the room goes
     // back for the pool between tokens.
     dev_demand().release();
+    dev_consts().reset();  // after the sync: no kernel reads it now
     return ok;
 }
 
