@@ -14,6 +14,7 @@
 
 #include "catch_amalgamated.hpp"
 #include "gguf_builder.hpp"
+#include "image_stage_legs.hpp"
 #include "locus/image/qwen_image_sampler.hpp"
 #include "locus/backend/metal/matvec.hpp"
 #include "locus/backend/registry.hpp"
@@ -359,24 +360,43 @@ TEST_CASE("qwen image 21 edit matches diffusers on small parts",
         const auto ref = read_f32(kDir + "golden/qwen_image_21_edit_" +
                                   std::to_string(count) + ".f32");
         REQUIRE(ref.size() == 2 + std::size_t{kH} * kW * 4);
-        const auto img = p->edit_from(
-            noise, r, std::span(refs).first(count), kRes, op, {});
-        REQUIRE(img.size() == std::size_t{4} * kH * kW);
-        const std::size_t plane = std::size_t{kH} * kW;
-        double err = 0.0, norm = 0.0;
-        for (std::size_t px = 0; px < plane; ++px) {
-            for (std::size_t c = 0; c < 4; ++c) {
-                const double got = std::clamp(
-                    img[c * plane + px] / 2.0f + 0.5f, 0.0f, 1.0f);
-                const double want = ref[2 + px * 4 + c];
-                err += (got - want) * (got - want);
-                norm += want * want;
+        const auto rel_err = [&](const std::vector<float>& img) {
+            REQUIRE(img.size() == std::size_t{4} * kH * kW);
+            const std::size_t plane = std::size_t{kH} * kW;
+            double err = 0.0, norm = 0.0;
+            for (std::size_t px = 0; px < plane; ++px) {
+                for (std::size_t c = 0; c < 4; ++c) {
+                    const double got = std::clamp(
+                        img[c * plane + px] / 2.0f + 0.5f, 0.0f, 1.0f);
+                    const double want = ref[2 + px * 4 + c];
+                    err += (got - want) * (got - want);
+                    norm += want * want;
+                }
             }
-        }
-        const double rel = std::sqrt(err / norm);
+            return std::sqrt(err / norm);
+        };
+        const double rel = rel_err(p->edit_from(
+            noise, r, std::span(refs).first(count), kRes, op, {}));
         WARN(count << " references: image error " << rel
                    << " relative rms");
         CHECK(rel <= 1e-4);
+        // i#1661, one reference: the transformer on one ops, the VAE and
+        // the vision tower on another, match the one engine's bound; a
+        // GPU leg reports its error.
+        if (count != 1) continue;
+        for (const auto& leg : image_stage_legs::legs()) {
+            CAPTURE(leg.name);
+            const auto out = image_stage_legs::try_run(leg, [&] {
+                return p->edit_from(noise, r, std::span(refs).first(count),
+                                    kRes, *leg.dit, {}, leg.vae);
+            });
+            if (!out) {
+                continue;
+            }
+            const double e = rel_err(*out);
+            WARN(leg.name << ": image error " << e << " relative rms");
+            if (!leg.gpu) CHECK(e <= 1e-4);
+        }
     }
     REQUIRE_THROWS_AS(p->edit_from(noise, r, {}, kRes, op, {}),
                       std::invalid_argument);
@@ -438,6 +458,32 @@ TEST_CASE("qwen image 21 pipeline matches diffusers on small parts",
     const double rel = std::sqrt(err / norm);
     WARN("image error " << rel << " relative rms");
     CHECK(rel <= 1e-4);
+    // i#1661: the transformer and the VAE on different ops match the one
+    // engine's bound; a GPU leg reports its error.
+    for (const auto& leg : image_stage_legs::legs()) {
+        CAPTURE(leg.name);
+        const auto out = image_stage_legs::try_run(leg, [&] {
+            return p->generate_from(noise, r, *leg.dit, {}, nullptr,
+                                    leg.vae);
+        });
+        if (!out) {
+            continue;
+        }
+        const auto& split = *out;
+        REQUIRE(split.size() == img.size());
+        double se = 0.0;
+        for (std::size_t px = 0; px < plane; ++px) {
+            for (std::size_t c = 0; c < 4; ++c) {
+                const double got = std::clamp(
+                    split[c * plane + px] / 2.0f + 0.5f, 0.0f, 1.0f);
+                const double want = ref[2 + px * 4 + c];
+                se += (got - want) * (got - want);
+            }
+        }
+        const double e = std::sqrt(se / norm);
+        WARN(leg.name << ": image error " << e << " relative rms");
+        if (!leg.gpu) CHECK(e <= 1e-4);
+    }
     CHECK(p->generate_from(noise, r, op, [] { return false; }).empty());
     r.width = 100;
     REQUIRE_THROWS_AS(p->generate_from(noise, r, op, {}),

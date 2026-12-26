@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "image_stage_legs.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/image/flux2_pipeline.hpp"
@@ -157,6 +158,32 @@ TEST_CASE("flux2 pipeline matches diffusers on small real parts",
     norm = std::sqrt(norm / static_cast<double>(plane * 3));
     WARN("error rms " << err << ", reference rms " << norm);
     CHECK(err <= 1e-4 * norm);
+    // i#1661: the DiT and the VAE on different ops match the one
+    // engine's bound; a GPU leg reports its error.
+    for (const auto& leg : image_stage_legs::legs()) {
+        CAPTURE(leg.name);
+        const auto out = image_stage_legs::try_run(leg, [&] {
+            return p->generate_from(noise, req, *leg.dit, {}, nullptr,
+                                    leg.vae);
+        });
+        if (!out) {
+            continue;
+        }
+        const auto& split = *out;
+        REQUIRE(split.size() == img.size());
+        double se = 0.0;
+        for (std::size_t px = 0; px < plane; ++px) {
+            for (std::size_t c = 0; c < 3; ++c) {
+                const double got = std::clamp(
+                    split[c * plane + px] / 2.0f + 0.5f, 0.0f, 1.0f);
+                const double want = ref[2 + px * 3 + c];
+                se += (got - want) * (got - want);
+            }
+        }
+        const double e = std::sqrt(se / static_cast<double>(plane * 3));
+        WARN(leg.name << ": error rms " << e);
+        if (!leg.gpu) CHECK(e <= 1e-4 * norm);
+    }
     // A cancelled run returns nothing; a bad size is refused.
     CHECK(p->generate_from(noise, req, locus::backend::best_backend().ops,
                            [] { return false; })

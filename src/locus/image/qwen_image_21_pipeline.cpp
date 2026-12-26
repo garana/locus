@@ -81,7 +81,8 @@ void QwenImage21Pipeline::validate(const Request& r) {
 
 std::vector<float> QwenImage21Pipeline::generate_from(
     std::span<const float> noise, const Request& r, const backend::Ops& op,
-    const std::function<bool()>& alive, Timing* timing) const {
+    const std::function<bool()>& alive, Timing* timing,
+    const backend::Ops* vae_op) const {
     validate(r);
     const std::uint32_t gh = r.height / 16, gw = r.width / 16, n = gh * gw;
     const std::uint32_t ch = dit_->channels();
@@ -98,12 +99,13 @@ std::vector<float> QwenImage21Pipeline::generate_from(
     t0 = std::chrono::steady_clock::now();
     auto prefix = dit_->prefill(text, n_text, op);
     if (timing != nullptr) timing->denoise = ms_since(t0);
-    return denoise(prefix, noise, r, op, alive, timing);
+    return denoise(prefix, noise, r, op, vae_op != nullptr ? *vae_op : op,
+                   alive, timing);
 }
 
 std::vector<float> QwenImage21Pipeline::denoise(
     QwenImage21Dit::Prefix& prefix, std::span<const float> noise,
-    const Request& r, const backend::Ops& op,
+    const Request& r, const backend::Ops& op, const backend::Ops& vae_op,
     const std::function<bool()>& alive, Timing* timing) const {
     const std::uint32_t gh = r.height / 16, gw = r.width / 16, n = gh * gw;
     const std::uint32_t ch = dit_->channels();
@@ -129,7 +131,7 @@ std::vector<float> QwenImage21Pipeline::denoise(
         }
     }
     vae_->denormalize(z);
-    auto img = vae_->decode(z, gh, gw, op);
+    auto img = vae_->decode(z, gh, gw, vae_op);
     if (timing != nullptr) timing->decode = ms_since(t0);
     return img;
 }
@@ -151,9 +153,11 @@ std::vector<float> QwenImage21Pipeline::start_noise(const Request& r) const {
 
 std::vector<std::uint8_t> QwenImage21Pipeline::generate(
     const Request& r, const backend::Ops& op,
-    const std::function<bool()>& alive, Timing* timing) const {
+    const std::function<bool()>& alive, Timing* timing,
+    const backend::Ops* vae_op) const {
     validate(r);
-    const auto img = generate_from(start_noise(r), r, op, alive, timing);
+    const auto img =
+        generate_from(start_noise(r), r, op, alive, timing, vae_op);
     if (img.empty()) return {};
     return to_rgb(img, r.height, r.width);
 }
@@ -169,7 +173,8 @@ std::pair<std::uint32_t, std::uint32_t> QwenImage21Pipeline::dimensions(
 std::vector<float> QwenImage21Pipeline::edit_from(
     std::span<const float> noise, const Request& r, std::span<const Rgb8> refs,
     std::uint32_t resolution, const backend::Ops& op,
-    const std::function<bool()>& alive) const {
+    const std::function<bool()>& alive, const backend::Ops* vae_op) const {
+    const backend::Ops& vop = vae_op != nullptr ? *vae_op : op;
     validate(r);
     if (!enc_->has_vision()) {
         throw std::invalid_argument(
@@ -218,7 +223,7 @@ std::vector<float> QwenImage21Pipeline::edit_from(
                     1.0f;
             }
         }
-        auto z = vae_->encode(chw, ih, iw, op);
+        auto z = vae_->encode(chw, ih, iw, vop);
         vae_->normalize(z);
         const std::uint32_t lh = ih / 16, lw = iw / 16, ln = lh * lw;
         const std::size_t at = latents.size();
@@ -231,19 +236,21 @@ std::vector<float> QwenImage21Pipeline::edit_from(
         }
         lat_grids.push_back({lh, lw});
     }
-    const auto text = enc_->encode_edit(r.prompt, resized, op);
+    const auto text = enc_->encode_edit(r.prompt, resized, vop);
     const auto n_text =
         static_cast<std::uint32_t>(text.rows.size() / dit_->context_dim());
     auto prefix = dit_->prefill_edit(text.rows, n_text, text.pads, latents,
                                      lat_grids, op);
-    return denoise(prefix, noise, r, op, alive);
+    return denoise(prefix, noise, r, op, vop, alive);
 }
 
 std::vector<std::uint8_t> QwenImage21Pipeline::edit(
     const Request& r, std::span<const Rgb8> refs, std::uint32_t resolution,
-    const backend::Ops& op, const std::function<bool()>& alive) const {
+    const backend::Ops& op, const std::function<bool()>& alive,
+    const backend::Ops* vae_op) const {
     validate(r);
-    const auto img = edit_from(start_noise(r), r, refs, resolution, op, alive);
+    const auto img = edit_from(start_noise(r), r, refs, resolution, op, alive,
+                               vae_op);
     if (img.empty()) return {};
     return to_rgb(img, r.height, r.width);
 }
