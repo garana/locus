@@ -2,6 +2,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -49,16 +50,29 @@ void send_all(int fd, std::string_view data) {
     }
 }
 
-// Reads from `fd` until the peer is quiet for `idle_ms` or closes.
-// Loopback responses arrive in a burst, so a short idle gap reliably
-// marks the end of a complete response.
-std::string drain(int fd, int idle_ms = 300) {
-    locus::pipeline::set_recv_timeout(fd, idle_ms);
+/**
+ * Reads from `fd` until the peer closes, or is quiet for `idle_ms` after
+ * its first byte. Loopback responses arrive in a burst, so a short idle
+ * gap marks the end of a complete response. The first byte can take
+ * longer on a loaded host, so the wait for it is the longer of
+ * `first_ms` and `idle_ms`. A test that expects no bytes still returns
+ * at once when the server closes the connection.
+ * @param fd the client socket.
+ * @param idle_ms the quiet gap, after data, that ends the read.
+ * @param first_ms the least wait for the first byte.
+ * @returns the bytes read; empty when nothing came before the close or
+ *   the first-byte wait.
+ */
+std::string drain(int fd, int idle_ms = 300, int first_ms = 5000) {
+    locus::pipeline::set_recv_timeout(fd, std::max(idle_ms, first_ms));
     std::string out;
     char buf[8192];
     for (;;) {
         const ssize_t n = ::read(fd, buf, sizeof(buf));
         if (n > 0) {
+            if (out.empty()) {
+                locus::pipeline::set_recv_timeout(fd, idle_ms);
+            }
             out.append(buf, static_cast<std::size_t>(n));
             continue;
         }
