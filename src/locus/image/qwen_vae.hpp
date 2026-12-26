@@ -130,8 +130,12 @@ class QwenVae {
         /** Registers w and b with the CUDA weight pool (no-op without
          *  CUDA); call once they hold their final values. */
         void claim() {
-            if (!w.empty()) cw = backend::PoolClaim(w.data(), w.size() * 4);
-            if (!b.empty()) cb = backend::PoolClaim(b.data(), b.size() * 4);
+            if (!w.empty()) {
+                cw = backend::PoolClaim(w.data(), w.size() * sizeof(float));
+            }
+            if (!b.empty()) {
+                cb = backend::PoolClaim(b.data(), b.size() * sizeof(float));
+            }
         }
     };
     /** A residual block (shortcut.out == 0 when there is none). */
