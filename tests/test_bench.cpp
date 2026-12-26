@@ -1017,6 +1017,49 @@ TEST_CASE("bench: metal decode matvecs at the orpheus shapes",
     SUCCEED();
 }
 
+// i#1643: dense::attention on the CPU backend against the CUDA image
+// ops (cuda_attention: slots made, written, read back and freed each
+// call), best of 5, at encoder and per-op DiT shapes: CLIP's 77 tokens
+// x 12 heads of 64, PixArt's 120 caption rows x 16 of 72, FLUX.1's T5
+// 512 x 64 of 64, a 1024-token DiT x 24 of 128.
+TEST_CASE("bench: dense attention cpu vs cuda", "[.][bench][cuda]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    std::mt19937 rng(1643);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const auto& cpu = best_backend().ops;
+    const auto& gpu = cuda_image_ops();
+    for (const auto& [n, heads, hd] :
+         {std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>{77, 12,
+                                                                  64},
+          {120, 16, 72}, {512, 64, 64}, {1024, 24, 128}}) {
+        const std::size_t sz = std::size_t{n} * heads * hd;
+        std::vector<float> q(sz), k(sz), v(sz), out(sz);
+        for (auto* p : {&q, &k, &v}) {
+            for (auto& e : *p) e = dist(rng);
+        }
+        double best[2] = {1e300, 1e300};
+        for (int leg = 0; leg < 2; ++leg) {
+            const Ops& op = leg == 0 ? cpu : gpu;
+            locus::image::dense::attention(op, q, n, k, v, n, heads, hd,
+                                           out);  // warm up
+            for (int it = 0; it < 5; ++it) {
+                const auto t0 = std::chrono::steady_clock::now();
+                locus::image::dense::attention(op, q, n, k, v, n, heads, hd,
+                                               out);
+                const std::chrono::duration<double, std::milli> dt =
+                    std::chrono::steady_clock::now() - t0;
+                best[leg] = std::min(best[leg], dt.count());
+            }
+        }
+        WARN("dense attention " << n << " tokens x " << heads << " x " << hd
+                                << ": cpu " << best[0] << " ms, cuda "
+                                << best[1] << " ms");
+    }
+    SUCCEED();
+}
+
 // Per-type CUDA matvec time for the IQ quants on a 4096 x 4096 weight
 // (fully resident). The wall time includes the per-call copies and
 // sync; run it under nsys for kernel-only times. Random bytes with a

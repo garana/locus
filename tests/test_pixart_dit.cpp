@@ -126,10 +126,12 @@ TEST_CASE("pixart dit matches torch on a synthetic model",
         legs.push_back({"metal", &locus::backend::metal::image_ops()});
     }
     // The whole-step CUDA forward (CudaSeq, i#1614), and with a tiny
-    // score budget, so both attentions run their queries in blocks.
+    // score budget, so both attentions run their queries in blocks; and
+    // per op, where dense::attention runs on cuda_attention (i#1643).
     if (locus::backend::cuda_backend_usable()) {
         legs.push_back({"cuda", &locus::backend::cuda_image_ops()});
         legs.push_back({"cuda blocks", &locus::backend::cuda_image_ops()});
+        legs.push_back({"cuda per op", &locus::backend::cuda_image_ops()});
     }
     struct Reset {
         ~Reset() {
@@ -148,8 +150,11 @@ TEST_CASE("pixart dit matches torch on a synthetic model",
         } else {
             ::unsetenv("LOCUS_CUDA_ATTN_SCORE_FLOATS");
         }
-        if (std::string_view(name) == "vulkan per op") {
+        if (std::string_view(name) == "vulkan per op" ||
+            std::string_view(name) == "cuda per op") {
             ::setenv("LOCUS_PIXART_GPU", "0", 1);
+        } else {
+            ::unsetenv("LOCUS_PIXART_GPU");  // the other legs: one step
         }
         for (std::size_t b = 0; b < 2; ++b) {
             INFO(name << " batch row " << b);

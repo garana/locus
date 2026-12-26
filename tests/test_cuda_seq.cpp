@@ -17,6 +17,7 @@
 #include "locus/backend/cuda_seq.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
+#include "locus/image/dense.hpp"
 
 namespace {
 
@@ -640,6 +641,64 @@ TEST_CASE("CudaSeq attention matches a CPU reference", "[cuda]") {
                     std::invalid_argument);
     CHECK_THROWS_AS(q.attention(qr, kr, vr, orr, n, 1, 264, 4, 5, 6),
                     std::invalid_argument);
+}
+
+// i#1643: the dense image encoders' attention (T5, CLIP) on the CUDA
+// image ops runs on the GPU from scratch slots: cuda_attention against
+// the CPU path of dense::attention, for heads of 64 and 128 and token
+// counts on and off a 32-row tile (and a block of queries split by a
+// small score budget). Its temporary buffers never reach the weight
+// pool.
+TEST_CASE("cuda_attention matches the dense CPU attention", "[cuda]") {
+    if (!CudaSeq::available()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    const bool split = GENERATE(false, true);
+    CAPTURE(split);
+    const ScopedEnv budget("LOCUS_CUDA_ATTN_SCORE_FLOATS",
+                           split ? "1000" : nullptr);
+    std::mt19937 rng(1643);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const auto rnd = [&](std::size_t n) {
+        std::vector<float> v(n);
+        for (auto& x : v) {
+            x = dist(rng);
+        }
+        return v;
+    };
+    const auto& cpu = locus::backend::best_backend().ops;
+    const auto& gpu = locus::backend::cuda_image_ops();
+    locus::backend::cuda_pool_reset();
+    const auto pool = locus::backend::cuda_pool_resident();
+    for (const auto& [heads, hd, n_q, n_kv] :
+         {std::tuple<std::uint32_t, std::uint32_t, std::uint32_t,
+                     std::uint32_t>{4, 64, 64, 64},
+          {3, 64, 37, 45}, {2, 128, 32, 32}, {2, 128, 120, 77}}) {
+        CAPTURE(heads, hd, n_q, n_kv);
+        const std::size_t w = std::size_t{heads} * hd;
+        const auto q = rnd(n_q * w), k = rnd(n_kv * w), v = rnd(n_kv * w);
+        std::vector<float> want(n_q * w), got(n_q * w, 7.0f),
+            routed(n_q * w, 7.0f);
+        locus::image::dense::attention(cpu, q, n_q, k, v, n_kv, heads, hd,
+                                       want);
+        REQUIRE(locus::backend::cuda_attention(q, n_q, k, v, n_kv, heads, hd,
+                                               got));
+        // dense::attention on the CUDA image ops takes the same path.
+        locus::image::dense::attention(gpu, q, n_q, k, v, n_kv, heads, hd,
+                                       routed);
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            REQUIRE(got[i] ==
+                    Catch::Approx(want[i]).margin(1e-4).epsilon(1e-4));
+            REQUIRE(routed[i] == got[i]);
+        }
+    }
+    CHECK(locus::backend::cuda_pool_resident() == pool);
+    // A head width the kernels do not take: false, the caller's CPU path.
+    std::vector<float> q(264), out(264);
+    CHECK_FALSE(locus::backend::cuda_attention(q, 1, q, q, 1, 1, 264, out));
+    CHECK_THROWS_AS(
+        locus::backend::cuda_attention(q, 2, q, q, 1, 1, 264, out),
+        std::invalid_argument);
 }
 
 TEST_CASE("CudaSeq without CUDA throws on construction", "[cuda]") {
