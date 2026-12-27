@@ -133,6 +133,25 @@ bool classify_on_gpu();
  *  picks. */
 const backend::Ops* encoder_gpu_ops();
 
+/** One route's engine: the backend's name (for the startup log) and
+ *  the ops the route runs with. Each route takes its ops from one of
+ *  the *_engine() functions in server.cpp, and OpenAiServer::engines()
+ *  its names, so the log cannot drift from what runs. */
+struct EngineChoice {
+    std::string_view name;
+    const backend::Ops* ops;  // null: encoder_engine()'s CPU
+    std::string_view why = {};  // diffusion_engine(): the pick's reason
+};
+
+/** The image and video routes' engines, defined in server.cpp with the
+ *  other engine picks; each comment there says what it picks. */
+EngineChoice video_engine();
+EngineChoice diffusion_engine();
+EngineChoice vae_engine();
+EngineChoice flux_engine();
+EngineChoice pixart_engine();
+EngineChoice ideogram_engine();
+
 /** A chat request with images (i#241), parsed for vision_chat. */
 struct VisionChat {
     bool has_system = false;  ///< the request set a system prompt

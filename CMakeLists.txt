@@ -189,6 +189,7 @@ add_library(locus
     src/locus/server/routes_audio.cpp
     src/locus/server/routes_chat.cpp
     src/locus/server/routes_embed.cpp
+    src/locus/server/routes_images.cpp
     src/locus/server/routes_metrics.cpp
     src/locus/server/responses.cpp
     src/locus/server/tools.cpp
@@ -268,6 +269,8 @@ target_link_libraries(locus-run PRIVATE locus)
 
 add_executable(locus-server tools/server_main.cpp)
 target_link_libraries(locus-server PRIVATE locus)
+# server.hpp includes json.hpp (the image handlers take the parsed body).
+target_include_directories(locus-server SYSTEM PRIVATE third_party/json)
 
 add_executable(locus-gguf tools/gguf_info_main.cpp)
 target_link_libraries(locus-gguf PRIVATE locus)
