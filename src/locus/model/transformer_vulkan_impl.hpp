@@ -407,4 +407,149 @@ void rec_rope_rows(State& s, bool neox, VulkanContext::Buffer buf,
                    std::uint32_t pos0, std::uint32_t row_stride,
                    std::uint32_t n);
 
+/**
+ * Records silu_mul over count floats: gate = silu(gate) * up.
+ * @param s The device state.
+ * @param gate The gate rows, overwritten with the product.
+ * @param up The up rows.
+ * @param count The float count.
+ * @param capped true: the group count capped by stride_groups (the
+ * batched forwards; the kernel is grid-stride); false: one group per
+ * 64 floats (decode).
+ */
+void rec_silu_mul(State& s, VulkanContext::Buffer gate,
+                  VulkanContext::Buffer up, std::uint64_t count,
+                  bool capped);
+
+/**
+ * Records silu_mul_sg over count floats: silu_mul with each row of ff
+ * floats also scaled by sigmoid of its row's logit (qwen2moe's gated
+ * shared expert).
+ * @param s The device state.
+ * @param gate The gate rows, overwritten with the product.
+ * @param up The up rows.
+ * @param logit One logit per row.
+ * @param count The float count (rows * ff).
+ * @param ff Floats per row.
+ * @param capped As rec_silu_mul.
+ */
+void rec_silu_mul_sg(State& s, VulkanContext::Buffer gate,
+                     VulkanContext::Buffer up, VulkanContext::Buffer logit,
+                     std::uint64_t count, std::uint32_t ff, bool capped);
+
+/**
+ * Records the save of the residual rows before a post-FFN norm
+ * (kolibri1): x is copied to res, then zeros to x, so the FFN branch
+ * accumulates into cleared rows (two copy dispatches).
+ * @param s The device state.
+ * @param x The residual rows.
+ * @param res The rows that keep the saved residual.
+ * @param zeros At least count zero floats.
+ * @param count Floats to copy (rows * n_embd).
+ */
+void rec_save_clear(State& s, VulkanContext::Buffer x,
+                    VulkanContext::Buffer res, VulkanContext::Buffer zeros,
+                    std::uint32_t count);
+
+/**
+ * @param lay A MoE layer.
+ * @returns The gate of the layer's shared expert (qwen2moe's
+ * gate_inp_shexp), or nullptr when the layer has none.
+ */
+const Mat* shexp_gate(const model::TransformerModel::Layer& lay);
+
+/** One routed expert's gate, up and down matrices at width ff. */
+struct ExpertMats {
+    Mat g, u, d;
+};
+
+/**
+ * @param lay A MoE layer.
+ * @param ff The routed expert width (n_ff_exp).
+ * @returns Expert 0's gate and up with ff rows and its down with ff
+ * columns: the shape the batched expert kernels read for every expert.
+ */
+ExpertMats expert_mats(const model::TransformerModel::Layer& lay,
+                       std::uint32_t ff);
+
+/**
+ * Records moe_route for one token: the top-k experts and their weights
+ * from n_splits partial-logit planes in router, into route.
+ * @param s The device state.
+ * @param hp The model's hyperparameters (gating, groups, scale).
+ * @param lay The MoE layer (its exp_probs_b bias, if any).
+ * @param router The router logits.
+ * @param route The picked ids and weights.
+ * @param splits The partial-logit planes in router (>= 1).
+ */
+void rec_moe_route(State& s, const model::Hparams& hp,
+                   const model::TransformerModel::Layer& lay,
+                   VulkanContext::Buffer router, VulkanContext::Buffer route,
+                   std::uint32_t splits);
+
+/**
+ * Records moe_route_b for n token rows: row t's logits at t * 2 *
+ * n_expert in router (one plane), its picks at t * 2 * n_expert_used
+ * in route.
+ * @param s The device state.
+ * @param hp The model's hyperparameters.
+ * @param lay The MoE layer.
+ * @param router The router logit rows.
+ * @param route The picked id and weight rows.
+ * @param n The row count.
+ */
+void rec_moe_route_rows(State& s, const model::Hparams& hp,
+                        const model::TransformerModel::Layer& lay,
+                        VulkanContext::Buffer router,
+                        VulkanContext::Buffer route, std::uint32_t n);
+
+/**
+ * The rows and buffers of the FFN of n tokens (multi and batch): the
+ * residual rows x, the normed rows xb (n_embd floats apart) and the
+ * gate and up scratch rows.
+ */
+struct FfnRows {
+    VulkanContext::Buffer x{}, xb{}, gate{}, up{};
+    std::uint32_t n = 0;
+    /** Multi: gate, up and silu_mul in one short-batch dispatch when
+     * gate and up are both Q8_0 or both Q4_K and n <= kSmallBatch. */
+    bool short_glu = false;
+    /** Batch: the down weights upload at their stored width; else at
+     * width ff, as the down matmul reads them. */
+    bool down_stored = false;
+};
+
+/**
+ * Records a SwiGLU of width ff over the normed rows, added into the
+ * residual rows: the dense FFN, or a MoE layer's shared expert. Gate
+ * and up by matmuls (or the short-batch GLU kernel, io.short_glu),
+ * silu_mul, then the down matmul.
+ * @param s The device state.
+ * @param hp The model's hyperparameters.
+ * @param io The rows and buffers.
+ * @param wg The gate weights.
+ * @param wu The up weights.
+ * @param wd The down weights.
+ * @param ff The FFN width.
+ * @param sh_gate A shared expert's gate (shexp_gate), or nullptr:
+ * each row's activation is then also scaled by sigmoid(sh_gate . x),
+ * through silu_mul_sg.
+ */
+void rec_ffn_rows(State& s, const model::Hparams& hp, const FfnRows& io,
+                  const Mat& wg, const Mat& wu, const Mat& wd,
+                  std::uint32_t ff, const Mat* sh_gate);
+
+/**
+ * Records a MoE layer over n token rows: the routed experts
+ * (rec_moe_routed), then the shared expert (rec_ffn_rows) when the
+ * model has one.
+ * @param s The device state.
+ * @param hp The model's hyperparameters.
+ * @param lay The MoE layer.
+ * @param io The rows and buffers.
+ */
+void rec_moe_rows(State& s, const model::Hparams& hp,
+                  const model::TransformerModel::Layer& lay,
+                  const FfnRows& io);
+
 }  // namespace locus::backend::vkfwd

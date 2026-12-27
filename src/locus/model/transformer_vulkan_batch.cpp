@@ -175,44 +175,10 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
                       NormRows{width, rows, in_off, in_stride, 0,
                                out_stride});
     };
-    auto silu_rows = [&](std::size_t count) {
-        const VulkanContext::Buffer bufs[] = {bgate, bup, bgate};
-        const std::uint32_t push[] = {static_cast<std::uint32_t>(count)};
-        s.ctx.dispatch(Kernel::kSiluMul, bufs, push,
-                       stride_groups(s.ctx, (count + 63) / 64));
-    };
-    // Dense SwiGLU over the normed rows in bxb, accumulated into bx.
-    // sh_gate: qwen2moe's gated shared expert, its activation rows
-    // also scaled by sigmoid(sh_gate . x) (one logit per token, in
-    // the router buffer, free once routing is done).
-    auto swiglu_rows = [&](const Mat& wg, const Mat& wu, const Mat& wd,
-                           std::uint32_t ff, const Mat* sh_gate = nullptr) {
-        Mat g2 = wg, u2 = wu, d2 = wd;
-        g2.rows = ff;
-        u2.rows = ff;
-        d2.cols = ff;
-        const MatmulRows in{n, 0, E, 0, ff};
-        rec_matmul(s, g2, s.upload_w(g2), bxb, bgate,
-                   in, false);
-        rec_matmul(s, u2, s.upload_w(u2), bxb, bup,
-                   in, false);
-        if (sh_gate != nullptr) {
-            const auto blogit = s.chunk_buf(
-                C::kCRouter, std::size_t{n} * 2 * hp.n_expert);
-            rec_matmul(s, *sh_gate, s.upload_w(*sh_gate), bxb, blogit,
-                       MatmulRows{n, 0, E, 0, 1}, false);
-            const VulkanContext::Buffer bufs[] = {bgate, bup, bgate,
-                                                  blogit};
-            const std::uint32_t push[] = {n * ff, ff};
-            s.ctx.dispatch(Kernel::kSiluMulSg, bufs, push,
-                           stride_groups(s.ctx,
-                                         (std::uint64_t{n} * ff + 63) / 64));
-        } else {
-            silu_rows(std::size_t{n} * ff);
-        }
-        rec_matmul(s, d2, s.upload_w(wd), bgate, bx,
-                   MatmulRows{n, 0, ff, 0, E}, true);
-    };
+    // The FFN rows: gate and up by matmuls (no short-batch GLU kernel
+    // here), the down weights uploaded at their stored width.
+    FfnRows ffn_io{bx, bxb, bgate, bup, n};
+    ffn_io.down_stored = true;
     // q / k / v biases (qwen2): bias added to each of n rows, in place;
     // an empty bias records nothing.
     auto bias_rows = [&](std::span<const float> b, VulkanContext::Buffer o,
@@ -246,16 +212,6 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
             in, s.upload(w.data(), w.size() * 4), bx, resid};
         const std::uint32_t push[] = {E, eps_bits, 0, 0, E, E};
         s.ctx.dispatch(Kernel::kRmsNormResB, bufs, push, 1, n);
-    };
-    auto copy_rows = [&](VulkanContext::Buffer src,
-                         VulkanContext::Buffer dst) {
-        const std::uint32_t count = n * E;
-        const VulkanContext::Buffer bufs[] = {src, dst};
-        const std::uint32_t push[] = {count, 0, 0};
-        // Not capped: copy.comp does one element an invocation (no grid
-        // stride), so a cap of 65535 groups dropped every element past
-        // 16.7 M; dispatch() refuses such a grid instead (i#1685).
-        s.ctx.dispatch(Kernel::kCopy, bufs, push, (count + 255) / 256);
     };
 
     s.ctx.begin_batch();
@@ -437,11 +393,11 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
         // into cleared rows, then x = saved + rmsnorm(branch) * w.
         const bool post_ffw = !lay.post_ffw_norm.empty();
         if (post_ffw) {
-            copy_rows(bx, bres);
-            copy_rows(bzeros, bx);
+            rec_save_clear(s, bx, bres, bzeros, n * E);
         }
         if (!lay.is_moe()) {
-            swiglu_rows(lay.w_gate, lay.w_up, lay.w_down, hp.n_ff);
+            rec_ffn_rows(s, hp, ffn_io, lay.w_gate, lay.w_up, lay.w_down,
+                         hp.n_ff, nullptr);
             if (post_ffw) {
                 norm_res_rows(lay.post_ffw_norm, bx, bres);
             }
@@ -449,14 +405,8 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
             continue;
         }
         // MoE: route every token on the GPU, run the picked experts
-        // (rec_moe_routed), then the shared expert.
-        rec_moe_routed(s, hp, lay, n, bx, bxb, bgate, bup);
-        if (hp.n_expert_shared > 0) {
-            swiglu_rows(lay.gate_shexp, lay.up_shexp, lay.down_shexp,
-                        shexp_ff(hp),
-                        lay.gate_inp_shexp.rows > 0 ? &lay.gate_inp_shexp
-                                                    : nullptr);
-        }
+        // (rec_moe_routed), then the shared expert, gated or not.
+        rec_moe_rows(s, hp, lay, ffn_io);
         if (post_ffw) {
             norm_res_rows(lay.post_ffw_norm, bx, bres);
         }
