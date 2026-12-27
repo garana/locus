@@ -37,6 +37,12 @@ The router is the only locus process here; the Pi never serves a
 model. The Pi's other services stay up, and its test legs run beside
 the router under the Pi's memory rules: a leg starts with about 1.3 GB
 available, and the full V3D suite runs only with 2.5 GB available.
+The router takes little of that: 2.1 MB resident idle, a 3.5 MB peak
+over 1000 `GET /v1/models` and 1000 image requests (built with GCC 12;
+two refusing upstreams, so no image passed through it; next to the
+Pi's other services and a locus build). Start it with `oom_score_adj`
+1000, so the kernel stops it before the Pi's other services when
+memory runs out.
 
     locus-router --listen :8080 --auth-helper locus-auth-helper \
         --register-keys /etc/locus/register.keys HOST:PORT ...
