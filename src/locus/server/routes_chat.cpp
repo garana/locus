@@ -1,5 +1,5 @@
 // The chat routes of OpenAiServer (i#1761): POST /v1/chat/completions,
-// /v1/completions, /v1/messages and /v1/responses.
+// /v1/completions, /v1/messages, /v1/responses and /v1/guard/{api}.
 
 #include <algorithm>
 #include <atomic>
@@ -11,6 +11,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -955,6 +956,85 @@ void OpenAiServer::handle_responses(const http::Request& req,
         return terminal;
     };
     answer(id, std::move(gr), res, ctx);
+}
+
+// POST /v1/guard/{api} (i#1161): the verdict of this instance's
+// guards on that API's request body, for a locus-router that checks
+// requests before routing them. The body is the client's, parsed
+// as its own endpoint parses it, so the guards judge the same
+// turns. 200 {"allow": true}, or exactly the 400 / 500 that
+// endpoint gives a flagged or failed request, which the router
+// relays as is.
+void OpenAiServer::handle_guard(const http::Request& req,
+                                http::ServerResponse& res,
+                                const http::RequestContext& ctx) {
+    auth_event("create", "guard", ctx.identity);
+    constexpr std::string_view kPrefix = "/v1/guard/";
+    const std::string api = req.path.substr(kPrefix.size());
+    const bool anthropic = api == "messages";
+    const auto fail = [&](int status, const std::string& msg) {
+        res.status = status;
+        const json body =
+            anthropic ? json{{"type", "error"},
+                             {"error",
+                              {{"type", "invalid_request_error"},
+                               {"message", msg}}}}
+                      : make_error(msg);
+        res.set_content(body.dump(-1, ' ', false, kLossy),
+                        "application/json");
+    };
+    if (guards_.empty()) {
+        fail(404, "this instance runs no guard");
+        return;
+    }
+    // Marks every reply from here (allow, flagged, failed guard, a
+    // bad body) as this endpoint's: the router trusts only marked
+    // replies, so a proxy or other service at a guard's address
+    // never decides what passes.
+    res.set_header("X-Locus-Guard", "verdict");
+    std::vector<chat::Message> turns;
+    try {
+        const json body = http::parse_json(req.body);
+        if (api == "completions") {
+            if (!body.contains("prompt") || !body["prompt"].is_string()) {
+                throw std::invalid_argument("prompt must be a string");
+            }
+            turns = {{"user", body["prompt"].get<std::string>()}};
+        } else if (api == "responses") {
+            turns = parse_responses_request(body).messages;
+        } else {
+            if (!body.contains("messages") ||
+                !body["messages"].is_array() ||
+                body["messages"].empty()) {
+                throw std::invalid_argument(
+                    "messages must be a non-empty array");
+            }
+            // The guard judges the turns' text: the image checks
+            // run, but no image is decoded (i#1755).
+            const auto vision = parse_vision_chat(
+                body, req.body, anthropic, opt_.max_tokens_cap,
+                opt_.max_body_bytes, qwen_vision_ ? "" : "\n",
+                ImageParts::kCheckOnly);
+            if (vision) {
+                turns = vision_turns(*vision);
+            } else if (anthropic) {
+                bool tool_history = false;
+                turns = parse_anthropic_messages(body, &tool_history);
+            } else {
+                bool tool_history = false;
+                turns = parse_messages(body["messages"], &tool_history);
+            }
+        }
+    } catch (const std::exception& e) {
+        fail(400, e.what());
+        return;
+    }
+    if (const auto flagged =
+            guard_flags(turns, cache_scope(ctx.identity))) {
+        set_guard_error(res, flagged->first, flagged->second, anthropic);
+        return;
+    }
+    res.set_content(R"({"allow":true})", "application/json");
 }
 
 }  // namespace locus::server
