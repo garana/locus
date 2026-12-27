@@ -43,7 +43,7 @@ bool schema_full(const std::string& schema, const std::string& text) {
 
 }  // namespace
 
-TEST_CASE("gbnf matches literals, classes, groups and repetition",
+TEST_CASE("gbnf matches literals / classes / groups / repetition",
           "[gbnf]") {
     const auto g = Gbnf::parse(R"(
 # a key list: {k1:12, k2:3}
@@ -69,7 +69,7 @@ ws   ::= [ \t]?
     CHECK(full("root ::=\n  \"a\"\n  | \"b\"", "b"));
 }
 
-TEST_CASE("gbnf matches UTF-8 code points, also split across feeds",
+TEST_CASE("gbnf matches UTF-8 code points (also split across feeds)",
           "[gbnf]") {
     const auto g = Gbnf::parse(R"(root ::= "caf" [à-ÿ] . )");
     CHECK(full(g, "caf\xC3\xA9!"));                   // é then any
@@ -366,7 +366,7 @@ TEST_CASE("json schema objects keep order and need the required keys",
     CHECK_FALSE(schema_full(map, R"({"x": "1"})"));
 }
 
-TEST_CASE("json schema enums, arrays, refs and string formats", "[gbnf]") {
+TEST_CASE("json schema enums / arrays / refs / string formats", "[gbnf]") {
     const std::string e = R"({"enum": ["red", "green", 3, null]})";
     CHECK(schema_full(e, "\"green\""));
     CHECK(schema_full(e, "3"));

@@ -26,7 +26,8 @@ int status_of(F f) {
 
 }  // namespace
 
-TEST_CASE("handler errors map to 400 for the client, 500 for the server",
+TEST_CASE("handler errors map to 400 for the client and 500 for the "
+          "server",
           "[server][errors]") {
     // Client errors: the request checks, a malformed body, a field of
     // the wrong type.

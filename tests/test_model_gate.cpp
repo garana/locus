@@ -42,7 +42,7 @@ TEST_CASE("model gate: no waiters is a try-lock", "[server][model_gate]") {
     CHECK(out == Outcome::kHeld);
 }
 
-TEST_CASE("model gate: N waiters wait, the next is busy",
+TEST_CASE("model gate: N waiters wait; the next is busy",
           "[server][model_gate]") {
     GateBudget budget(8);
     ModelGate gate(2, budget);

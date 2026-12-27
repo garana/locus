@@ -58,7 +58,7 @@ std::span<const std::byte> bytes_of(const T& v) {
 
 }  // namespace
 
-TEST_CASE("metal is in the registry, selectable when usable",
+TEST_CASE("metal is in the registry (selectable when usable)",
           "[metal]") {
     const auto* b = locus::backend::find_backend("metal");
     REQUIRE(b != nullptr);
@@ -1269,7 +1269,7 @@ TEST_CASE("metal flash-attention prefill matches attn_rows", "[metal]") {
     }
 }
 
-TEST_CASE("metal matvec_batch matches the CPU batch, row-major",
+TEST_CASE("metal matvec_batch matches the CPU batch (row-major)",
           "[metal]") {
     if (!Context::usable()) {
         SKIP("no Metal device");

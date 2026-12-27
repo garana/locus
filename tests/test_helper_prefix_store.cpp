@@ -208,7 +208,8 @@ TEST_CASE("HelperPrefixStore: a blob that does not check is a miss",
     REQUIRE_FALSE(small.write(kPrompt, 3, srcs(blocks(3, 1))));
 }
 
-TEST_CASE("HelperPrefixStore restarts a dead helper once, then turns off",
+TEST_CASE("HelperPrefixStore restarts a dead helper once and then turns "
+          "off",
           "[disk_prefix]") {
     DirGuard g{temp_dir("locus-hps-dead")};
     const auto b = blocks(1, 9);

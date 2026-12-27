@@ -84,7 +84,7 @@ TEST_CASE("ConfigFile::parse throws on a non-regular path", "[config]") {
     REQUIRE_THROWS_AS(ConfigFile::parse("/"), ConfigFile::Error);
 }
 
-TEST_CASE("ConfigFile pins CRLF, '=' in value, and inline '#'",
+TEST_CASE("ConfigFile pins CRLF / '=' in value / inline '#'",
           "[config]") {
     // A CRLF line: the trailing \r is trimmed, so the int still parses.
     REQUIRE(ConfigFile::parse_string("sessions = 7\r\n").get("sessions") ==
@@ -149,7 +149,7 @@ TEST_CASE("stage_spec parses --executors and --max-batch (i#24 inc 3)",
                       std::runtime_error);
 }
 
-TEST_CASE("spec.apply_config: the file wins over CLI, and adds",
+TEST_CASE("spec.apply_config: the file wins over CLI and adds",
           "[config]") {
     const auto spec = locus_tools::stage_spec();
     StageOptions opt;  // stand in for what the CLI left
@@ -486,7 +486,7 @@ TEST_CASE("resolve_device_binding: a non-integer / negative device fails",
     }
 }
 
-TEST_CASE("resolve_device_binding: multiple --device is inc 4b, gated now",
+TEST_CASE("resolve_device_binding: multiple --device is inc 4b (gated now)",
           "[config][device]") {
     using locus_tools::DeviceBinding;
     using locus_tools::resolve_device_binding;

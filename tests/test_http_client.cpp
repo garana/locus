@@ -465,7 +465,7 @@ TEST_CASE("http client: a write that times out is not sent again",
     ::close(lfd);
 }
 
-TEST_CASE("http client: IPv6 Host, write deadline, interim cap",
+TEST_CASE("http client: IPv6 Host; write deadline; interim cap",
           "[http_client]") {
     SECTION("an IPv6 literal goes in brackets in Host") {
         RawServer raw("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
@@ -507,7 +507,7 @@ TEST_CASE("http client: IPv6 Host, write deadline, interim cap",
     }
 }
 
-TEST_CASE("http client: close-delimited bodies, refusals and timeouts",
+TEST_CASE("http client: close-delimited bodies; refusals and timeouts",
           "[http_client]") {
     SECTION("a body that runs to the close") {
         RawServer raw("HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n"

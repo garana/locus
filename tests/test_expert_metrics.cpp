@@ -29,7 +29,7 @@ std::uint64_t calls_of(const std::vector<ExpertCalls::Series>& s,
 
 }  // namespace
 
-TEST_CASE("expert calls count per layer, expert and api", "[metrics]") {
+TEST_CASE("expert calls count per layer / expert / api", "[metrics]") {
     ExpertCalls::reset();
     REQUIRE(ExpertCalls::snapshot().empty());
 
@@ -56,7 +56,7 @@ TEST_CASE("expert calls count per layer, expert and api", "[metrics]") {
 // histogram of this thread's phase; a batched run over several tokens
 // is one run; Vulkan and Metal runs are not timed; disk bytes sum over
 // the apis that picked the expert.
-TEST_CASE("expert runs, time, tokens and disk bytes", "[metrics]") {
+TEST_CASE("expert runs / time / tokens / disk bytes", "[metrics]") {
     using locus::metrics::RunPhase;
     using locus::metrics::RunPhaseScope;
     ExpertCalls::reset();

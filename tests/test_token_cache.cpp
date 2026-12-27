@@ -8,7 +8,7 @@ namespace {
 constexpr locus::auth::Nanos kFar = 1'000'000'000;  // 1s from t0
 }
 
-TEST_CASE("token cache hit, miss, and negative entries", "[auth]") {
+TEST_CASE("token cache hit / miss / negative entries", "[auth]") {
     ManualClock clk;
     TokenCache c(clk, /*capacity=*/8);
     REQUIRE(c.lookup("k") == nullptr);  // miss

@@ -203,8 +203,8 @@ TEST_CASE("http server: a parse error answers the suggested status and "
     ::close(c);
 }
 
-TEST_CASE("http server: an oversized Content-Length is 413'd on the head, "
-          "before the body is read", "[http_server]") {
+TEST_CASE("http server: an oversized Content-Length is 413'd on the head "
+          "(before the body is read)", "[http_server]") {
     ServerConfig cfg;
     cfg.limits.max_body_bytes = 8;
     Fixture f(echo_handler, cfg);
@@ -272,8 +272,8 @@ TEST_CASE("http server: a HEAD to a streaming handler sends headers but "
     ::close(c);
 }
 
-TEST_CASE("http server: an empty chunk write is a no-op, not a premature "
-          "end-of-stream", "[http_server]") {
+TEST_CASE("http server: an empty chunk write is a no-op (not a premature "
+          "end-of-stream)", "[http_server]") {
     // encode_chunk("") is byte-identical to the terminator, so an empty
     // write must do nothing; the body after it must still arrive.
     Fixture f([](const Request&, ServerResponse& res) {
@@ -348,7 +348,7 @@ TEST_CASE("http server: a partial head trips the head deadline with 408",
 }
 
 TEST_CASE("http server: a slow-but-steady body upload is NOT cut (rate-"
-          "based, not a flat floor)", "[http_server]") {
+          "based; not a flat floor)", "[http_server]") {
     // The upload spans longer than head_deadline_ms (the base grace) but
     // sustains well above the minimum rate, so the token bucket keeps the
     // deadline ahead and the request completes. A flat deadline would

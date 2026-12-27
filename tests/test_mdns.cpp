@@ -123,7 +123,7 @@ TEST_CASE("mdns query is one PTR question for SERVICE.local", "[mdns]") {
                       std::invalid_argument);
 }
 
-TEST_CASE("mdns parse reads PTR, SRV and A through compressed names",
+TEST_CASE("mdns parse reads PTR / SRV / A through compressed names",
           "[mdns]") {
     const Bytes b = answer("box1", "192.168.7.21", 8081);
     const auto t = mdns_parse(b, "_locus._tcp");

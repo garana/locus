@@ -150,7 +150,7 @@ BpeTokenizer::Config bpe_vocab(std::mt19937& rng) {
 
 }  // namespace
 
-TEST_CASE("SPM heap merge picks the rescan's merges, ties included",
+TEST_CASE("SPM heap merge picks the rescan's merges (ties included)",
           "[tok]") {
     std::mt19937 rng(625);
     for (int v = 0; v < 5; ++v) {
@@ -170,7 +170,7 @@ TEST_CASE("SPM heap merge picks the rescan's merges, ties included",
     }
 }
 
-TEST_CASE("BPE heap merge picks the rescan's merges, ties included",
+TEST_CASE("BPE heap merge picks the rescan's merges (ties included)",
           "[tok]") {
     std::mt19937 rng(626);
     for (int v = 0; v < 5; ++v) {

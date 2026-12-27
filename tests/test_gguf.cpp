@@ -92,7 +92,7 @@ TEST_CASE("need_u32 reads a required key in range or names it",
     CHECK_THROWS_AS(g.need_u32("text"), Error);
 }
 
-TEST_CASE("oversized metadata array is rejected, not amplified",
+TEST_CASE("oversized metadata array is rejected (not amplified)",
           "[gguf]") {
     // #60-4: each array element is materialized as a heavyweight
     // Value, so a large primitive array amplifies a modest file into

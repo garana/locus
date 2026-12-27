@@ -327,8 +327,8 @@ TEST_CASE("serve_stage_mux serves two concurrent sessions in isolation",
 // did not carry it into the second. A broken reset is silent cross-
 // session KV corruption, which is the hazard the i#68 downstream pool
 // would introduce without this receive-side seam.
-TEST_CASE("serve_stage_mux reuses a connection after SESSION_END, "
-          "KV-isolated", "[pipeline][mux][e2e]") {
+TEST_CASE("serve_stage_mux reuses a connection after SESSION_END "
+          "(KV-isolated)", "[pipeline][mux][e2e]") {
     if (!std::filesystem::exists(model_path())) {
         SKIP("model not present; run scripts/tests/fetch-test-model.sh");
     }
@@ -926,7 +926,7 @@ TEST_CASE("serve_stage_mux reassembles a frame split across reads",
 // read_message): a peer that closes at a frame boundary ends the session
 // cleanly (serve returns true), while a peer that closes mid-frame leaves
 // a half-read buffer and ends unclean (serve returns false).
-TEST_CASE("serve_stage_mux: EOF at a boundary is clean, mid-frame is not",
+TEST_CASE("serve_stage_mux: EOF at a boundary is clean; mid-frame is not",
           "[pipeline][mux][e2e]") {
     if (!std::filesystem::exists(model_path())) {
         SKIP("model not present; run scripts/tests/fetch-test-model.sh");
@@ -1283,7 +1283,7 @@ int refused_port() {
 // becomes writable and connect_result reports success. Runs for IPv4 and
 // IPv6 loopback, because dial_start must build the right sockaddr family
 // from the numeric literal (the resolver hands back v6 literals).
-TEST_CASE("dial_start connects v4 and v6 loopback, poll-driven",
+TEST_CASE("dial_start connects v4 and v6 loopback (poll-driven)",
           "[net][connect]") {
     for (const char* host : {"127.0.0.1", "::1"}) {
         int port = 0;
@@ -1305,7 +1305,7 @@ TEST_CASE("dial_start connects v4 and v6 loopback, poll-driven",
 // dial_start returns -1 synchronously, or the fd goes writable/errored
 // and connect_result returns non-zero. Never a silent success (the
 // SO_ERROR read-once contract).
-TEST_CASE("dial_start to a refused port reports failure, never success",
+TEST_CASE("dial_start to a refused port reports failure (never success)",
           "[net][connect]") {
     const int port = refused_port();
     const int fd = locus::pipeline::dial_start("127.0.0.1", port);
@@ -1552,8 +1552,8 @@ TEST_CASE("serve_stage_mux drops a session when a reload empties the pool",
 // forever livelock on arm64). Deterministic: the reload's apply() signals
 // `applied`, and the test sends SESSION_END only after the pool is
 // confirmed emptied, so the reset is guaranteed to see an empty pool.
-TEST_CASE("serve_stage_mux: SESSION_END with an emptied pool drops, no "
-          "divide-by-zero", "[pipeline][mux][connect][e2e]") {
+TEST_CASE("serve_stage_mux: SESSION_END with an emptied pool drops (no "
+          "divide-by-zero)", "[pipeline][mux][connect][e2e]") {
     if (!std::filesystem::exists(model_path())) {
         SKIP("model not present; run scripts/tests/fetch-test-model.sh");
     }

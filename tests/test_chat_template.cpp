@@ -98,7 +98,7 @@ TEST_CASE("template family detection", "[chat]") {
             Family::kPlain);
 }
 
-TEST_CASE("a template name picks its family, as llama.cpp's names do",
+TEST_CASE("a template name picks its family (as llama.cpp's names do)",
           "[chat]") {
     // --chat-template NAME (i#1152): every family by its name(), and
     // names() lists exactly those.

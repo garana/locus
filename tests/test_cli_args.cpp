@@ -342,7 +342,7 @@ TEST_CASE("the max-tokens flag sets the output token cap", "[cli]") {
 
 // i#176: these flags used atol + a uint32_t cast, so "-1" wrapped to
 // 4294967295 (no audio cap, a huge KV pool) instead of failing.
-TEST_CASE("numeric flags reject negative, huge and junk values",
+TEST_CASE("numeric flags reject negative / huge / junk values",
           "[cli]") {
     for (const char* flag : {"--ctx", "--concurrent",
                              "--audio-max-tokens"}) {
@@ -453,7 +453,7 @@ TEST_CASE("backend list includes compiled-out variants with a reason",
     }
 }
 
-TEST_CASE("public_model_id exposes the basename, not the path",
+TEST_CASE("public_model_id exposes the basename (not the path)",
           "[cli]") {
     REQUIRE(locus_tools::public_model_id(
                 "/srv/models/llama-3.gguf") == "llama-3.gguf");
@@ -899,8 +899,8 @@ TEST_CASE("remote-experts values parse as HOST:PORT=LO:HI", "[cli]") {
     }
 }
 
-TEST_CASE("locus-run's warmup is the prompt reversed, or one token "
-          "with a disk prefix tier",
+TEST_CASE("locus-run's warmup is the prompt reversed (or one token "
+          "with a disk prefix tier)",
           "[cli]") {
     const std::vector<int> ids = {5, 6, 7, 8};
     std::array<const char*, 2> plain = {"prog", "m.gguf"};

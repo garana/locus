@@ -76,7 +76,7 @@ TEST_CASE("orpheus de-band rejects bad input", "[codec]") {
     }
 }
 
-TEST_CASE("orpheus sampler buffers audio, stops on non-audio",
+TEST_CASE("orpheus sampler buffers audio and stops on non-audio",
           "[codec]") {
     OrpheusCodecSampler s(kBase);
     const int c[7] = {948, 1988, 1575, 543, 1988, 3389, 219};

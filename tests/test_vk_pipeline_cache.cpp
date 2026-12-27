@@ -272,7 +272,7 @@ TEST_CASE("vk pipeline cache: refuses a folder others can write",
     fs::remove(link);
 }
 
-TEST_CASE("vk pipeline cache: a context saves, then loads, its pipelines",
+TEST_CASE("vk pipeline cache: a context saves and then loads its pipelines",
           "[vulkan][vk_pcache]") {
     if (!locus::backend::vulkan_backend_usable()) {
         SKIP("no usable Vulkan device / kernels not built");

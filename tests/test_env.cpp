@@ -35,7 +35,7 @@ TEST_CASE("env_flag: unset gives the default", "[env]") {
     CHECK(env_flag(kName, true));
 }
 
-TEST_CASE("env_flag: the off forms are off, any case", "[env]") {
+TEST_CASE("env_flag: the off forms are off (any case)", "[env]") {
     for (const char* v : {"", "0", "false", "FALSE", "False", "off", "OFF",
                           "no", "No"}) {
         CAPTURE(v);
@@ -133,7 +133,7 @@ TEST_CASE("docs/ENV.md lists every LOCUS_ variable the code names",
     }
 }
 
-TEST_CASE("env_str: unset is nullopt, empty is kept", "[env]") {
+TEST_CASE("env_str: unset is nullopt; empty is kept", "[env]") {
     ::unsetenv(kName);
     CHECK_FALSE(env_str(kName).has_value());
     {
