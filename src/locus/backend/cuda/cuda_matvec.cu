@@ -5015,6 +5015,10 @@ void matvec_batch_cuda(const Mat& w, std::span<const float> x_batch,
     }
 }
 
+bool cuda_gemm_takes(gguf::TensorType type) {
+    return has_gemm_dequant(type);
+}
+
 bool cuda_backend_usable() {
     int n = 0;
     return cuda_ok(cudaGetDeviceCount(&n)) && n > 0;

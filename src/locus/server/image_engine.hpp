@@ -1,10 +1,14 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+
+#include "locus/gguf/gguf.hpp"
 
 /**
  * The image models' engine choice (i#1617), apart from the GPU probes, so
@@ -45,13 +49,51 @@ struct ImageEngineHost {
     bool vulkan_usable = false;
     /** A usable CUDA device. */
     bool cuda_usable = false;
+    /** Whether the CUDA prefill GEMM takes a weight type: the backend's
+     *  own answer (backend::cuda_gemm_takes), so a type it adds counts
+     *  here with no edit; null: none. */
+    bool (*gemm_takes)(gguf::TensorType) = nullptr;
 };
 
 /** An engine and why it was picked, for the startup engine line. */
 struct ImageEnginePick {
     ImageEngine engine = ImageEngine::kCpu;
     std::string why;
+    /** An operator's variable named it (not the automatic rule). */
+    bool forced = false;
 };
+
+
+/** @returns Whether a GGUF's general.architecture is a diffusion DiT's:
+ *  flux, flux2, ideogram46, pixart, qwen_image, qwen_image_21. */
+inline bool is_dit_arch(std::string_view arch) {
+    return arch == "flux" || arch == "flux2" || arch == "ideogram46" ||
+           arch == "pixart" || arch == "qwen_image" ||
+           arch == "qwen_image_21";
+}
+
+/**
+ * The weight type that holds the most bytes among a GGUF's matrices (two
+ * or more dims), so a quantized DiT with F32 norms reads as quantized.
+ *
+ * @returns The type, or nullopt when there is no matrix.
+ */
+inline std::optional<gguf::TensorType> main_weight_type(
+    std::span<const gguf::TensorInfo> tensors) {
+    std::map<gguf::TensorType, std::uint64_t> bytes;
+    for (const auto& t : tensors) {
+        if (t.n_dims >= 2) bytes[t.type] += t.nbytes;
+    }
+    std::optional<gguf::TensorType> best;
+    std::uint64_t most = 0;
+    for (const auto& [type, n] : bytes) {
+        if (n > most) {
+            most = n;
+            best = type;
+        }
+    }
+    return best;
+}
 
 /**
  * The engine an operator's variable names.
@@ -78,26 +120,29 @@ inline ImageEnginePick forced_image_engine(const ImageEngineHost& host,
                                     std::string(image_engine_name(*e)) +
                                     " device");
     }
-    return {*e, why};
+    return {*e, why, true};
 }
 
 /**
- * The diffusion models' engine: the one `forced` names when set (the
- * operator's LOCUS_IMAGE_ENGINE); else Vulkan when its device imports
- * host memory; else the CPU. A discrete Vulkan device and a CUDA device
- * are taken only when forced: on the 2 GB cards a whole image ran slower
- * on CUDA than on the CPU (the VAE's convs fall back to one thread on a
- * full card, i#1659; F32 weights take no GEMM, i#1642), though its DiT
- * steps ran 4.6x faster (Qwen-Image 2.1 on a GT 1030).
+ * The diffusion models' DiT engine: the one `forced` names when set
+ * (the operator's LOCUS_IMAGE_ENGINE); else Vulkan when its device
+ * imports host memory; else CUDA when a CUDA device is usable and its
+ * GEMM takes the DiT's quantized weights (i#1660: on a GT 1030 the
+ * Qwen-Image 2.1 q8_0 DiT ran 4.6x faster there; BF16 and F16 stay on
+ * the CPU until timed); else the CPU. A discrete Vulkan
+ * device is taken only when forced.
  *
  * @param host What the host has.
  * @param forced LOCUS_IMAGE_ENGINE's value, or null when unset.
+ * @param dit_type The loaded DiT's main weight type, or nullopt when
+ *     unknown (no DiT GGUF found).
  * @returns The engine and the reason.
  * @throws std::invalid_argument when forced is not a known engine, or
  *     names one the host cannot run.
  */
-inline ImageEnginePick pick_image_engine(const ImageEngineHost& host,
-                                         const char* forced) {
+inline ImageEnginePick pick_image_engine(
+    const ImageEngineHost& host, const char* forced,
+    std::optional<gguf::TensorType> dit_type = std::nullopt) {
     if (forced != nullptr) {
         return forced_image_engine(host, "LOCUS_IMAGE_ENGINE", forced);
     }
@@ -105,10 +150,34 @@ inline ImageEnginePick pick_image_engine(const ImageEngineHost& host,
         return {ImageEngine::kVulkan, "a unified-memory Vulkan device"};
     }
     if (host.cuda_usable) {
+        if (!dit_type) {
+            return {ImageEngine::kCpu,
+                    "the CPU: the DiT's weight type is unknown; "
+                    "LOCUS_IMAGE_ENGINE=cuda uses the CUDA device"};
+        }
+        const std::string type(gguf::tensor_type_name(*dit_type));
+        // The GEMM takes BF16 and F16 (i#1642), but no such DiT is timed
+        // on CUDA yet, and at 2 bytes a weight one may not fit a small
+        // card's pool: only a quantized DiT moves by default.
+        if (*dit_type == gguf::TensorType::kBF16 ||
+            *dit_type == gguf::TensorType::kF16) {
+            return {ImageEngine::kCpu,
+                    "the CPU: a " + type +
+                        " DiT is not timed on CUDA yet; "
+                        "LOCUS_IMAGE_ENGINE=cuda uses the CUDA device"};
+        }
+        // Without the GEMM a DiT's linears run the batch kernel, slower
+        // than the CPU on a small card (PixArt F32 on a GTX 750 Ti:
+        // 6071 s against 1204 s).
+        if (host.gemm_takes != nullptr && host.gemm_takes(*dit_type)) {
+            return {ImageEngine::kCuda,
+                    "a CUDA device, whose GEMM takes the DiT's " + type +
+                        " weights"};
+        }
         return {ImageEngine::kCpu,
-                "the CPU by default; LOCUS_IMAGE_ENGINE=cuda uses the CUDA "
-                "device (its VAE convs fall back to one thread on a full "
-                "card, i#1659)"};
+                "the CPU: the CUDA GEMM does not take the DiT's " + type +
+                    " weights (i#1642); LOCUS_IMAGE_ENGINE=cuda uses the "
+                    "CUDA device"};
     }
     return {ImageEngine::kCpu, "no unified-memory Vulkan device"};
 }
@@ -117,10 +186,10 @@ inline ImageEnginePick pick_image_engine(const ImageEngineHost& host,
  * The VAE stage's engine (i#1661): the VAE, and the text encoders and
  * vision towers that take ops (CLIP and T5 for FLUX.1 and PixArt, the
  * edits' vision towers). The one `forced` names when set (the
- * operator's LOCUS_IMAGE_VAE_ENGINE); else the DiT's pick, so nothing
- * changes unless it is set. On a GT 1030 the Qwen-Image 2.1 DiT ran
- * 4.6x faster on CUDA, while the VAE ran 13x slower there than on the
- * CPU: `cuda` for the DiT and `cpu` for the VAE takes the best of both.
+ * operator's LOCUS_IMAGE_VAE_ENGINE); else the DiT's pick. On a GT 1030
+ * the Qwen-Image 2.1 VAE decode ran 2 to 3x faster on CUDA than on the
+ * CPU (145 to 227 s against about 490 s, with #1659's row tiles), so the
+ * VAE follows the DiT to CUDA too (i#1660).
  *
  * @param host What the host has.
  * @param dit pick_image_engine's result.

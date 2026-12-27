@@ -501,13 +501,16 @@ device shares host memory, else on the CPU (`diffusion_engine()` and
 or `cuda` forces the diffusion models' engine (LTX-Video stays on the
 CPU), the FLUX.1, PixArt and Ideogram 4.6 DiTs too, which then leave
 Metal; the start log names the engine and why. `cuda` runs them on the
-CUDA image ops, but it is not the default yet: on a GT 1030 the
-Qwen-Image 2.1 DiT ran 4.6x faster there, yet the whole image ran
-slower, as the VAE's convs fall back to one thread on a full 2 GB card
-(#1659). `LOCUS_IMAGE_VAE_ENGINE=cpu`, `vulkan` or `cuda` moves the
-VAE stage (the VAE, and CLIP, T5 or a vision tower where the model
-gives them ops) to its own engine, for example the DiT on `cuda` and
-the VAE on `cpu`; unset, it follows the DiT's engine.
+CUDA image ops. Without a unified-memory Vulkan device, a host with a
+usable CUDA device runs the DiT there by default when the CUDA GEMM
+takes its quantized weights (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS: on a GT
+1030 the Qwen-Image 2.1 q8_0 image took 976 to 1308 s against 4140 s on
+the CPU), the VAE stage with it; an F32, BF16 or F16 DiT stays on the
+CPU (#1642; BF16 and F16 run on CUDA when forced, not yet timed).
+`LOCUS_IMAGE_VAE_ENGINE=cpu`, `vulkan` or `cuda` moves the VAE stage
+(the VAE, and CLIP, T5 or a vision tower where the model gives them
+ops) to its own engine, for example the DiT on `cuda` and the VAE on
+`cpu`; unset, it follows the DiT's engine.
 
 Without `--backend` or `LOCUS_BACKEND`, a Mac runs a model on metal
 when metal's whole-token forward takes it (an f32 or f16 KV cache),
