@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -147,10 +148,19 @@ struct StageConn {
  * and clears `flag` and drains `wake_fd`. Default-constructed (flag
  * null, wake_fd -1) means no reload: serve_stage keeps its original
  * behavior, waiting on the listener alone.
+ *
+ * `stop` (i#1865) asks the loop to return: set it (release), then write
+ * a byte to the wake pipe. serve_stage_mux returns false on that wake
+ * and tears down as at the end of serve_sessions: a live session is
+ * dropped, not finished. serve_stage watches the pipe only between
+ * sessions, so it returns false at the next one. Tests use it
+ * so a failed check does not leave the server waiting for a session
+ * that never opens. The read end must stay open until the call returns.
  */
 struct StageReload {
     volatile std::sig_atomic_t* flag = nullptr;
     int wake_fd = -1;  /**< self-pipe read end the handler writes. */
+    std::atomic<bool>* stop = nullptr;  /**< see above; null = none. */
     std::function<void(std::vector<Cidr>&, std::vector<HostPort>&,
                        StageConn&)>
         apply = nullptr;

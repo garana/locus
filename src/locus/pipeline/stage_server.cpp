@@ -489,6 +489,11 @@ bool serve_stage(PipelineStage& stage, int listen_fd,
                     char buf[64];  // drain the (non-blocking) wake pipe
                     while (::read(reload.wake_fd, buf, sizeof(buf)) > 0) {
                     }
+                    if (reload.stop != nullptr &&
+                        reload.stop->load(std::memory_order_acquire)) {
+                        ::close(listen_fd);
+                        return false;  // stopped by request (i#1865)
+                    }
                 } else if (ev.fd == listen_fd) {
                     listen_ready = true;
                 }
@@ -1289,6 +1294,10 @@ class MuxServer {
                 result = all_clean;
                 break;
             }
+            if (stop_requested) {
+                result = false;
+                break;  // StageReload::stop (i#1865): live sessions drop
+            }
 
             apply_reload();
             if (listen_ready) {
@@ -1363,6 +1372,10 @@ class MuxServer {
         if (reload.wake_fd >= 0 && ev.fd == reload.wake_fd) {
             char buf[64];  // drain the (non-blocking) wake pipe
             while (::read(reload.wake_fd, buf, sizeof(buf)) > 0) {
+            }
+            if (reload.stop != nullptr &&
+                reload.stop->load(std::memory_order_acquire)) {
+                stop_requested = true;  // run() returns after the batch
             }
             return;
         }
@@ -2089,6 +2102,8 @@ class MuxServer {
     Clock::time_point listen_paused_until = Clock::time_point::max();
     /** Connections closed at accept by a session cap. */
     std::uint64_t cap_refused = 0;
+    /** A wake found StageReload::stop set (i#1865). */
+    bool stop_requested = false;
 
     // i#22: GET /metrics on conn.metrics_fd. Each accepted scraper is a
     // LoopConnection on this poller. Capped so a flood of scrapers cannot

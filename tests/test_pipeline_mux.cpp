@@ -110,6 +110,63 @@ struct Fd {
     }
 };
 
+/**
+ * Lets a mux test stop its server (i#1865). An Fd guard covers a check
+ * that fails once every session is open; when one fails before the last
+ * session opens, the server waits for an accept that never comes. This
+ * owns a wake pipe and the stop flag of StageReload. Declare it BEFORE
+ * the jthread, so the pipe outlives the server thread on every path,
+ * pass reload() to serve_stage_mux, and declare a StopOnUnwind after the
+ * jthread.
+ */
+struct ServerStop {
+    std::atomic<bool> stop{false};
+    int fds[2] = {-1, -1};
+
+    ServerStop() {
+        REQUIRE(::pipe(fds) == 0);
+        for (const int f : fds) {
+            REQUIRE(::fcntl(f, F_SETFL, ::fcntl(f, F_GETFL) | O_NONBLOCK) ==
+                    0);  // the server drains the read end until EAGAIN
+        }
+    }
+    ServerStop(const ServerStop&) = delete;
+    ServerStop& operator=(const ServerStop&) = delete;
+    ~ServerStop() {
+        for (const int f : fds) {
+            if (f >= 0) {
+                ::close(f);
+            }
+        }
+    }
+
+    /** @returns The reload hook that carries the stop request. */
+    locus::pipeline::StageReload reload() {
+        locus::pipeline::StageReload r;
+        r.wake_fd = fds[0];
+        r.stop = &stop;
+        return r;
+    }
+
+    /** Sets the flag, then wakes the loop; a full pipe already wakes it. */
+    void request() noexcept {
+        stop.store(true, std::memory_order_release);
+        const char b = 1;
+        [[maybe_unused]] const ssize_t n = ::write(fds[1], &b, 1);
+    }
+};
+
+/**
+ * Stops the server when the case leaves its scope, on a pass (the
+ * server has already returned, so the byte is never read) or a thrown
+ * REQUIRE. Declared after the jthread, it runs before the join; it
+ * closes nothing (ServerStop owns the pipe).
+ */
+struct StopOnUnwind {
+    ServerStop& s;
+    ~StopOnUnwind() { s.request(); }
+};
+
 // Drives one multiplexed session one token at a time: writes a kToken
 // to the stage and reads the kLogits the stage returns on this session's
 // own downstream fd. Position advances per call.
@@ -186,12 +243,15 @@ TEST_CASE("serve_stage_mux serves two concurrent sessions in isolation",
     conn.serve_sessions = 2;  // stop after both sessions end
 
     std::atomic<int> sres{-1};
+    ServerStop stopper;
     std::jthread server([&] {
-        sres = locus::pipeline::serve_stage_mux(
-                   stage, ls, allow, {{"127.0.0.1", pc}}, conn)
+        sres = locus::pipeline::serve_stage_mux(stage, ls, allow,
+                                                {{"127.0.0.1", pc}}, conn,
+                                                stopper.reload())
                    ? 1
                    : 0;
     });
+    StopOnUnwind on_unwind{stopper};
 
     // Bring up A fully (connect, then let the stage dial A's downstream)
     // before B, so the collector's two accepts pair deterministically
@@ -539,12 +599,15 @@ TEST_CASE("serve_stage_mux replaces a dead pooled downstream (issue 68)",
     conn.downstream_idle_max = 8;  // pooling ON
 
     std::atomic<int> sres{-1};
+    ServerStop stopper;
     std::jthread server([&] {
-        sres = locus::pipeline::serve_stage_mux(
-                   stage, ls, allow, {{"127.0.0.1", pc}}, conn)
+        sres = locus::pipeline::serve_stage_mux(stage, ls, allow,
+                                                {{"127.0.0.1", pc}}, conn,
+                                                stopper.reload())
                    ? 1
                    : 0;
     });
+    StopOnUnwind on_unwind{stopper};
 
     // Runs one client to completion over its own inbound connection and
     // downstream accept; hands back both fds (left open) in `to_out` and
@@ -727,12 +790,15 @@ TEST_CASE("serve_stage_mux spreads sessions across two executors",
     conn.serve_sessions = 2;
 
     std::atomic<int> sres{-1};
+    ServerStop stopper;
     std::jthread server([&] {
-        sres = locus::pipeline::serve_stage_mux(
-                   stages, ls, allow, {{"127.0.0.1", pc}}, conn)
+        sres = locus::pipeline::serve_stage_mux(stages, ls, allow,
+                                                {{"127.0.0.1", pc}}, conn,
+                                                stopper.reload())
                    ? 1
                    : 0;
     });
+    StopOnUnwind on_unwind{stopper};
 
     Client a;
     a.request_id = 101;
@@ -1696,12 +1762,15 @@ TEST_CASE("serve_stage_mux closes connections past max_pending",
     conn.handshake_timeout_ms = 1500;
     conn.serve_sessions = 2;  // the two pending sessions time out
     std::atomic<int> sres{-1};
+    ServerStop stopper;
     std::jthread server([&] {
         sres = locus::pipeline::serve_stage_mux(stage, ls, {},
-                                                {{"127.0.0.1", 1}}, conn)
+                                                {{"127.0.0.1", 1}}, conn,
+                                                stopper.reload())
                    ? 1
                    : 0;
     });
+    StopOnUnwind on_unwind{stopper};
     // Two silent peers each get the stage's hello and are held.
     Fd held[2];
     for (Fd& fd : held) {
@@ -1747,12 +1816,15 @@ TEST_CASE("serve_stage_mux keeps serving when accept runs out of fds",
     locus::pipeline::StageConn conn;
     conn.serve_sessions = 2;
     std::atomic<int> sres{-1};
+    ServerStop stopper;
     std::jthread server([&] {
-        sres = locus::pipeline::serve_stage_mux(
-                   stage, ls, {}, {{"127.0.0.1", pc}}, conn)
+        sres = locus::pipeline::serve_stage_mux(stage, ls, {},
+                                                {{"127.0.0.1", pc}}, conn,
+                                                stopper.reload())
                    ? 1
                    : 0;
     });
+    StopOnUnwind on_unwind{stopper};
     Client a;
     a.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
     REQUIRE(a.to_stage >= 0);
@@ -2193,12 +2265,15 @@ TEST_CASE("serve_stage_mux runs the key handshake on input and dial",
     conn.reconnect_attempts = 1;  // a refused downstream drops at once
     conn.serve_sessions = 5;
     std::atomic<int> sres{-1};
+    ServerStop stopper;
     std::jthread server([&] {
-        sres = locus::pipeline::serve_stage_mux(
-                   stage, ls, allow, {{"127.0.0.1", pc}}, conn)
+        sres = locus::pipeline::serve_stage_mux(stage, ls, allow,
+                                                {{"127.0.0.1", pc}}, conn,
+                                                stopper.reload())
                    ? 1
                    : 0;
     });
+    StopOnUnwind on_unwind{stopper};
 
     // 1. Both ends hold the key: frames flow, the tokens match.
     Client a;
@@ -2313,12 +2388,15 @@ TEST_CASE("serve_stage_mux caps input frames and times out a stalled one",
     conn.frame_timeout_ms = 300;
     conn.serve_sessions = 3;
     std::atomic<int> sres{-1};
+    ServerStop stopper;
     std::jthread server([&] {
-        sres = locus::pipeline::serve_stage_mux(
-                   stage, ls, allow, {{"127.0.0.1", pc}}, conn)
+        sres = locus::pipeline::serve_stage_mux(stage, ls, allow,
+                                                {{"127.0.0.1", pc}}, conn,
+                                                stopper.reload())
                    ? 1
                    : 0;
     });
+    StopOnUnwind on_unwind{stopper};
     // Reads until EOF, for up to 3 s. @returns whether the stage closed
     // `fd`.
     const auto closed_by_stage = [](int fd) {
@@ -2430,4 +2508,50 @@ TEST_CASE("serve_stage_mux: a failed check returns and does not hang",
     REQUIRE(a.ok);  // the session is live
 
     REQUIRE(a.pos == 0);  // fails on purpose (pos is 1); a's fds are open
+}
+
+// i#1865: a failed check before the last expected session opens ends the
+// case too. The server waits for two sessions and only one opens; a's Fd
+// guards close a's fds, but the server would still wait for the second
+// accept. The StopOnUnwind guard sets StageReload::stop and wakes the
+// loop, which returns. Hidden: `locus_tests "[i1865]"` must end with one
+// failed assertion within seconds, not hang.
+TEST_CASE("serve_stage_mux: a failed check before every session opens "
+          "returns",
+          "[.][i1865]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    const std::uint32_t L = model.hparams().n_layers;
+
+    int pc = 0;
+    const int lc = locus::pipeline::listen_on("127.0.0.1", 0, &pc);
+    REQUIRE(lc >= 0);
+    int ps = 0;
+    const int ls = locus::pipeline::listen_on("127.0.0.1", 0, &ps);
+    REQUIRE(ls >= 0);
+
+    PipelineStage stage(model, 0, L);
+    locus::pipeline::StageConn conn;
+    conn.serve_sessions = 2;  // the second never opens
+    ServerStop stopper;
+    std::jthread server([&] {
+        locus::pipeline::serve_stage_mux(stage, ls, {}, {{"127.0.0.1", pc}},
+                                         conn, stopper.reload());
+    });
+    StopOnUnwind on_unwind{stopper};
+
+    Client a;
+    a.request_id = 1;
+    a.to_stage = Fd(locus::pipeline::connect_to("127.0.0.1", ps));
+    REQUIRE(a.to_stage >= 0);
+    a.from_stage = Fd(locus::pipeline::accept_one(lc, nullptr, 2000));
+    REQUIRE(a.from_stage >= 0);
+    ::close(lc);
+    a.round_trip(1);
+    REQUIRE(a.ok);  // the first session is live
+
+    REQUIRE(a.pos == 0);  // fails on purpose (pos is 1), one session open
 }
