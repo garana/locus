@@ -11,8 +11,9 @@ Some choices are automatic:
   (`--backend` or `LOCUS_BACKEND` overrides it).
 - The image, image-edit and video models pick their own engine,
   whatever `--backend` says: the GPU through Vulkan where the Vulkan
-  device maps host memory (Apple's unified memory), else the CPU, also
-  on a host with CUDA. `LOCUS_IMAGE_ENGINE=cuda`, `vulkan` or `cpu`
+  device maps host memory (Apple's unified memory), else CUDA for a
+  DiT the CUDA GEMM takes quantized (#1854), else the CPU (an F32,
+  BF16 or F16 DiT). `LOCUS_IMAGE_ENGINE=cuda`, `vulkan` or `cpu`
   forces the diffusion models' engine. `locus-server` prints one
   `engine:` line per kind of request.
 - On Apple GPUs, the Metal kernels pick their layout by GPU family
@@ -320,8 +321,9 @@ shares, not the tok/s, across dates.
   on the CPU backend and 0.1 when the picks were uploaded each token
   (`LOCUS_VK_HOST_EXPERTS=0` still does that).
 
-Image models run on the CPU by default; `LOCUS_IMAGE_ENGINE=cuda` puts
-them on the CUDA image ops. There, the FLUX.1, FLUX.2, Qwen-Image (and
+A quantized DiT runs on CUDA by default here, and an F32, BF16 or F16
+one on the CPU (#1854); `LOCUS_IMAGE_ENGINE=cuda` puts every image model
+on the CUDA image ops. There, the FLUX.1, FLUX.2, Qwen-Image (and
 its edits), PixArt and Ideogram 4.6 DiTs run each whole step on the
 GPU with the activations resident (`LOCUS_FLUX_GPU=0`,
 `LOCUS_PIXART_GPU=0` or `LOCUS_QWEN_IMAGE_GPU=0` runs them per op).
@@ -330,26 +332,31 @@ GPU, the rest on the CPU. The VAEs run their convolutions on the GPU.
 T5-XXL and CLIP-L run their linears on the GPU and their attention on
 the CPU. The text encoders of FLUX.2, Qwen-Image 2.1 and Ideogram 4.6
 stay on the CPU. Times of one step, the CPU engine against the CUDA
-engine, the miner stopped; server rows at 512 x 512, warm:
+engine, the miner stopped. Server rows at 512 x 512, best of 3 warm
+requests; the Ideogram DiT (at 512 px) and Janus rows are their bench
+cases; the golden rows are the test case times:
 
-| model file                            | stage                   | what runs on CUDA | CPU | CUDA |
-|---------------------------------------|-------------------------|-------------------|-----|------|
-| flux2-klein-1x1-bf16.gguf (1.1 GB)    | DiT step                | whole step        | TBD | TBD  |
-| flux2-klein-vae.gguf                  | VAE decode              | convolutions      | TBD | TBD  |
-| ideogram46-2b-bf16.gguf (1.6 GB)      | DiT step                | whole step        | TBD | TBD  |
-| ideogram46-vae.gguf                   | VAE decode              | convolutions      | TBD | TBD  |
-| qwen-image-21-2b-bf16.gguf (1.1 GB)   | DiT step                | per op            | TBD | TBD  |
-| qwen-image-21-vae.gguf                | VAE decode              | convolutions      | TBD | TBD  |
-| qwen-image-edit-2511-1block-bf16.gguf | DiT, the golden's block | whole step        | TBD | TBD  |
-| qwen-image-vae.gguf                   | VAE, the golden's sizes | convolutions      | TBD | TBD  |
-| t5-xxl-enc-f16.gguf (8.9 GB)          | T5 encode, two prompts  | linears, streamed | TBD | TBD  |
-| pixart-xl-2-512-f32.gguf (2.3 GB)     | DiT step                | whole step        | TBD | TBD  |
-| sd-vae-f32.gguf                       | VAE decode              | convolutions      | TBD | TBD  |
-| janus-pro-1b-bf16.gguf                | vision tower, one image | whole step        | TBD | TBD  |
+| model file                            | stage                   | what runs on CUDA | CPU     | CUDA    |
+|---------------------------------------|-------------------------|-------------------|---------|---------|
+| flux2-klein-1x1-bf16.gguf (1.1 GB)    | DiT step                | whole step        | n/m     | n/m     |
+| flux2-klein-vae.gguf                  | VAE decode              | convolutions      | n/m     | n/m     |
+| ideogram46-2b-bf16.gguf (1.6 GB)      | DiT step                | whole step        | 24.2 s  | 1.85 s  |
+| ideogram46-vae.gguf                   | VAE decode              | convolutions      | n/m     | n/m     |
+| qwen-image-21-2b-bf16.gguf (1.1 GB)   | DiT step                | per op            | 23.3 s  | 1.4 s   |
+| qwen-image-21-vae.gguf                | VAE decode              | convolutions      | 503.2 s | 133.2 s |
+| qwen-image-edit-2511-1block-bf16.gguf | DiT, the golden's block | whole step        | 0.81 s  | 0.51 s  |
+| qwen-image-vae.gguf                   | VAE, the golden's sizes | convolutions      | 18.1 s  | 0.89 s  |
+| t5-xxl-enc-f16.gguf (8.9 GB)          | T5 encode, two prompts  | linears, streamed | 11.0 s  | 5.7 s   |
+| pixart-xl-2-512-f32.gguf (2.3 GB)     | DiT step                | whole step        | 56.1 s  | 256.5 s |
+| sd-vae-f32.gguf                       | VAE decode              | convolutions      | 220.7 s | 75.7 s  |
+| janus-pro-1b-bf16.gguf                | vision tower, one image | whole step        | 16.0 s  | 0.60 s  |
 
 The cut files hold the first blocks only (1 double and 1 single for
 FLUX.2, 2 for Ideogram 4.6 and Qwen-Image 2.1, 1 for Qwen-Image); a
-full model's step runs each of its blocks the same way.
+full model's step runs each of its blocks the same way. n/m: not
+measured here; the test models hold cut text encoders, which these
+servers refuse (FLUX.2 reads deeper layers than the cut holds), and no
+case times these stages on both engines.
 
 Limits on this card:
 
