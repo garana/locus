@@ -387,6 +387,15 @@ class OpenAiServer {
                          const http::RequestContext& ctx);
     void handle_rerank(const http::Request& req, http::ServerResponse& res,
                        const http::RequestContext& ctx);
+    /** POST /v1/chat/completions (`chat`) and /v1/completions, POST
+     * /v1/messages, POST /v1/responses (routes_chat.cpp). */
+    void handle_completions(const http::Request& req,
+                            http::ServerResponse& res,
+                            const http::RequestContext& ctx, bool chat);
+    void handle_messages(const http::Request& req, http::ServerResponse& res,
+                         const http::RequestContext& ctx);
+    void handle_responses(const http::Request& req, http::ServerResponse& res,
+                          const http::RequestContext& ctx);
     /** Fills the *_headers_ below from the loaded models' GGUFs (called
      * once, from the ctor, after every model is loaded). */
     void build_model_headers();

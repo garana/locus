@@ -187,6 +187,7 @@ add_library(locus
     src/locus/server/server.cpp
     src/locus/server/route_helpers.cpp
     src/locus/server/routes_audio.cpp
+    src/locus/server/routes_chat.cpp
     src/locus/server/routes_embed.cpp
     src/locus/server/responses.cpp
     src/locus/server/tools.cpp
