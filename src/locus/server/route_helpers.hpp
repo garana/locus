@@ -4,14 +4,21 @@
 // routes_*.cpp files include this header; nothing outside src/locus/
 // server does.
 
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "json.hpp"
 #include "locus/http/server.hpp"
 #include "locus/kv/paged_cache.hpp"
 #include "locus/server/model_gate.hpp"
+
+namespace locus::backend {
+struct Ops;
+}  // namespace locus::backend
 
 namespace locus::server {
 
@@ -83,5 +90,35 @@ ModelGate::Lease take_model(ModelGate& gate, http::ServerResponse& res,
                             const http::RequestContext& ctx,
                             int retry_after_s, const std::string& what,
                             bool anthropic = false);
+
+/** @returns The OpenAI flat error envelope. @param type
+ *  invalid_request_error for a request the client got wrong; api_error
+ *  for a condition that is not the request's fault (a cancellation). */
+nlohmann::json make_error(const std::string& message,
+                          const char* type = "invalid_request_error");
+
+/**
+ * Checks an OpenAI image_url: a base64 data: URL only.
+ * @returns The URL's base64 text (a view into image_url).
+ */
+std::string_view data_url_base64(const nlohmann::json& image_url);
+
+/** The bytes of an OpenAI image_url: a base64 data: URL only. */
+std::vector<std::byte> data_url_bytes(const nlohmann::json& image_url,
+                                      std::size_t max_bytes);
+
+/** @returns The bytes of an image given as a data: URL or as bare
+ *  base64 (/v1/classify, image inputs to /v1/embeddings). */
+std::vector<std::byte> image_input_bytes(const nlohmann::json& v,
+                                         std::size_t max_bytes);
+
+/** @returns whether the classifier's convolutions run on Vulkan (they
+ *  do not run on CUDA). */
+bool classify_on_gpu();
+
+/** @returns The embedding and rerank models' ops (encoder_engine), or
+ *  nullptr for the CPU; defined in server.cpp beside the other engine
+ *  picks. */
+const backend::Ops* encoder_gpu_ops();
 
 }  // namespace locus::server

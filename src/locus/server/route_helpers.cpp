@@ -5,6 +5,8 @@
 #include <random>
 #include <stdexcept>
 
+#include "locus/backend/variants.hpp"
+#include "locus/http/base64.hpp"
 #include "locus/server/errors.hpp"
 
 namespace locus::server {
@@ -78,5 +80,53 @@ ModelGate::Lease take_model(ModelGate& gate, http::ServerResponse& res,
     }
     return lease;
 }
+
+json make_error(const std::string& message,
+                const char* type) {
+    return json{{"error", {{"message", message}, {"type", type}}}};
+}
+
+std::string_view data_url_base64(const json& image_url) {
+    const json* u = &image_url;
+    if (image_url.is_object()) {
+        const auto it = image_url.find("url");
+        if (it == image_url.end()) {
+            throw std::invalid_argument("image_url.url must be a string");
+        }
+        u = &*it;
+    }
+    if (!u->is_string()) {
+        throw std::invalid_argument("image_url.url must be a string");
+    }
+    const std::string_view url = u->get_ref<const std::string&>();
+    if (!url.starts_with("data:")) {
+        throw std::invalid_argument(
+            "image_url must be a data: URL (locus does not fetch URLs)");
+    }
+    const std::size_t comma = url.find(',');
+    if (comma == std::string::npos || comma < 12 ||
+        url.substr(comma - 7, 7) != ";base64") {
+        throw std::invalid_argument("image_url data: URL must be base64");
+    }
+    return url.substr(comma + 1);
+}
+
+std::vector<std::byte> data_url_bytes(const json& image_url,
+                                      std::size_t max_bytes) {
+    return http::base64_decode(data_url_base64(image_url), max_bytes);
+}
+
+std::vector<std::byte> image_input_bytes(const json& v,
+                                         std::size_t max_bytes) {
+    if (!v.is_string()) {
+        throw std::invalid_argument(
+            "an image must be a base64 string or a data: URL");
+    }
+    const std::string s = v.get<std::string>();
+    if (s.rfind("data:", 0) == 0) return data_url_bytes(v, max_bytes);
+    return http::base64_decode(s, max_bytes);
+}
+
+bool classify_on_gpu() { return backend::vulkan_imports_host_memory(); }
 
 }  // namespace locus::server
