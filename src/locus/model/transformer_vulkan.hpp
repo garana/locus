@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <span>
 
 #include "locus/kv/paged_cache.hpp"
@@ -27,6 +28,53 @@ bool vulkan_hparams_supported(const model::Hparams& hp);
  *     GPU-mapped pool, the KV types each path reads).
  */
 bool vulkan_forward_supported(const model::TransformerModel& m);
+
+/**
+ * The first reason vulkan_forward_layers would decline m on cache, from
+ * its decline predicate, for tests and diagnostics. The reason is the
+ * text its fallback counter (vulkan, per_op) counts. These three
+ * calls need a usable Vulkan device (vulkan_backend_usable).
+ * @param m The model.
+ * @param cache A KV cache of m.
+ * @throws std::logic_error without a usable Vulkan device.
+ * @returns The reason, or nullptr when the forward would run.
+ */
+const char* vulkan_decode_decline(const model::TransformerModel& m,
+                                  const kv::PagedKvCache& cache);
+
+/**
+ * The first reason vulkan_forward_multi_layers would decline n
+ * sequences of m on cache over layers [layer_begin, layer_end), as
+ * vulkan_decode_decline. The reason is the text of its trace line,
+ * but "no layer to run" (an empty range), which it returns quietly.
+ * @param m The model.
+ * @param cache A KV cache of m.
+ * @param n The sequence count.
+ * @param layer_begin The first layer.
+ * @param layer_end One past the last.
+ * @throws std::invalid_argument when the range is outside the loaded
+ *     slice.
+ * @returns The reason, or nullptr when the forward would run.
+ */
+const char* vulkan_multi_decline(const model::TransformerModel& m,
+                                 const kv::PagedKvCache& cache,
+                                 std::uint32_t n, std::uint32_t layer_begin,
+                                 std::uint32_t layer_end);
+
+/**
+ * The first reason vulkan_forward_batch would decline a chunk of n
+ * tokens of m on cache, as vulkan_decode_decline. The reason is the
+ * text of its fallback counter (vulkan, per_token), but three it
+ * returns quietly: "custom layer on the CPU", "no token or model
+ * unsupported" and "a stage's slice".
+ * @param m The model.
+ * @param cache A KV cache of m.
+ * @param n The chunk's token count.
+ * @returns The reason, or nullptr when the forward would run.
+ */
+const char* vulkan_batch_decline(const model::TransformerModel& m,
+                                 const kv::PagedKvCache& cache,
+                                 std::uint32_t n);
 
 /**
  * Settles where m's routed experts run on the calling thread's device

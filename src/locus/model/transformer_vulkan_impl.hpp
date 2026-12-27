@@ -36,6 +36,53 @@ void rec_moe_routed(State& s, const model::Hparams& hp,
                     VulkanContext::Buffer bup);
 
 /**
+ * Why a GPU forward hands its work back, from its decline predicate
+ * (decode_decline, multi_decline, batch_decline).
+ */
+struct Decline {
+    /** The reason, word for word as the fallback counter or the trace
+     * line names it; nullptr when the path runs. */
+    const char* why = nullptr;
+    /** Decode: the text of its trace line, when it prints one; else
+     * nullptr. */
+    const char* trace = nullptr;
+    /** The forward returns false with no counter and no trace line;
+     * why then only names the check. */
+    bool quiet = false;
+    /** The forward acts on it only after its argument checks, which
+     * throw first (decode's Q8 / Q4 rope rule, batch's stage slice). */
+    bool late = false;
+
+    /** @returns Whether the path declines. */
+    explicit operator bool() const { return why != nullptr; }
+};
+
+/** The reason every path gives for a pool not mapped on this device;
+ * the forwards compare Decline::why with it (one address). */
+inline constexpr char kPoolUnmapped[] = "KV pool not GPU-mapped";
+
+/** The three GPU forwards, for the checks whose rules differ by path. */
+enum class VkPath { kDecode, kMulti, kBatch };
+
+const void* kv_pool_key(const kv::PagedKvCache& cache);
+bool kv_pool_gpu_mapped(const State& s, const kv::PagedKvCache& cache);
+bool qblk_cache(const kv::PagedKvCache& cache);
+bool mla_model(const model::Hparams& hp);
+bool expert_matmuls_ok(const model::TransformerModel::Layer& lay);
+bool whole_model(const model::TransformerModel& m,
+                 const kv::PagedKvCache& cache);
+const char* qcache_decline(VkPath p, const State& s,
+                           const model::Hparams& hp,
+                           const kv::PagedKvCache& cache, std::uint32_t n);
+Decline decode_decline(const State& s, const model::TransformerModel& m,
+                       const kv::PagedKvCache& cache);
+Decline multi_decline(State& s, const model::TransformerModel& m,
+                      const kv::PagedKvCache& cache, std::uint32_t n,
+                      std::uint32_t layer_begin, std::uint32_t layer_end);
+Decline batch_decline(State& s, const model::TransformerModel& m,
+                      const kv::PagedKvCache& cache, std::uint32_t n);
+
+/**
  * The paged KV pool's layout, as the GPU forwards index it: the one
  * place that holds the pool's stride math. A float or F16 pool block
  * holds, per cache layer, block_tokens K rows then block_tokens V rows

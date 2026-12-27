@@ -797,6 +797,364 @@ bool vulkan_moe_host_cpu_picks(const model::TransformerModel& m) {
     return false;
 }
 
+namespace vkfwd {
+// The decline checks the three GPU forwards share, then one predicate
+// per forward built from them. Each predicate returns the first reason
+// in the order its forward has always checked them.
+
+/**
+ * @param why The reason, as the fallback counter or trace names it.
+ * @param trace Decode's trace text, or nullptr for no trace line.
+ * @returns A decline that the forward counts or traces.
+ */
+Decline declined(const char* why, const char* trace = nullptr) {
+    Decline d;
+    d.why = why;
+    d.trace = trace;
+    return d;
+}
+
+/**
+ * @param why The name of the check; the forward prints and counts
+ *     nothing.
+ * @returns A quiet decline.
+ */
+Decline declined_quiet(const char* why) {
+    Decline d;
+    d.why = why;
+    d.quiet = true;
+    return d;
+}
+
+/**
+ * @param cache A KV cache.
+ * @returns The key of the cache's pool in State::kv_pools: the byte
+ *     pool of a quantized cache (F16, Q8, Q4), else the float pool.
+ */
+const void* kv_pool_key(const kv::PagedKvCache& cache) {
+    return cache.quantized() ? static_cast<const void*>(cache.qpool_data())
+                             : static_cast<const void*>(cache.pool_data());
+}
+
+/**
+ * @param s The device state.
+ * @param cache A KV cache.
+ * @returns Whether the cache's pool is mapped on this device.
+ */
+bool kv_pool_gpu_mapped(const State& s, const kv::PagedKvCache& cache) {
+    return s.kv_pools.contains(kv_pool_key(cache));
+}
+
+/**
+ * @param cache A KV cache.
+ * @returns Whether the cache is Q8 or Q4 (the block-codec pool; F16
+ *     keeps the float layout).
+ */
+bool qblk_cache(const kv::PagedKvCache& cache) {
+    return cache.quantized() &&
+           cache.geometry().kv_type != kv::KvType::kF16;
+}
+
+/**
+ * @param hp The model's hyperparameters.
+ * @returns Whether the model caches one MLA latent row (deepseek2).
+ */
+bool mla_model(const model::Hparams& hp) {
+    return hp.arch == model::Arch::kDeepseek2;
+}
+
+/**
+ * @param lay A MoE layer.
+ * @returns Whether its gate, up and down experts each have an
+ *     id-matmul kernel (the batched expert path).
+ */
+bool expert_matmuls_ok(const model::TransformerModel::Layer& lay) {
+    return matmul_id_kernel(lay.gate_exps.base) != Kernel::kCount_ &&
+           matmul_id_kernel(lay.up_exps.base) != Kernel::kCount_ &&
+           matmul_id_kernel(lay.down_exps.base) != Kernel::kCount_;
+}
+
+/**
+ * @param m The model.
+ * @param cache Its KV cache.
+ * @returns Whether both hold every layer (not a pipeline stage's
+ *     slice).
+ */
+bool whole_model(const model::TransformerModel& m,
+                 const kv::PagedKvCache& cache) {
+    const auto& hp = m.hparams();
+    const auto& geom = cache.geometry();
+    return geom.layer_base == 0 && geom.n_layers == hp.n_layers &&
+           m.layer_begin() == 0 && m.layer_end() == hp.n_layers;
+}
+
+/**
+ * The quantized-cache rules of one path. Decode reads Q8 / Q4 with no
+ * window and no MLA; multi reads only an F32 cache; batch adds a 4 B
+ * row rule and a y group limit.
+ * @param p The path.
+ * @param s The device state (batch's y group limit).
+ * @param hp The model's hyperparameters.
+ * @param cache The KV cache.
+ * @param n The token or sequence count.
+ * @returns The path's reason, or nullptr when the cache can run there.
+ */
+const char* qcache_decline(VkPath p, const State& s,
+                           const model::Hparams& hp,
+                           const kv::PagedKvCache& cache, std::uint32_t n) {
+    const bool qblk = qblk_cache(cache);
+    switch (p) {
+        case VkPath::kDecode:
+            // attn_paged_q reads from position 0: no window there.
+            if (qblk && hp.swa_window > 0) {
+                return "sliding window with a Q8 or Q4 KV cache";
+            }
+            // MLA caches a single latent row (no separate K/V); its
+            // Q8/Q4 read is a #45 follow-up.
+            if (qblk && mla_model(hp)) {
+                return "MLA with a Q8 or Q4 KV cache";
+            }
+            return nullptr;
+        case VkPath::kMulti:
+            return cache.quantized() ? "batch size, cache or model unsupported"
+                                     : nullptr;
+        case VkPath::kBatch:
+            if (qblk && mla_model(hp)) {
+                return "quantized KV cache with MLA";
+            }
+            // attn_paged_q attends every position: no sliding window.
+            if (qblk && hp.swa_window > 0) {
+                return "quantized KV cache with a sliding window";
+            }
+            // Two rows of one block would share a uint word of the pool.
+            if (qblk && cache.q_row_bytes() % 4 != 0) {
+                return "quantized KV row not a multiple of 4 B";
+            }
+            if (qblk && n > s.ctx.max_groups()[1]) {
+                return "chunk past the y group limit";
+            }
+            return nullptr;
+    }
+    return nullptr;
+}
+
+/**
+ * The one-token forward's decline predicate (vulkan_forward_layers).
+ * Its reasons go to the fallback counter (vulkan, per_op); the first
+ * two also print a trace line.
+ * @param s The device state.
+ * @param m The model.
+ * @param cache The KV cache.
+ * @returns The first failing reason, or none.
+ */
+Decline decode_decline(const State& s, const model::TransformerModel& m,
+                       const kv::PagedKvCache& cache) {
+    if (!kv_pool_gpu_mapped(s, cache)) {
+        return declined(kPoolUnmapped, kPoolUnmapped);
+    }
+    if (!vulkan_forward_supported(m)) {
+        return declined("model shape or weight type unsupported",
+                        "model unsupported");
+    }
+    if (const char* q = qcache_decline(VkPath::kDecode, s, m.hparams(),
+                                       cache, 1)) {
+        return declined(q);
+    }
+    // The Q8/Q4 KV store path norms and ropes K inside the store:
+    // interleaved pairs only, no per-head norm.
+    if (qblk_cache(cache) && qblk_unsupported(m)) {
+        Decline d = declined("Q8 or Q4 KV cache with neox rope or qk norm");
+        d.late = true;
+        return d;
+    }
+    return {};
+}
+
+/**
+ * The multi-sequence forward's decline predicate
+ * (vulkan_forward_multi_layers). Its reasons go to the trace line.
+ * @param s The device state.
+ * @param m The model.
+ * @param cache The KV cache.
+ * @param n The sequence count.
+ * @param layer_begin The first layer to run.
+ * @param layer_end One past the last (a valid range of the slice).
+ * @returns The first failing reason, or none.
+ */
+Decline multi_decline(State& s, const model::TransformerModel& m,
+                      const kv::PagedKvCache& cache, std::uint32_t n,
+                      std::uint32_t layer_begin, std::uint32_t layer_end) {
+    const auto& hp = m.hparams();
+    const bool last = layer_end == hp.n_layers;
+    // The layers this call runs (a stage's slice loads only these).
+    const auto run =
+        std::span(m.layers()).subspan(layer_begin, layer_end - layer_begin);
+    if (run.empty()) {
+        // Nothing to run (and no first layer to read).
+        return declined_quiet("no layer to run");
+    }
+    // Every weight needs a short-batch kernel: otherwise its projection
+    // is a mostly-padding matmul tile or one matvec per row, and two
+    // vulkan_forward calls (with their fused kernels) are faster.
+    const auto short_ok = [n](const Mat& w) {
+        return small_batch_kernel(w, n) != Kernel::kCount_;
+    };
+    // A lone sequence under the device default (not a set mode) keeps
+    // vulkan_forward on K-quant weights: their short-batch kernels cost
+    // it 9 to 11% on an M2 Pro (#436), against level for Q8_0.
+    const auto kquant = [](const Mat& w) {
+        return w.type == gguf::TensorType::kQ4_K ||
+               w.type == gguf::TensorType::kQ6_K;
+    };
+    if (n == 1 && batch_invariant_state() == 2 &&
+        ((last && kquant(m.output_weight())) ||
+         std::ranges::any_of(run, [&](const auto& l) {
+             return kquant(l.wq) || kquant(l.wk) || kquant(l.wv) ||
+                    kquant(l.wo) || kquant(l.w_gate) || kquant(l.w_up) ||
+                    kquant(l.w_down);
+         }))) {
+        return declined("lone K-quant sequence, device default");
+    }
+    constexpr const char* kUnsupported =
+        "batch size, cache or model unsupported";
+    if (n == 0 || n > State::kMultiMax || n > kSmallBatch) {
+        return declined(kUnsupported);
+    }
+    if (const char* q = qcache_decline(VkPath::kMulti, s, hp, cache, n)) {
+        return declined(q);
+    }
+    if (mla_model(hp) ||
+        hp.custom_layer ||  // kolibri1: single-token forward only
+        !vulkan_forward_supported(m) ||
+        (last && !short_ok(m.output_weight())) ||
+        std::ranges::any_of(run, [&](const auto& l) {
+            if (!short_ok(l.wq) || !short_ok(l.wk) || !short_ok(l.wv) ||
+                !short_ok(l.wo)) {
+                return true;
+            }
+            if (!l.is_moe()) {
+                return !short_ok(l.w_gate) || !short_ok(l.w_up) ||
+                       !short_ok(l.w_down);
+            }
+            // MoE (i#623): the routed experts through rec_moe_routed;
+            // a shared expert through the dense FFN, ungated only
+            // (qwen2moe's sigmoid-gated one stays per sequence).
+            return hp.n_expert_shared > 0 &&
+                   (l.gate_inp_shexp.rows > 0 || !short_ok(l.gate_shexp) ||
+                    !short_ok(l.up_shexp) || !short_ok(l.down_shexp));
+        })) {
+        return declined(kUnsupported);
+    }
+    // The routed experts need GPU routing (all experts resident) and an
+    // id-matmul for their weight types, as vulkan_forward_batch's.
+    for (const auto& lay : run) {
+        if (lay.is_moe() &&
+            (!gpu_route_ok(s, m, lay) || !expert_matmuls_ok(lay))) {
+            return declined("MoE experts not GPU-routed");
+        }
+    }
+    if (!kv_pool_gpu_mapped(s, cache)) {
+        return declined(kPoolUnmapped);
+    }
+    return {};
+}
+
+/**
+ * The batched prefill's decline predicate (vulkan_forward_batch). Its
+ * reasons go to batch_declined, but the quiet ones.
+ * @param s The device state.
+ * @param m The model.
+ * @param cache The KV cache.
+ * @param n The chunk's token count.
+ * @returns The first failing reason, or none.
+ */
+Decline batch_decline(State& s, const model::TransformerModel& m,
+                      const kv::PagedKvCache& cache, std::uint32_t n) {
+    const auto& hp = m.hparams();
+    if (hp.custom_layer && !hp.custom_layer_gpu) {
+        // muse-spark / deepseek41: their own CPU layer.
+        return declined_quiet("custom layer on the CPU");
+    }
+    if (n == 0 || !vulkan_forward_supported(m)) {
+        return declined_quiet("no token or model unsupported");
+    }
+    if (const char* q = qcache_decline(VkPath::kBatch, s, hp, cache, n)) {
+        return declined(q);
+    }
+    if (!kv_pool_gpu_mapped(s, cache)) {
+        return declined(kPoolUnmapped);
+    }
+    if (mla_model(hp) &&
+        cache.geometry().kv_dim != hp.kv_lora_rank + hp.qk_rope_dim) {
+        return declined("MLA cache row is not rank + rope");
+    }
+    // Routed experts need GPU routing (all experts resident) and an
+    // id-matmul; moe_group, like moe_route, takes up to 512 experts
+    // (gpu_route_ok).
+    for (const auto& lay : m.layers()) {
+        if (!lay.is_moe()) {
+            continue;
+        }
+        if (!gpu_route_ok(s, m, lay)) {
+            return declined("MoE experts routed on the host");
+        }
+        if (!expert_matmuls_ok(lay)) {
+            return declined("no expert matmul for a weight type");
+        }
+    }
+    if (!whole_model(m, cache)) {
+        // A stage's slice: whole models only here.
+        Decline d = declined_quiet("a stage's slice");
+        d.late = true;
+        return d;
+    }
+    return {};
+}
+
+/**
+ * @param what The calling function, for the message.
+ * @throws std::logic_error without a usable Vulkan device: the
+ *     decline queries read its state.
+ */
+void need_device(const char* what) {
+    if (!vulkan_backend_usable()) {
+        throw std::logic_error(std::string(what) +
+                               ": no usable Vulkan device");
+    }
+}
+
+}  // namespace vkfwd
+
+const char* vulkan_decode_decline(const model::TransformerModel& m,
+                                  const kv::PagedKvCache& cache) {
+    need_device("vulkan_decode_decline");
+    std::lock_guard lk(state_mu());
+    return decode_decline(state(), m, cache).why;
+}
+
+const char* vulkan_multi_decline(const model::TransformerModel& m,
+                                 const kv::PagedKvCache& cache,
+                                 std::uint32_t n, std::uint32_t layer_begin,
+                                 std::uint32_t layer_end) {
+    need_device("vulkan_multi_decline");
+    const auto& hp = m.hparams();
+    if (layer_begin > layer_end || layer_end > hp.n_layers ||
+        layer_begin < m.layer_begin() || layer_end > m.layer_end()) {
+        throw std::invalid_argument(
+            "vulkan_multi_decline: layer range outside the loaded slice");
+    }
+    std::lock_guard lk(state_mu());
+    return multi_decline(state(), m, cache, n, layer_begin, layer_end).why;
+}
+
+const char* vulkan_batch_decline(const model::TransformerModel& m,
+                                 const kv::PagedKvCache& cache,
+                                 std::uint32_t n) {
+    need_device("vulkan_batch_decline");
+    std::lock_guard lk(state_mu());
+    return batch_decline(state(), m, cache, n).why;
+}
+
 bool vulkan_forward_layers(const model::TransformerModel& m,
                            tok::TokenId token,
                            std::span<const float> hidden_in,
@@ -811,46 +1169,25 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
     if (VulkanContext::tracing()) {
         s.ctx.take_traced_kernels();  // only this step's kernels
     }
-    const bool quant = cache.quantized();
-    auto pool_it = s.kv_pools.find(
-        quant ? static_cast<const void*>(cache.qpool_data())
-              : static_cast<const void*>(cache.pool_data()));
-    // Each decline below hands the token to the host's per-op loop
-    // (forward_layers, one matvec_vulkan per weight).
-    if (pool_it == s.kv_pools.end()) {
-        check_pool_device(quant ? static_cast<const void*>(cache.qpool_data())
-                                : static_cast<const void*>(cache.pool_data()));
-        static Fallback& f =
-            fallback("vulkan", "per_op", "KV pool not GPU-mapped");
-        f.add();
-        trace_decline("single", 1, "KV pool not GPU-mapped");
+    // Each decline hands the token to the host's per-op loop
+    // (forward_layers, one matvec_vulkan per weight). A late one waits
+    // for the argument checks below, which throw first.
+    const Decline dec = decode_decline(s, m, cache);
+    const auto decline = [&] {
+        fallback("vulkan", "per_op", dec.why).add();
+        if (dec.trace != nullptr) {
+            trace_decline("single", 1, dec.trace);
+        }
         return false;
+    };
+    if (dec && !dec.late) {
+        if (dec.why == kPoolUnmapped) {
+            check_pool_device(kv_pool_key(cache));
+        }
+        return decline();
     }
-    if (!vulkan_forward_supported(m)) {
-        static Fallback& f = fallback(
-            "vulkan", "per_op", "model shape or weight type unsupported");
-        f.add();
-        trace_decline("single", 1, "model unsupported");
-        return false;
-    }
-    const bool mla = hp.arch == model::Arch::kDeepseek2;
-    if (quant && hp.swa_window > 0 &&
-        cache.geometry().kv_type != kv::KvType::kF16) {
-        // attn_paged_q reads from position 0: no window there.
-        static Fallback& f = fallback(
-            "vulkan", "per_op", "sliding window with a Q8 or Q4 KV cache");
-        f.add();
-        return false;
-    }
-    if (quant && mla &&
-        cache.geometry().kv_type != kv::KvType::kF16) {
-        // MLA caches a single latent row (no separate K/V); its Q8/Q4
-        // read is a #45 follow-up. Fall back to CPU.
-        static Fallback& f =
-            fallback("vulkan", "per_op", "MLA with a Q8 or Q4 KV cache");
-        f.add();
-        return false;
-    }
+    const auto pool_it = s.kv_pools.find(kv_pool_key(cache));
+    const bool mla = mla_model(hp);
 
     if (seq.n_tokens >= hp.n_ctx ||
         seq.n_tokens >= cache.capacity(seq)) {
@@ -877,17 +1214,14 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
     }
     const bool f16 = kg.f16;
     const bool qblk = kg.qblk;
-    // Computed once: the qblk branch below checks it on every layer.
-    const bool qblk_bad = qblk && qblk_unsupported(m);
-    if (qblk_bad) {
-        // The Q8/Q4 KV store path norms and ropes K inside the store:
-        // interleaved pairs only, no per-head norm. Those models keep
-        // that combination on the CPU.
-        static Fallback& f = fallback(
-            "vulkan", "per_op", "Q8 or Q4 KV cache with neox rope or qk norm");
-        f.add();
-        return false;
+    // decode_decline's late reason: a Q8 / Q4 cache with neox rope or a
+    // qk norm (qblk_unsupported) stays on the CPU.
+    if (dec) {
+        return decline();
     }
+    // Computed once: the qblk branch below checks it on every layer, as
+    // a guard against a model the decline above let through.
+    const bool qblk_bad = qblk && qblk_unsupported(m);
 
     const std::uint32_t rank = hp.kv_lora_rank;
     const std::uint32_t nope = hp.qk_nope_dim;
