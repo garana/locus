@@ -7,18 +7,30 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "json.hpp"
+#include "locus/chat/template.hpp"
 #include "locus/http/server.hpp"
+#include "locus/image/janus_chat.hpp"
 #include "locus/kv/paged_cache.hpp"
+#include "locus/model/sampling.hpp"
 #include "locus/server/model_gate.hpp"
 
 namespace locus::backend {
 struct Ops;
 }  // namespace locus::backend
+namespace locus::engine {
+struct LogprobsOpt;
+}  // namespace locus::engine
+namespace locus::server {
+struct GuardVerdict;
+struct OutputGrammar;
+}  // namespace locus::server
 
 namespace locus::server {
 
@@ -120,5 +132,47 @@ bool classify_on_gpu();
  *  nullptr for the CPU; defined in server.cpp beside the other engine
  *  picks. */
 const backend::Ops* encoder_gpu_ops();
+
+/** A chat request with images (i#241), parsed for vision_chat. */
+struct VisionChat {
+    bool has_system = false;  ///< the request set a system prompt
+    std::string system;
+    std::vector<image::ChatTurn> turns;
+    std::vector<std::vector<std::byte>> images;  ///< encoded, in order
+    std::uint32_t max_tokens = 16;
+    model::SamplingParams sampling;
+    std::uint64_t seed = 0;
+};
+
+/** What parse_vision_chat does with a request's image parts (i#1755). */
+enum class ImageParts {
+    kDecode,     ///< decode each (a vision model is loaded)
+    kRefuse,     ///< a 400 before any decode (no vision model)
+    kCheckOnly,  ///< every check, no decode (the guard reads text only)
+};
+
+// The request parsing the chat routes share with the rest of
+// server.cpp; their bodies and doc comments are there.
+void set_guard_error(http::ServerResponse& res, const std::string& guard,
+                     const GuardVerdict& v, bool anthropic);
+std::vector<chat::Message> parse_messages(const nlohmann::json& messages,
+                                          bool* has_tool_history = nullptr);
+std::vector<chat::Message> parse_anthropic_messages(
+    const nlohmann::json& body, bool* has_tool_history = nullptr);
+std::pair<model::SamplingParams, std::uint64_t> parse_sampling(
+    const nlohmann::json& body);
+OutputGrammar output_grammar(const nlohmann::json& body,
+                             std::string_view raw);
+std::vector<chat::Message> vision_turns(const VisionChat& v);
+std::uint32_t read_max_tokens(const nlohmann::json& body, std::uint32_t cap,
+                              std::uint32_t dflt);
+engine::LogprobsOpt read_logprobs(const nlohmann::json& body, bool chat);
+std::optional<VisionChat> parse_vision_chat(const nlohmann::json& body,
+                                            std::string_view raw,
+                                            bool anthropic,
+                                            std::uint32_t max_tokens_cap,
+                                            std::size_t max_bytes,
+                                            std::string_view sep,
+                                            ImageParts images);
 
 }  // namespace locus::server
