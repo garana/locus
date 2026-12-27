@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "json.hpp"
 #include "locus/auth/auth_client.hpp"
 #include "locus/chat/template.hpp"
 #include "locus/embed/embedding_model.hpp"
@@ -396,7 +397,7 @@ class OpenAiServer {
                          const http::RequestContext& ctx);
     void handle_responses(const http::Request& req, http::ServerResponse& res,
                           const http::RequestContext& ctx);
-    /** POST /v1/guard (routes_chat.cpp). */
+    /** POST /v1/guard/{api} (routes_chat.cpp). */
     void handle_guard(const http::Request& req, http::ServerResponse& res,
                       const http::RequestContext& ctx);
     /** GET /health, /v1/models, /v1/models/{id}, /metrics and the GPU
@@ -408,6 +409,60 @@ class OpenAiServer {
     void handle_metrics(const http::Request& req, http::ServerResponse& res);
     void handle_gpu_profile(const http::Request& req,
                             http::ServerResponse& res);
+    /** POST /v1/images/generations and /v1/images/edits, which pass the
+     * body to the loaded model's handler below (routes_images.cpp). */
+    void handle_images(const http::Request& req, http::ServerResponse& res,
+                       const http::RequestContext& ctx);
+    void handle_edits(const http::Request& req, http::ServerResponse& res,
+                      const http::RequestContext& ctx);
+    void handle_pixart(const nlohmann::json& body, http::ServerResponse& res,
+                       const http::RequestContext& ctx);
+    /** FLUX.1 generations, and Kontext edits when `edit`. */
+    void handle_flux(const nlohmann::json& body, http::ServerResponse& res,
+                     const http::RequestContext& ctx, bool edit);
+    void handle_qwen_image(const nlohmann::json& body,
+                           http::ServerResponse& res,
+                           const http::RequestContext& ctx);
+    void handle_hidream(const nlohmann::json& body, http::ServerResponse& res,
+                        const http::RequestContext& ctx);
+    void handle_ideogram46(const nlohmann::json& body,
+                           http::ServerResponse& res,
+                           const http::RequestContext& ctx);
+    void handle_flux2(const nlohmann::json& body, http::ServerResponse& res,
+                      const http::RequestContext& ctx);
+    void handle_hidream_edit(const nlohmann::json& body,
+                             http::ServerResponse& res,
+                             const http::RequestContext& ctx);
+    void handle_qwen21(const nlohmann::json& body, http::ServerResponse& res,
+                       const http::RequestContext& ctx);
+    void handle_qwen_edit(const nlohmann::json& body,
+                          http::ServerResponse& res,
+                          const http::RequestContext& ctx);
+    void handle_qwen21_edit(const nlohmann::json& body,
+                            http::ServerResponse& res,
+                            const http::RequestContext& ctx);
+    void handle_flux2_edit(const nlohmann::json& body,
+                           http::ServerResponse& res,
+                           const http::RequestContext& ctx);
+    void handle_ideogram46_edit(const nlohmann::json& body,
+                                http::ServerResponse& res,
+                                const http::RequestContext& ctx);
+    /** Every image route's reply (routes_images.cpp). */
+    static void reply_image(http::ServerResponse& res,
+                            std::span<const std::uint8_t> rgb,
+                            std::uint32_t w, std::uint32_t h,
+                            std::uint64_t seed, const ModelHeaders& headers,
+                            const std::string& timing);
+    /** POST /v1/videos, GET /v1/videos/{id} and /v1/videos/{id}/content
+     * (routes_images.cpp). videos_on: whether video generation can run;
+     * else res holds the 503 or 501. */
+    bool videos_on(http::ServerResponse& res);
+    void handle_videos(const http::Request& req, http::ServerResponse& res,
+                       const http::RequestContext& ctx);
+    void handle_video_by_id(const http::Request& req,
+                            http::ServerResponse& res);
+    void handle_video_content(const http::Request& req,
+                              http::ServerResponse& res);
     /** Fills the *_headers_ below from the loaded models' GGUFs (called
      * once, from the ctor, after every model is loaded). */
     void build_model_headers();
