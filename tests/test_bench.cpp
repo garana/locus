@@ -1173,7 +1173,8 @@ TEST_CASE("bench: cuda bf16 / f16 linear tokens at DiT shapes",
 // i#1198: the CPU prefill attention proper for one layer of Qwen2.5
 // (14 query heads, 2 KV heads, head size 64) over 512 tokens, in the
 // CPU prefill's 64-token chunks and in one 512-token call; best of 5.
-TEST_CASE("bench: qwen2.5 prefill attention, 512 tokens", "[.][bench]") {
+TEST_CASE("bench: qwen2.5 prefill attention (512 tokens)",
+          "[.][bench]") {
     constexpr std::uint32_t heads = 14, kv_heads = 2, hd = 64, n_pos = 512,
                             group = heads / kv_heads;
     constexpr std::size_t kv_dim = std::size_t{kv_heads} * hd;

@@ -130,7 +130,7 @@ TEST_CASE("share_busy_time splits overlapped time and sums to busy time",
     }
 }
 
-TEST_CASE("GpuProfile sums closed seconds per device, idle where busy",
+TEST_CASE("GpuProfile sums closed seconds per device (idle where busy)",
           "[gpu_profile]") {
     GpuProfile p(kSec);  // a second is summed once 1 s old
     // Second 10: a kernel for 0.25 s and two overlapping for 0.5 s.

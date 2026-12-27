@@ -38,7 +38,7 @@ TEST_CASE("Resolver returns a numeric IP unchanged without a lookup",
     REQUIRE(r.cached_count() == 0);  // and are not cached
 }
 
-TEST_CASE("Resolver caches a name: one lookup, then cache hits",
+TEST_CASE("Resolver caches a name: one lookup and then cache hits",
           "[resolver]") {
     int calls = 0;
     Resolver::LookupFn lk = [&](const std::string& h) {

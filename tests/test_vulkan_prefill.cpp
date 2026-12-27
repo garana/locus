@@ -549,7 +549,7 @@ TEST_CASE("vulkan expert-id matmuls over q3_k q5_k iq2_s and iq2_xxs",
     }
 }
 
-TEST_CASE("vulkan prefill MoE: route, group, expert matmul, combine",
+TEST_CASE("vulkan prefill MoE: route; group; expert matmul; combine",
           "[vulkan]") {
     if (!VulkanContext::available()) {
         SKIP("no usable Vulkan device / kernels not built");
@@ -1429,7 +1429,7 @@ TEST_CASE("only the f16-staging matmuls need shaderFloat16", "[vulkan]") {
     }
 }
 
-TEST_CASE("vulkan comes up without shaderFloat16, f16 kernels skipped",
+TEST_CASE("vulkan comes up without shaderFloat16 (f16 kernels skipped)",
           "[vulkan]") {
     if (!VulkanContext::available()) {
         SKIP("no usable Vulkan device / kernels not built");

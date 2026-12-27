@@ -256,7 +256,7 @@ TEST_CASE("PrefixCache digest index matches the linear scan exactly",
 // The digest narrows candidates; the token sequence decides. Two keys of
 // the SAME length that differ must never be confused, which is the
 // property that makes a collision harmless.
-TEST_CASE("PrefixCache verifies tokens, not just the digest",
+TEST_CASE("PrefixCache verifies tokens (not just the digest)",
           "[prefix]") {
     PagedKvCache cache(geom());
     PrefixCache pc(cache, /*slots=*/4);

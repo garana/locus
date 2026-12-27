@@ -33,7 +33,7 @@ TEST_CASE("Utf8Carry passes ASCII and whole characters at once", "[utf8]") {
     CHECK(c.flush() == "");
 }
 
-TEST_CASE("Utf8Carry joins 2, 3 and 4 byte characters split anywhere",
+TEST_CASE("Utf8Carry joins 2 and 3 and 4 byte characters split anywhere",
           "[utf8]") {
     // e acute, a CJK character, an emoji, each after an ASCII byte.
     for (const std::string ch :

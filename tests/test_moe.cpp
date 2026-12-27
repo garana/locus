@@ -635,7 +635,7 @@ TEST_CASE("the engine keys the disk prefix store on the vulkan expert "
 }
 
 TEST_CASE("the disk prefix tier takes a cuda MoE model with the hybrid "
-          "off, and refuses it on",
+          "off and refuses it on",
           "[moe][cuda][disk_prefix]") {
     if (!locus::backend::cuda_backend_usable()) {
         SKIP("no usable CUDA device");
@@ -1236,7 +1236,7 @@ std::vector<std::byte> quantize_q8_0(const std::vector<float>& w,
 }  // namespace
 
 TEST_CASE("dequant-amortized batch matvec matches per-token "
-          "(f32 byte-identical, q8_0 token-exact)", "[batch]") {
+          "(f32 byte-identical; q8_0 token-exact)", "[batch]") {
     using locus::backend::Mat;
     // rows > kMinRowsPerSlice (64) so the threaded row-split path
     // is actually exercised below.

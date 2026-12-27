@@ -72,7 +72,7 @@ std::vector<std::vector<locus::tok::TokenId>> together(
 
 }  // namespace
 
-TEST_CASE("engine slots: CPU shares, or one device per engine",
+TEST_CASE("engine slots: CPU shares or one device per engine",
           "[engine_group]") {
     const auto one = EngineGroup::plan(1, {});
     REQUIRE(one.size() == 1);

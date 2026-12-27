@@ -40,7 +40,7 @@ TEST_CASE("unsupported architectures fail with a useful error",
     }
 }
 
-TEST_CASE("arch hooks take the model's ops, never the raw backend's",
+TEST_CASE("arch hooks take the model's ops (never the raw backend's)",
           "[model]") {
     // #189: TransformerModel::ops() applies use_q8k_activations; a hook
     // reading active_backend().ops would bypass it (as deepseek2's MLA,

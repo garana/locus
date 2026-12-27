@@ -340,7 +340,7 @@ TEST_CASE("deepseek41 tiny model decodes through every layer class",
 
 // R03: values the loader took on their own and the forward then used as
 // a span start, a divisor or a table row. Each is refused at load.
-TEST_CASE("deepseek41 refuses rope, block, group and engram values that "
+TEST_CASE("deepseek41 refuses rope; block; group and engram values that "
           "break the forward",
           "[ds41][model]") {
     const std::string p = "deepseek41.";

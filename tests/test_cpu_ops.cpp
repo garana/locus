@@ -412,7 +412,7 @@ TEST_CASE("matvec f32 and f16 agree", "[ops]") {
     REQUIRE(out[1] == Approx(11.0f));
 }
 
-TEST_CASE("bf16 matvec, batch matvec and dequant read the high half",
+TEST_CASE("bf16 matvec and batch matvec and dequant read the high half",
           "[ops]") {
     // bfloat16 is the top 16 bits of an f32: these values (and the
     // sign / exponent edge ones) are exact in bf16.
@@ -489,7 +489,7 @@ TEST_CASE("matvec q8_0 dequantizes correctly", "[ops]") {
     REQUIRE(dq[15] == 0.0f);
 }
 
-TEST_CASE("matvec_batch_scalar: row-major layout, byte-identical "
+TEST_CASE("matvec_batch_scalar: row-major layout; byte-identical "
           "to per-token matvec (R11 Ops contract)",
           "[ops][batch]") {
     constexpr std::uint32_t rows = 3, cols = 32, n = 4;
@@ -2892,7 +2892,7 @@ TEST_CASE("pack_iq4_nl_quad and pack_q5_0_quad keep every weight",
     }
 }
 
-TEST_CASE("pack_q6_k_quad keeps every row's codes, scales and d",
+TEST_CASE("pack_q6_k_quad keeps every row's codes and scales and d",
           "[ops][repack]") {
     // 6 rows, 2 blocks: quad 1 holds rows 4 and 5, then row 5 twice
     // more. Each row's 256 codes per block are decoded as ggml's

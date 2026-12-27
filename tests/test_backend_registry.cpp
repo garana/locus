@@ -808,7 +808,7 @@ TEST_CASE("avx2 matvec matches scalar", "[backend]") {
     check_matvec_variant_matches_scalar(&matvec_avx2);
 }
 
-TEST_CASE("avx2 q8k block-32 dots match scalar q8k, and a batch the "
+TEST_CASE("avx2 q8k block-32 dots match scalar q8k and a batch the "
           "one-token bits",
           "[backend]") {
     if (!avx2_usable()) {
@@ -892,7 +892,7 @@ TEST_CASE("avx2 q8k block-32 dots match scalar q8k, and a batch the "
     }
 }
 
-TEST_CASE("avx2 F32 / BF16 / F16 matvec matches scalar, and its batch the "
+TEST_CASE("avx2 F32 / BF16 / F16 matvec matches scalar and its batch the "
           "one-token bits",
           "[backend]") {
     if (!avx2_usable()) {
@@ -960,7 +960,7 @@ TEST_CASE("avx2 F32 / BF16 / F16 matvec matches scalar, and its batch the "
     }
 }
 
-TEST_CASE("avx2 q8k K-quant dots match scalar q8k, and a batch the "
+TEST_CASE("avx2 q8k K-quant dots match scalar q8k and a batch the "
           "one-token bits",
           "[backend]") {
     if (!avx2_usable()) {

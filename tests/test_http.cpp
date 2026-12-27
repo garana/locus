@@ -514,7 +514,7 @@ TEST_CASE("parse_request: the trailer cap ignores a pipelined next "
 
 // ---- parse_head: head-only parse for the connection server's head hook ----
 
-TEST_CASE("parse_head: returns on the head alone, before the body",
+TEST_CASE("parse_head: returns on the head alone (before the body)",
           "[http]") {
     // A declared 1000-byte body that has NOT arrived: parse_request would
     // be kNeedMore, but parse_head completes on the head.
@@ -545,7 +545,7 @@ TEST_CASE("parse_head: a partial head is kNeedMore; a malformed head "
     REQUIRE(bad.suggested_status == 505);  // same head rules as the full parse
 }
 
-TEST_CASE("parse_head: head caps apply, max_body_bytes does not", "[http]") {
+TEST_CASE("parse_head: head caps apply; max_body_bytes does not", "[http]") {
     // A huge declared body is a BODY concern; the head parses regardless,
     // so the hook can run auth/caps and decide before reading the body.
     Limits lim;

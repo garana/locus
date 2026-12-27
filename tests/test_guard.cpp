@@ -26,7 +26,7 @@ using locus::server::llama_guard3_prompt;
 using locus::server::parse_guard_verdict;
 using Kind = GuardVerdict::Kind;
 
-TEST_CASE("a guard verdict parses safe, unsafe and anything else",
+TEST_CASE("a guard verdict parses safe and unsafe and anything else",
           "[guard]") {
     CHECK(parse_guard_verdict("safe").kind == Kind::kSafe);
     CHECK(parse_guard_verdict("\n\nsafe\n").kind == Kind::kSafe);
@@ -265,7 +265,7 @@ TEST_CASE("a guard checks the prompt it builds and fails closed",
     CHECK(g.check(turns, broken).kind == Kind::kMalformed);
 }
 
-TEST_CASE("a guard reply ends at EOS or end of turn, or is cut",
+TEST_CASE("a guard reply ends at EOS or end of turn (or is cut)",
           "[guard]") {
     const std::string path =
         std::string(LOCUS_SOURCE_DIR) + "/tests/models/stories260K.gguf";

@@ -1983,7 +1983,7 @@ TEST_CASE("router: --guard checks text requests before routing them",
           std::string::npos);
 }
 
-TEST_CASE("router: a busy or down guard passes to the next, none is a 503",
+TEST_CASE("router: a busy or down guard passes to the next; none is a 503",
           "[router][guard]") {
     FakeInstance text("text", {"text"}, "m");
     FakeGuard a, b;

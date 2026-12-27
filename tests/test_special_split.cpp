@@ -76,7 +76,7 @@ double cpu_seconds() {
 
 }  // namespace
 
-TEST_CASE("special split: earliest match, longer on a tie, literal skip",
+TEST_CASE("special split: earliest match; longer on a tie; literal skip",
           "[tok]") {
     const std::vector<SpecialText> sp = {
         {"</s>", 2, true}, {"<s>", 1, true}, {"[X]", 9, false}};

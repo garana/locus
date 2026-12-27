@@ -770,7 +770,8 @@ TEST_CASE("cuda attention: prefill and decode give the same logits",
     CHECK(worst <= 1e-3f * top);
 }
 
-TEST_CASE("cuda forward runs qwen2 on the GPU path, prefill equal to decode",
+TEST_CASE("cuda forward runs qwen2 on the GPU path (prefill equal to "
+          "decode)",
           "[cuda][attention][mirror][qwen]") {
     // Qwen2's attention (q / k / v biases, NEOX RoPE) takes the
     // one-submit forward (i#1196): the device stage moves and the per-op

@@ -88,7 +88,7 @@ struct TcpPair {
 
 }  // namespace
 
-TEST_CASE("Poller reports a readable fd, not an idle one", "[poller]") {
+TEST_CASE("Poller reports a readable fd (not an idle one)", "[poller]") {
     Pipe a;
     Pipe b;
     Poller p;
@@ -240,7 +240,7 @@ TEST_CASE("Poller.wait honors the deadline across EINTR retries",
 // end reports readable+hangup, and the read returns 0 (EOF). The three
 // cases after this one are the shapes where the backends DIVERGE, which
 // is why the contract tells callers to trust read()==0, not the flags.
-TEST_CASE("Poller: closed pipe writer -> readable+hangup, read()==0",
+TEST_CASE("Poller: closed pipe writer -> readable+hangup; read()==0",
           "[poller]") {
     int fds[2];
     REQUIRE(::pipe(fds) == 0);
@@ -287,7 +287,7 @@ TEST_CASE("Poller: hangup with bytes still buffered still reads them",
 // one where the flags diverge: kqueue sets hangup (EVFILT_READ reports
 // EV_EOF), epoll does not (a half-close raises only EPOLLIN). What is
 // portable, and all a caller may rely on, is readable=1 with read()==0.
-TEST_CASE("Poller: clean socket FIN -> readable, read()==0 (portable)",
+TEST_CASE("Poller: clean socket FIN -> readable; read()==0 (portable)",
           "[poller]") {
     TcpPair s;
     if (!s.open()) {

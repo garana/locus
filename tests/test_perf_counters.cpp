@@ -16,7 +16,7 @@ using Totals = locus::sys::perf::Totals;
 // misleading zero. On a permitted Linux host a registered thread that
 // touches memory moves the aggregate, and its contribution disappears
 // when it exits.
-TEST_CASE("perf counters: register, read, unregister", "[perf]") {
+TEST_CASE("perf counters: register; read; unregister", "[perf]") {
     if (!available()) {
         // Unavailable: the guard must be a harmless no-op and totals
         // must read zero without crashing.

@@ -39,7 +39,7 @@ std::string model_path() {
 // worker's wake-up window before it re-acquires mu_, returning fast
 // regardless of the bug. wait_progress genuinely blocks -- it waits on
 // progress_cv_ and must re-lock mu_ to see each new token.)
-TEST_CASE("EngineLoop streams progress incrementally, not all-at-once",
+TEST_CASE("EngineLoop streams progress incrementally (not all-at-once)",
           "[e2e][engine_loop]") {
     if (!std::filesystem::exists(model_path())) {
         SKIP("stories260K model not present");

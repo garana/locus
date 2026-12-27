@@ -567,7 +567,8 @@ TEST_CASE("loop connection starts a pipelined body clock after the reply",
     CHECK(k.paths[1] == "/second");
 }
 
-TEST_CASE("loop connection streams a chunked reply, then the next request",
+TEST_CASE("loop connection streams a chunked reply and then the next "
+          "request",
           "[http][loop]") {
     Pair p;
     Wake w;
