@@ -228,8 +228,7 @@ TEST_CASE("vulkan moe_group lists pairs and tiles in expert order",
     }
 }
 
-TEST_CASE("vulkan batched q8_0 matvec covers split and routed and summed "
-          "slots",
+TEST_CASE("vulkan batched q8_0 matvec covers split / routed / summed slots",
           "[vulkan]") {
     if (!VulkanContext::available()) {
         SKIP("no usable Vulkan device / kernels not built");

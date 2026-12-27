@@ -53,7 +53,7 @@ TEST_CASE("unknown symbols use byte fallback then unk", "[tok]") {
     REQUIRE(tok.encode("Y", false) == std::vector<TokenId>{3, 0});
 }
 
-TEST_CASE("decode renders pieces; bytes; and controls", "[tok]") {
+TEST_CASE("decode renders pieces / bytes / controls", "[tok]") {
     SpmTokenizer tok(tiny_vocab());
 
     const TokenId ids[] = {1, 7, 8};  // <s> ▁ab <0x58>

@@ -84,7 +84,7 @@ TEST_CASE("ConfigFile::parse throws on a non-regular path", "[config]") {
     REQUIRE_THROWS_AS(ConfigFile::parse("/"), ConfigFile::Error);
 }
 
-TEST_CASE("ConfigFile pins CRLF; '=' in value; and inline '#'",
+TEST_CASE("ConfigFile pins CRLF / '=' in value / inline '#'",
           "[config]") {
     // A CRLF line: the trailing \r is trimmed, so the int still parses.
     REQUIRE(ConfigFile::parse_string("sessions = 7\r\n").get("sessions") ==

@@ -342,7 +342,7 @@ TEST_CASE("the max-tokens flag sets the output token cap", "[cli]") {
 
 // i#176: these flags used atol + a uint32_t cast, so "-1" wrapped to
 // 4294967295 (no audio cap, a huge KV pool) instead of failing.
-TEST_CASE("numeric flags reject negative and huge and junk values",
+TEST_CASE("numeric flags reject negative / huge / junk values",
           "[cli]") {
     for (const char* flag : {"--ctx", "--concurrent",
                              "--audio-max-tokens"}) {

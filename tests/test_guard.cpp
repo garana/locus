@@ -26,7 +26,7 @@ using locus::server::llama_guard3_prompt;
 using locus::server::parse_guard_verdict;
 using Kind = GuardVerdict::Kind;
 
-TEST_CASE("a guard verdict parses safe and unsafe and anything else",
+TEST_CASE("a guard verdict parses safe / unsafe / anything else",
           "[guard]") {
     CHECK(parse_guard_verdict("safe").kind == Kind::kSafe);
     CHECK(parse_guard_verdict("\n\nsafe\n").kind == Kind::kSafe);

@@ -101,7 +101,7 @@ std::vector<std::byte> quant_rows(TensorType t, std::uint32_t rows,
 
 }  // namespace
 
-TEST_CASE("cuda device rmsnorm and rope and add equal the host ops",
+TEST_CASE("cuda device rmsnorm / rope / add equal the host ops",
           "[cuda][device]") {
     if (!cuda_backend_usable()) {
         SKIP("no usable CUDA device");
