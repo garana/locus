@@ -877,7 +877,9 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
     }
     const bool f16 = kg.f16;
     const bool qblk = kg.qblk;
-    if (qblk && qblk_unsupported(m)) {
+    // Computed once: the qblk branch below checks it on every layer.
+    const bool qblk_bad = qblk && qblk_unsupported(m);
+    if (qblk_bad) {
         // The Q8/Q4 KV store path norms and ropes K inside the store:
         // interleaved pairs only, no per-head norm. Those models keep
         // that combination on the CPU.
@@ -1220,7 +1222,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                 // gate/up buffers -- free until this layer's FFN),
                 // rope K, quantize-store into the byte pool, then
                 // attention decodes the quantized rows in-shader.
-                if (qblk_unsupported(m)) {
+                if (qblk_bad) {
                     // No K / V bias, interleaved K rope, no K norm
                     // here: the guard above must decline such models.
                     throw std::logic_error(
