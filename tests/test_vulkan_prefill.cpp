@@ -174,6 +174,30 @@ std::size_t argmax(const std::vector<float>& v) {
 }
 
 /**
+ * n token ids in [lo, hi], drawn from mt19937(seed) alone. The standard
+ * fixes mt19937's output but not std::uniform_int_distribution's, so
+ * libc++ and libstdc++ would draw different prompts from one seed;
+ * this way every host tests the same tokens.
+ * @param n the prompt length.
+ * @param seed the mt19937 seed.
+ * @param lo the smallest id.
+ * @param hi the largest id.
+ * @returns the prompt.
+ */
+std::vector<locus::tok::TokenId> random_prompt(std::size_t n,
+                                               std::uint32_t seed,
+                                               std::uint32_t lo,
+                                               std::uint32_t hi) {
+    std::mt19937 rng(seed);
+    std::vector<locus::tok::TokenId> p(n);
+    for (auto& t : p) {
+        t = static_cast<locus::tok::TokenId>(
+            lo + static_cast<std::uint32_t>(rng()) % (hi - lo + 1));
+    }
+    return p;
+}
+
+/**
  * Keeps the GPU busy for about ms milliseconds (an f32 matvec over a
  * 64 MB matrix, repeated) before a bench times anything: a GPU idle
  * before the bench runs its first case still clocking up, which made
@@ -741,13 +765,8 @@ TEST_CASE("vulkan batched prefill tracks per-token prefill",
 
             // 150 pseudo-random ids: three chunks of 64 (the last
             // one ragged), so later chunks attend over earlier ones.
-            std::mt19937 rng(47);
-            std::uniform_int_distribution<int> id(
-                100, static_cast<int>(model.hparams().n_vocab) - 100);
-            std::vector<locus::tok::TokenId> prompt(150);
-            for (auto& t : prompt) {
-                t = id(rng);
-            }
+            const auto prompt = random_prompt(
+                150, 47, 100, model.hparams().n_vocab - 100);
             {
                 // A short prompt on freshly reset GPU state: one
                 // tiny chunk splits its matmuls' K (partials in a
@@ -890,11 +909,42 @@ TEST_CASE("vulkan batched prefill reads and writes a quantized KV cache",
         cache.release(seq);
         return logits;
     };
+    // The checks depend on the model (its `fit` in the table below), not
+    // on the score it gets. Give a new model kStrict until someone
+    // measures it.
+    // kStrict: the per-token run on the quantized cache stays close to
+    // F32 (llama-3.2-1b: q8 0.9995 to 0.9999, q4 0.972 on the CPU to
+    // 0.98 on Vulkan; stories260K: q8 0.99995, q4 0.998), and the
+    // batched run lands no more than 0.01 below the per-token run.
+    constexpr double kQ8TokFloor = 0.99;
+    constexpr double kQ4TokFloor = 0.95;
+    constexpr double kBatchSlack = 0.01;
+    // kLossy: the Q8 / Q4 format itself loses much on qwen2.5 (over 14
+    // random 40-token prompts the CPU forward gives q8 0.78 to 0.98,
+    // q4 0.36 to 0.86 against F32). Its scores against F32 depend on
+    // the prompt, so for q8 only check that batched tracks per-token.
+    // Measured batched vs per-token, q8: 0.998 on llvmpipe with this
+    // prompt; 0.995 (llvmpipe), 0.9999 (MoltenVK) and 0.996 (GT 1030)
+    // with older prompts. So a score near 0.985 after a shader change
+    // is a warning sign, though it passes.
+    // q4 has no score floor on purpose; do not add one. Its per-token
+    // score against F32 is about 0.5, so both q4 runs are far from the
+    // truth, and how closely they agree depends on the prompt (0.84
+    // with this prompt, 0.93 and 0.98 with older ones): a floor would
+    // test the prompt. llama's q4 floor (0.95) and stories test the
+    // same q4 shaders. The rerun and finite checks still apply.
+    constexpr double kLossyQ8BatVsTok = 0.98;
+    enum class KvFit { kStrict, kLossy };
+    struct Case {
+        const char* name;
+        bool batched_path;
+        KvFit fit;
+    };
     std::size_t ran = 0;
-    for (const auto& [name, batched_path] :
-         {std::pair{"llama-3.2-1b-q8_0.gguf", true},
-          std::pair{"qwen2.5-0.5b-instruct-q8_0.gguf", true},
-          std::pair{"stories260K.gguf", false}}) {
+    for (const auto& [name, batched_path, fit] :
+         {Case{"llama-3.2-1b-q8_0.gguf", true, KvFit::kStrict},
+          Case{"qwen2.5-0.5b-instruct-q8_0.gguf", true, KvFit::kLossy},
+          Case{"stories260K.gguf", false, KvFit::kStrict}}) {
         const std::string path = test_model(name);
         if (!std::filesystem::exists(path)) {
             continue;
@@ -910,14 +960,9 @@ TEST_CASE("vulkan batched prefill reads and writes a quantized KV cache",
             continue;
         }
         ++ran;
-        std::mt19937 rng(1827);
-        std::uniform_int_distribution<int> id(
-            3, static_cast<int>(model.hparams().n_vocab) - 3);
         // 40 tokens cross a 16-token block twice in each chunk.
-        std::vector<locus::tok::TokenId> prompt(40);
-        for (auto& t : prompt) {
-            t = id(rng);
-        }
+        const auto prompt =
+            random_prompt(40, 1827, 3, model.hparams().n_vocab - 3);
         // The F32 cache's logits: the quantized runs are judged by how
         // close each comes to them. Batched and per-token rows differ in
         // the last bits, and a Q4 / Q8 store can round such rows to
@@ -954,7 +999,17 @@ TEST_CASE("vulkan batched prefill reads and writes a quantized KV cache",
                       << ", batched vs per-token " << cosine(got, want)
                       << ", batched rerun " << cosine(again, got));
             CHECK(again == got);
-            CHECK(bat_ref > tok_ref - 0.01);
+            CHECK(std::isfinite(tok_ref));
+            CHECK(std::isfinite(bat_ref));
+            if (fit == KvFit::kLossy) {
+                if (kv == KvType::kQ8) {
+                    CHECK(cosine(got, want) >= kLossyQ8BatVsTok);
+                }
+            } else {
+                CHECK(tok_ref >=
+                      (kv == KvType::kQ8 ? kQ8TokFloor : kQ4TokFloor));
+                CHECK(bat_ref > tok_ref - kBatchSlack);
+            }
         }
     }
     if (ran == 0) {
@@ -1062,13 +1117,8 @@ TEST_CASE("vulkan f16 prefill staging tracks the f32 prefill",
                              "device; the f16 staging cannot run");
                 continue;
             }
-            std::mt19937 rng(67);
-            std::uniform_int_distribution<int> id(
-                100, static_cast<int>(model.hparams().n_vocab) - 100);
-            std::vector<locus::tok::TokenId> prompt(150);
-            for (auto& t : prompt) {
-                t = id(rng);
-            }
+            const auto prompt = random_prompt(
+                150, 67, 100, model.hparams().n_vocab - 100);
             locus::backend::vulkan_set_prefill_f16(false);
             const auto [f32_l, f32_gen] = prefill_run(model, prompt, 64, 0);
             locus::backend::vulkan_set_prefill_f16(true);
@@ -1121,13 +1171,8 @@ TEST_CASE("vulkan f16 KV cache tracks the f32 cache", "[e2e][vulkan][kv]") {
                 REQUIRE(c16.q_row_bytes() * 2 ==
                         c32.geometry().kv_dim * sizeof(float));
             }
-            std::mt19937 rng(59);
-            std::uniform_int_distribution<int> id(
-                100, static_cast<int>(model.hparams().n_vocab) - 100);
-            std::vector<locus::tok::TokenId> prompt(150);
-            for (auto& t : prompt) {
-                t = id(rng);
-            }
+            const auto prompt = random_prompt(
+                150, 59, 100, model.hparams().n_vocab - 100);
             // Per-token decode: F16 against F32 (precision only).
             const auto [f32_l, f32_gen] =
                 prefill_run(model, prompt, 0, 4, KvType::kF32);

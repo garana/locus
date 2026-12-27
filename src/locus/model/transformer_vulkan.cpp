@@ -723,6 +723,21 @@ void rec_moe_rows(State& s, const model::Hparams& hp,
     }
 }
 
+/**
+ * Tells if the one-token Q8 / Q4 KV branch cannot run the model. That
+ * branch skips the K / V biases, ropes K with interleaved pairs only
+ * and has no K norm.
+ * @param m the model.
+ * @returns true for neox rope, or any layer with a qk norm or a q / k /
+ *     v bias.
+ */
+bool qblk_unsupported(const model::TransformerModel& m) {
+    return m.hparams().rope_neox ||
+           std::ranges::any_of(m.layers(), [](const auto& l) {
+               return l.has_qk_norm() || l.has_qkv_bias();
+           });
+}
+
 }  // namespace vkfwd
 
 bool vulkan_hparams_supported(const model::Hparams& hp) {
@@ -862,10 +877,9 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
     }
     const bool f16 = kg.f16;
     const bool qblk = kg.qblk;
-    if (qblk && (hp.rope_neox ||
-                 std::ranges::any_of(m.layers(), [](const auto& l) {
-                     return l.has_qk_norm() || l.has_qkv_bias();
-                 }))) {
+    // Computed once: the qblk branch below checks it on every layer.
+    const bool qblk_bad = qblk && qblk_unsupported(m);
+    if (qblk_bad) {
         // The Q8/Q4 KV store path norms and ropes K inside the store:
         // interleaved pairs only, no per-head norm. Those models keep
         // that combination on the CPU.
@@ -1208,6 +1222,13 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                 // gate/up buffers -- free until this layer's FFN),
                 // rope K, quantize-store into the byte pool, then
                 // attention decodes the quantized rows in-shader.
+                if (qblk_bad) {
+                    // No K / V bias, interleaved K rope, no K norm
+                    // here: the guard above must decline such models.
+                    throw std::logic_error(
+                        "vulkan_forward_layers: Q8 / Q4 KV branch got a "
+                        "model with neox rope, a qk norm or a qkv bias");
+                }
                 rec_matvec(s, lay.wk, s.xb, s.gate, 0, false);
                 rec_matvec(s, lay.wv, s.xb, s.up, 0, false);
                 // Interleaved pairs whatever rope_neox says, and a rope

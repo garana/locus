@@ -35,7 +35,10 @@ small, vendored dependency set.
   GPU for dense models that fit, prefill through cuBLAS); metal
   (Apple GPUs: #10).
 - **Serving:** continuous batching; a paged KV cache with
-  copy-on-write prefix sharing; f32, f16, q8 or q4 KV.
+  copy-on-write prefix sharing; f32, f16, q8 or q4 KV. A q4, and less
+  so a q8, KV cache is lossy on qwen2.5: over 14 random 40-token
+  prompts, logits cosine against f32 is 0.36 to 0.86 (q4) and 0.78 to
+  0.98 (q8).
 - **API:** `/v1/completions`, `/v1/chat/completions`, `/v1/messages`,
   `/v1/responses` (stateless), `/v1/embeddings`, `/v1/rerank`,
   `/v1/classify`, `/v1/models`, `/metrics`, `/health`,
