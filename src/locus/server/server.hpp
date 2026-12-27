@@ -396,6 +396,18 @@ class OpenAiServer {
                          const http::RequestContext& ctx);
     void handle_responses(const http::Request& req, http::ServerResponse& res,
                           const http::RequestContext& ctx);
+    /** POST /v1/guard (routes_chat.cpp). */
+    void handle_guard(const http::Request& req, http::ServerResponse& res,
+                      const http::RequestContext& ctx);
+    /** GET /health, /v1/models, /v1/models/{id}, /metrics and the GPU
+     * profile route (routes_metrics.cpp). */
+    void handle_health(const http::Request& req, http::ServerResponse& res);
+    void handle_models(const http::Request& req, http::ServerResponse& res);
+    void handle_model_by_id(const http::Request& req,
+                            http::ServerResponse& res);
+    void handle_metrics(const http::Request& req, http::ServerResponse& res);
+    void handle_gpu_profile(const http::Request& req,
+                            http::ServerResponse& res);
     /** Fills the *_headers_ below from the loaded models' GGUFs (called
      * once, from the ctor, after every model is loaded). */
     void build_model_headers();
