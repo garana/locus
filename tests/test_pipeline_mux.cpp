@@ -328,7 +328,7 @@ TEST_CASE("serve_stage_mux serves two concurrent sessions in isolation",
 // session KV corruption, which is the hazard the i#68 downstream pool
 // would introduce without this receive-side seam.
 TEST_CASE("serve_stage_mux reuses a connection after SESSION_END "
-          "(KV-isolated)","[pipeline][mux][e2e]") {
+          "(KV-isolated)", "[pipeline][mux][e2e]") {
     if (!std::filesystem::exists(model_path())) {
         SKIP("model not present; run scripts/tests/fetch-test-model.sh");
     }
@@ -1553,7 +1553,7 @@ TEST_CASE("serve_stage_mux drops a session when a reload empties the pool",
 // `applied`, and the test sends SESSION_END only after the pool is
 // confirmed emptied, so the reset is guaranteed to see an empty pool.
 TEST_CASE("serve_stage_mux: SESSION_END with an emptied pool drops (no "
-          "divide-by-zero)","[pipeline][mux][connect][e2e]") {
+          "divide-by-zero)", "[pipeline][mux][connect][e2e]") {
     if (!std::filesystem::exists(model_path())) {
         SKIP("model not present; run scripts/tests/fetch-test-model.sh");
     }

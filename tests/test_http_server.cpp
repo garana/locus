@@ -204,7 +204,7 @@ TEST_CASE("http server: a parse error answers the suggested status and "
 }
 
 TEST_CASE("http server: an oversized Content-Length is 413'd on the head "
-          "(before the body is read)","[http_server]") {
+          "(before the body is read)", "[http_server]") {
     ServerConfig cfg;
     cfg.limits.max_body_bytes = 8;
     Fixture f(echo_handler, cfg);
@@ -273,7 +273,7 @@ TEST_CASE("http server: a HEAD to a streaming handler sends headers but "
 }
 
 TEST_CASE("http server: an empty chunk write is a no-op (not a premature "
-          "end-of-stream)","[http_server]") {
+          "end-of-stream)", "[http_server]") {
     // encode_chunk("") is byte-identical to the terminator, so an empty
     // write must do nothing; the body after it must still arrive.
     Fixture f([](const Request&, ServerResponse& res) {
