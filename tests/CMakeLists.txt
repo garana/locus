@@ -157,6 +157,7 @@ add_executable(locus_tests
     test_muse_spark.cpp
     test_kolibri1.cpp
     test_qwen2moe_vulkan.cpp
+    test_vulkan_declines.cpp
     test_codec.cpp
     test_snac.cpp
     test_vq16.cpp

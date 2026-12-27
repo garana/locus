@@ -26,46 +26,28 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
         throw std::invalid_argument(
             "vulkan_forward_batch: one embedding entry per token");
     }
-    if (hp.custom_layer && !hp.custom_layer_gpu) {
-        return false;  // muse-spark / deepseek41: their own CPU layer
-    }
+    // The lock comes before the checks (it is recursive), as most of
+    // them read the device state.
     std::lock_guard lk(state_mu());
     State& s = state();
     if (VulkanContext::tracing()) {
         s.ctx.take_traced_kernels();  // only this step's kernels
     }
     const auto n = static_cast<std::uint32_t>(tokens.size());
-    const bool f16 = cache.geometry().kv_type == kv::KvType::kF16;
-    const bool mla = hp.arch == model::Arch::kDeepseek2;
+    // A late decline (a stage's slice) waits for the capacity check
+    // below, which throws first.
+    const Decline dec = batch_decline(s, m, cache, n);
+    if (dec && !dec.late) {
+        if (dec.why == kPoolUnmapped) {
+            check_pool_device(kv_pool_key(cache));
+        }
+        return dec.quiet ? false : batch_declined(dec.why);
+    }
+    const bool mla = mla_model(hp);
     // A Q8 / Q4 pool (i#1827) stores its rows through kv_store_q_b and
     // attends through attn_paged_q, one query token per workgroup row.
-    const bool qblk = cache.quantized() && !f16;
-    if (n == 0 || !vulkan_forward_supported(m)) {
-        return false;
-    }
-    if (qblk && mla) {
-        return batch_declined("quantized KV cache with MLA");
-    }
-    if (qblk && hp.swa_window > 0) {
-        // attn_paged_q attends every position: no sliding window.
-        return batch_declined("quantized KV cache with a sliding window");
-    }
-    if (qblk && cache.q_row_bytes() % 4 != 0) {
-        // Two rows of one block would share a uint word of the pool.
-        return batch_declined("quantized KV row not a multiple of 4 B");
-    }
-    if (qblk && n > s.ctx.max_groups()[1]) {
-        return batch_declined("chunk past the y group limit");
-    }
-    auto pool_it = s.kv_pools.find(
-        cache.quantized() ? static_cast<const void*>(cache.qpool_data())
-                          : static_cast<const void*>(cache.pool_data()));
-    if (pool_it == s.kv_pools.end()) {
-        check_pool_device(cache.quantized()
-                              ? static_cast<const void*>(cache.qpool_data())
-                              : static_cast<const void*>(cache.pool_data()));
-        return batch_declined("KV pool not GPU-mapped");
-    }
+    const bool qblk = qblk_cache(cache);
+    const auto pool_it = s.kv_pools.find(kv_pool_key(cache));
     const auto& geom = cache.geometry();
     const std::uint32_t kv_dim = geom.kv_dim;
     const std::uint32_t rank = hp.kv_lora_rank;
@@ -74,31 +56,11 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
     const std::uint32_t vd = hp.v_head_dim;
     const std::uint32_t qk = nope + rope_d;
     const std::uint32_t kvw = rank + rope_d;  // MLA latent row
-    if (mla && kv_dim != kvw) {
-        return batch_declined("MLA cache row is not rank + rope");
-    }
-    // Routed experts need GPU routing (all experts resident) and an
-    // id-matmul; moe_group, like moe_route, takes up to 512 experts
-    // (gpu_route_ok).
-    for (const auto& lay : m.layers()) {
-        if (!lay.is_moe()) {
-            continue;
-        }
-        if (!gpu_route_ok(s, m, lay)) {
-            return batch_declined("MoE experts routed on the host");
-        }
-        if (matmul_id_kernel(lay.gate_exps.base) == Kernel::kCount_ ||
-            matmul_id_kernel(lay.up_exps.base) == Kernel::kCount_ ||
-            matmul_id_kernel(lay.down_exps.base) == Kernel::kCount_) {
-            return batch_declined("no expert matmul for a weight type");
-        }
-    }
     const std::uint32_t base = seq.n_tokens;
     if (base + n > hp.n_ctx || base + n > cache.capacity(seq)) {
         throw std::invalid_argument("seq capacity not ensured");
     }
-    if (geom.layer_base != 0 || geom.n_layers != hp.n_layers ||
-        m.layer_begin() != 0 || m.layer_end() != hp.n_layers) {
+    if (dec) {
         return false;  // a stage's slice: whole models only here
     }
 

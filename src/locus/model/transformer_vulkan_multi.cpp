@@ -32,80 +32,25 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
     // The layers this call runs (a stage's slice loads only these).
     const auto run =
         std::span(m.layers()).subspan(layer_begin, layer_end - layer_begin);
-    if (run.empty()) {
-        return false;  // nothing to run (and no first layer to read)
-    }
-    // Every weight needs a short-batch kernel: otherwise its projection
-    // is a mostly-padding matmul tile or one matvec per row, and two
-    // vulkan_forward calls (with their fused kernels) are faster.
-    const auto short_ok = [n](const Mat& w) {
-        return small_batch_kernel(w, n) != Kernel::kCount_;
-    };
-    // A lone sequence under the device default (not a set mode) keeps
-    // vulkan_forward on K-quant weights: their short-batch kernels cost
-    // it 9 to 11% on an M2 Pro (#436), against level for Q8_0.
-    const auto kquant = [](const Mat& w) {
-        return w.type == gguf::TensorType::kQ4_K ||
-               w.type == gguf::TensorType::kQ6_K;
-    };
-    if (n == 1 && batch_invariant_state() == 2 &&
-        ((last && kquant(m.output_weight())) ||
-         std::ranges::any_of(run, [&](const auto& l) {
-             return kquant(l.wq) || kquant(l.wk) || kquant(l.wv) ||
-                    kquant(l.wo) || kquant(l.w_gate) || kquant(l.w_up) ||
-                    kquant(l.w_down);
-         }))) {
-        trace_decline("multi", n, "lone K-quant sequence, device default");
-        return false;
-    }
-    if (n == 0 || n > State::kMultiMax || n > kSmallBatch ||
-        cache.quantized() || hp.arch == model::Arch::kDeepseek2 ||
-        hp.custom_layer ||  // kolibri1: single-token forward only
-        !vulkan_forward_supported(m) ||
-        (last && !short_ok(m.output_weight())) ||
-        std::ranges::any_of(run, [&](const auto& l) {
-            if (!short_ok(l.wq) || !short_ok(l.wk) || !short_ok(l.wv) ||
-                !short_ok(l.wo)) {
-                return true;
-            }
-            if (!l.is_moe()) {
-                return !short_ok(l.w_gate) || !short_ok(l.w_up) ||
-                       !short_ok(l.w_down);
-            }
-            // MoE (i#623): the routed experts through rec_moe_routed;
-            // a shared expert through the dense FFN below, ungated
-            // only (qwen2moe's sigmoid-gated one stays per sequence).
-            return hp.n_expert_shared > 0 &&
-                   (l.gate_inp_shexp.rows > 0 || !short_ok(l.gate_shexp) ||
-                    !short_ok(l.up_shexp) || !short_ok(l.down_shexp));
-        })) {
-        trace_decline("multi", n, "batch size, cache or model unsupported");
-        return false;
-    }
+    // The lock comes before the checks (it is recursive), as the MoE
+    // and pool checks read the device state.
     std::lock_guard lk(state_mu());
     State& s = state();
     if (VulkanContext::tracing()) {
         s.ctx.take_traced_kernels();  // only this step's kernels
     }
-    // The routed experts need GPU routing (all experts resident) and an
-    // id-matmul for their weight types, as vulkan_forward_batch's.
-    for (const auto& lay : run) {
-        if (lay.is_moe() &&
-            (!gpu_route_ok(s, m, lay) ||
-             matmul_id_kernel(lay.gate_exps.base) == Kernel::kCount_ ||
-             matmul_id_kernel(lay.up_exps.base) == Kernel::kCount_ ||
-             matmul_id_kernel(lay.down_exps.base) == Kernel::kCount_)) {
-            trace_decline("multi", n, "MoE experts not GPU-routed");
-            return false;
+    if (const Decline dec =
+            multi_decline(s, m, cache, n, layer_begin, layer_end)) {
+        if (dec.why == kPoolUnmapped) {
+            check_pool_device(cache.pool_data());
         }
+        if (!dec.quiet) {
+            trace_decline("multi", n, dec.why);
+        }
+        return false;
     }
-    auto pool_it =
+    const auto pool_it =
         s.kv_pools.find(static_cast<const void*>(cache.pool_data()));
-    if (pool_it == s.kv_pools.end()) {
-        check_pool_device(cache.pool_data());
-        trace_decline("multi", n, "KV pool not GPU-mapped");
-        return false;  // cache pool is not GPU-mapped
-    }
     for (const auto& st : steps) {
         if (st.seq->n_tokens >= hp.n_ctx ||
             st.seq->n_tokens >= cache.capacity(*st.seq)) {
