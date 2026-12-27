@@ -221,6 +221,10 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
         const std::uint32_t push[] = {count, src_off, dst_off};
         s.ctx.dispatch(Kernel::kCopy, bufs, push, (count + 255) / 256);
     };
+    // The FFN rows: gate and up by the short-batch GLU kernel where the
+    // weight types have one, the down weights at width ff.
+    FfnRows ffn_io{bx, bxb, bgate, bup, n};
+    ffn_io.short_glu = true;
 
     s.ctx.begin_batch();
     State::BatchScope batch_scope{s};
@@ -309,56 +313,16 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
 
         norm_rows(lay.ffn_norm, bx, bxb);
         mark(s, metrics::Stage::kNorm);
-        // SwiGLU of width f on the normed rows, added into bx: the dense
-        // FFN, or an MoE layer's shared expert.
-        auto dense_ffn = [&](const Mat& wg0, const Mat& wu0, const Mat& wd0,
-                             std::uint32_t f) {
-            Mat wg = wg0, wu = wu0, wd = wd0;
-            wg.rows = f;
-            wu.rows = f;
-            wd.cols = f;
-            const auto gt = wg.type;
-            if ((gt == gguf::TensorType::kQ8_0 ||
-                 gt == gguf::TensorType::kQ4_K) &&
-                wu.type == gt && n <= kSmallBatch) {
-                // Gate, up and silu_mul in one short-batch dispatch (both
-                // dots as matvec_q8_0_n / matvec_q4_k_n computes one).
-                const VulkanContext::Buffer bufs[] = {
-                    s.upload_w(wg), bxb, bgate, s.upload_w(wu)};
-                const std::uint32_t push[] = {f, E, 0, 0, 0, 0, fbits(1.0f),
-                                              n, E, f, 0, 0, 0};
-                const Kernel k =
-                    gt == gguf::TensorType::kQ4_K
-                        ? (n <= 2   ? Kernel::kMatvecQ4_KN2Glu
-                           : n <= 4 ? Kernel::kMatvecQ4_KN4Glu
-                                    : Kernel::kMatvecQ4_KNGlu)
-                        : q8n_variant(s.ctx, Kernel::kMatvecQ8_0NGlu, n);
-                dispatch_rows(s.ctx, k, bufs, push, f);
-            } else {
-                proj(wg, bxb, E, bgate, 0, f, false);
-                proj(wu, bxb, E, bup, 0, f, false);
-                const VulkanContext::Buffer bufs[] = {bgate, bup, bgate};
-                const std::uint32_t push[] = {n * f};
-                // Capped (silu_mul is grid-stride): a 512-token chunk of
-                // an FFN 14336 wide is 114688 groups (i#1685).
-                s.ctx.dispatch(
-                    Kernel::kSiluMul, bufs, push,
-                    stride_groups(s.ctx, (std::uint64_t{n} * f + 63) / 64));
-            }
-            proj(wd, bgate, f, bx, 0, E, true);
-        };
         if (!lay.is_moe()) {
-            dense_ffn(lay.w_gate, lay.w_up, lay.w_down, ff);
+            rec_ffn_rows(s, hp, ffn_io, lay.w_gate, lay.w_up, lay.w_down, ff,
+                         nullptr);
             mark(s, metrics::Stage::kFfn);
             continue;
         }
         // MoE (i#623): every sequence's row through the routed experts,
-        // then the shared expert.
-        rec_moe_routed(s, hp, lay, n, bx, bxb, bgate, bup);
-        if (hp.n_expert_shared > 0) {
-            dense_ffn(lay.gate_shexp, lay.up_shexp, lay.down_shexp,
-                      shexp_ff(hp));
-        }
+        // then the shared expert (ungated: the checks above decline
+        // qwen2moe's gated one, so shexp_gate is nullptr here).
+        rec_moe_rows(s, hp, lay, ffn_io);
         mark(s, metrics::Stage::kMoe);
     }
     if (!last) {

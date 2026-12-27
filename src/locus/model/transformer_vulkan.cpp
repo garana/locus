@@ -545,6 +545,184 @@ void rec_rope_rows(State& s, bool neox, VulkanContext::Buffer buf,
                    r.heads, n);
 }
 
+void rec_silu_mul(State& s, VulkanContext::Buffer gate,
+                  VulkanContext::Buffer up, std::uint64_t count,
+                  bool capped) {
+    const VulkanContext::Buffer bufs[] = {gate, up, gate};
+    const std::uint32_t push[] = {static_cast<std::uint32_t>(count)};
+    const std::uint64_t groups = (count + 63) / 64;
+    s.ctx.dispatch(Kernel::kSiluMul, bufs, push,
+                   capped ? stride_groups(s.ctx, groups)
+                          : static_cast<std::uint32_t>(groups));
+}
+
+void rec_silu_mul_sg(State& s, VulkanContext::Buffer gate,
+                     VulkanContext::Buffer up, VulkanContext::Buffer logit,
+                     std::uint64_t count, std::uint32_t ff, bool capped) {
+    const VulkanContext::Buffer bufs[] = {gate, up, gate, logit};
+    const std::uint32_t push[] = {static_cast<std::uint32_t>(count), ff};
+    const std::uint64_t groups = (count + 63) / 64;
+    s.ctx.dispatch(Kernel::kSiluMulSg, bufs, push,
+                   capped ? stride_groups(s.ctx, groups)
+                          : static_cast<std::uint32_t>(groups));
+}
+
+/**
+ * Records the copy of count floats from src to dst (copy.comp, one
+ * element an invocation).
+ * @param s The device state.
+ * @param src The source buffer, from offset 0.
+ * @param dst The destination buffer, from offset 0.
+ * @param count The float count.
+ */
+static void rec_copy(State& s, VulkanContext::Buffer src,
+                     VulkanContext::Buffer dst, std::uint32_t count) {
+    const VulkanContext::Buffer bufs[] = {src, dst};
+    const std::uint32_t push[] = {count, 0, 0};
+    // Not capped: copy.comp has no grid stride, so a cap of 65535
+    // groups dropped every element past 16.7 M; dispatch() refuses
+    // such a grid instead (i#1685).
+    s.ctx.dispatch(Kernel::kCopy, bufs, push, (count + 255) / 256);
+}
+
+void rec_save_clear(State& s, VulkanContext::Buffer x,
+                    VulkanContext::Buffer res, VulkanContext::Buffer zeros,
+                    std::uint32_t count) {
+    rec_copy(s, x, res, count);
+    rec_copy(s, zeros, x, count);
+}
+
+const Mat* shexp_gate(const model::TransformerModel::Layer& lay) {
+    return lay.gate_inp_shexp.rows > 0 ? &lay.gate_inp_shexp : nullptr;
+}
+
+ExpertMats expert_mats(const model::TransformerModel::Layer& lay,
+                       std::uint32_t ff) {
+    ExpertMats e{lay.gate_exps.expert(0), lay.up_exps.expert(0),
+                 lay.down_exps.expert(0)};
+    e.g.rows = ff;
+    e.u.rows = ff;
+    e.d.cols = ff;
+    return e;
+}
+
+/**
+ * Records moe_route (one token) or moe_route_b (rows): the push
+ * constants both share, then the batched form's two row strides.
+ * @param s The device state.
+ * @param hp The model's hyperparameters.
+ * @param lay The MoE layer.
+ * @param router The router logits.
+ * @param route The picks.
+ * @param splits The partial-logit planes.
+ * @param n The row count, or 0 for moe_route's one token.
+ */
+static void rec_route(State& s, const model::Hparams& hp,
+                      const model::TransformerModel::Layer& lay,
+                      VulkanContext::Buffer router,
+                      VulkanContext::Buffer route, std::uint32_t splits,
+                      std::uint32_t n) {
+    const bool has_bias = !lay.exp_probs_b.empty();
+    const VulkanContext::Buffer bufs[] = {
+        router,
+        has_bias ? s.upload(lay.exp_probs_b.data(),
+                            lay.exp_probs_b.size() * 4)
+                 : router,
+        route};
+    const std::uint32_t push[] = {
+        hp.n_expert,
+        hp.n_expert_used,
+        hp.gating == model::GatingFunc::kSigmoid ? 1u : 0u,
+        has_bias ? (hp.bias_on_logit ? 2u : 1u) : 0u,
+        hp.n_group,
+        hp.n_group_used,
+        hp.expert_weights_norm ? 1u : 0u,
+        fbits(hp.expert_weights_scale),
+        splits,
+        2 * hp.n_expert,
+        2 * hp.n_expert_used};
+    if (n == 0) {
+        s.ctx.dispatch(Kernel::kMoeRoute, bufs, std::span(push).first(9),
+                       1);
+    } else {
+        s.ctx.dispatch(Kernel::kMoeRouteB, bufs, push, 1, n);
+    }
+}
+
+void rec_moe_route(State& s, const model::Hparams& hp,
+                   const model::TransformerModel::Layer& lay,
+                   VulkanContext::Buffer router, VulkanContext::Buffer route,
+                   std::uint32_t splits) {
+    rec_route(s, hp, lay, router, route, splits, 0);
+}
+
+void rec_moe_route_rows(State& s, const model::Hparams& hp,
+                        const model::TransformerModel::Layer& lay,
+                        VulkanContext::Buffer router,
+                        VulkanContext::Buffer route, std::uint32_t n) {
+    rec_route(s, hp, lay, router, route, 1, n);
+}
+
+void rec_ffn_rows(State& s, const model::Hparams& hp, const FfnRows& io,
+                  const Mat& wg, const Mat& wu, const Mat& wd,
+                  std::uint32_t ff, const Mat* sh_gate) {
+    using C = State::Chunk;
+    const std::uint32_t E = hp.n_embd;
+    const std::uint32_t n = io.n;
+    Mat g2 = wg, u2 = wu, d2 = wd;
+    g2.rows = ff;
+    u2.rows = ff;
+    d2.cols = ff;
+    const auto gt = g2.type;
+    if (io.short_glu &&
+        (gt == gguf::TensorType::kQ8_0 || gt == gguf::TensorType::kQ4_K) &&
+        u2.type == gt && n <= kSmallBatch) {
+        // Gate, up and silu_mul in one short-batch dispatch (both dots
+        // as matvec_q8_0_n / matvec_q4_k_n computes one).
+        const VulkanContext::Buffer bufs[] = {s.upload_w(g2), io.xb,
+                                              io.gate, s.upload_w(u2)};
+        const std::uint32_t push[] = {ff, E, 0, 0, 0, 0, fbits(1.0f),
+                                      n,  E, ff, 0, 0, 0};
+        const Kernel k =
+            gt == gguf::TensorType::kQ4_K
+                ? (n <= 2   ? Kernel::kMatvecQ4_KN2Glu
+                   : n <= 4 ? Kernel::kMatvecQ4_KN4Glu
+                            : Kernel::kMatvecQ4_KNGlu)
+                : q8n_variant(s.ctx, Kernel::kMatvecQ8_0NGlu, n);
+        dispatch_rows(s.ctx, k, bufs, push, ff);
+    } else {
+        const MatmulRows in{n, 0, E, 0, ff};
+        rec_matmul(s, g2, s.upload_w(g2), io.xb, io.gate, in, false);
+        rec_matmul(s, u2, s.upload_w(u2), io.xb, io.up, in, false);
+        if (sh_gate != nullptr) {
+            // One logit per token, in the router buffer (free once
+            // routing is done).
+            const auto blogit = s.chunk_buf(
+                C::kCRouter, std::size_t{n} * 2 * hp.n_expert);
+            rec_matmul(s, *sh_gate, s.upload_w(*sh_gate), io.xb, blogit,
+                       MatmulRows{n, 0, E, 0, 1}, false);
+            rec_silu_mul_sg(s, io.gate, io.up, blogit, std::uint64_t{n} * ff,
+                            ff, true);
+        } else {
+            // Capped (silu_mul is grid-stride): a 512-token chunk of an
+            // FFN 14336 wide is 114688 groups (i#1685).
+            rec_silu_mul(s, io.gate, io.up, std::uint64_t{n} * ff, true);
+        }
+    }
+    rec_matmul(s, d2, s.upload_w(io.down_stored ? wd : d2), io.gate, io.x,
+               MatmulRows{n, 0, ff, 0, E}, true);
+}
+
+void rec_moe_rows(State& s, const model::Hparams& hp,
+                  const model::TransformerModel::Layer& lay,
+                  const FfnRows& io) {
+    rec_moe_routed(s, hp, lay, io.n, io.x, io.xb, io.gate, io.up);
+    if (hp.n_expert_shared > 0) {
+        rec_ffn_rows(s, hp, io, lay.gate_shexp, lay.up_shexp,
+                     lay.down_shexp, shexp_ff(hp), shexp_gate(lay));
+    }
+}
+
 }  // namespace vkfwd
 
 bool vulkan_hparams_supported(const model::Hparams& hp) {
@@ -819,12 +997,6 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
         const std::uint32_t push[] = {hp.n_embd, eps_bits, 0, 0};
         s.ctx.dispatch(Kernel::kRmsNormRes, bufs, push, 1);
     };
-    // n_embd floats from src to dst.
-    auto copy = [&](VulkanContext::Buffer src, VulkanContext::Buffer dst) {
-        const VulkanContext::Buffer bufs[] = {src, dst};
-        const std::uint32_t push[] = {hp.n_embd, 0, 0};
-        s.ctx.dispatch(Kernel::kCopy, bufs, push, (hp.n_embd + 255) / 256);
-    };
     auto swiglu = [&](const Mat& wg, const Mat& wu, const Mat& wd,
                       std::uint32_t ff, float wgt,
                       std::uint64_t off_g, std::uint64_t off_u,
@@ -846,11 +1018,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                        whole_g);
             rec_matvec(s, u2, s.xb, s.up, 0, false, off_u, 0, 1.0f,
                        whole_u);
-            const VulkanContext::Buffer bufs[] = {s.gate, s.up, s.gate,
-                                                  s.router};
-            const std::uint32_t push[] = {ff, ff};
-            s.ctx.dispatch(Kernel::kSiluMulSg, bufs, push,
-                           (ff + 63) / 64);
+            rec_silu_mul_sg(s, s.gate, s.up, s.router, ff, ff, false);
         } else if (wg.type == wu.type &&
                    (wg.type == gguf::TensorType::kQ8_0 ||
                     wg.type == gguf::TensorType::kQ4_K ||
@@ -880,11 +1048,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                        whole_g);
             rec_matvec(s, u2, s.xb, s.up, 0, false, off_u, 0, 1.0f,
                        whole_u);
-            const VulkanContext::Buffer bufs[] = {s.gate, s.up,
-                                                  s.gate};
-            const std::uint32_t push[] = {ff};
-            s.ctx.dispatch(Kernel::kSiluMul, bufs, push,
-                           (ff + 63) / 64);
+            rec_silu_mul(s, s.gate, s.up, ff, false);
         }
         rec_matvec(s, d2, s.gate, s.x, 0, true, off_d, 0, wgt,
                    whole_d);
@@ -1221,8 +1385,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
         // rmsnorm(branch) * post_ffw_norm.
         const bool post_ffw = !lay.post_ffw_norm.empty();
         if (post_ffw) {
-            copy(s.x, s.res);
-            copy(s.zeros, s.x);
+            rec_save_clear(s, s.x, s.res, s.zeros, hp.n_embd);
         }
         if (!lay.is_moe()) {
             swiglu(lay.w_gate, lay.w_up, lay.w_down, hp.n_ff,
@@ -1259,31 +1422,8 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
             } else {
                 rec_matvec(s, gi, s.xb, s.router, 0, false);
             }
-            {
-                const bool has_bias = !lay.exp_probs_b.empty();
-                const VulkanContext::Buffer bufs[] = {
-                    s.router,
-                    has_bias ? s.upload(lay.exp_probs_b.data(),
-                                        lay.exp_probs_b.size() * 4)
-                             : s.router,
-                    s.route};
-                const std::uint32_t push[] = {
-                    hp.n_expert,
-                    k_used,
-                    hp.gating == model::GatingFunc::kSigmoid ? 1u : 0u,
-                    has_bias ? (hp.bias_on_logit ? 2u : 1u) : 0u,
-                    hp.n_group,
-                    hp.n_group_used,
-                    hp.expert_weights_norm ? 1u : 0u,
-                    fbits(hp.expert_weights_scale),
-                    splits};
-                s.ctx.dispatch(Kernel::kMoeRoute, bufs, push, 1);
-            }
-            Mat g = lay.gate_exps.expert(0), u = lay.up_exps.expert(0),
-                d = lay.down_exps.expert(0);
-            g.rows = ff;
-            u.rows = ff;
-            d.cols = ff;
+            rec_moe_route(s, hp, lay, s.router, s.route, splits);
+            const auto [g, u, d] = expert_mats(lay, ff);
             const bool sh = moe_shared_ok(hp, lay, g, d);
             const std::uint32_t n_sh = sh ? hp.n_expert_shared : 0;
             Mat gs = lay.gate_shexp, us = lay.up_shexp,
@@ -1338,11 +1478,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
                              s.xb, s.up, 0, false, 0, 0,
                              lay.up_exps.expert_bytes, 0, ff, k_used,
                              kRouteIds, s.route);
-                const VulkanContext::Buffer bufs[] = {s.gate, s.up,
-                                                      s.gate};
-                const std::uint32_t push[] = {k_used * ff};
-                s.ctx.dispatch(Kernel::kSiluMul, bufs, push,
-                               (k_used * ff + 63) / 64);
+                rec_silu_mul(s, s.gate, s.up, k_used * ff, false);
             }
             if (sh) {
                 // Weighted routed sum plus the shared down row.
@@ -1366,9 +1502,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
             if (hp.n_expert_shared > 0 && !sh) {
                 swiglu(lay.gate_shexp, lay.up_shexp, lay.down_shexp,
                        shexp_ff(hp), 1.0f, 0, 0, 0, nullptr, nullptr,
-                       nullptr,
-                       lay.gate_inp_shexp.rows > 0 ? &lay.gate_inp_shexp
-                                                   : nullptr);
+                       nullptr, shexp_gate(lay));
             }
             mark(s, metrics::Stage::kMoe);
         } else {
@@ -1465,9 +1599,7 @@ bool vulkan_forward_layers(const model::TransformerModel& m,
             if (hp.n_expert_shared > 0) {
                 swiglu(lay.gate_shexp, lay.up_shexp, lay.down_shexp,
                        shexp_ff(hp), 1.0f, 0, 0, 0, nullptr, nullptr,
-                       nullptr,
-                       lay.gate_inp_shexp.rows > 0 ? &lay.gate_inp_shexp
-                                                   : nullptr);
+                       nullptr, shexp_gate(lay));
             }
             mark(s, metrics::Stage::kMoe);
         }
@@ -1554,33 +1686,8 @@ void rec_moe_routed(State& s, const model::Hparams& hp,
     const auto bdown = s.chunk_buf(C::kCDown, std::size_t{n} * k_used * E);
     rec_matmul(s, lay.gate_inp, s.upload_w(lay.gate_inp), bxb, brouter,
                MatmulRows{n, 0, E, 0, 2 * ne}, false);
-    {
-        const bool has_bias = !lay.exp_probs_b.empty();
-        const VulkanContext::Buffer bufs[] = {
-            brouter,
-            has_bias ? s.upload(lay.exp_probs_b.data(),
-                                lay.exp_probs_b.size() * 4)
-                     : brouter,
-            broute};
-        const std::uint32_t push[] = {
-            ne,
-            k_used,
-            hp.gating == model::GatingFunc::kSigmoid ? 1u : 0u,
-            has_bias ? (hp.bias_on_logit ? 2u : 1u) : 0u,
-            hp.n_group,
-            hp.n_group_used,
-            hp.expert_weights_norm ? 1u : 0u,
-            fbits(hp.expert_weights_scale),
-            1u,
-            2 * ne,
-            2 * k_used};
-        s.ctx.dispatch(Kernel::kMoeRouteB, bufs, push, 1, n);
-    }
-    Mat g = lay.gate_exps.expert(0), u = lay.up_exps.expert(0),
-        d = lay.down_exps.expert(0);
-    g.rows = ff;
-    u.rows = ff;
-    d.cols = ff;
+    rec_moe_route_rows(s, hp, lay, brouter, broute, n);
+    const auto [g, u, d] = expert_mats(lay, ff);
     // The pair kernels for these weight types: gate / up with silu_mul,
     // and the weighted down sum (Q8_0; Q4_K; Q6_K down only, i#623).
     using T = gguf::TensorType;
@@ -1632,13 +1739,7 @@ void rec_moe_routed(State& s, const model::Hparams& hp,
                   ff);
     rec_matmul_id(s, u, upload_experts(s, lay.up_exps, ne), bxb, bup, bids, n,
                   k_used, ne, lay.up_exps.expert_bytes, E, k_used, ff);
-    {
-        const std::size_t count = std::size_t{n} * k_used * ff;
-        const VulkanContext::Buffer bufs[] = {bgate, bup, bgate};
-        const std::uint32_t push[] = {static_cast<std::uint32_t>(count)};
-        s.ctx.dispatch(Kernel::kSiluMul, bufs, push,
-                       stride_groups(s.ctx, (count + 63) / 64));
-    }
+    rec_silu_mul(s, bgate, bup, std::uint64_t{n} * k_used * ff, true);
     rec_matmul_id(s, d, upload_experts(s, lay.down_exps, ne), bgate, bdown,
                   bids, n, k_used, ne, lay.down_exps.expert_bytes, ff, 1, E);
     const VulkanContext::Buffer bufs[] = {bdown, broute, bx};
