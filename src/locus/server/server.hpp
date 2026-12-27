@@ -379,6 +379,14 @@ class OpenAiServer {
     /** POST /v1/audio/speech (routes_audio.cpp). */
     void handle_audio(const http::Request& req, http::ServerResponse& res,
                       const http::RequestContext& ctx);
+    /** POST /v1/embeddings, /v1/classify, /v1/rerank (routes_embed.cpp). */
+    void handle_embeddings(const http::Request& req,
+                           http::ServerResponse& res,
+                           const http::RequestContext& ctx);
+    void handle_classify(const http::Request& req, http::ServerResponse& res,
+                         const http::RequestContext& ctx);
+    void handle_rerank(const http::Request& req, http::ServerResponse& res,
+                       const http::RequestContext& ctx);
     /** Fills the *_headers_ below from the loaded models' GGUFs (called
      * once, from the ctor, after every model is loaded). */
     void build_model_headers();
