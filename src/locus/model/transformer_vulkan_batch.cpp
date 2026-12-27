@@ -27,7 +27,9 @@ bool vulkan_forward_batch(const model::TransformerModel& m,
             "vulkan_forward_batch: one embedding entry per token");
     }
     // The lock comes before the checks (it is recursive), as most of
-    // them read the device state.
+    // them read the device state. The state is created here if none
+    // exists yet; every caller runs only with the Vulkan backend
+    // selected, so a usable device is there.
     std::lock_guard lk(state_mu());
     State& s = state();
     if (VulkanContext::tracing()) {

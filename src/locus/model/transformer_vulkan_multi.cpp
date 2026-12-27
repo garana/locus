@@ -29,11 +29,10 @@ bool vulkan_forward_multi_layers(const model::TransformerModel& m,
             "vulkan_forward_multi_layers: layer range outside the "
             "loaded slice");
     }
-    // The layers this call runs (a stage's slice loads only these).
-    const auto run =
-        std::span(m.layers()).subspan(layer_begin, layer_end - layer_begin);
     // The lock comes before the checks (it is recursive), as the MoE
-    // and pool checks read the device state.
+    // and pool checks read the device state. state() below creates the
+    // device state if none exists yet; every caller runs only with the
+    // Vulkan backend selected, so a usable device is there.
     std::lock_guard lk(state_mu());
     State& s = state();
     if (VulkanContext::tracing()) {
