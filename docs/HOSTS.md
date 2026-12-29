@@ -366,7 +366,11 @@ Limits on this card:
 - The weight pool holds about 80% of the free VRAM. A weight it cannot
   hold is copied to the card for each call, on every step. None of
   these fits: the PixArt-XL DiT (2.3 GB in F32), the T5-XXL encoder
-  (8.9 GB) and the cut FLUX.2 dev file (2.3 GB).
+  (8.9 GB) and the cut FLUX.2 dev file (2.3 GB). A full 20B BF16 DiT
+  (about 40 GB) copies about 40 GB each step: at least 5 s on this
+  card's PCIe 2.0 x16 link (8 GB/s peak), at least 10 s on PCIe 3.0 x4
+  (3.9 GB/s). A DiT larger than the RAM is also read from the disk on
+  each step, on either engine.
 - Maxwell has no tensor cores and no fast FP16. From 32 token rows a
   BF16, F16, Q8_0, Q4_K, Q5_K, Q6_K or IQ4_XS linear runs as a
   dequantize to F32 plus a cuBLAS SGEMM (a weight up to 64 M values),

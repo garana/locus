@@ -495,9 +495,11 @@ TEST_CASE("qwen image 21 pipeline matches diffusers on small parts",
 // i#1693: one step at 1024 x 1024 (64 x 64 tokens) after a 64-token text
 // prefix, on the 2-block transformer, per backend; three steps each, the
 // first warms up. QWEN21_BENCH_PX sets another image side (a multiple of
-// 16). The CUDA leg also prints the bytes its weight pool uploaded in
-// each step (i#1869): with LOCUS_GPU_POOL_MB below the DiT's size, the
-// weights that do not fit are copied to the card on every step.
+// 16). The CUDA leg also prints the bytes its weight pool uploaded into
+// its pages in each step (i#1869). With LOCUS_GPU_POOL_MB below the
+// DiT's size, the weights that do not fit are copied to the card on
+// every step; the copies of a weight that gets no page are not in that
+// count.
 TEST_CASE("bench: qwen image 21 step at 1024", "[.][bench][qwen-image-21]") {
     const std::string path = kDir + "models/qwen-image-21-2b-bf16.gguf";
     if (!std::filesystem::exists(path)) {
