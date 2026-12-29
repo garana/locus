@@ -12,10 +12,10 @@ Some choices are automatic:
 - The image, image-edit and video models pick their own engine,
   whatever `--backend` says: the GPU through Vulkan where the Vulkan
   device maps host memory (Apple's unified memory), else CUDA for a
-  DiT the CUDA GEMM takes quantized (#1854), else the CPU (an F32,
-  BF16 or F16 DiT). `LOCUS_IMAGE_ENGINE=cuda`, `vulkan` or `cpu`
-  forces the diffusion models' engine. `locus-server` prints one
-  `engine:` line per kind of request.
+  DiT whose weights the CUDA GEMM takes (quantized, BF16 or F16;
+  #1854, #1869), else the CPU (an F32 DiT). `LOCUS_IMAGE_ENGINE=cuda`,
+  `vulkan` or `cpu` forces the diffusion models' engine.
+  `locus-server` prints one `engine:` line per kind of request.
 - On Apple GPUs, the Metal kernels pick their layout by GPU family
   (the Q6_K matvec, #1060; the decode norm fold, #1082).
 - The Vulkan pipelines are kept in one file per GPU and driver, in
@@ -321,12 +321,18 @@ shares, not the tok/s, across dates.
   on the CPU backend and 0.1 when the picks were uploaded each token
   (`LOCUS_VK_HOST_EXPERTS=0` still does that).
 
-A quantized DiT runs on CUDA by default here, and an F32, BF16 or F16
-one on the CPU (#1854); `LOCUS_IMAGE_ENGINE=cuda` puts every image model
-on the CUDA image ops. There, the FLUX.1, FLUX.2, Qwen-Image (and
-its edits), PixArt and Ideogram 4.6 DiTs run each whole step on the
-GPU with the activations resident (`LOCUS_FLUX_GPU=0`,
-`LOCUS_PIXART_GPU=0` or `LOCUS_QWEN_IMAGE_GPU=0` runs them per op).
+A quantized, BF16 or F16 DiT runs on CUDA by default here, and an F32
+one on the CPU (#1854, #1869); `LOCUS_IMAGE_ENGINE=cuda` puts every
+image model on the CUDA image ops. A DiT larger than the weight pool
+runs on CUDA too: the pool copies the weights it cannot hold on each
+step. The VAE moves with the DiT, and at a few steps it gives most of
+the gain: the Qwen-Image 2.1 VAE decode below takes 503 s on the CPU
+and 133 s on CUDA, against 23 s and 1.4 s for one DiT step. On CUDA,
+the FLUX.1, FLUX.2, Qwen-Image (and its edits), PixArt and Ideogram
+4.6 DiTs run each whole step on the GPU with the activations resident
+(`LOCUS_FLUX_GPU=0` runs FLUX.1, FLUX.2 and Ideogram 4.6 per op;
+`LOCUS_PIXART_GPU=0` and `LOCUS_QWEN_IMAGE_GPU=0` do so for PixArt
+and Qwen-Image).
 Qwen-Image 2.1's DiT runs per op: each linear and attention on the
 GPU, the rest on the CPU. The VAEs run their convolutions on the GPU.
 T5-XXL and CLIP-L run their linears on the GPU and their attention on
@@ -363,7 +369,11 @@ Limits on this card:
 - The weight pool holds about 80% of the free VRAM. A weight it cannot
   hold is copied to the card for each call, on every step. None of
   these fits: the PixArt-XL DiT (2.3 GB in F32), the T5-XXL encoder
-  (8.9 GB) and the cut FLUX.2 dev file (2.3 GB).
+  (8.9 GB) and the cut FLUX.2 dev file (2.3 GB). A full 20B BF16 DiT
+  (about 40 GB) copies about 40 GB each step: at least 5 s on this
+  card's PCIe 2.0 x16 link (8 GB/s peak), at least 10 s on PCIe 3.0 x4
+  (3.9 GB/s). A DiT larger than the RAM is also read from the disk on
+  each step, on either engine.
 - Maxwell has no tensor cores and no fast FP16. From 32 token rows a
   BF16, F16, Q8_0, Q4_K, Q5_K, Q6_K or IQ4_XS linear runs as a
   dequantize to F32 plus a cuBLAS SGEMM (a weight up to 64 M values),

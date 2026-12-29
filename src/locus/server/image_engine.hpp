@@ -127,10 +127,14 @@ inline ImageEnginePick forced_image_engine(const ImageEngineHost& host,
  * The diffusion models' DiT engine: the one `forced` names when set
  * (the operator's LOCUS_IMAGE_ENGINE); else Vulkan when its device
  * imports host memory; else CUDA when a CUDA device is usable and its
- * GEMM takes the DiT's quantized weights (i#1660: on a GT 1030 the
- * Qwen-Image 2.1 q8_0 DiT ran 4.6x faster there; BF16 and F16 stay on
- * the CPU until timed); else the CPU. A discrete Vulkan
- * device is taken only when forced.
+ * GEMM takes the DiT's weights, quantized, BF16 or F16 (i#1660: on a
+ * GT 1030 the Qwen-Image 2.1 q8_0 DiT ran 4.6x faster there; i#1869:
+ * the 2B BF16 DiT at 512 px ran 1.7 s a step against 8.5 s on the CPU,
+ * and 2.1 s when a 256 MiB pool held only part of it); else the CPU.
+ * F32 stays on the CPU: the GEMM does not take it. A DiT larger than
+ * the weight pool still moves: the pool copies the weights it cannot
+ * hold on each step. A discrete Vulkan device is taken only when
+ * forced.
  *
  * @param host What the host has.
  * @param forced LOCUS_IMAGE_ENGINE's value, or null when unset.
@@ -156,19 +160,15 @@ inline ImageEnginePick pick_image_engine(
                     "LOCUS_IMAGE_ENGINE=cuda uses the CUDA device"};
         }
         const std::string type(gguf::tensor_type_name(*dit_type));
-        // The GEMM takes BF16 and F16 (i#1642), but no such DiT is timed
-        // on CUDA yet, and at 2 bytes a weight one may not fit a small
-        // card's pool: only a quantized DiT moves by default.
-        if (*dit_type == gguf::TensorType::kBF16 ||
-            *dit_type == gguf::TensorType::kF16) {
-            return {ImageEngine::kCpu,
-                    "the CPU: a " + type +
-                        " DiT is not timed on CUDA yet; "
-                        "LOCUS_IMAGE_ENGINE=cuda uses the CUDA device"};
-        }
         // Without the GEMM a DiT's linears run the batch kernel, slower
         // than the CPU on a small card (PixArt F32 on a GTX 750 Ti:
-        // 6071 s against 1204 s).
+        // 6071 s against 1204 s). F32 is named here, so a GEMM that
+        // takes it later does not move an F32 DiT before it is timed.
+        if (*dit_type == gguf::TensorType::kF32) {
+            return {ImageEngine::kCpu,
+                    "the CPU: an f32 DiT runs slower on CUDA (i#1642); "
+                    "LOCUS_IMAGE_ENGINE=cuda uses the CUDA device"};
+        }
         if (host.gemm_takes != nullptr && host.gemm_takes(*dit_type)) {
             return {ImageEngine::kCuda,
                     "a CUDA device, whose GEMM takes the DiT's " + type +

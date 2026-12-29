@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <chrono>
@@ -492,13 +494,25 @@ TEST_CASE("qwen image 21 pipeline matches diffusers on small parts",
 
 // i#1693: one step at 1024 x 1024 (64 x 64 tokens) after a 64-token text
 // prefix, on the 2-block transformer, per backend; three steps each, the
-// first warms up.
+// first warms up. QWEN21_BENCH_PX sets another image side (a multiple of
+// 16). The CUDA leg also prints the bytes its weight pool uploaded into
+// its pages in each step (i#1869). With LOCUS_GPU_POOL_MB below the
+// DiT's size, the weights that do not fit are copied to the card on
+// every step; the copies of a weight that gets no page are not in that
+// count.
 TEST_CASE("bench: qwen image 21 step at 1024", "[.][bench][qwen-image-21]") {
     const std::string path = kDir + "models/qwen-image-21-2b-bf16.gguf";
     if (!std::filesystem::exists(path)) {
         SKIP("qwen-image-21-2b-bf16.gguf absent");
     }
-    constexpr std::uint32_t kText = 64, kG = 64;
+    const char* px_env = std::getenv("QWEN21_BENCH_PX");
+    const std::uint32_t px =
+        px_env != nullptr ? static_cast<std::uint32_t>(std::atoi(px_env))
+                          : 1024;
+    REQUIRE(px >= 16);
+    REQUIRE(px % 16 == 0);
+    constexpr std::uint32_t kText = 64;
+    const std::uint32_t kG = px / 16;
     const auto g = locus::gguf::GgufFile::open(path);
     const auto dit = QwenImage21Dit::load(g);
     std::uint32_t s1 = 5, s2 = 6;
@@ -510,15 +524,31 @@ TEST_CASE("bench: qwen image 21 step at 1024", "[.][bench][qwen-image-21]") {
     if (locus::backend::metal::Context::usable()) {
         legs.push_back({"metal", &locus::backend::metal::image_ops()});
     }
+    if (locus::backend::cuda_backend_usable()) {
+        legs.push_back({"cuda", &locus::backend::cuda_image_ops()});
+    }
     for (const auto& [name, op] : legs) {
+        const bool cuda = std::string_view(name) == "cuda";
         auto p = dit.prefill(text, kText, *op);
         for (int rep = 0; rep < 3; ++rep) {
+            const std::uint64_t up0 = locus::backend::cuda_pool_uploaded();
             const auto t0 = std::chrono::steady_clock::now();
             dit.step(p, lat, kG, kG, 0.5f, *op, out);
             const double s = std::chrono::duration<double>(
                                  std::chrono::steady_clock::now() - t0)
                                  .count();
-            WARN(name << ": step " << s << " s");
+            const double up_mb =
+                static_cast<double>(locus::backend::cuda_pool_uploaded() -
+                                    up0) /
+                (1 << 20);
+            if (cuda) {
+                WARN(name << ": step " << s << " s, uploaded " << up_mb
+                          << " MiB, pool budget "
+                          << (locus::backend::cuda_pool_budget() >> 20)
+                          << " MiB");
+            } else {
+                WARN(name << ": step " << s << " s");
+            }
             REQUIRE(std::isfinite(out[0]));
         }
     }
