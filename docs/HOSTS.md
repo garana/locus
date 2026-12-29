@@ -12,10 +12,10 @@ Some choices are automatic:
 - The image, image-edit and video models pick their own engine,
   whatever `--backend` says: the GPU through Vulkan where the Vulkan
   device maps host memory (Apple's unified memory), else CUDA for a
-  DiT the CUDA GEMM takes quantized (#1854), else the CPU (an F32,
-  BF16 or F16 DiT). `LOCUS_IMAGE_ENGINE=cuda`, `vulkan` or `cpu`
-  forces the diffusion models' engine. `locus-server` prints one
-  `engine:` line per kind of request.
+  DiT whose weights the CUDA GEMM takes (quantized, BF16 or F16;
+  #1854, #1869), else the CPU (an F32 DiT). `LOCUS_IMAGE_ENGINE=cuda`,
+  `vulkan` or `cpu` forces the diffusion models' engine.
+  `locus-server` prints one `engine:` line per kind of request.
 - On Apple GPUs, the Metal kernels pick their layout by GPU family
   (the Q6_K matvec, #1060; the decode norm fold, #1082).
 - The Vulkan pipelines are kept in one file per GPU and driver, in
@@ -321,12 +321,15 @@ shares, not the tok/s, across dates.
   on the CPU backend and 0.1 when the picks were uploaded each token
   (`LOCUS_VK_HOST_EXPERTS=0` still does that).
 
-A quantized DiT runs on CUDA by default here, and an F32, BF16 or F16
-one on the CPU (#1854); `LOCUS_IMAGE_ENGINE=cuda` puts every image model
-on the CUDA image ops. There, the FLUX.1, FLUX.2, Qwen-Image (and
-its edits), PixArt and Ideogram 4.6 DiTs run each whole step on the
-GPU with the activations resident (`LOCUS_FLUX_GPU=0`,
-`LOCUS_PIXART_GPU=0` or `LOCUS_QWEN_IMAGE_GPU=0` runs them per op).
+A quantized, BF16 or F16 DiT runs on CUDA by default here, and an F32
+one on the CPU (#1854, #1869); `LOCUS_IMAGE_ENGINE=cuda` puts every
+image model on the CUDA image ops. A DiT larger than the weight pool
+runs on CUDA too: the pool copies the weights it cannot hold on each
+step. On CUDA, the FLUX.1, FLUX.2, Qwen-Image (and its edits), PixArt
+and Ideogram 4.6 DiTs run each whole step on the GPU with the
+activations resident (`LOCUS_FLUX_GPU=0` runs FLUX.1, FLUX.2 and
+Ideogram 4.6 per op; `LOCUS_PIXART_GPU=0` and `LOCUS_QWEN_IMAGE_GPU=0`
+do so for PixArt and Qwen-Image).
 Qwen-Image 2.1's DiT runs per op: each linear and attention on the
 GPU, the rest on the CPU. The VAEs run their convolutions on the GPU.
 T5-XXL and CLIP-L run their linears on the GPU and their attention on
