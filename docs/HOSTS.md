@@ -325,11 +325,14 @@ A quantized, BF16 or F16 DiT runs on CUDA by default here, and an F32
 one on the CPU (#1854, #1869); `LOCUS_IMAGE_ENGINE=cuda` puts every
 image model on the CUDA image ops. A DiT larger than the weight pool
 runs on CUDA too: the pool copies the weights it cannot hold on each
-step. On CUDA, the FLUX.1, FLUX.2, Qwen-Image (and its edits), PixArt
-and Ideogram 4.6 DiTs run each whole step on the GPU with the
-activations resident (`LOCUS_FLUX_GPU=0` runs FLUX.1, FLUX.2 and
-Ideogram 4.6 per op; `LOCUS_PIXART_GPU=0` and `LOCUS_QWEN_IMAGE_GPU=0`
-do so for PixArt and Qwen-Image).
+step. The VAE moves with the DiT, and at a few steps it gives most of
+the gain: the Qwen-Image 2.1 VAE decode below takes 503 s on the CPU
+and 133 s on CUDA, against 23 s and 1.4 s for one DiT step. On CUDA,
+the FLUX.1, FLUX.2, Qwen-Image (and its edits), PixArt and Ideogram
+4.6 DiTs run each whole step on the GPU with the activations resident
+(`LOCUS_FLUX_GPU=0` runs FLUX.1, FLUX.2 and Ideogram 4.6 per op;
+`LOCUS_PIXART_GPU=0` and `LOCUS_QWEN_IMAGE_GPU=0` do so for PixArt
+and Qwen-Image).
 Qwen-Image 2.1's DiT runs per op: each linear and attention on the
 GPU, the rest on the CPU. The VAEs run their convolutions on the GPU.
 T5-XXL and CLIP-L run their linears on the GPU and their attention on
