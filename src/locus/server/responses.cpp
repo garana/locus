@@ -167,6 +167,7 @@ ResponsesRequest parse_responses_request(const json& body) {
                         {role, item_text(item["content"])});
                 }
             } else if (type == "function_call") {
+                out.tool_history = true;
                 const std::string name = flat_name(item);
                 call_names[item.value("call_id", "")] = name;
                 const json& a = item.contains("arguments") &&
@@ -176,6 +177,7 @@ ResponsesRequest parse_responses_request(const json& body) {
                 out.messages.push_back(
                     {"assistant", render_tool_call(name, a)});
             } else if (type == "function_call_output") {
+                out.tool_history = true;
                 const auto it = call_names.find(item.value("call_id", ""));
                 out.messages.push_back(
                     {"user",

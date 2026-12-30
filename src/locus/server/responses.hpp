@@ -35,6 +35,8 @@ struct ResponsesRequest {
     /** `max_output_tokens`, when the request set it. */
     std::optional<std::uint64_t> max_output_tokens;
     bool stream = false;
+    /** The input holds function_call or function_call_output items. */
+    bool tool_history = false;
 };
 
 /**

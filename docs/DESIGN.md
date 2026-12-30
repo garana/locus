@@ -187,7 +187,9 @@ prompt changes at 00:00 UTC (cached prefixes miss once a day), and
 token id: the final channel is the content, the analysis and
 commentary channels are reasoning (`reasoning_content` on the chat
 route; dropped on the Anthropic and Responses routes). Tools are
-refused with this family until harmony's tool format is rendered.
+refused with this family until harmony's tool format is rendered, and
+so are output formats: a grammar mask cannot pass the markers, which
+decode to nothing.
 `locus-server --chat-template NAME` picks a family for a GGUF that
 has no template (older Llama 2 conversions,
 #1152) or whose template reads as another family (a Mistral GGUF with

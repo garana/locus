@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <regex>
 #include <string>
@@ -5642,4 +5643,178 @@ TEST_CASE("harmony chats take a reasoning effort and refuse tools",
                                         {"parameters",
                                          {{"type", "object"}}}}})}}) ==
           400);
+    // Tool history without tools: refused too.
+    CHECK(post("/v1/responses",
+               {{"input",
+                 json::array({{{"type", "function_call"},
+                               {"call_id", "c1"},
+                               {"name", "get_weather"},
+                               {"arguments", "{}"}},
+                              {{"type", "function_call_output"},
+                               {"call_id", "c1"},
+                               {"output", "sunny"}}})},
+                {"max_output_tokens", 2}}) == 400);
+    // An output format: the grammar mask would block the harmony
+    // markers, so the reply could never open its final channel.
+    const json fmt{{"type", "json_object"}};
+    CHECK(post("/v1/chat/completions", {{"messages", msgs},
+                                        {"max_tokens", 2},
+                                        {"response_format", fmt}}) == 400);
+    CHECK(post("/v1/messages",
+               {{"messages", msgs},
+                {"max_tokens", 2},
+                {"output_config",
+                 {{"format",
+                   {{"type", "json_schema"},
+                    {"schema", {{"type", "object"}}}}}}}}) == 400);
+    CHECK(post("/v1/responses", {{"input", "Hi"},
+                                 {"max_output_tokens", 2},
+                                 {"text", {{"format", fmt}}}}) == 400);
+}
+
+namespace {
+
+/** The fixture's SPM tokenizer with chosen ids as harmony's control
+ *  markers (decoded to nothing) and chosen ids decoded as other text;
+ *  in ids mode every other token decodes as "<id>,". */
+class MarkerTok final : public locus::tok::Tokenizer {
+  public:
+    explicit MarkerTok(const locus::tok::Tokenizer& base) : base_(base) {}
+    std::map<std::string, locus::tok::TokenId> markers;
+    std::map<locus::tok::TokenId, std::string> text;
+    bool ids_mode = false;
+
+    std::vector<locus::tok::TokenId> encode(std::string_view s,
+                                            bool add_bos) const override {
+        const auto it = markers.find(std::string(s));
+        if (it != markers.end() && !add_bos) return {it->second};
+        return base_.encode(s, add_bos);
+    }
+    std::vector<locus::tok::TokenId> encode_literal(
+        std::string_view s, bool add_bos,
+        std::span<const locus::tok::TextRange> literal,
+        bool user_defined) const override {
+        return base_.encode_literal(s, add_bos, literal, user_defined);
+    }
+    std::string decode(
+        std::span<const locus::tok::TokenId> ids) const override {
+        std::string out;
+        for (const locus::tok::TokenId id : ids) {
+            bool marker = false;
+            for (const auto& [name, m] : markers) marker |= m == id;
+            if (marker) continue;
+            if (ids_mode) {
+                out += std::to_string(id) + ",";
+            } else if (const auto t = text.find(id); t != text.end()) {
+                out += t->second;
+            } else {
+                out += base_.decode({&id, 1});
+            }
+        }
+        return out;
+    }
+    std::string_view piece(locus::tok::TokenId id) const override {
+        return base_.piece(id);
+    }
+    std::size_t vocab_size() const override { return base_.vocab_size(); }
+    locus::tok::TokenId bos_id() const override { return base_.bos_id(); }
+    locus::tok::TokenId eos_id() const override { return base_.eos_id(); }
+
+  private:
+    const locus::tok::Tokenizer& base_;
+};
+
+}  // namespace
+
+// i#1901: the chat routes split a harmony reply by token id. The fixture
+// model cannot be told to write markers, so its greedy reply is read as
+// ids first; then three of those ids become <|channel|>, a channel name
+// and <|message|>, and the rest of the same reply is the message text.
+TEST_CASE("harmony replies split into content and reasoning on the routes",
+          "[server][e2e][harmony]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto spm = locus::tok::SpmTokenizer::from_gguf(g);
+    locus::server::OpenAiServer::Options opt;
+    opt.chat_template = locus::chat::ChatTemplate(
+        locus::chat::ChatTemplate::Family::kHarmony);
+    const json req{{"messages", json::array({{{"role", "user"},
+                                              {"content", "Once upon"}}})},
+                   {"max_tokens", 8},
+                   {"temperature", 0},
+                   {"seed", 1}};
+    const auto chat = [&](const MarkerTok& tok, json body) {
+        TestServer ts(model, tok, opt);
+        httplib::Client client("127.0.0.1", ts.port);
+        auto res = client.Post("/v1/chat/completions", body.dump(),
+                               "application/json");
+        REQUIRE(res);
+        INFO(res->body.substr(0, 300));
+        REQUIRE(res->status == 200);
+        return res->body;
+    };
+
+    // 1. The reply as ids (no markers: the reply is not split).
+    MarkerTok ids_tok(spm);
+    ids_tok.ids_mode = true;
+    const std::string listed =
+        json::parse(chat(ids_tok, req))["choices"][0]["message"]["content"];
+    std::vector<locus::tok::TokenId> ids;
+    for (std::size_t at = 0; at < listed.size();) {
+        const std::size_t comma = listed.find(',', at);
+        ids.push_back(std::stoi(listed.substr(at, comma - at)));
+        at = comma + 1;
+    }
+    REQUIRE(ids.size() >= 5);
+    // ids[0] and ids[2] stand for <|channel|> and <|message|>; they must
+    // not come back later in the reply.
+    const auto later = [&](locus::tok::TokenId id, std::size_t from) {
+        return std::find(ids.begin() + from, ids.end(), id) != ids.end();
+    };
+    if (later(ids[0], 1) || later(ids[2], 3) || ids[1] == ids[2]) {
+        SKIP("the fixture's greedy reply repeats a token");
+    }
+    MarkerTok tok(spm);
+    tok.markers = {{"<|channel|>", ids[0]}, {"<|message|>", ids[2]}};
+    // The other markers on ids the reply does not hold.
+    locus::tok::TokenId free_id = 100;
+    for (const char* m : {"<|start|>", "<|end|>", "<|return|>", "<|call|>"}) {
+        while (later(free_id, 0)) ++free_id;
+        tok.markers[m] = free_id++;
+    }
+    const std::string body_text = spm.decode(
+        std::span<const locus::tok::TokenId>(ids).subspan(3));
+    REQUIRE_FALSE(body_text.empty());
+
+    // 2. Channel "final": the message text is the content.
+    tok.text = {{ids[1], "final"}};
+    const json fin = json::parse(chat(tok, req))["choices"][0]["message"];
+    CHECK(fin["content"] == body_text);
+    CHECK_FALSE(fin.contains("reasoning_content"));
+
+    // 3. Channel "analysis": the same text is reasoning, and no content.
+    tok.text = {{ids[1], "analysis"}};
+    const json ana = json::parse(chat(tok, req))["choices"][0]["message"];
+    CHECK(ana["content"] == "");
+    CHECK(ana["reasoning_content"] == body_text);
+
+    // 4. Streamed: the deltas carry the same split.
+    json sreq = req;
+    sreq["stream"] = true;
+    std::string content, reasoning;
+    const std::string sse = chat(tok, sreq);
+    for (std::size_t at = 0;
+         (at = sse.find("data: {", at)) != std::string::npos;) {
+        const std::size_t end = sse.find("\n\n", at);
+        const json c = json::parse(sse.substr(at + 6, end - at - 6));
+        const json& d = c["choices"][0].value("delta", json::object());
+        content += d.value("content", "");
+        reasoning += d.value("reasoning_content", "");
+        at = end;
+    }
+    CHECK(content.empty());
+    CHECK(reasoning == body_text);
 }

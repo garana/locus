@@ -590,6 +590,14 @@ class OpenAiServer {
      */
     std::string reply_text(std::span<const tok::TokenId> ids,
                            std::string* reasoning = nullptr) const;
+    /**
+     * Refuses an output grammar under the harmony template: the mask
+     * would block harmony's control tokens, so the reply could never
+     * open its final channel.
+     *
+     * @throws std::invalid_argument when chats are harmony and g is set.
+     */
+    void refuse_harmony_grammar(const OutputGrammar& g) const;
     /** @returns Whether chats render with the harmony template. */
     bool harmony_chat() const {
         return opt_.chat_template.family() ==

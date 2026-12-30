@@ -55,6 +55,14 @@ chat::RenderOptions OpenAiServer::harmony_render_options(
     return o;
 }
 
+void OpenAiServer::refuse_harmony_grammar(const OutputGrammar& g) const {
+    if (harmony_chat() && g) {
+        throw std::invalid_argument(
+            "an output format (response_format, text.format) is not "
+            "supported with the harmony chat format yet");
+    }
+}
+
 std::string OpenAiServer::reply_text(std::span<const tok::TokenId> ids,
                                      std::string* reasoning) const {
     if (!harmony_) {
@@ -137,6 +145,7 @@ void OpenAiServer::handle_completions(const http::Request& req,
         stream = body.value("stream", false);
         if (!vision) {
             grammar = output_grammar(body, req.body);
+            refuse_harmony_grammar(grammar);
         }
         lp = read_logprobs(body, chat);
         // In the try: a number past the float range is a 400.
@@ -513,8 +522,9 @@ void OpenAiServer::handle_messages(const http::Request& req,
             vision_ || qwen_vision_ ? ImageParts::kDecode
                                     : ImageParts::kRefuse);
         if (!vision) {
-            constraint =
-                output_constraint(output_grammar(body, req.body));
+            OutputGrammar grammar = output_grammar(body, req.body);
+            refuse_harmony_grammar(grammar);
+            constraint = output_constraint(std::move(grammar));
             bool tool_history = false;
             auto msgs = parse_anthropic_messages(body, &tool_history);
             guard_turns = msgs;
@@ -883,13 +893,14 @@ void OpenAiServer::handle_responses(const http::Request& req,
     try {
         body = http::parse_json(req.body);
         rq = parse_responses_request(body);
-        if (harmony_chat() && !rq.tools.empty()) {
+        if (harmony_chat() && (!rq.tools.empty() || rq.tool_history)) {
             throw std::invalid_argument(
                 "tools are not supported with the harmony chat "
                 "format yet");
         }
         render_opt = harmony_render_options(body);
         grammar = output_grammar(body, req.body);
+        refuse_harmony_grammar(grammar);
         // In the try: a number past the float range is a 400.
         std::tie(sampling, seed) = parse_sampling(body);
     } catch (const std::exception& e) {
