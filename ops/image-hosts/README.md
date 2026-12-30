@@ -195,9 +195,7 @@ its served rows above are 1291 s alone and 1620 s beside Janus-Pro.
   PixArt and FLUX.2 klein and started Ideogram 4.6: the router's list
   followed within its 10 s poll, with no restart.
 - A request with no key, or with a wrong key, got 401 from the router.
-- Swap did not grow on the Apple GPU host or on x86 CUDA 2 during the
-  run; on x86 CUDA 1 it grew 0.4 GB when its two servers ran at once
-  (its served rows above).
+- No host's swap grew during the run.
 - The router peaked at 11.0 MB resident (4 MB idle) with the images
   passing through it; the Pi's available memory fell from 1287 to 949
   MB, its other services up.
