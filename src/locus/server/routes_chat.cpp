@@ -58,8 +58,9 @@ chat::RenderOptions OpenAiServer::harmony_render_options(
 void OpenAiServer::refuse_harmony_grammar(const OutputGrammar& g) const {
     if (harmony_chat() && g) {
         throw std::invalid_argument(
-            "an output format (response_format, text.format) is not "
-            "supported with the harmony chat format yet");
+            "an output format (response_format, text.format, "
+            "output_config.format or output_format) is not supported "
+            "with the harmony chat format yet");
     }
 }
 
@@ -145,7 +146,9 @@ void OpenAiServer::handle_completions(const http::Request& req,
         stream = body.value("stream", false);
         if (!vision) {
             grammar = output_grammar(body, req.body);
-            refuse_harmony_grammar(grammar);
+            // A raw prompt may open the final channel itself, so only a
+            // chat is refused.
+            if (chat) refuse_harmony_grammar(grammar);
         }
         lp = read_logprobs(body, chat);
         // In the try: a number past the float range is a 400.

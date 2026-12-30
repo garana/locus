@@ -5670,6 +5670,11 @@ TEST_CASE("harmony chats take a reasoning effort and refuse tools",
     CHECK(post("/v1/responses", {{"input", "Hi"},
                                  {"max_output_tokens", 2},
                                  {"text", {{"format", fmt}}}}) == 400);
+    // A raw prompt may open the final channel itself: it keeps its
+    // output format.
+    CHECK(post("/v1/completions", {{"prompt", "Hi"},
+                                   {"max_tokens", 2},
+                                   {"response_format", fmt}}) == 200);
 }
 
 namespace {

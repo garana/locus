@@ -86,6 +86,39 @@ TEST_CASE("concurrent streams match single-sequence output",
     REQUIRE(engine.free_blocks() == engine.total_blocks());
 }
 
+TEST_CASE("a request ends at Config::stop as at EOS", "[engine][e2e]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    const auto prompt = tok.encode("Once upon a time", true);
+    const auto full = reference_generate(model, tok, prompt, 24);
+    REQUIRE(full.size() > 6);
+    // The stop token's first place in the greedy reply: the reply ends
+    // there, with it.
+    const locus::tok::TokenId stop = full[5];
+    std::size_t first = 0;
+    while (full[first] != stop) ++first;
+    const std::vector<locus::tok::TokenId> want(full.begin(),
+                                                full.begin() + first + 1);
+    // The plain step and the speculative verify both stop there.
+    for (const bool spec : {false, true}) {
+        INFO("speculative: " << spec);
+        Engine::Config cfg;
+        cfg.stop = stop;
+        cfg.speculative = spec;
+        Engine engine(model, tok.eos_id(), cfg);
+        const auto id = engine.submit(prompt, 24);
+        engine.run_to_completion();
+        const auto* r = engine.get(id);
+        REQUIRE(r != nullptr);
+        CHECK(r->status == Status::kDone);
+        CHECK(r->generated == want);
+    }
+}
+
 TEST_CASE("batched prefill matches per-token prefill (engine)",
           "[engine][e2e]") {
     if (!std::filesystem::exists(model_path())) {

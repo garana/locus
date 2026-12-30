@@ -1100,7 +1100,8 @@ bool Engine::spec_decode_step(Request& r) {
             ++acc;
             ++spec_accepted_;
         }
-        if (t == eos_ || r.generated.size() >= r.max_new_tokens) {
+        if (t == eos_ || t == cfg_.stop ||
+            r.generated.size() >= r.max_new_tokens) {
             terminal = true;
             break;
         }
@@ -1176,7 +1177,7 @@ void Engine::sample_from(Request& r, std::span<float> logits) {
     if (on_token) {
         on_token(r, next);
     }
-    if (next == eos_ ||
+    if (next == eos_ || next == cfg_.stop ||
         r.generated.size() >= r.max_new_tokens) {
         finish(r, Status::kDone);
     }

@@ -213,11 +213,12 @@ GraniteGuardianVersion granite_guardian_version(std::string_view tmpl);
 /**
  * A generating guard's format (i#1106): its --guard kind, how a request
  * becomes its prompt, how its reply becomes a verdict, and the marker
- * that ends its reply. Llama Guard 3, Qwen3Guard-Gen and Granite
- * Guardian.
+ * that ends its reply. Llama Guard 3, Qwen3Guard-Gen, Granite Guardian
+ * and gpt-oss-safeguard.
  */
 struct GuardFormat {
-    /** "llama-guard", "qwen3-guard" or "granite-guardian". */
+    /** "llama-guard", "qwen3-guard", "granite-guardian" or
+     *  "gpt-oss-safeguard". */
     std::string_view kind;
     std::function<chat::ChatTemplate::Prompt(std::span<const chat::Message>)>
         prompt;
@@ -227,6 +228,12 @@ struct GuardFormat {
     /** The end-of-turn marker the reply stops at besides EOS, when the
      *  vocabulary holds it as one token. */
     std::string_view eot;
+    /** harmony replies (gpt-oss): parse() gets only the final channel's
+     *  text, and a reply that opens no final channel fails closed. */
+    bool harmony = false;
+    /** The most tokens a reply may take; a reply cut there fails
+     *  closed. */
+    std::uint32_t max_reply = 64;
 };
 
 /** @returns Llama Guard 3's format (its 1B taxonomy, S1 to S13). */
@@ -244,6 +251,47 @@ const GuardFormat& qwen3_guard_format();
  */
 GuardFormat granite_guardian_format(GraniteGuardianVersion version,
                                     std::string risk);
+
+/**
+ * The gpt-oss-safeguard prompt (i#1901), as OpenAI's guide for the model
+ * sets it: the operator's policy as the system message (the harmony
+ * template's developer "# Instructions" block) and the conversation to
+ * judge as the user message. A one-turn request gives its text; a longer
+ * one gives its user and assistant turns as "User: " / "Assistant: "
+ * paragraphs (system turns are the chat operator's, so they are left
+ * out). Encode it without BOS and with encode_literal over `content`.
+ *
+ * @param turns The chat request's messages.
+ * @param policy The policy text, which also states the output format.
+ * @param opt The reasoning effort and the date line.
+ * @returns The prompt text and the byte ranges copied from messages.
+ */
+chat::ChatTemplate::Prompt safeguard_prompt(
+    std::span<const chat::Message> turns, std::string_view policy,
+    const chat::RenderOptions& opt);
+
+/**
+ * Parses gpt-oss-safeguard's final-channel text: "0" (no violation) or
+ * "1" (a violation), or a JSON object whose "violation" is the number 0
+ * or 1, with only these other keys: "policy_category" (a string or
+ * null, which becomes the verdict's one category), "rule_ids",
+ * "confidence" and "rationale". A violation is kUnsafe with rejects_any.
+ * Whitespace around the text is ignored.
+ *
+ * @param reply The final channel's text.
+ * @returns The verdict; kMalformed for any other text.
+ */
+GuardVerdict parse_safeguard_verdict(std::string_view reply);
+
+/**
+ * @param policy The policy text (kept out of logs and metrics).
+ * @param opt The reasoning effort and the date line of the prompt.
+ * @returns gpt-oss-safeguard's format: safeguard_prompt and
+ *     parse_safeguard_verdict, harmony replies, stopping at <|return|>
+ *     (EOS) or <|call|>, up to 2048 reply tokens (its reasoning comes
+ *     first).
+ */
+GuardFormat safeguard_format(std::string policy, chat::RenderOptions opt);
 
 /**
  * The text of a guard's reply up to its first `eos` or `eot` token.
@@ -341,11 +389,10 @@ class Guard {
 };
 
 /**
- * A generating guard (kinds "llama-guard", "qwen3-guard" and
- * "granite-guardian", by its GuardFormat): builds its prompt from a
- * request's turns, runs the model
- * greedily for a few tokens and parses its written verdict. One check
- * runs at a time.
+ * A generating guard (kinds "llama-guard", "qwen3-guard",
+ * "granite-guardian" and "gpt-oss-safeguard", by its GuardFormat):
+ * builds its prompt from a request's turns, runs the model greedily and
+ * parses its written verdict. One check runs at a time.
  */
 class LlamaGuard final : public Guard {
   public:
@@ -474,8 +521,9 @@ inline constexpr std::size_t kGuardMaxWindows = 64;
 
 /** One --guard flag: which guard to load and how it rejects. */
 struct GuardSpec {
-    /** "llama-guard", "qwen3-guard", "granite-guardian", "prompt-guard",
-     *  "classifier" or "linear-head". */
+    /** "llama-guard", "qwen3-guard", "granite-guardian",
+     *  "gpt-oss-safeguard", "prompt-guard", "classifier" or
+     *  "linear-head". */
     std::string kind;
     std::string model;  ///< the GGUF path
     /** /metrics and error-body name; default: the GGUF's file name
@@ -503,6 +551,12 @@ struct GuardSpec {
     /** risk= (kind=granite-guardian only): the risk it judges, one of
      *  granite_guardian_risks(). */
     std::string risk = "harm";
+    /** policy= (kind=gpt-oss-safeguard only, and needed there): the
+     *  file whose text is the policy prompt. */
+    std::string policy;
+    /** reasoning= (kind=gpt-oss-safeguard only): low, medium or high;
+     *  low by default (a check runs before every chat request). */
+    std::string reasoning = "low";
 };
 
 /**
@@ -518,6 +572,9 @@ struct GuardSpec {
  * controversial=reject|allow (default reject), which no other kind takes.
  * kind=granite-guardian takes risk= (default harm; one of
  * granite_guardian_risks()) and no labels=; no other kind takes risk=.
+ * kind=gpt-oss-safeguard needs policy= (a file holding the policy
+ * prompt) and takes reasoning=low|medium|high (default low); it takes
+ * no labels (a violation rejects), and no other kind takes those keys.
  *
  * @param text The flag's value, e.g.
  *     "kind=llama-guard,model=/m/lg.gguf,labels=S1:S9".
@@ -527,8 +584,10 @@ struct GuardSpec {
  *     labels, a threshold on a generating kind, a threshold that is not
  *     a number in (0, 1], embedding= missing on linear-head or given to
  *     another kind, controversial= on another kind than qwen3-guard or
- *     with a value other than reject and allow, or a qwen3-guard label
- *     outside its nine categories.
+ *     with a value other than reject and allow, a qwen3-guard label
+ *     outside its nine categories, policy= missing on gpt-oss-safeguard
+ *     or given to another kind, labels= on gpt-oss-safeguard, or
+ *     reasoning= with another value or on another kind.
  */
 GuardSpec parse_guard_spec(std::string_view text);
 
