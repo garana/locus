@@ -1998,8 +1998,17 @@ void matvec_avx2_q8k(const Mat& w, std::span<const float> x,
 }
 
 bool q8k_batch_size_avx2(const Mat& w, std::uint32_t n, QuantBatch& b) {
+    if (block32_type(w)) {
+        // Q8_0 activations per token, as the sse4 block-32 layout; sized
+        // here, as sse4 has no MXFP4 path.
+        b.n = n;
+        b.d.resize(std::size_t{w.cols} / 32 * n);
+        b.qs.resize(std::size_t{w.cols} * n);
+        b.bsums.clear();
+        b.q6off.clear();
+        return true;
+    }
     if (!k_type(w)) {
-        // Block-32 types read the sse4 layout as it is.
         return sse4k::q8k_batch_size_sse4(w, n, b);
     }
     const std::size_t nb = w.cols / 256;
@@ -2014,6 +2023,15 @@ bool q8k_batch_size_avx2(const Mat& w, std::uint32_t n, QuantBatch& b) {
 void q8k_batch_quantize_avx2(const Mat& w, std::span<const float> x_batch,
                              std::uint32_t t0, std::uint32_t t1,
                              QuantBatch& b) {
+    if (block32_type(w)) {
+        const std::size_t nb = w.cols / 32;
+        for (std::uint32_t t = t0; t < t1; ++t) {
+            quantize_activation_q8_0(x_batch.subspan(t * w.cols, w.cols),
+                                     b.d.data() + t * nb,
+                                     b.qs.data() + t * w.cols);
+        }
+        return;
+    }
     if (!k_type(w)) {
         sse4k::q8k_batch_quantize_sse4(w, x_batch, t0, t1, b);
         return;
@@ -2071,7 +2089,19 @@ void matvec_batch_avx2_q8k(const Mat& w, std::span<const float> x_batch,
         return;
     }
     thread_local QuantBatch b;
-    q8k_batch_size_avx2(w, n, b);
+    if (!q8k_batch_size_avx2(w, n, b)) {
+        // Not sized: n per-token calls, scattered row-major, so b is
+        // never read in a layout another type left in it.
+        thread_local std::vector<float> tmp;
+        tmp.resize(w.rows);
+        for (std::uint32_t t = 0; t < n; ++t) {
+            matvec_avx2_q8k(w, x_batch.subspan(t * w.cols, w.cols), tmp);
+            for (std::uint32_t r = 0; r < w.rows; ++r) {
+                out_batch[std::size_t{r} * n + t] = tmp[r];
+            }
+        }
+        return;
+    }
     q8k_batch_quantize_avx2(w, x_batch, 0, n, b);
     matvec_q8k_batch_pre_avx2(w, b, out_batch, n);
 }
