@@ -393,6 +393,40 @@ Limits on this card:
   in the tests only. HiDream-O1 runs on the text model's backend.
   LTX-Video and the image classifiers have no CUDA path.
 
+## Intel Core i5-7400 with an NVIDIA GT 1030
+
+Measured on an Intel Core i5-7400 (Kaby Lake, 4 cores, AVX2 and FMA:
+the `avx2` backend), 32 GB RAM without ECC, and a GT 1030 (2 GB,
+compute capability 6.1; driver 580.178.04, CUDA 12.4); Ubuntu 26.04,
+GCC 13.
+
+Qwen-Image 2.1 with a remote text encoder (#1626): the full text GGUF
+(qwen3vl in BF16, 17.6 GB: the language model and the vision tower) in
+a `locus-text-encoder` on the same host, the tower on the CPU
+(`avx2`), over loopback, page cache warm, the miner stopped (i#1824).
+The case `bench: qwen image 21 remote encoder` times each call from
+the client; the encoder logs the same times within 0.1 s:
+
+| request                            | rows  | bytes sent | bytes back | time           |
+|------------------------------------|-------|------------|------------|----------------|
+| one prompt (22 words)              | 31    | 116 B      | 0.5 MB     | 5.6 to 6.7 s   |
+| edit, 10 references at 512 x 512   | 2652  | 7.9 MB     | 43.5 MB    | 572 to 582 s   |
+| edit, 10 references at 1024 x 1024 | 10332 | 31.5 MB    | 169 MB     | 2947 s (1 run) |
+
+An edit's encode runs the vision tower on each reference, then the
+language model on the prompt and the image rows; the tower is not timed
+apart. Each row comes back as 4096 F32 values (16 KiB). Over a network,
+add the bytes sent and back at the link's speed: about 1.6 s at 1 Gb/s
+for the 1024 edit. The encoder peaked at 20.6 GiB resident; the host's
+available memory fell to 22.7 GiB, and swap use grew by 1.3 GiB during
+the run.
+
+A whole edit with ten 1024 x 1024 references does not fit this host:
+the DiT keeps its prefix's keys and values in F32 (2 x 32 blocks x 4096
+x 4 B, 1 MiB a token), and those references make 40960 latent tokens
+plus the encoder's 10332 rows, about 50 GiB. At 512 x 512 they make
+10240 plus 2652, about 12.6 GiB.
+
 ## Raspberry Pi 5
 
 Match rule: arm64 with dotprod, no i8mm; a V3D 7.x GPU (Mesa V3DV).
