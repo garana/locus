@@ -161,6 +161,19 @@ edits and FLUX.2, Qwen-Image 2.1 or Ideogram 4.6 loaded (and no
 Qwen-Image-Edit or Kontext), an edit that names no model gets a 400
 that lists the names to send.
 
+`/v1/models` lists the image (and video) model after the language
+model, under its family name: `pixart`, `flux`, `flux-kontext`,
+`flux2-klein`, `flux2-dev`, `qwen-image`, `qwen-image-edit`,
+`qwen-image-2.1`, `ideogram-4.6`, `janus-pro`, `hidream-o1`,
+`ltx-video`; `--image-model-name NAME` replaces the image one (for
+example `qwen-image-2.1-turbo`), and the server prints the ids at
+start. `locus-router` sends a request to the instances that list its
+`model`, so behind a router a client sends, for an image request, the
+image model's id (not the language model's, also listed). A model
+that no instance lists still goes to any instance of the kind (the
+router logs the first such name), and a lone server takes any name as
+above, so a typo in `model` can reach another model's server.
+
 | Model        | Server flag                   | Image               | Extra fields (defaults)                                                                                                   |
 |--------------|-------------------------------|---------------------|---------------------------------------------------------------------------------------------------------------------------|
 | Janus-Pro-1B | `--image-decoder <vq16.gguf>` | 384x384             | `cfg` (5), `temperature` (1; 0 = argmax), `seed` (random)                                                                 |

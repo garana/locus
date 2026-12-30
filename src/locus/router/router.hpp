@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -50,6 +51,16 @@ enum class Kind {
 /** @returns the wire name: text, image-to-text, image, video, speech,
  *  rerank, classify, image-edit. */
 std::string_view kind_name(Kind k);
+
+/**
+ * A client's text made safe for one log line (i#1890): a backslash or
+ * a double quote gets a backslash before it, and every control byte
+ * (below 0x20, and 0x7f) becomes \xNN, so a "\r" or an ESC cannot
+ * forge a line or drive the terminal. Other bytes pass as they are.
+ * @param s The text.
+ * @returns The escaped text.
+ */
+std::string log_safe(std::string_view s);
 /** @returns the kind for a wire name, or nullopt. */
 std::optional<Kind> parse_kind(std::string_view name);
 
@@ -315,6 +326,13 @@ class Router {
      */
     std::vector<int> candidates(const Route& route) const;
 
+    /**
+     * @returns how many requests named a model no live instance lists
+     * and so went to any instance of their kind (i#1890). The first
+     * such request for each model name also logs a line.
+     */
+    std::uint64_t model_fallbacks() const { return model_fallbacks_.load(); }
+
   private:
     /** Per instance, kept across refreshes: requests in flight and
      * idle connections. */
@@ -480,6 +498,13 @@ class Router {
     /** The services of the "mdns:SERVICE" entries. */
     std::vector<std::string> mdns_services_;
     mutable std::atomic<std::uint64_t> rr_{0};
+    /** model_fallbacks(), and the model names already logged for it
+     *  (fb_mu_; at most kMaxFallbackNames, so a client that sends a new
+     *  name each time cannot grow it). */
+    mutable std::atomic<std::uint64_t> model_fallbacks_{0};
+    mutable std::mutex fb_mu_;
+    mutable std::set<std::string> fb_logged_;
+    static constexpr std::size_t kMaxFallbackNames = 64;
     std::unique_ptr<http::Server> server_;
     std::thread refresher_;
     std::mutex stop_mu_;

@@ -249,6 +249,26 @@ std::string_view kind_name(Kind k) {
     return kKindNames[static_cast<int>(k)];
 }
 
+std::string log_safe(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (const char c : s) {
+        const auto b = static_cast<unsigned char>(c);
+        if (c == '\\' || c == '"') {
+            out += '\\';
+            out += c;
+        } else if (b < 0x20 || b == 0x7f) {
+            static constexpr char kHex[] = "0123456789abcdef";
+            out += "\\x";
+            out += kHex[b >> 4];
+            out += kHex[b & 0xf];
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
 std::string discovery_auth_warning(const RouterConfig& cfg) {
     if (cfg.upstream_auth != RouterConfig::UpstreamAuth::kClient) return "";
     const bool found = std::any_of(
@@ -1034,7 +1054,25 @@ std::vector<Router::Pick> Router::pick(const Route& route) const {
         }
     }
     // A model no instance lists (clients often send their own name for
-    // it) goes to any instance of the kind.
+    // it) goes to any instance of the kind. That can send a request to
+    // another model's instance, so it is counted, and the first one for
+    // each name is logged (i#1890).
+    if (of_model.empty() && !route.model.empty() && !of_kind.empty()) {
+        model_fallbacks_.fetch_add(1);
+        // The name is the client's: cut to 64 bytes (also what the set
+        // keeps, so it holds at most 64 short names), then every
+        // control byte escaped (log_safe).
+        std::string name = route.model.substr(0, 64);
+        std::lock_guard lk(fb_mu_);
+        if (fb_logged_.size() < kMaxFallbackNames &&
+            fb_logged_.insert(name).second) {
+            std::fprintf(stderr,
+                         "locus-router: no instance lists the model \"%s\"; "
+                         "its requests go to any %s instance\n",
+                         log_safe(name).c_str(),
+                         std::string(kind_name(route.kind)).c_str());
+        }
+    }
     std::vector<int> c = of_model.empty() ? of_kind : of_model;
     const auto picks = [&] {
         std::vector<Pick> out;

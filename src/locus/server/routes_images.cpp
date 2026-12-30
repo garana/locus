@@ -771,7 +771,10 @@ void OpenAiServer::handle_images(const http::Request& req,
     on.flux = flux_ != nullptr;
     on.pixart = pixart_ != nullptr;
     on.janus = vq16_ && janus_;
-    const ImageModel pick = pick_image_model(body_model(body), on);
+    // A request naming --image-model-name picks as its family (i#1890).
+    const std::string asked = body_model(body);
+    const ImageModel pick = pick_image_model(
+        pick_name(asked, opt_.image_model_name, renamed_family_), on);
     if (pick == ImageModel::kNone) {
         set_unavailable(res,
                         "image generation is not configured (needs "
@@ -1220,7 +1223,10 @@ void OpenAiServer::handle_edits(const http::Request& req,
     on.hidream = hidream_vision_ != nullptr;
     on.qwen_edit = qwen_edit_ != nullptr;
     on.flux_kontext = flux_ && flux_->may_edit();
-    const EditModel pick = pick_edit_model(body_model(body), on);
+    // A request naming --image-model-name picks as its family (i#1890).
+    const std::string asked = body_model(body);
+    const EditModel pick = pick_edit_model(
+        pick_name(asked, opt_.image_model_name, renamed_family_), on);
     if (pick == EditModel::kNone) {
         set_unavailable(res,
                         "image edits are not configured (needs "
