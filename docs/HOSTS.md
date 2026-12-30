@@ -357,6 +357,12 @@ cases; the golden rows are the test case times:
 | sd-vae-f32.gguf                       | VAE decode              | convolutions      | 220.7 s | 75.7 s  |
 | janus-pro-1b-bf16.gguf                | vision tower, one image | whole step        | 16.0 s  | 0.60 s  |
 
+Served full models, 3 warm requests, the miner stopped (i#1622; the
+default engine, the host's other services up): PixArt-XL 512 (F32
+DiT, CPU engine, 20 steps) 1291 to 1302 s an image at 512 x 512;
+Janus-Pro-1B (CPU, its weights pass the pool) 321 to 328 s at 384 x
+384. ops/image-hosts/README.md gives their memory.
+
 The cut files hold the first blocks only (1 double and 1 single for
 FLUX.2, 2 for Ideogram 4.6 and Qwen-Image 2.1, 1 for Qwen-Image); a
 full model's step runs each of its blocks the same way. n/m: not
