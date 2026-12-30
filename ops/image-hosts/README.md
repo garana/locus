@@ -177,16 +177,18 @@ by default. Its join and leave are not run yet.
 
 The router on the Pi with the start line above, the servers of the
 layout table, the requests sent from the Pi with a key, warm servers,
-512 x 512 (Janus-Pro 384 x 384), all four at once:
+512 x 512 (Janus-Pro 384 x 384). The first four went at once; the Qwen
+request went after its host's warm-up; Ideogram 4.6 went later, alone
+on the Apple GPU host:
 
-| request                | served by  | HTTP | time from the Pi |
-|------------------------|------------|------|------------------|
-| `pixart`               | Apple GPU  | 200  | 19 s             |
-| `pixart`               | x86 CUDA 1 | 200  | 2167 s (*)       |
-| `flux2-klein`          | Apple GPU  | 200  | 18 s             |
-| `janus-pro`            | x86 CUDA 1 | 200  | 694 s            |
-| `qwen-image-2.1-turbo` | x86 CUDA 2 | 200  | 808 s            |
-| `ideogram-4.6`         | Apple GPU  | 200  | 32 s             |
+| request                | served by        | HTTP | time from the Pi |
+|------------------------|------------------|------|------------------|
+| `pixart`               | Apple GPU        | 200  | 19 s             |
+| `pixart`               | x86 CUDA 1 (CPU) | 200  | 2167 s (*)       |
+| `flux2-klein`          | Apple GPU        | 200  | 18 s             |
+| `janus-pro`            | x86 CUDA 1 (CPU) | 200  | 694 s            |
+| `qwen-image-2.1-turbo` | x86 CUDA 2       | 200  | 808 s            |
+| `ideogram-4.6`         | Apple GPU        | 200  | 32 s             |
 
 (*) Not a clean time: other work loaded that host during the request;
 its served rows above are 1291 s alone and 1620 s beside Janus-Pro.
