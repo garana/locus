@@ -24,6 +24,7 @@
 #include "locus/gguf/gguf.hpp"
 #include "locus/image/qwen_image_21_dit.hpp"
 #include "locus/image/qwen_image_21_pipeline.hpp"
+#include "locus/pipeline/text_encoder_client.hpp"
 #include "qwen_tiny.hpp"
 
 using locus::image::QwenImage21Dit;
@@ -550,6 +551,75 @@ TEST_CASE("bench: qwen image 21 step at 1024", "[.][bench][qwen-image-21]") {
                 WARN(name << ": step " << s << " s");
             }
             REQUIRE(std::isfinite(out[0]));
+        }
+    }
+}
+
+// i#1824: the remote text encoder of Qwen-Image 2.1, timed from the
+// image server's side: QWEN21_TE=HOST:PORT names a running
+// locus-text-encoder (QWEN21_TE_KEY_FILE its --key-file, if any). Three
+// runs each, the first warms up: the encode of one prompt, then the
+// edit encode (the vision tower and the language model) of one prompt
+// with ten reference images, at 512 x 512 and at 1024 x 1024. Prints the
+// wall time of each call and the bytes it sends.
+TEST_CASE("bench: qwen image 21 remote encoder", "[.][bench][qwen-image-21]") {
+    const char* te = std::getenv("QWEN21_TE");
+    if (te == nullptr) {
+        SKIP("QWEN21_TE (HOST:PORT of a locus-text-encoder) unset");
+    }
+    const std::string addr = te;
+    const auto colon = addr.rfind(':');
+    REQUIRE(colon != std::string::npos);
+    std::string key;
+    if (const char* kf = std::getenv("QWEN21_TE_KEY_FILE")) {
+        std::ifstream in(kf, std::ios::binary);
+        REQUIRE(in);
+        key.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    const locus::pipeline::RemoteQwenImage21Encoder enc(
+        addr.substr(0, colon), std::atoi(addr.c_str() + colon + 1), key,
+        3600 * 1000);
+    const auto& ops = locus::backend::best_backend().ops;
+    const std::string prompt =
+        "A red fox in fresh snow at morning light, with the pine forest and "
+        "the mountains of the reference pictures behind it";
+    const auto timed = [](auto&& f) {
+        const auto t0 = std::chrono::steady_clock::now();
+        f();
+        return std::chrono::duration<double>(
+                   std::chrono::steady_clock::now() - t0)
+            .count();
+    };
+    for (int rep = 0; rep < 3; ++rep) {
+        std::size_t rows = 0;
+        const double s =
+            timed([&] { rows = enc.encode(prompt).size() / enc.n_embd(); });
+        WARN("prompt: " << s << " s, " << rows << " rows, "
+                        << prompt.size() << " bytes sent");
+    }
+    REQUIRE(enc.has_vision());
+    for (const std::uint32_t px : {512u, 1024u}) {
+        // Ten distinct pictures: a gradient with a per-image offset.
+        std::vector<locus::image::Rgb8> refs(10);
+        std::size_t bytes = prompt.size();
+        for (std::size_t i = 0; i < refs.size(); ++i) {
+            auto& r = refs[i];
+            r.w = r.h = px;
+            r.rgb.resize(std::size_t{px} * px * 3);
+            for (std::size_t p = 0; p < r.rgb.size(); ++p) {
+                r.rgb[p] = static_cast<std::uint8_t>((p / 3 + 37 * i) * 7);
+            }
+            bytes += r.rgb.size();
+        }
+        for (int rep = 0; rep < 3; ++rep) {
+            locus::image::QwenImage21EditRows out;
+            const double s =
+                timed([&] { out = enc.encode_edit(prompt, refs, ops); });
+            WARN("edit, 10 images at " << px << ": " << s << " s, "
+                                       << out.rows.size() / enc.n_embd()
+                                       << " rows, " << bytes
+                                       << " bytes sent");
+            REQUIRE(out.pads.size() > 0);
         }
     }
 }
