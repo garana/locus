@@ -30,9 +30,9 @@ GPU memory on the Mac, the lowest available memory on Linux):
   server lists that name in `/v1/models`; else it takes any image
   server. A server lists only its language model's file name (#1890),
   so pass the positional model through a link named after the image
-  model:
-  `ln -s stories260K.gguf names/pixart`, then `names/pixart` as the
-  positional model. Clients send that name (`pixart`, `flux2-klein`,
+  model: `ln -s "$PWD/stories260K.gguf" names/pixart` (an absolute
+  target: a relative one resolves from the link's own folder), then
+  `names/pixart` as the positional model. Clients send that name (`pixart`, `flux2-klein`,
   `ideogram-4.6`, `janus-pro`, `qwen-image-2.1-turbo`). Two servers
   of one model list one name, and the router shares requests between
   them.
