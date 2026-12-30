@@ -653,7 +653,10 @@ calling. Reliable agent use therefore needs a capable instruct model.
   turn), `/v1/messages` and `/v1/responses` request first, in order;
   Llama Guard 3 and Qwen3Guard (`kind=qwen3-guard`) judge the last user
   turn, with the earlier user and assistant turns as context (Qwen3Guard
-  also the system turn); Prompt Guard (`kind=prompt-guard`), an
+  also the system turn); Granite Guardian (`kind=granite-guardian`)
+  judges the last user turn for one risk, alone (3.1) or with the
+  earlier system, user and assistant turns (3.3); Prompt Guard
+  (`kind=prompt-guard`), an
   encoder classifier (`kind=classifier`) and a linear head on an
   embedding model (`kind=linear-head`) score every user turn and
   every tool result of the request, each in windows of its context, for the labels the operator picked, but

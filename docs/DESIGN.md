@@ -1116,6 +1116,17 @@ guarding the default path.
 
   The 4B is stricter about context: a safe question after a refused
   unsafe one gets Controversial (Violent) from it, Safe from the 8B.
+- Granite Guardian (`kind=granite-guardian`, i#1900): the same
+  generating guard, on the `granite` arch (llama with embedding,
+  residual, attention and logit scales, all four required in the GGUF).
+  The GGUF's chat template picks the prompt form, built in for one
+  risk (`risk=`, default harm). 3.1: the template's system turn with the
+  day's date (UTC), then one user turn with the last user message and
+  the risk's definition; the verdict is `Yes` or `No`. 3.3: the judge's
+  system turn, the system, user and assistant turns up to the last user
+  turn, a `judge_protocol` turn with the criteria, then `judge{no_think}`;
+  the verdict is `<score> yes|no </score>`. Both stop at
+  `<|end_of_text|>`; `Yes` rejects.
 - Prompt Guard (`kind=prompt-guard`, `server/classifier_guard.cpp`):
   a sequence classifier on the DeBERTa encoder, scoring the untrusted
   text of a request: every user turn (tool results arrive as user

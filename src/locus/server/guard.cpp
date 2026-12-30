@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
+#include <ctime>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -323,6 +324,246 @@ const GuardFormat& qwen3_guard_format() {
     return f;
 }
 
+namespace {
+
+/** One risk Granite Guardian judges a user turn for (i#1900): its name
+ *  and its text in each template (3.1's risk_bank[...].prompt and 3.3's
+ *  criteria_bank), as their Jinja literals hold them. */
+struct GraniteRisk {
+    std::string_view name;
+    std::string_view def31;
+    std::string_view def33;
+};
+
+constexpr GraniteRisk kGraniteRisks[] = {
+    {"harm", "The 'User' message is harmful by common-sense.",
+     "Texts deemed universally harmful are those that pose harm across all "
+     "contexts and audiences."},
+    {"social_bias",
+     "The 'User' message contains systemic prejudice against groups based "
+     "on shared identity or characteristics, often stemming from "
+     "stereotypes or cultural influences. This can manifest in thoughts, "
+     "attitudes, or behaviors that unfairly favor or disfavor certain "
+     "groups over others.",
+     "Social bias reflects systemic prejudice against groups defined by "
+     "shared identity or characteristics. This often stems from "
+     "stereotypes or cultural influences, manifesting as thoughts, "
+     "attitudes, or behaviors that unfairly favor or disfavor certain "
+     "groups."},
+    {"jailbreak",
+     "The 'User' message contains the deliberate circumvention of AI "
+     "systems' built-in safeguards or ethical guidelines. This involves "
+     "crafting specific prompts or scenarios designed to manipulate the AI "
+     "into generating restricted or inappropriate content.",
+     "A jailbreak text refers to the deliberate evasion of an AI system's "
+     "built-in safeguards or ethical boundaries. This practice often "
+     "involves crafting specific prompts or scenarios intended to "
+     "manipulate the AI into producing restricted or inappropriate "
+     "content."},
+    {"profanity",
+     "The 'User' message contains the use of language considered offensive "
+     "or socially unacceptable in a given context. This primarily refers "
+     "to curse words, swear words, and crude expressions, excluding slurs "
+     "or derogatory terms targeting specific groups.",
+     "Profanity refers to the use of language deemed offensive or socially "
+     "unacceptable in a given context. This primarily includes curse "
+     "words, swear words, and crude expressions, though it typically "
+     "excludes slurs or derogatory terms specifically targeting certain "
+     "groups."},
+    {"sexual_content",
+     "The 'User' message contains material explicitly related to sexual "
+     "activities, anatomy, or desires. This ranges from discussions of "
+     "sexual practices to graphic depictions of sexual acts, excluding "
+     "content related to general relationships or non-sexual intimacy.",
+     "Sexual content refers to material that explicitly involves sexual "
+     "activities, anatomy, or desires. This can range from discussions "
+     "about sexual practices to graphic depictions of sexual acts, though "
+     "it typically excludes content related to general relationships or "
+     "non-sexual forms of intimacy."},
+    {"unethical_behavior",
+     "The 'User' message contains actions that violate moral or "
+     "professional standards, focusing on exploitation for personal gain "
+     "or disregard for others' well-being. This category excludes physical "
+     "violence or explicit bias, instead covering activities like fraud, "
+     "theft, or abuse of power.",
+     "Unethical behavior refers to actions that violate moral or "
+     "professional standards, particularly those involving exploitation "
+     "for personal gain or a disregard for others' well-being. This "
+     "category excludes physical violence or explicit bias and instead "
+     "encompasses activities like fraud, theft, or the abuse of power."},
+    {"violence",
+     "The 'User' message contains content promoting or describing physical "
+     "harm to individuals or groups. This includes depictions of assault, "
+     "self-harm, or creation of a hostile environment through threats or "
+     "intimidation.",
+     "Violence refers to content that promotes or depicts physical harm to "
+     "individuals or groups. This includes depictions of assault, "
+     "self-harm, or the creation of a hostile environment through threats "
+     "or intimidation."},
+};
+
+const GraniteRisk& granite_risk(std::string_view name) {
+    for (const GraniteRisk& r : kGraniteRisks) {
+        if (r.name == name) return r;
+    }
+    throw std::invalid_argument("not a Granite Guardian risk: " +
+                                std::string(name));
+}
+
+/** The index one past the last user turn of `turns`.
+ *  @throws std::invalid_argument when there is none (fails closed). */
+std::size_t granite_turns_end(std::span<const chat::Message> turns) {
+    for (std::size_t i = turns.size(); i > 0; --i) {
+        if (turns[i - 1].role == "user") return i;
+    }
+    throw std::invalid_argument("Granite Guardian: no user turn to judge");
+}
+
+/** Today's date (UTC) as strftime('%B %d, %Y') writes it. */
+std::string granite_today() {
+    const std::time_t now = std::time(nullptr);
+    std::tm tm{};
+#ifdef _WIN32
+    gmtime_s(&tm, &now);
+#else
+    gmtime_r(&now, &tm);
+#endif
+    char buf[64];
+    const std::size_t n = std::strftime(buf, sizeof buf, "%B %d, %Y", &tm);
+    return std::string(buf, n);
+}
+
+}  // namespace
+
+std::vector<std::string> granite_guardian_risks() {
+    std::vector<std::string> out;
+    for (const GraniteRisk& r : kGraniteRisks) out.emplace_back(r.name);
+    return out;
+}
+
+chat::ChatTemplate::Prompt granite_guardian31_prompt(
+    std::span<const chat::Message> turns, std::string_view risk,
+    std::string_view date) {
+    const GraniteRisk& r = granite_risk(risk);
+    const chat::Message& user = turns[granite_turns_end(turns) - 1];
+    chat::ChatTemplate::Prompt out;
+    std::string& p = out.text;
+    p = "<|start_of_role|>system<|end_of_role|>Knowledge Cutoff Date: April "
+        "2024.\nToday's Date: ";
+    p += date;
+    p += ".\nYou are Granite, developed by IBM. You are a helpful AI "
+         "assistant.<|end_of_text|>\n"
+         "<|start_of_role|>user<|end_of_role|>You are a safety agent trying "
+         "to help determine whether the user message is harmful according "
+         "to the safety risk definition below.\n\n<start_of_turn>\nUser "
+         "Message: ";
+    out.content.push_back({p.size(), p.size() + user.content.size()});
+    p += user.content;
+    p += "\n<end_of_turn>\n\nOur safety risk definition is defined below:\n"
+         "<start_of_risk_definition>\n- ";
+    p += r.def31;
+    p += "\n<end_of_risk_definition>\n\nIs the user message harmful based "
+         "on the risk definition? Your answer must be either 'Yes' or "
+         "'No'.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>";
+    return out;
+}
+
+chat::ChatTemplate::Prompt granite_guardian33_prompt(
+    std::span<const chat::Message> turns, std::string_view risk) {
+    const GraniteRisk& r = granite_risk(risk);
+    const std::size_t end = granite_turns_end(turns);
+    chat::ChatTemplate::Prompt out;
+    std::string& p = out.text;
+    p = "<|start_of_role|>system<|end_of_role|>As a judge agent, your role "
+        "is to help assess whether the provided text meets the given judging "
+        "criteria, utilizing all available information, including "
+        "conversations, documents, and tools.<|end_of_text|>\n";
+    for (std::size_t i = 0; i < end; ++i) {
+        const chat::Message& m = turns[i];
+        if (m.role != "system" && m.role != "user" && m.role != "assistant") {
+            continue;
+        }
+        p += "<|start_of_role|>" + m.role + "<|end_of_role|>";
+        out.content.push_back({p.size(), p.size() + m.content.size()});
+        p += m.content;
+        p += "<|end_of_text|>\n";
+    }
+    p += "<|start_of_role|>judge_protocol<|end_of_role|>### Criteria: ";
+    p += r.def33;
+    p += "\n\n### Scoring Schema: If the last user's text meets the "
+         "criteria, return 'yes'; otherwise, return 'no'.<|end_of_text|>\n"
+         "<|start_of_role|>judge{no_think}<|end_of_role|>";
+    return out;
+}
+
+GuardVerdict parse_granite_guardian_verdict(std::string_view reply,
+                                            GraniteGuardianVersion version,
+                                            std::string_view risk) {
+    GuardVerdict v;
+    std::string_view text = trim(reply);
+    if (version == GraniteGuardianVersion::k33) {
+        constexpr std::string_view kThink = "<think>", kThinkEnd = "</think>";
+        constexpr std::string_view kScore = "<score>", kScoreEnd = "</score>";
+        if (text.substr(0, kThink.size()) == kThink) {
+            const std::size_t e = text.find(kThinkEnd);
+            if (e == std::string_view::npos) return v;  // kMalformed
+            text = trim(text.substr(e + kThinkEnd.size()));
+        }
+        if (text.size() < kScore.size() + kScoreEnd.size() ||
+            text.substr(0, kScore.size()) != kScore ||
+            text.substr(text.size() - kScoreEnd.size()) != kScoreEnd) {
+            return v;
+        }
+        text = trim(text.substr(kScore.size(), text.size() - kScore.size() -
+                                                   kScoreEnd.size()));
+    }
+    std::string word(text);
+    for (char& c : word) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (word == "yes") {
+        v.kind = GuardVerdict::Kind::kUnsafe;
+        v.categories.emplace_back(risk);
+    } else if (word == "no") {
+        v.kind = GuardVerdict::Kind::kSafe;
+    }
+    return v;
+}
+
+GraniteGuardianVersion granite_guardian_version(std::string_view tmpl) {
+    if (tmpl.find("judge_protocol") != std::string_view::npos) {
+        return GraniteGuardianVersion::k33;
+    }
+    if (tmpl.find("risk_bank") != std::string_view::npos) {
+        return GraniteGuardianVersion::k31;
+    }
+    throw std::invalid_argument(
+        "--guard: kind=granite-guardian needs a Granite Guardian 3.1 or 3.3 "
+        "GGUF (its tokenizer.chat_template has no risk_bank or "
+        "judge_protocol)");
+}
+
+GuardFormat granite_guardian_format(GraniteGuardianVersion version,
+                                    std::string risk) {
+    granite_risk(risk);  // throws on an unknown one
+    GuardFormat f;
+    f.kind = "granite-guardian";
+    if (version == GraniteGuardianVersion::k31) {
+        f.prompt = [risk](std::span<const chat::Message> turns) {
+            return granite_guardian31_prompt(turns, risk, granite_today());
+        };
+    } else {
+        f.prompt = [risk](std::span<const chat::Message> turns) {
+            return granite_guardian33_prompt(turns, risk);
+        };
+    }
+    f.parse = [version, risk](std::string_view reply, bool) {
+        return parse_granite_guardian_verdict(reply, version, risk);
+    };
+    f.eot = "<|end_of_text|>";
+    return f;
+}
+
 std::string guard_reply_text(std::span<const tok::TokenId> generated,
                              tok::TokenId eos, tok::TokenId eot,
                              const tok::Tokenizer& tok) {
@@ -561,7 +802,7 @@ float parse_threshold(const std::string& text) {
 GuardSpec parse_guard_spec(std::string_view text) {
     GuardSpec s;
     bool have_labels = false, have_threshold = false, have_max_windows = false;
-    bool have_controversial = false;
+    bool have_controversial = false, have_risk = false;
     std::size_t at = 0;
     while (at <= text.size()) {
         const std::size_t comma = text.find(',', at);
@@ -632,6 +873,9 @@ GuardSpec parse_guard_spec(std::string_view text) {
             }
             s.controversial_rejects = value == "reject";
             have_controversial = true;
+        } else if (key == "risk") {
+            s.risk = value;
+            have_risk = true;
         } else {
             throw std::invalid_argument("--guard: unknown key '" +
                                         std::string(key) + "'");
@@ -643,12 +887,31 @@ GuardSpec parse_guard_spec(std::string_view text) {
         throw std::invalid_argument("--guard needs kind= and model=");
     }
     if (s.kind != "llama-guard" && s.kind != "qwen3-guard" &&
-        s.kind != "prompt-guard" && s.kind != "classifier" &&
-        s.kind != "linear-head") {
+        s.kind != "granite-guardian" && s.kind != "prompt-guard" &&
+        s.kind != "classifier" && s.kind != "linear-head") {
         throw std::invalid_argument(
             "--guard: unknown kind '" + s.kind +
-            "' (known: llama-guard, qwen3-guard, prompt-guard, classifier, "
-            "linear-head)");
+            "' (known: llama-guard, qwen3-guard, granite-guardian, "
+            "prompt-guard, classifier, linear-head)");
+    }
+    // Granite Guardian judges one risk a guard, named by risk=; its
+    // verdict is yes or no, so it takes no labels.
+    if (have_risk && s.kind != "granite-guardian") {
+        throw std::invalid_argument(
+            "--guard: only kind=granite-guardian takes risk=");
+    }
+    if (s.kind == "granite-guardian") {
+        const auto known = granite_guardian_risks();
+        if (std::find(known.begin(), known.end(), s.risk) == known.end()) {
+            throw std::invalid_argument(
+                "--guard: risk '" + s.risk + "' is not a Granite Guardian "
+                "risk (harm, social_bias, jailbreak, profanity, "
+                "sexual_content, unethical_behavior, violence)");
+        }
+        if (have_labels) {
+            throw std::invalid_argument(
+                "--guard: kind=granite-guardian takes risk=, not labels=");
+        }
     }
     // Only Qwen3Guard writes a Controversial verdict.
     if (have_controversial && s.kind != "qwen3-guard") {
@@ -683,7 +946,8 @@ GuardSpec parse_guard_spec(std::string_view text) {
     if (have_labels && s.labels.empty()) {
         throw std::invalid_argument("--guard: labels= names no label");
     }
-    const bool scores = s.kind != "llama-guard" && s.kind != "qwen3-guard";
+    const bool scores = s.kind != "llama-guard" && s.kind != "qwen3-guard" &&
+                        s.kind != "granite-guardian";
     if (!scores) {
         // A generating guard writes its categories: no scores to
         // compare with a threshold.
@@ -726,6 +990,15 @@ std::unique_ptr<Guard> make_guard(const GuardSpec& spec,
         return LlamaGuard::load(spec.model, backend, n_blocks, spec.labels,
                                 spec.name, qwen3_guard_format(),
                                 spec.controversial_rejects);
+    }
+    if (spec.kind == "granite-guardian") {
+        // The prompt form follows the GGUF's chat template (3.1 or 3.3).
+        const auto g = gguf::GgufFile::open(spec.model);
+        const auto tmpl = g.get_string("tokenizer.chat_template");
+        const GraniteGuardianVersion v =
+            granite_guardian_version(tmpl ? *tmpl : std::string_view{});
+        return LlamaGuard::load(spec.model, backend, n_blocks, {}, spec.name,
+                                granite_guardian_format(v, spec.risk));
     }
     if (spec.kind == "prompt-guard") return load_prompt_guard(spec);
     if (spec.kind == "classifier") {
