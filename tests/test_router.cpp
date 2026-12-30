@@ -2,7 +2,10 @@
 // proxying buffered and streamed replies, against fake instances
 // (locus's own http::Server) and a real locus-server.
 
+#include <arpa/inet.h>
 #include <csignal>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -1021,6 +1024,37 @@ struct RegRouter {
     }
 };
 
+/**
+ * Distinct ports on 127.0.0.1 where nothing listens (i#1893): each one
+ * from a socket bound to port 0 and closed, so a connect to it is
+ * refused at once on Linux and macOS. One socket is open at a time, so
+ * macOS's default limit of 256 open files does not matter.
+ *
+ * @param n How many ports.
+ * @returns n distinct ports.
+ */
+std::vector<int> closed_loopback_ports(int n) {
+    std::set<int> seen;
+    std::vector<int> out;
+    while (static_cast<int>(out.size()) < n) {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        REQUIRE(fd >= 0);
+        sockaddr_in sa{};
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sa.sin_port = 0;
+        socklen_t len = sizeof sa;
+        const bool ok =
+            ::bind(fd, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0 &&
+            ::getsockname(fd, reinterpret_cast<sockaddr*>(&sa), &len) == 0;
+        ::close(fd);
+        REQUIRE(ok);
+        const int port = ntohs(sa.sin_port);
+        if (seen.insert(port).second) out.push_back(port);
+    }
+    return out;
+}
+
 }  // namespace
 
 // i#1680: a gone entry's slot goes to the next new address, so a router
@@ -1029,12 +1063,12 @@ TEST_CASE("router: lapsed instances free their slots for new ones",
           "[router]") {
     FakeInstance a("A", {"text"}, "m");
     RegRouter rr;
-    // A's port on other loopback addresses: A holds it on 127.0.0.1
-    // only, so a connect there is refused at once and the probe of each
-    // registration is quick.
+    // Ports on 127.0.0.1 where nothing listens, so the probe of each
+    // registration is refused at once (i#1893: on macOS a connect to
+    // 127.0.1.1 gets no answer and waits for the probe's timeout).
+    const std::vector<int> ports = closed_loopback_ports(1025);
     const auto junk = [&](int k) {
-        return "127.0." + std::to_string(1 + k / 250) + "." +
-               std::to_string(1 + k % 250) + ":" + std::to_string(a.port);
+        return "127.0.0.1:" + std::to_string(ports[k]);
     };
     for (int k = 0; k < 1024; ++k) {
         INFO("registration " << k);
