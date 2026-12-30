@@ -447,13 +447,13 @@ int main(int argc, char** argv) {
                 return 1;
             }
             std::printf(
-                "%s ne=[%llu,%llu,%llu,%llu] type=%u "
+                "%s ne=[%llu,%llu,%llu,%llu] type=%s "
                 "bytes=%llu first=%02x\n",
                 t->name.c_str(),
                 (unsigned long long)t->ne[0],
                 (unsigned long long)t->ne[1],
                 (unsigned long long)t->ne[2],
-                (unsigned long long)t->ne[3], (unsigned)t->type,
+                (unsigned long long)t->ne[3], type_name(t->type).c_str(),
                 (unsigned long long)t->nbytes,
                 (unsigned)g.tensor_data(*t)[0]);
         } else if (cmd == "tokens" && argc > 3) {

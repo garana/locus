@@ -385,6 +385,18 @@ of these hold:
 `--capabilities` lists the architectures, backends, weight formats and
 tokenizers of the build.
 
+Inspect a model: `locus-gguf` reads any GGUF that locus loads (no
+conversion first):
+
+    locus-gguf model.gguf info           # metadata, then the tensor count
+    locus-gguf model.gguf mermaid        # layer structure, Mermaid flowchart
+    locus-gguf model.gguf tensor NAME    # shape, type, byte size, first byte
+    locus-gguf model.gguf tokens "TEXT"  # the token ids of a text
+
+`mermaid` prints the architecture, layer count, parameters and size,
+then one node per tensor (shape, type, size) and one block for all
+layers; paste it in a ` ```mermaid ` block on GitHub to draw it.
+
 Network:
 
 - The server listens on 127.0.0.1; `--host ADDR` picks an address and
@@ -482,18 +494,6 @@ judges a prompt and then each reply token as it streams
 (`model::StreamGuard`); the server does not use it yet, and the chat
 tools refuse its GGUF. `locus-stream-guard MODEL "USER" "REPLY"`
 prints the query verdict and one verdict per reply token.
-
-Inspect a model: `locus-gguf` reads any GGUF that locus loads (no
-conversion first):
-
-    locus-gguf model.gguf info           # metadata keys, then each tensor
-    locus-gguf model.gguf mermaid        # layer structure, Mermaid flowchart
-    locus-gguf model.gguf tensor NAME    # one tensor's shape, type, values
-    locus-gguf model.gguf tokens "TEXT"  # the token ids of a text
-
-`mermaid` prints the architecture, layer count, parameters and size,
-then one node per tensor (shape, type, size) and one block for all
-layers; paste it in a ` ```mermaid ` block on GitHub to draw it.
 
 A converter whose input lies in a Hugging Face cache snapshot records
 the repository and commit (`general.source.url`,
