@@ -134,6 +134,7 @@ void cuda_set_device(int ordinal) {
 }
 
 void cuda_pool_reset() {}
+bool cuda_scratch_trim() { return false; }
 
 void cuda_pool_set_upload_hook(bool (*)(const void*)) {}
 

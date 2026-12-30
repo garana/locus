@@ -3275,6 +3275,12 @@ std::vector<ScratchSet*> g_scratch_free;
  * sets is the peak number of concurrent CUDA matvecs. Sets are never
  * freed; process exit releases the device memory, as for the weight
  * pool (no cudaFree racing context teardown).
+ *
+ * The list is last in, first out (i#1904): run_tile holds a lease while
+ * launch_gemm takes a second, and they end inner first, so the next
+ * call gives each the set it had. Taken from the front, the two sets
+ * traded roles on every call and both grew slot 0 to the GEMM's dequant
+ * size (up to 2 x 256 MB the pool's budget does not count).
  */
 class ScratchLease {
   public:
@@ -3282,11 +3288,11 @@ class ScratchLease {
         int dev = 0;
         cudaGetDevice(&dev);
         std::lock_guard<std::mutex> lk(g_scratch_mu);
-        for (auto it = g_scratch_free.begin(); it != g_scratch_free.end();
+        for (auto it = g_scratch_free.rbegin(); it != g_scratch_free.rend();
              ++it) {
             if ((*it)->device == dev) {
                 set_ = *it;
-                g_scratch_free.erase(it);
+                g_scratch_free.erase(std::next(it).base());
                 return;
             }
         }
@@ -4744,6 +4750,11 @@ bool run_matvec_q8k(const Mat& w, std::span<const float> x,
 }  // namespace
 
 void cuda_pool_reset() { pool().reset(); }
+
+bool cuda_scratch_trim() {
+    ensure_device();
+    return cuda_detail::free_vram_for_kv(0);
+}
 
 void cuda_pool_set_upload_hook(bool (*hook)(const void* host)) {
     pool().upload_hook_.store(hook);
