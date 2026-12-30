@@ -1,6 +1,7 @@
 // The status routes of OpenAiServer (i#1761): GET /health, /v1/models,
 // /v1/models/{id}, /metrics and the GPU profile.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -415,7 +416,8 @@ void OpenAiServer::handle_health(const http::Request&,
 }
 
 // OpenAI model listing: the chat model, then the embedding model
-// when one is loaded. Auth (when on) is enforced by the head stage
+// when one is loaded, then the image and video models under their
+// family names (i#1890). Auth (when on) is enforced by the head stage
 // before this runs. `locus_kinds` (an extension OpenAI clients
 // ignore) lists the request kinds this instance serves, for
 // locus-router (#388), which routes by these ids.
@@ -434,6 +436,18 @@ void OpenAiServer::handle_models(const http::Request&,
     }
     if (classifier_) {
         data.push_back({{"id", classifier_->name()},
+                        {"object", "model"},
+                        {"created", 0},
+                        {"owned_by", "locus"}});
+    }
+    // The image and video models under their own ids (i#1890), which a
+    // request's "model" names; an id already listed is not repeated.
+    for (const std::string& id : media_ids_) {
+        const bool listed = std::any_of(
+            data.begin(), data.end(),
+            [&](const json& m) { return m["id"] == id; });
+        if (listed) continue;
+        data.push_back({{"id", id},
                         {"object", "model"},
                         {"created", 0},
                         {"owned_by", "locus"}});
@@ -478,7 +492,9 @@ void OpenAiServer::handle_model_by_id(const http::Request& req,
     if (model_id != opt_.model_name &&
         !(bert_ && model_id == bert_->name()) &&
         !(rerank_ && model_id == rerank_->name()) &&
-        !(classifier_ && model_id == classifier_->name())) {
+        !(classifier_ && model_id == classifier_->name()) &&
+        std::find(media_ids_.begin(), media_ids_.end(), model_id) ==
+            media_ids_.end()) {
         res.status = 404;
         res.set_content(
             make_error("model not found").dump(-1, ' ', false, kLossy),

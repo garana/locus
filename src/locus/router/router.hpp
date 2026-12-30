@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -315,6 +316,13 @@ class Router {
      */
     std::vector<int> candidates(const Route& route) const;
 
+    /**
+     * @returns how many requests named a model no live instance lists
+     * and so went to any instance of their kind (i#1890). The first
+     * such request for each model name also logs a line.
+     */
+    std::uint64_t model_fallbacks() const { return model_fallbacks_.load(); }
+
   private:
     /** Per instance, kept across refreshes: requests in flight and
      * idle connections. */
@@ -480,6 +488,13 @@ class Router {
     /** The services of the "mdns:SERVICE" entries. */
     std::vector<std::string> mdns_services_;
     mutable std::atomic<std::uint64_t> rr_{0};
+    /** model_fallbacks(), and the model names already logged for it
+     *  (fb_mu_; at most kMaxFallbackNames, so a client that sends a new
+     *  name each time cannot grow it). */
+    mutable std::atomic<std::uint64_t> model_fallbacks_{0};
+    mutable std::mutex fb_mu_;
+    mutable std::set<std::string> fb_logged_;
+    static constexpr std::size_t kMaxFallbackNames = 64;
     std::unique_ptr<http::Server> server_;
     std::thread refresher_;
     std::mutex stop_mu_;

@@ -287,6 +287,9 @@ inline constexpr const char* kCommonHelp =
     "                   (flux, t5encoder, clip_text and autoencoder_kl\n"
     "                   GGUFs) or PixArt-alpha (pixart, t5encoder and\n"
     "                   autoencoder_kl)\n"
+    "  --image-model-name NAME locus-server: the id /v1/models lists\n"
+    "                   for the image model, which locus-router picks\n"
+    "                   by (default: its family name, e.g. pixart)\n"
     "  --text-encoder HOST:PORT locus-server: the text encoder of\n"
     "                   FLUX.2, Qwen-Image or Qwen-Image 2.1 (edits\n"
     "                   too) or Ideogram 4.6, or T5 for FLUX.1 and\n"
@@ -570,6 +573,9 @@ struct BackendArgs {
      * GGUFs, enabling locus-server's /v1/images/generations for it;
      * empty = off. */
     std::string image_model;
+    /** From --image-model-name NAME: the image model's id in
+     * /v1/models (i#1890); empty = its family name. */
+    std::string image_model_name;
     /** From --text-encoder HOST:PORT and --text-encoder-key-file F:
      * FLUX.2's text encoder on a locus-text-encoder (i#1621); empty =
      * the one in image_model. */
@@ -913,6 +919,7 @@ inline const ValueFlag* find_value_flag(std::string_view name) {
          }},
         {"--image-decoder", [](A& o, S v) { o.image_decoder = v; }},
         {"--image-model", [](A& o, S v) { o.image_model = v; }},
+        {"--image-model-name", [](A& o, S v) { o.image_model_name = v; }},
         {"--text-encoder", [](A& o, S v) { o.text_encoder = v; }},
         {"--text-encoder-key-file",
          [](A& o, S v) { o.text_encoder_key_file = v; }},

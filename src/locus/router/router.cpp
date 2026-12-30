@@ -1034,7 +1034,23 @@ std::vector<Router::Pick> Router::pick(const Route& route) const {
         }
     }
     // A model no instance lists (clients often send their own name for
-    // it) goes to any instance of the kind.
+    // it) goes to any instance of the kind. That can send a request to
+    // another model's instance, so it is counted, and the first one for
+    // each name is logged (i#1890).
+    if (of_model.empty() && !route.model.empty() && !of_kind.empty()) {
+        model_fallbacks_.fetch_add(1);
+        std::lock_guard lk(fb_mu_);
+        if (fb_logged_.size() < kMaxFallbackNames &&
+            fb_logged_.insert(route.model).second) {
+            // The name is the client's: escaped, and cut to 64 bytes.
+            std::fprintf(stderr,
+                         "locus-router: no instance lists the model \"%s\"; "
+                         "its requests go to any %s instance\n",
+                         http::MetricsText::escape(route.model.substr(0, 64))
+                             .c_str(),
+                         std::string(kind_name(route.kind)).c_str());
+        }
+    }
     std::vector<int> c = of_model.empty() ? of_kind : of_model;
     const auto picks = [&] {
         std::vector<Pick> out;

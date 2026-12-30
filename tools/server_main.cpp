@@ -389,6 +389,7 @@ OpenAI + Anthropic compatible inference server (default port 8080):
         }
         opt.image_decoder_path = args.image_decoder;
         opt.image_model_dir = args.image_model;
+        opt.image_model_name = args.image_model_name;
         opt.text_encoder = args.text_encoder;
         opt.text_encoder_key_file = args.text_encoder_key_file;
         opt.lora_dir = args.lora_dir;
@@ -404,6 +405,14 @@ OpenAI + Anthropic compatible inference server (default port 8080):
         for (const auto& [kind, engine] : server.engines()) {
             std::fprintf(stderr, "engine: %-30s %s\n", (kind + ":").c_str(),
                          engine.c_str());
+        }
+        // The ids /v1/models lists for the image and video models,
+        // which locus-router picks by (i#1890).
+        for (const std::string& id : server.media_model_ids()) {
+            std::fprintf(stderr,
+                         "model id: %s (a request's \"model\"; "
+                         "--image-model-name renames the image one)\n",
+                         id.c_str());
         }
         if (!gpu_warn.empty()) {
             std::fprintf(stderr, "%s\n", gpu_warn.c_str());

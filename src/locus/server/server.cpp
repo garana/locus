@@ -1452,6 +1452,26 @@ void OpenAiServer::build_model_headers() {
     if (ltxv_) {
         video_headers_ = model_headers("ltx-video", ltxv_->file_paths());
     }
+    // The ids /v1/models lists beside the language model (i#1890): the
+    // family names above, so locus-router can pick a server by the
+    // model a request names. --image-model-name renames the first
+    // image model: the diffusion one, else Janus-Pro, else HiDream.
+    media_ids_.clear();
+    std::vector<std::string> image_ids;
+    if (!image_headers_.model.empty()) image_ids.push_back(image_headers_.model);
+    if (janus_ && !janus_headers_.model.empty()) {
+        image_ids.push_back(janus_headers_.model);
+    }
+    if (hidream_ && !hidream_headers_.model.empty()) {
+        image_ids.push_back(hidream_headers_.model);
+    }
+    if (!image_ids.empty() && !opt_.image_model_name.empty()) {
+        image_ids.front() = opt_.image_model_name;
+    }
+    media_ids_ = std::move(image_ids);
+    if (!video_headers_.model.empty()) {
+        media_ids_.push_back(video_headers_.model);
+    }
     for (const ModelHeaders* h :
          {&text_headers_, &audio_headers_, &janus_headers_, &embed_headers_,
           &rerank_headers_, &classify_headers_}) {

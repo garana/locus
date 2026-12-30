@@ -4121,6 +4121,61 @@ TEST_CASE("images endpoint routes to flux2 klein", "[server][image][flux2]") {
     std::filesystem::remove_all(dir);
 }
 
+// i#1890: /v1/models lists the image model under its family name, or
+// under --image-model-name when set, after the language model; GET
+// /v1/models/{id} answers for that id, so locus-router can pick by it.
+TEST_CASE("the image model is listed under its family name",
+          "[server][image][flux2]") {
+    const std::string m = std::string(LOCUS_SOURCE_DIR) + "/tests/models/";
+    const std::vector<std::string> parts = {"flux2-klein-text-10l-bf16.gguf",
+                                            "flux2-klein-1x1-bf16.gguf",
+                                            "flux2-klein-vae.gguf"};
+    for (const auto& f : parts) {
+        if (!std::filesystem::exists(m + f)) SKIP(f + " absent");
+    }
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("locus-flux2-names-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    for (const auto& f : parts) {
+        std::filesystem::create_symlink(m + f, dir / f);
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    for (const std::string name : {"", "flux2-klein-4b"}) {
+        INFO("--image-model-name \"" << name << "\"");
+        locus::server::OpenAiServer::Options o;
+        o.image_model_dir = dir.string();
+        o.image_model_name = name;
+        TestServer ts(model, tok, o);
+        const std::string want = name.empty() ? "flux2-klein" : name;
+        CHECK(ts.server.media_model_ids() == std::vector<std::string>{want});
+        httplib::Client c("127.0.0.1", ts.port);
+        auto res = c.Get("/v1/models");
+        REQUIRE_RES(res);
+        REQUIRE(res->status == 200);
+        const json j = json::parse(res->body);
+        std::vector<std::string> ids;
+        for (const auto& e : j["data"]) ids.push_back(e["id"]);
+        CHECK(ids == std::vector<std::string>{"locus", want});
+        res = c.Get("/v1/models/" + want);
+        REQUIRE_RES(res);
+        CHECK(res->status == 200);
+        CHECK(json::parse(res->body)["id"] == want);
+        if (!name.empty()) {
+            // The family name is replaced, not kept beside the new id.
+            res = c.Get("/v1/models/flux2-klein");
+            REQUIRE_RES(res);
+            CHECK(res->status == 404);
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
 // i#1526: an --image-model folder with a qwen_image_21 GGUF serves
 // Qwen-Image 2.1 (links to the small test parts: the text encoder cut to
 // 2 layers, the transformer to 2 blocks, the whole VAE): bad requests are

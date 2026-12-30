@@ -362,6 +362,40 @@ TEST_CASE("router: image edits and generations go apart", "[router]") {
     }
 }
 
+// i#1890: image servers list their image model's id; a request that
+// names one goes only to the instances that list it, and one that names
+// no listed model goes to any image instance, counted as a fallback.
+TEST_CASE("router: an image request goes to the instance of its model",
+          "[router]") {
+    FakeInstance pix("pix", {"text", "image"}, "pixart");
+    FakeInstance qwen("qwen", {"text", "image"}, "qwen-image-2.1");
+    RouterFixture rf({pix.addr(), qwen.addr()});
+    for (int k = 0; k < 4; ++k) {  // not one lucky round robin pick
+        auto r = rf.post("/v1/images/generations",
+                         {{"model", "pixart"}, {"prompt", "a cat"}});
+        REQUIRE(r.ok);
+        CHECK(r.body.rfind("pix /v1/images/generations", 0) == 0);
+        r = rf.post("/v1/images/generations",
+                    {{"model", "qwen-image-2.1"}, {"prompt", "a cat"}});
+        REQUIRE(r.ok);
+        CHECK(r.body.rfind("qwen /v1/images/generations", 0) == 0);
+    }
+    CHECK(rf.router->model_fallbacks() == 0);
+    // No model: any image instance, not a fallback.
+    auto r = rf.post("/v1/images/generations", {{"prompt", "a cat"}});
+    REQUIRE(r.ok);
+    CHECK(r.head.status == 200);
+    CHECK(rf.router->model_fallbacks() == 0);
+    // A model no instance lists: any image instance, counted each time.
+    for (int k = 0; k < 2; ++k) {
+        r = rf.post("/v1/images/generations",
+                    {{"model", "flux"}, {"prompt", "a cat"}});
+        REQUIRE(r.ok);
+        CHECK(r.head.status == 200);
+    }
+    CHECK(rf.router->model_fallbacks() == 2);
+}
+
 // i#583: a CNN classifier instance (locus-server --image-classifier)
 // takes /v1/classify, and /v1/embeddings under its model's name.
 TEST_CASE("router: classify and image embeddings go to a classify instance",

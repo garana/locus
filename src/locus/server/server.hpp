@@ -195,6 +195,11 @@ class OpenAiServer {
          * for requests whose model starts with "pixart" or "flux" (or
          * every request when no Janus model is loaded). Empty = off. */
         std::string image_model_dir;
+        /** The id /v1/models lists for the image model
+         * (--image-model-name, i#1890); empty = its family name, the
+         * X-Model token ("pixart", "flux2-klein", "janus-pro", ...).
+         * locus-router picks an instance by this id. */
+        std::string image_model_name;
         /** FLUX.2's text encoder on a locus-text-encoder
          * (--text-encoder HOST:PORT, i#1621), with the shared key in
          * text_encoder_key_file (empty: no handshake). The text GGUF in
@@ -328,6 +333,17 @@ class OpenAiServer {
      *     reads "neon (CPU)" or "vulkan (GPU: <device>)".
      */
     std::vector<std::pair<std::string, std::string>> engines() const;
+    /**
+     * The ids /v1/models lists for the image and video models besides
+     * the language model (i#1890): each one's family name, the image
+     * one replaced by Options::image_model_name when set. For the
+     * startup log, and the ids a request's "model" names behind
+     * locus-router.
+     * @returns The ids, image ones first; empty when none is loaded.
+     */
+    const std::vector<std::string>& media_model_ids() const {
+        return media_ids_;
+    }
 
     /**
      * For tests (i#1730): holds the image lock as a running image or
@@ -712,6 +728,8 @@ class OpenAiServer {
     ModelHeaders text_headers_, embed_headers_, rerank_headers_,
         classify_headers_, audio_headers_, janus_headers_, image_headers_,
         video_headers_, hidream_headers_;
+    /** media_model_ids(): set by build_model_headers. */
+    std::vector<std::string> media_ids_;
     std::unique_ptr<kv::PagedKvCache> vision_cache_;
     model::TransformerModel::Workspace vision_ws_;
 };
