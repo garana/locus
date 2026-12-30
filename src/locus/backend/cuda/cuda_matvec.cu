@@ -1367,6 +1367,57 @@ __global__ void matvec_q6_k_warp_kernel(const std::uint8_t* w,
     }
 }
 
+/** Q3_K matvec, one warp per row. A 110-byte block is hmask[32] |
+ *  qs[64] | scales[12] | d. Value 128 h + 32 j + l (h < 2, j < 4,
+ *  l < 32) has bits 2j..2j+1 of qs[32 h + l] as its low bits, minus 4
+ *  when bit 4 h + j of hmask[l] is clear, times d (scale - 32) with the
+ *  6-bit scale 8 h + 2 j + l / 16 (dequant_block_q3_k). Lane l takes
+ *  the 8 values with that l, so each x load covers 32 consecutive
+ *  floats. The summation order is not the scalar one, so the result
+ *  matches the CPU only to rounding. Launch with 32 * kWarpRows threads
+ *  per block. */
+__global__ void matvec_q3_k_warp_kernel(const std::uint8_t* w,
+                                        const float* x, float* out,
+                                        std::uint32_t rows,
+                                        std::uint32_t cols) {
+    const std::uint32_t lane = threadIdx.x % 32;
+    const std::uint32_t r = blockIdx.x * kWarpRows + threadIdx.x / 32;
+    if (r >= rows) {
+        return;  // a whole warp leaves together: no partial shuffles
+    }
+    const std::uint32_t nsb = cols / 256;
+    const std::uint8_t* row =
+        w + static_cast<std::size_t>(r) * nsb * 110;
+    const std::uint32_t upper = lane / 16;
+    float acc = 0.0f;
+    for (std::uint32_t b = 0; b < nsb; ++b) {
+        const std::uint8_t* blk = row + static_cast<std::size_t>(b) * 110;
+        const std::uint8_t* sc = blk + 96;
+        const float d = ld_f16(blk + 108);
+        const std::uint32_t hm = blk[lane];
+        const float* xb = x + static_cast<std::size_t>(b) * 256 + lane;
+        for (std::uint32_t h = 0; h < 2; ++h) {
+            const std::uint32_t q = blk[32 + 32 * h + lane];
+            for (std::uint32_t j = 0; j < 4; ++j) {
+                const std::uint32_t i = 8 * h + 2 * j + upper;
+                const std::uint32_t lo =
+                    i < 8 ? (sc[i] & 15u) : (sc[i - 8] >> 4);
+                const std::uint32_t hi =
+                    (sc[8 + (i & 3)] >> (2 * (i >> 2))) & 3u;
+                const int s = static_cast<int>(lo | (hi << 4)) - 32;
+                const int v = static_cast<int>((q >> (2 * j)) & 3u) -
+                              (((hm >> (4 * h + j)) & 1u) ? 0 : 4);
+                acc += d * static_cast<float>(s) * static_cast<float>(v) *
+                       __ldg(xb + 128 * h + 32 * j);
+            }
+        }
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        out[r] = acc;
+    }
+}
+
 /**
  * Copies one pass of a Q8_0 row (nb blocks of 34 bytes from src, 16-bit
  * words) into the warp's shared slice dst (16-byte aligned). A full
@@ -3651,9 +3702,13 @@ const std::int8_t* device_kvalues_iq4nl() {
     return d;
 }
 
+/** The f32-activation kernel a weight type runs; kNone: none, so the
+ *  type stays on the host (device_weight_bytes gives it 0). */
 enum class Kind {
+    kNone,
     kF32,
     kQ8_0,
+    kQ3_K,
     kQ4_K,
     kQ5_K,
     kQ6_K,
@@ -3729,10 +3784,17 @@ void launch_kernel(Kind kind, const void* dw,
     const std::uint32_t blocks = (rows + threads - 1) / threads;
     const auto* dwb = static_cast<const std::uint8_t*>(dw);
     switch (kind) {
+        case Kind::kNone:
+            break;  // unreachable: device_weight_bytes gives such a type 0
         case Kind::kF32:
             matvec_f32_kernel<<<blocks, threads>>>(
                 static_cast<const float*>(dw), dxf, doutf, rows,
                 cols);
+            break;
+        case Kind::kQ3_K:
+            matvec_q3_k_warp_kernel<<<
+                (rows + kWarpRows - 1) / kWarpRows, 32 * kWarpRows>>>(
+                dwb, dxf, doutf, rows, cols);
             break;
         case Kind::kQ8_0: {
             const float* xd = nullptr;
@@ -3912,8 +3974,16 @@ bool run_matvec(const Mat& w, std::span<const float> x,
     return ok;
 }
 
-/** Device upload size for a GPU-handled weight type; 0 otherwise. */
+Kind kind_for(gguf::TensorType t);
+
+/** Device upload size for a GPU-handled weight type; 0 otherwise. A
+ *  type with no f32-activation kernel (kind_for gives kNone) gets 0
+ *  whatever its case below: every device path launches kind_for's
+ *  kernel, so a size alone would run the wrong kernel on its bytes. */
 std::size_t device_weight_bytes(const Mat& w) {
+    if (kind_for(w.type) == Kind::kNone) {
+        return 0;
+    }
     switch (w.type) {
         case gguf::TensorType::kF32:
             return static_cast<std::size_t>(w.rows) * w.cols *
@@ -3921,6 +3991,9 @@ std::size_t device_weight_bytes(const Mat& w) {
         case gguf::TensorType::kQ8_0:
             return static_cast<std::size_t>(w.rows) *
                    (w.cols / 32ull) * 34ull;
+        case gguf::TensorType::kQ3_K:
+            return static_cast<std::size_t>(w.rows) *
+                   (w.cols / 256ull) * 110ull;
         case gguf::TensorType::kQ4_K:
             return static_cast<std::size_t>(w.rows) *
                    (w.cols / 256ull) * 144ull;
@@ -4026,8 +4099,12 @@ Kind kind_for(gguf::TensorType t) {
             return Kind::kBF16;
         case gguf::TensorType::kF16:
             return Kind::kF16;
-        default:
+        case gguf::TensorType::kF32:
             return Kind::kF32;
+        case gguf::TensorType::kQ3_K:
+            return Kind::kQ3_K;
+        default:
+            return Kind::kNone;
     }
 }
 

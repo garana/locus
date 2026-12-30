@@ -1671,6 +1671,115 @@ TEST_CASE("cuda q8k matvec matches scalar q8k (all QK_K types)",
     }
 }
 
+// i#1902: Q3_K runs on the device on both paths (it had no device size,
+// so every Q3_K matvec ran on the host). A registered weight that the
+// device takes gets a pool page, so a resident page shows the device
+// ran it. 37 rows: a last block of the warp kernel with one live row.
+TEST_CASE("cuda Q3_K matvec runs on the device and matches the CPU",
+          "[backend]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    const std::uint32_t rows = 37, cols = 512;
+    std::mt19937 rng(1902);
+    std::uniform_int_distribution<int> byte_d(0, 255);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<std::byte> w(std::size_t{rows} * (cols / 256) * 110);
+    for (auto& b : w) {
+        b = static_cast<std::byte>(byte_d(rng));
+    }
+    const std::uint16_t d = f32_to_f16(0.01f);
+    for (std::size_t at = 0; at < w.size(); at += 110) {
+        std::memcpy(w.data() + at + 108, &d, 2);
+    }
+    std::vector<float> x(cols);
+    for (auto& v : x) {
+        v = dist(rng);
+    }
+    const Mat m{locus::gguf::TensorType::kQ3_K, w.data(), rows, cols};
+    const PoolClaim claim(w.data(), w.size());
+    std::vector<float> want(rows), got(rows);
+    SECTION("f32 activations: the warp kernel, within rounding") {
+        cuda_pool_reset();
+        matvec(m, x, want);
+        matvec_cuda(m, x, got);
+        CHECK(cuda_pool_resident().first == 1);
+        double ss = 0.0;
+        for (const float v : want) {
+            ss += double(v) * v;
+        }
+        const double tol = 1e-4 * std::sqrt(ss / rows) + 1e-6;
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            INFO("row " << r);
+            REQUIRE(std::abs(double(got[r]) - want[r]) <= tol);
+        }
+    }
+    SECTION("Q8_K activations: the integer dot, as the scalar one") {
+        cuda_pool_reset();
+        matvec_q8k(m, x, want);
+        matvec_cuda_q8k(m, x, got);
+        CHECK(cuda_pool_resident().first == 1);
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            INFO("row " << r);
+            REQUIRE(got[r] == Catch::Approx(want[r]).margin(1e-4));
+        }
+    }
+    cuda_pool_reset();
+}
+
+// i#1902: every device path launches the kernel kind_for picks from the
+// weight type, so a type with a device size but no kernel of its own
+// would read its bytes with another type's kernel. For each type, the
+// CUDA matvec must match the CPU, whether the device took it (a pool
+// page) or the host did. Every byte is 0x11: each f16 or bf16 scale is
+// small and finite, and any type's layout reads it.
+TEST_CASE("cuda matvec matches the CPU for every weight type",
+          "[backend]") {
+    if (!cuda_backend_usable()) {
+        SKIP("no CUDA device or non-CUDA build");
+    }
+    using TT = locus::gguf::TensorType;
+    const std::uint32_t rows = 8, cols = 256;
+    std::vector<std::byte> w(std::size_t{rows} * cols * sizeof(float),
+                             std::byte{0x11});
+    std::mt19937 rng(19021);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> x(cols);
+    for (auto& v : x) {
+        v = dist(rng);
+    }
+    // Every type the CPU matvec takes (it has no Q4_1, Q5_1, Q8_1 or
+    // Q8_K weights).
+    int on_device = 0;
+    for (const TT t :
+         {TT::kF32, TT::kF16, TT::kQ4_0, TT::kQ5_0, TT::kQ8_0, TT::kQ2_K,
+          TT::kQ3_K, TT::kQ4_K, TT::kQ5_K, TT::kQ6_K, TT::kIQ2_XXS,
+          TT::kIQ2_XS, TT::kIQ3_XXS, TT::kIQ1_S, TT::kIQ4_NL, TT::kIQ3_S,
+          TT::kIQ2_S, TT::kIQ4_XS, TT::kIQ1_M, TT::kBF16, TT::kTQ1_0,
+          TT::kTQ2_0}) {
+        INFO("type " << static_cast<int>(t));
+        const Mat m{t, w.data(), rows, cols};
+        std::vector<float> want(rows), got(rows);
+        matvec(m, x, want);
+        cuda_pool_reset();
+        const PoolClaim claim(w.data(), w.size());
+        matvec_cuda(m, x, got);
+        on_device += cuda_pool_resident().first > 0 ? 1 : 0;
+        float big = 0.0f;
+        for (const float v : want) {
+            big = std::max(big, std::abs(v));
+        }
+        // Q8_0 may quantize the activations to int8 (about 1 %); a
+        // wrong kernel is off by orders of magnitude.
+        const float tol = 2e-2f * big + 1e-30f;
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            REQUIRE(std::abs(got[r] - want[r]) <= tol);
+        }
+    }
+    CHECK(on_device == 22);  // each of them has a device kernel
+    cuda_pool_reset();
+}
+
 // Phase 3: prefetch uploads the weight async on a second stream;
 // the following matvec must wait on that copy and stay token-exact.
 TEST_CASE("cuda prefetch then matvec is token-exact", "[backend]") {

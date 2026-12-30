@@ -458,23 +458,21 @@ TEST_CASE("CudaSeq makes room on a card the weight pool fills", "[cuda]") {
     for (auto& v : x) {
         v = dist(rng);
     }
-    // Q8_0 runs on the device. Q3_K has no CUDA kernel, so it takes the
-    // host fallback (the CPU engine's batched kernel on the thread
-    // pool); both must match the scalar CPU matvec.
+    // Q8_0 runs on the device. An F16 weight of odd width has no device
+    // copy (the kernels read 32-bit pairs), so it takes the host
+    // fallback (the CPU engine's batched kernel on the thread pool),
+    // reading the first d3 of each d-wide input row; both must match
+    // the CPU.
     const auto wv = seq_weights(TensorType::kQ8_0, rows, d, 12);
     const Mat w{TensorType::kQ8_0, wv.data(), rows, d};
     const locus::backend::PoolClaim w_claim(wv.data(), wv.size());
-    // Q3_K: 256 per 110-byte block, the f16 scale d at byte 108.
-    std::vector<std::byte> w3(std::size_t{rows} * (d / 256) * 110);
-    std::uniform_int_distribution<int> byte(0, 255);
-    for (auto& b : w3) {
-        b = static_cast<std::byte>(byte(rng));
+    const std::uint32_t d3 = d - 1;
+    std::vector<std::uint16_t> w3(std::size_t{rows} * d3);
+    for (auto& v : w3) {
+        v = locus::backend::f32_to_f16(0.1f * dist(rng));
     }
-    const std::uint16_t d3 = locus::backend::f32_to_f16(0.01f);
-    for (std::size_t at = 0; at < w3.size(); at += 110) {
-        std::memcpy(w3.data() + at + 108, &d3, 2);
-    }
-    const Mat wq3{TensorType::kQ3_K, w3.data(), rows, d};
+    const Mat wq3{TensorType::kF16,
+                  reinterpret_cast<const std::byte*>(w3.data()), rows, d3};
     std::vector<float> got(std::size_t{n} * rows);
     std::vector<float> got3(got.size());
     {
@@ -493,21 +491,19 @@ TEST_CASE("CudaSeq makes room on a card the weight pool fills", "[cuda]") {
     }
     CHECK(locus::backend::cuda_pool_resident().second < bytes);
     // References: the scalar matvec for the device's Q8_0 (f32
-    // activations); for the Q3_K fallback, the CPU engine's per-token
-    // matvec, which its batched kernel equals bit for bit (a SIMD Q3_K
-    // kernel may quantize the activations to Q8_K, so the scalar float
-    // matvec differs by more than the tolerance).
+    // activations); for the F16 fallback, the CPU engine's per-token
+    // matvec on the first d3 values of each row.
     std::vector<float> want(got.size()), want3(got.size());
     const auto cpu_matvec = locus::backend::best_backend().ops.matvec;
     for (std::uint32_t t = 0; t < n; ++t) {
         locus::backend::matvec(w, {x.data() + std::size_t{t} * d, d},
                                {want.data() + std::size_t{t} * rows, rows});
-        cpu_matvec(wq3, {x.data() + std::size_t{t} * d, d},
+        cpu_matvec(wq3, {x.data() + std::size_t{t} * d, d3},
                    {want3.data() + std::size_t{t} * rows, rows});
     }
     for (const auto& [ref, out] :
          {std::pair{&want, &got}, std::pair{&want3, &got3}}) {
-        INFO((ref == &want ? "Q8_0 on the device" : "Q3_K on the host"));
+        INFO((ref == &want ? "Q8_0 on the device" : "F16 on the host"));
         for (std::uint32_t t = 0; t < n; ++t) {
             const float* wt = ref->data() + std::size_t{t} * rows;
             double ss = 0.0;
