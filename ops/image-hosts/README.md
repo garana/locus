@@ -26,16 +26,14 @@ GPU memory on the Mac, the lowest available memory on Linux):
 - One `locus-server` per `--image-model` folder. The positional
   language model is required; the image servers here pass a tiny one
   (`stories260K.gguf`, 1 MB).
-- The router picks a server by the request's `model` only when a
-  server lists that name in `/v1/models`; else it takes any image
-  server. A server lists only its language model's file name (#1890),
-  so pass the positional model through a link named after the image
-  model: `ln -s "$PWD/stories260K.gguf" names/pixart` (an absolute
-  target: a relative one resolves from the link's own folder), then
-  `names/pixart` as the positional model. Clients send that name
-  (`pixart`, `flux2-klein`, `ideogram-4.6`, `janus-pro`,
-  `qwen-image-2.1-turbo`). Two servers of one model list one name,
-  and the router shares requests between them.
+- The router picks a server by the request's `model` when a server
+  lists that name in `/v1/models`; else it takes any image server
+  (and logs the first such name). Each server lists its image model
+  under its family name and prints it at start (`model id:`):
+  `pixart`, `flux2-klein`, `ideogram-4.6`, `janus-pro`;
+  `--image-model-name` gives another name (host 2 lists
+  `qwen-image-2.1-turbo`, see docs/CLIENTS.md). Clients send that
+  name. Two servers of one name share its requests.
 - No swap. Size each host's models so its peak stays well under its
   RAM: macOS swaps without asking, and swap wears the SSD. Weights are
   mapped read-only, so their pages are dropped clean, not swapped; GPU
@@ -119,8 +117,9 @@ Together, as measured:
 
 Start (one process each):
 
-    locus-server --image-model pixart/ names/pixart 8081 --host LAN_IP
-    locus-server --image-model flux2-klein/ names/flux2-klein 8082 \
+    locus-server --image-model pixart/ stories260K.gguf 8081 \
+        --host LAN_IP
+    locus-server --image-model flux2-klein/ stories260K.gguf 8082 \
         --host LAN_IP
 
 The PixArt, FLUX.1 and Ideogram DiTs run on Metal by default
@@ -145,13 +144,13 @@ pool. Both servers fit together (17.6 GiB still available, swap up
 0.4 GB), but they share the 4 cores: a request to each at once takes
 1620 s (PixArt) and 756 s (Janus-Pro). This is the host's set.
 
-    locus-server --image-model pixart/ names/pixart 8081 --host LAN_IP
+    locus-server --image-model pixart/ stories260K.gguf 8081 \
+        --host LAN_IP
     locus-server --image-decoder janus-vq16-decoder.gguf \
-        names/janus-pro 8082 --host LAN_IP
+        janus-pro-1b-bf16.gguf 8082 --host LAN_IP
 
-Janus-Pro is a language model with an image decoder: its link
-`names/janus-pro` points to `janus-pro-1b-bf16.gguf`, not to the tiny
-model.
+Janus-Pro is a language model with an image decoder: its positional
+model is `janus-pro-1b-bf16.gguf`, not the tiny model.
 
 ## x86 CUDA host 2 (31 GB, GT 1030 2 GB, 4-core AVX2 CPU)
 
@@ -165,8 +164,8 @@ needs about 6.6 GiB, but its weights fill the page cache: a second
 model beside it would read its weights from the disk again. It runs
 alone.
 
-    locus-server --image-model qwen-image-21-turbo/ \
-        names/qwen-image-2.1-turbo 8081 --host LAN_IP
+    locus-server --image-model qwen-image-21-turbo/ stories260K.gguf \
+        8081 --host LAN_IP --image-model-name qwen-image-2.1-turbo
 
 ## Interactive Mac (M2, 32 GB)
 
