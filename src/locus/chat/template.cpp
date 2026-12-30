@@ -1,5 +1,8 @@
 #include "locus/chat/template.hpp"
 
+#include <chrono>
+#include <cstdio>
+
 namespace locus::chat {
 
 namespace {
@@ -33,7 +36,21 @@ constexpr ChatTemplate::Family kFamilies[] = {
     ChatTemplate::Family::kMistralV7,     ChatTemplate::Family::kMistralV7Tekken,
     ChatTemplate::Family::kLlama3,        ChatTemplate::Family::kChatML,
     ChatTemplate::Family::kZephyr,        ChatTemplate::Family::kDeepSeek,
-    ChatTemplate::Family::kDeepSeek2,     ChatTemplate::Family::kDeepSeekCoder};
+    ChatTemplate::Family::kDeepSeek2,     ChatTemplate::Family::kDeepSeekCoder,
+    ChatTemplate::Family::kHarmony};
+
+/** @returns Today's UTC date as YYYY-MM-DD (the template's
+ *  strftime_now("%Y-%m-%d")). */
+std::string utc_date() {
+    using namespace std::chrono;
+    const year_month_day d{floor<days>(system_clock::now())};
+    char buf[16];
+    std::snprintf(buf, sizeof buf, "%04d-%02u-%02u",
+                  static_cast<int>(d.year()),
+                  static_cast<unsigned>(d.month()),
+                  static_cast<unsigned>(d.day()));
+    return buf;
+}
 
 }  // namespace
 
@@ -50,7 +67,7 @@ std::string_view ChatTemplate::names() {
     return "plain, llama2, llama2-sys, llama2-sys-bos, llama2-sys-strip, "
            "mistral-v1, mistral-v3, mistral-v3-tekken, mistral-v7, "
            "mistral-v7-tekken, llama3, chatml, zephyr, deepseek, deepseek2, "
-           "deepseek-coder";
+           "deepseek-coder, harmony";
 }
 
 ChatTemplate ChatTemplate::from_gguf(const gguf::GgufFile& g) {
@@ -62,6 +79,11 @@ ChatTemplate ChatTemplate::from_gguf(const gguf::GgufFile& g) {
     auto has = [&](std::string_view needle) {
         return s.find(needle) != std::string_view::npos;
     };
+    // gpt-oss's harmony format: <|start|>role ... <|channel|>name
+    // <|message|>text<|end|>.
+    if (has("<|start|>") && has("<|channel|>") && has("<|message|>")) {
+        return ChatTemplate(Family::kHarmony);
+    }
     if (has("<|start_header_id|>")) {
         return ChatTemplate(Family::kLlama3);
     }
@@ -123,8 +145,9 @@ std::string ChatTemplate::apply(std::span<const Message> messages,
     return render(messages, add_assistant_prompt).text;
 }
 
-ChatTemplate::Prompt ChatTemplate::render(
-    std::span<const Message> messages, bool add_assistant_prompt) const {
+ChatTemplate::Prompt ChatTemplate::render(std::span<const Message> messages,
+                                          bool add_assistant_prompt,
+                                          const RenderOptions& opt) const {
     Prompt p;
     std::string& out = p.text;
     // Appends message text and records its range.
@@ -334,6 +357,52 @@ ChatTemplate::Prompt ChatTemplate::render(
             }
             break;
         }
+        case Family::kHarmony: {
+            // The gpt-oss template's text chats (no tools), string for
+            // string: the system block, a first system or developer
+            // message as the developer block, then user turns and past
+            // assistant turns as final-channel messages (their
+            // reasoning dropped, as the template does). Later system
+            // and developer messages render as nothing, as there; any
+            // other role (tool) is refused by the routes before this.
+            out += "<|start|>system<|message|>"
+                   "You are ChatGPT, a large language model trained by "
+                   "OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: ";
+            out += opt.date.empty() ? utc_date() : opt.date;
+            out += "\n\nReasoning: " + opt.reasoning_effort +
+                   "\n\n# Valid channels: analysis, commentary, final. "
+                   "Channel must be included for every message.<|end|>";
+            std::span<const Message> rest = messages;
+            if (!rest.empty() && (rest.front().role == "system" ||
+                                  rest.front().role == "developer")) {
+                if (!rest.front().content.empty()) {
+                    out += "<|start|>developer<|message|># Instructions\n\n";
+                    put(rest.front().content);
+                    out += "<|end|>";
+                }
+                rest = rest.subspan(1);
+            }
+            for (std::size_t i = 0; i < rest.size(); ++i) {
+                const Message& m = rest[i];
+                if (m.role == "user") {
+                    out += "<|start|>user<|message|>";
+                    put(m.content);
+                    out += "<|end|>";
+                } else if (m.role == "assistant") {
+                    out += "<|start|>assistant<|channel|>final<|message|>";
+                    put(m.content);
+                    // The last turn without a generation prompt is a
+                    // finished reply: <|return|>, as the template.
+                    out += i + 1 == rest.size() && !add_assistant_prompt
+                               ? "<|return|>"
+                               : "<|end|>";
+                }
+            }
+            if (add_assistant_prompt) {
+                out += "<|start|>assistant";
+            }
+            break;
+        }
         case Family::kPlain: {
             for (const Message& m : messages) {
                 if (!out.empty()) {
@@ -364,6 +433,7 @@ std::string_view ChatTemplate::name() const {
         case Family::kDeepSeek: return "deepseek";
         case Family::kDeepSeek2: return "deepseek2";
         case Family::kDeepSeekCoder: return "deepseek-coder";
+        case Family::kHarmony: return "harmony";
         case Family::kPlain: return "plain";
     }
     return "plain";

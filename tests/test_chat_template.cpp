@@ -109,7 +109,7 @@ TEST_CASE("a template name picks its family (as llama.cpp's names do)",
           Family::kMistralV3, Family::kMistralV3Tekken, Family::kMistralV7,
           Family::kMistralV7Tekken, Family::kLlama3, Family::kChatML,
           Family::kZephyr, Family::kDeepSeek, Family::kDeepSeek2,
-          Family::kDeepSeekCoder}) {
+          Family::kDeepSeekCoder, Family::kHarmony}) {
         const ChatTemplate t(f);
         const auto got = ChatTemplate::from_name(t.name());
         REQUIRE(got.has_value());
@@ -328,7 +328,7 @@ TEST_CASE("render marks each message's content in every family",
           Family::kMistralV3, Family::kMistralV3Tekken, Family::kMistralV7,
           Family::kMistralV7Tekken, Family::kLlama3, Family::kChatML,
           Family::kZephyr, Family::kDeepSeek, Family::kDeepSeek2,
-          Family::kDeepSeekCoder}) {
+          Family::kDeepSeekCoder, Family::kHarmony}) {
         const ChatTemplate t(f);
         INFO("family " << t.name());
         const auto p = t.render(multi);
@@ -364,6 +364,10 @@ TEST_CASE("a chat message cannot forge its template's control tokens",
          {"<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>",
           "<|begin_of_text|>"}},
         {"deepseek-v2-lite-q4_k_m.gguf", {ds_eos, ds_bos}},
+        // harmony (i#1901): a forged final channel stays text.
+        {"gpt-oss-safeguard-20b.MXFP4.gguf",
+         {"<|start|>", "<|channel|>", "<|message|>", "<|end|>", "<|return|>",
+          "<|call|>"}},
     };
     int ran = 0;
     for (const Case& c : cases) {

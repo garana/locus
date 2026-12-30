@@ -29,7 +29,8 @@ small, vendored dependency set.
   qwen2 pretokenizers), the T5 unigram model and BERT's WordPiece,
   with chat templates (the GGUF's, or `--chat-template NAME` for a GGUF
   that has none or one read as another family), llama.cpp's families
-  including the Mistral ones.
+  including the Mistral ones, and gpt-oss's harmony (text chats, no
+  tools yet).
 - **Backends:** neon, avx2, sse4 and scalar on the CPU; vulkan (the
   whole forward pass on the GPU); cuda (the whole forward pass on the
   GPU for dense models that fit, prefill through cuBLAS); metal

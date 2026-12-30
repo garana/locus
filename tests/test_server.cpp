@@ -5580,3 +5580,66 @@ TEST_CASE("images edits endpoint routes to ideogram 4.6",
     CHECK(res->body.find("taps") != std::string::npos);
     std::filesystem::remove_all(dir);
 }
+
+// i#1901: under the harmony template (gpt-oss), the chat routes take a
+// reasoning effort of low, medium or high, refuse any other value, and
+// refuse tools (harmony's tool format is not rendered yet).
+TEST_CASE("harmony chats take a reasoning effort and refuse tools",
+          "[server][e2e][harmony]") {
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present; run scripts/tests/fetch-test-model.sh");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    locus::server::OpenAiServer::Options opt;
+    opt.chat_template = locus::chat::ChatTemplate(
+        locus::chat::ChatTemplate::Family::kHarmony);
+    TestServer ts(model, tok, opt);
+    httplib::Client client("127.0.0.1", ts.port);
+    const json msgs = json::array({{{"role", "user"}, {"content", "Hi"}}});
+    const auto post = [&](const char* path, const json& body) {
+        auto res = client.Post(path, body.dump(), "application/json");
+        REQUIRE(res);
+        INFO(path << ": " << res->body.substr(0, 300));
+        return res->status;
+    };
+    const json fn{{"name", "get_weather"},
+                  {"parameters", {{"type", "object"}}}};
+
+    CHECK(post("/v1/chat/completions", {{"messages", msgs},
+                                        {"max_tokens", 2},
+                                        {"reasoning_effort", "high"}}) ==
+          200);
+    CHECK(post("/v1/chat/completions", {{"messages", msgs},
+                                        {"max_tokens", 2},
+                                        {"reasoning_effort", "max"}}) ==
+          400);
+    CHECK(post("/v1/chat/completions",
+               {{"messages", msgs},
+                {"max_tokens", 2},
+                {"tools", json::array({{{"type", "function"},
+                                        {"function", fn}}})}}) == 400);
+    CHECK(post("/v1/messages",
+               {{"messages", msgs},
+                {"max_tokens", 2},
+                {"tools", json::array({{{"name", "get_weather"},
+                                        {"input_schema",
+                                         {{"type", "object"}}}}})}}) ==
+          400);
+    CHECK(post("/v1/responses", {{"input", "Hi"},
+                                 {"max_output_tokens", 2},
+                                 {"reasoning", {{"effort", "low"}}}}) ==
+          200);
+    CHECK(post("/v1/responses", {{"input", "Hi"},
+                                 {"max_output_tokens", 2},
+                                 {"reasoning", {{"effort", 3}}}}) == 400);
+    CHECK(post("/v1/responses",
+               {{"input", "Hi"},
+                {"max_output_tokens", 2},
+                {"tools", json::array({{{"type", "function"},
+                                        {"name", "get_weather"},
+                                        {"parameters",
+                                         {{"type", "object"}}}}})}}) ==
+          400);
+}
