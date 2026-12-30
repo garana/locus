@@ -1465,7 +1465,9 @@ void OpenAiServer::build_model_headers() {
     if (hidream_ && !hidream_headers_.model.empty()) {
         image_ids.push_back(hidream_headers_.model);
     }
+    renamed_family_.clear();
     if (!image_ids.empty() && !opt_.image_model_name.empty()) {
+        renamed_family_ = image_ids.front();
         image_ids.front() = opt_.image_model_name;
     }
     media_ids_ = std::move(image_ids);

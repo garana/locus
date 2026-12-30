@@ -168,7 +168,8 @@ model, under its family name: `pixart`, `flux`, `flux-kontext`,
 `ltx-video`; `--image-model-name NAME` replaces the image one (for
 example `qwen-image-2.1-turbo`), and the server prints the ids at
 start. `locus-router` sends a request to the instances that list its
-`model`, so behind a router a client sends one of those ids. A model
+`model`, so behind a router a client sends, for an image request, the
+image model's id (not the language model's, also listed). A model
 that no instance lists still goes to any instance of the kind (the
 router logs the first such name), and a lone server takes any name as
 above, so a typo in `model` can reach another model's server.

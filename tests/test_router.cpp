@@ -394,6 +394,15 @@ TEST_CASE("router: an image request goes to the instance of its model",
         CHECK(r.head.status == 200);
     }
     CHECK(rf.router->model_fallbacks() == 2);
+    // A name with control bytes: counted too; its log line escapes them.
+    r = rf.post("/v1/images/generations",
+                {{"model", "evil\r\x1b[2Jname"}, {"prompt", "a cat"}});
+    REQUIRE(r.ok);
+    CHECK(rf.router->model_fallbacks() == 3);
+    CHECK(locus::router::log_safe("evil\r\x1b[2Jname") ==
+          "evil\\x0d\\x1b[2Jname");
+    CHECK(locus::router::log_safe("a\"b\\c\n\x7f") == "a\\\"b\\\\c\\x0a\\x7f");
+    CHECK(locus::router::log_safe("pixart") == "pixart");
 }
 
 // i#583: a CNN classifier instance (locus-server --image-classifier)

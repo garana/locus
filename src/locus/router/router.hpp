@@ -51,6 +51,16 @@ enum class Kind {
 /** @returns the wire name: text, image-to-text, image, video, speech,
  *  rerank, classify, image-edit. */
 std::string_view kind_name(Kind k);
+
+/**
+ * A client's text made safe for one log line (i#1890): a backslash or
+ * a double quote gets a backslash before it, and every control byte
+ * (below 0x20, and 0x7f) becomes \xNN, so a "\r" or an ESC cannot
+ * forge a line or drive the terminal. Other bytes pass as they are.
+ * @param s The text.
+ * @returns The escaped text.
+ */
+std::string log_safe(std::string_view s);
 /** @returns the kind for a wire name, or nullopt. */
 std::optional<Kind> parse_kind(std::string_view name);
 

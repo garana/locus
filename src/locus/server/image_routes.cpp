@@ -112,6 +112,11 @@ std::vector<std::string_view> image_model_names(const ImageLoaded& on) {
     return names(image_table(on));
 }
 
+std::string_view pick_name(std::string_view model, std::string_view renamed,
+                           std::string_view family) {
+    return !renamed.empty() && model == renamed ? family : model;
+}
+
 EditModel pick_edit_model(std::string_view model, const EditLoaded& on) {
     using M = EditModel;
     return pick(model, edit_table(on), M::kNone, M::kNotLoaded,

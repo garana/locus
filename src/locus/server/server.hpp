@@ -730,6 +730,9 @@ class OpenAiServer {
         video_headers_, hidream_headers_;
     /** media_model_ids(): set by build_model_headers. */
     std::vector<std::string> media_ids_;
+    /** The family id --image-model-name replaced (empty without it):
+     *  a request naming the new id picks as if it named this one. */
+    std::string renamed_family_;
     std::unique_ptr<kv::PagedKvCache> vision_cache_;
     model::TransformerModel::Workspace vision_ws_;
 };

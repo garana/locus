@@ -297,3 +297,39 @@ TEST_CASE("image routes: a named model runs only on itself (i#1793)",
     // the first model that takes unnamed edits.
     CHECK(pick_edit_model("qwen-image-edit", edits) == EditModel::kFlux2);
 }
+
+// i#1890: a request that names --image-model-name picks as the family
+// id that name replaced in /v1/models.
+TEST_CASE("image routes: a renamed image model picks as its family",
+          "[server][image_routes]") {
+    using locus::server::pick_edit_model;
+    using locus::server::pick_image_model;
+    using locus::server::pick_name;
+    CHECK(pick_name("flux-klein", "flux-klein", "flux2-klein") ==
+          "flux2-klein");
+    CHECK(pick_name("pixart", "flux-klein", "flux2-klein") == "pixart");
+    // No flag: every name passes as it is, the empty one too.
+    CHECK(pick_name("x", "", "flux2-klein") == "x");
+    CHECK(pick_name("", "", "flux2-klein").empty());
+    // a: FLUX.2 named "flux-klein". The name alone hits FLUX.1's "flux"
+    // row, which is not loaded: a 400. Mapped, it runs on FLUX.2.
+    ImageLoaded flux2;
+    flux2.flux2 = true;
+    CHECK(pick_image_model("flux-klein", flux2) == ImageModel::kNotLoaded);
+    CHECK(pick_image_model(pick_name("flux-klein", "flux-klein",
+                                     "flux2-klein"),
+                           flux2) == ImageModel::kFlux2);
+    EditLoaded flux2_edit;
+    flux2_edit.flux2 = true;
+    CHECK(pick_edit_model(pick_name("flux-klein", "flux-klein",
+                                    "flux2-klein"),
+                          flux2_edit) == EditModel::kFlux2);
+    // b: Janus-Pro and PixArt, PixArt named "turbo". The name alone has
+    // no prefix and goes to Janus (with a 200); mapped, it runs on PixArt.
+    ImageLoaded janus_pixart;
+    janus_pixart.janus = true;
+    janus_pixart.pixart = true;
+    CHECK(pick_image_model("turbo", janus_pixart) == ImageModel::kJanus);
+    CHECK(pick_image_model(pick_name("turbo", "turbo", "pixart"),
+                           janus_pixart) == ImageModel::kPixart);
+}

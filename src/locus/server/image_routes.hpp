@@ -51,6 +51,21 @@ struct ImageLoaded {
 ImageModel pick_image_model(std::string_view model, const ImageLoaded& on);
 
 /**
+ * The name the image and edit picks see (i#1890): a request that names
+ * the server's --image-model-name means the family id that name
+ * replaced in /v1/models, so it picks the model the family id picks
+ * ("flux-klein" on a FLUX.2 server is "flux2-klein", not FLUX.1's
+ * "flux" row).
+ *
+ * @param model The request's `model`.
+ * @param renamed --image-model-name, or "" when it is not set.
+ * @param family The family id it replaced ("flux2-klein", "janus-pro").
+ * @returns family when model equals a non-empty renamed; else model.
+ */
+std::string_view pick_name(std::string_view model, std::string_view renamed,
+                           std::string_view family);
+
+/**
  * @returns The prefixes of the loaded generation models, in priority
  *     order; Janus has none and is left out.
  */
