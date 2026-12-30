@@ -17,8 +17,8 @@ GPU memory on the Mac, the lowest available memory on Linux):
 | router     | 4 GB, Pi 5             | `locus-router` only                 | none    | 11.0 MB resident                |
 | Apple GPU  | 36 GB, M4 Max          | PixArt and FLUX.2 klein 4B          | 28.3 GB | 22.0 GB wired, no swap          |
 | Apple GPU  | (instead of the above) | Ideogram 4.6, alone                 | 25.3 GB | 6.5 GB wired, 12.8 GB footprint |
-| x86 CUDA 1 | 32 GB, GTX 750 Ti 2 GB | PixArt and Janus-Pro-1B, on the CPU | 16.4 GB | 17.6 GiB of 31 still available  |
-| x86 CUDA 2 | 31 GB, GT 1030 2 GB    | Qwen-Image 2.1 Turbo, alone         | 26.4 GB | 22.9 GiB of 31 still available  |
+| x86 CUDA 1 | 31 GB, GTX 750 Ti 2 GB | PixArt and Janus-Pro-1B, on the CPU | 16.4 GB | 17.6 GiB of 31 still available  |
+| x86 CUDA 2 | 31 GB, GT 1030 2 GB    | Qwen-Image 2.1 Turbo, alone         | 26.4 GB | 22.3 GiB of 31 still available  |
 | M2         | 32 GB, interactive     | on its owner's request only         |         | not run                         |
 
 ## Rules for every host
@@ -127,7 +127,7 @@ The PixArt, FLUX.1 and Ideogram DiTs run on Metal by default
 (Ideogram's from #1664, which the times above include), their text
 encoders and VAEs on Vulkan or the CPU (README.md).
 
-## x86 CUDA host 1 (32 GB, GTX 750 Ti 2 GB, 4-core SSE4 CPU)
+## x86 CUDA host 1 (32 GB, 31 usable, GTX 750 Ti 2 GB, 4-core SSE4)
 
 Measured with the miner stopped, the host's other services up (about
 21 GB available before the runs), warm, the range of 3 requests;
@@ -160,9 +160,10 @@ GB, VAE 1.3 GB), 8 steps at 512 x 512, warm, the miner stopped: 813 -
 822 s a request (denoise 664 - 673 s, VAE 145 - 147 s, encode 4 s; the
 first request 957 s). The DiT and the VAE run on CUDA (1931 of 2048
 MiB at the peak), the text encoder on the CPU. Peak RSS 26.9 GiB of
-mapped weights; available fell from 29.6 to 22.9 GiB, so the server
-needs about 7 GiB, but its weights fill the page cache: a second model
-beside it would read its weights from the disk again. It runs alone.
+mapped weights; available fell from 28.9 to 22.3 GiB, so the server
+needs about 6.6 GiB, but its weights fill the page cache: a second
+model beside it would read its weights from the disk again. It runs
+alone.
 
     locus-server --image-model qwen-image-21-turbo/ \
         names/qwen-image-2.1-turbo 8081 --host LAN_IP
