@@ -407,18 +407,19 @@ a `locus-text-encoder` on the same host, the tower on the CPU
 The case `bench: qwen image 21 remote encoder` times each call from
 the client; the encoder logs the same times within 0.1 s:
 
-| request                            | rows  | bytes sent | time           |
-|------------------------------------|-------|------------|----------------|
-| one prompt (22 words)              | 31    | 116 B      | 5.6 to 6.7 s   |
-| edit, 10 references at 512 x 512   | 2652  | 7.9 MB     | 572 to 582 s   |
-| edit, 10 references at 1024 x 1024 | 10332 | 31.5 MB    | 2947 s (1 run) |
+| request                            | rows  | bytes sent | bytes back | time           |
+|------------------------------------|-------|------------|------------|----------------|
+| one prompt (22 words)              | 31    | 116 B      | 0.5 MB     | 5.6 to 6.7 s   |
+| edit, 10 references at 512 x 512   | 2652  | 7.9 MB     | 43.5 MB    | 572 to 582 s   |
+| edit, 10 references at 1024 x 1024 | 10332 | 31.5 MB    | 169 MB     | 2947 s (1 run) |
 
 An edit's encode runs the vision tower on each reference, then the
 language model on the prompt and the image rows; the tower is not timed
-apart. Over a network, add the bytes sent at the link's speed (31.5 MB
-is about 0.25 s at 1 Gb/s). The encoder peaked at 20.6 GiB resident;
-the host's available memory fell to 22.7 GiB, and swap use grew by 1.3
-GB during the run.
+apart. Each row comes back as 4096 F32 values (16 KiB). Over a network,
+add the bytes sent and back at the link's speed: about 1.6 s at 1 Gb/s
+for the 1024 edit. The encoder peaked at 20.6 GiB resident; the host's
+available memory fell to 22.7 GiB, and swap use grew by 1.3 GiB during
+the run.
 
 A whole edit with ten 1024 x 1024 references does not fit this host:
 the DiT keeps its prefix's keys and values in F32 (2 x 32 blocks x 4096
