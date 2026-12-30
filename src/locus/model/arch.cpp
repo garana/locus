@@ -1795,6 +1795,313 @@ void kolibri1_layer_batch(const TransformerModel& m,
     }
 }
 
+// gpt-oss (OpenAI; gpt-oss). GQA with q / k / v / output biases, NEOX
+// YaRN rope on every layer, a learned sink logit per head in the
+// attention softmax, and sliding-window layers (by default the even
+// ones) between global ones. Every layer is MoE: the router (with a
+// bias) picks the top k logits and weighs them by a softmax over those
+// k; each expert has biases and the clamped SwiGLU below. Mirrors
+// llama.cpp's llama_model_openai_moe graph.
+void gpt_oss_hparams(const gguf::GgufFile& g, const std::string& p,
+                     Hparams& hp) {
+    hp.arch = Arch::kLlama;
+    hp.head_dim = static_cast<std::uint32_t>(
+        g.get_uint(p + "attention.key_length").value_or(0));
+    const auto vlen = g.get_uint(p + "attention.value_length");
+    if (hp.head_dim == 0 || (vlen && *vlen != hp.head_dim)) {
+        throw gguf::Error("gpt-oss: unsupported key/value lengths");
+    }
+    if (hp.n_kv_heads == 0 || hp.n_heads % hp.n_kv_heads != 0) {
+        throw gguf::Error("invalid kv head configuration");
+    }
+    hp.n_ff_exp = static_cast<std::uint32_t>(
+        g.get_uint(p + "expert_feed_forward_length").value_or(0));
+    if (hp.n_expert == 0 || hp.n_ff_exp == 0) {
+        throw gguf::Error(
+            "gpt-oss: missing expert_count or a scalar "
+            "expert_feed_forward_length");
+    }
+    hp.n_expert_shared = 0;
+    // llama.cpp skips a scale of 0 or 1.
+    hp.expert_weights_scale =
+        get_float(g, p + "expert_weights_scale", 1.0f);
+    if (hp.expert_weights_scale == 0.0f) {
+        hp.expert_weights_scale = 1.0f;
+    }
+    hp.swa_window = static_cast<std::uint32_t>(
+        g.get_uint(p + "attention.sliding_window").value_or(0));
+    if (hp.swa_window == 0) {
+        throw gguf::Error("gpt-oss: missing attention.sliding_window");
+    }
+    // As llama.cpp's load_swa_pattern(ml, 2): a per-layer array, else a
+    // period n (layer l slides when l % n < n - 1), else 2.
+    const std::string pk = p + "attention.sliding_window_pattern";
+    if (const auto* pat = g.get_array(pk)) {
+        if (pat->size() != hp.n_layers) {
+            throw gguf::Error("gpt-oss: sliding_window_pattern length");
+        }
+        hp.swa_layers = swa_pattern(*pat, "gpt-oss");
+    } else {
+        const std::uint64_t n = g.get_uint(pk).value_or(2);
+        hp.swa_layers.resize(hp.n_layers);
+        for (std::uint32_t l = 0; l < hp.n_layers; ++l) {
+            hp.swa_layers[l] = n == 0 || l % n < n - 1;
+        }
+    }
+    hp.rope_freq_base_swa =
+        get_float(g, p + "rope.freq_base_swa", hp.rope_freq_base);
+    hp.rope_neox = true;
+    // YaRN: llama.cpp cancels its attention factor and ggml then scales
+    // cos and sin by 1 + 0.1 ln(factor); the scores keep 1 / sqrt(hd).
+    const float factor = get_float(g, p + "rope.scaling.factor", 0.0f);
+    if (g.get_string(p + "rope.scaling.type") == "yarn" && factor > 1.0f) {
+        hp.yarn.freq_scale = 1.0f / factor;
+        hp.yarn.n_ctx_orig = static_cast<std::uint32_t>(
+            g.get_uint(p + "rope.scaling.original_context_length")
+                .value_or(hp.n_ctx));
+        hp.yarn.mscale = 1.0f + 0.1f * std::log(factor);
+        hp.yarn.beta_fast =
+            get_float(g, p + "rope.scaling.yarn_beta_fast", 32.0f);
+        hp.yarn.beta_slow =
+            get_float(g, p + "rope.scaling.yarn_beta_slow", 1.0f);
+    }
+    hp.custom_layer = true;
+    hp.q8k_default = true;  // the goldens are llama.cpp's
+    hp.kq_scale = 1.0f / std::sqrt(static_cast<float>(hp.head_dim));
+}
+
+void gpt_oss_attention_tensors(const gguf::GgufFile& g,
+                               const std::string& bp, const Hparams& hp,
+                               TransformerModel::Layer& lay) {
+    const std::uint32_t q_dim = hp.n_heads * hp.head_dim;
+    const std::uint32_t kv_dim = hp.n_kv_heads * hp.head_dim;
+    const std::uint32_t E = hp.n_embd;
+    lay.wq = need_mat(g, bp + "attn_q.weight", E, q_dim);
+    lay.wk = need_mat(g, bp + "attn_k.weight", E, kv_dim);
+    lay.wv = need_mat(g, bp + "attn_v.weight", E, kv_dim);
+    lay.wo = need_mat(g, bp + "attn_output.weight", q_dim, E);
+    lay.wq_bias = need_vec(g, bp + "attn_q.bias", q_dim);
+    lay.wk_bias = need_vec(g, bp + "attn_k.bias", kv_dim);
+    lay.wv_bias = need_vec(g, bp + "attn_v.bias", kv_dim);
+    lay.wo_bias = need_vec(g, bp + "attn_output.bias", E);
+    lay.attn_sinks = need_vec(g, bp + "attn_sinks.weight", hp.n_heads);
+    lay.ffn_norm = need_vec(g, bp + "post_attention_norm.weight", E);
+    lay.gate_inp_bias = need_vec(g, bp + "ffn_gate_inp.bias", hp.n_expert);
+    lay.gate_exps_bias =
+        need_mat(g, bp + "ffn_gate_exps.bias", hp.n_ff_exp, hp.n_expert);
+    lay.up_exps_bias =
+        need_mat(g, bp + "ffn_up_exps.bias", hp.n_ff_exp, hp.n_expert);
+    lay.down_exps_bias =
+        need_mat(g, bp + "ffn_down_exps.bias", E, hp.n_expert);
+}
+
+/** Unused: gpt-oss runs gpt_oss_layer. */
+void gpt_oss_attention(const TransformerModel&,
+                       const TransformerModel::Layer&, kv::PagedKvCache&,
+                       kv::PagedKvCache::Seq&, TransformerModel::Workspace&,
+                       std::uint32_t, std::uint32_t) {
+    throw std::logic_error("gpt-oss: attention runs in its layer body");
+}
+
+}  // namespace
+
+void gpt_oss_route(const Hparams& hp, std::span<const float> logits,
+                   std::vector<std::uint32_t>& idx,
+                   std::vector<float>& wgt) {
+    idx.resize(hp.n_expert);
+    for (std::uint32_t e = 0; e < hp.n_expert; ++e) idx[e] = e;
+    std::partial_sort(idx.begin(), idx.begin() + hp.n_expert_used,
+                      idx.end(), [&](std::uint32_t a, std::uint32_t b) {
+                          return logits[a] > logits[b] ||
+                                 (logits[a] == logits[b] && a < b);
+                      });
+    idx.resize(hp.n_expert_used);
+    wgt.resize(hp.n_expert_used);
+    float mx = logits[idx[0]];
+    double sum = 0.0;  // ggml sums the softmax in double
+    for (std::uint32_t k = 0; k < hp.n_expert_used; ++k) {
+        wgt[k] = std::exp(logits[idx[k]] - mx);
+        sum += wgt[k];
+    }
+    const auto inv = static_cast<float>(1.0 / sum);
+    for (float& w : wgt) {
+        w = w * inv * hp.expert_weights_scale;
+    }
+}
+
+void gpt_oss_swiglu(std::span<float> gate, std::span<const float> up) {
+    constexpr float kAlpha = 1.702f, kLimit = 7.0f;
+    for (std::size_t i = 0; i < gate.size(); ++i) {
+        const float x = std::min(gate[i], kLimit);
+        const float y = std::clamp(up[i], -kLimit, kLimit);
+        gate[i] = x / (1.0f + std::exp(kAlpha * (-x))) * (y + 1.0f);
+    }
+}
+
+namespace {
+
+/** x[i] += b[i]. */
+void add_bias(std::span<float> x, std::span<const float> b) {
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        x[i] += b[i];
+    }
+}
+
+/**
+ * gpt-oss's attention for one token at pos once q, k and v are
+ * projected (biases in): NEOX YaRN rope on q and k, k and v into the
+ * cache, then per head a softmax over the window's scores and the
+ * head's sink logit (the sink adds to the max and the sum, with no
+ * value row), into out (q_dim floats).
+ */
+void gpt_oss_attend(const TransformerModel& m, kv::PagedKvCache& cache,
+                    kv::PagedKvCache::Seq& seq,
+                    const TransformerModel::Layer& lay, std::uint32_t l,
+                    std::uint32_t pos, std::span<float> q,
+                    std::span<float> kbuf, std::span<const float> vbuf,
+                    float* out) {
+    using namespace locus::backend;
+    const Hparams& hp = m.hparams();
+    const std::uint32_t hd = hp.head_dim;
+    const std::size_t kv_dim = std::size_t{hp.n_kv_heads} * hd;
+    const std::uint32_t group = hp.n_heads / hp.n_kv_heads;
+    const bool swa = hp.swa_layers[l];
+    const float base = swa ? hp.rope_freq_base_swa : hp.rope_freq_base;
+    rope_neox_yarn(q, hp.n_heads, hd, pos, base, hp.yarn);
+    rope_neox_yarn(kbuf, hp.n_kv_heads, hd, pos, base, hp.yarn);
+    const std::uint32_t t0 =
+        swa && pos + 1 > hp.swa_window ? pos + 1 - hp.swa_window : 0;
+    const std::uint32_t n = pos + 1 - t0;
+    thread_local std::vector<float> kmat, vmat, att;
+    const float* kbase = nullptr;
+    const float* vbase = nullptr;
+    if (cache.quantized()) {
+        cache.store_row(seq, l, pos, false, kbuf);
+        cache.store_row(seq, l, pos, true, vbuf);
+        kmat.resize(n * kv_dim);
+        vmat.resize(n * kv_dim);
+        for (std::uint32_t t = t0; t <= pos; ++t) {
+            cache.load_row(seq, l, t, false,
+                           {kmat.data() + (t - t0) * kv_dim, kv_dim});
+            cache.load_row(seq, l, t, true,
+                           {vmat.data() + (t - t0) * kv_dim, kv_dim});
+        }
+        kbase = kmat.data();
+        vbase = vmat.data();
+    } else {
+        std::copy(kbuf.begin(), kbuf.end(), cache.k(seq, l, pos));
+        std::copy(vbuf.begin(), vbuf.end(), cache.v(seq, l, pos));
+    }
+    auto krow = [&](std::uint32_t t) -> const float* {
+        return kbase ? kbase + std::size_t{t - t0} * kv_dim
+                     : cache.k(seq, l, t);
+    };
+    auto vrow = [&](std::uint32_t t) -> const float* {
+        return vbase ? vbase + std::size_t{t - t0} * kv_dim
+                     : cache.v(seq, l, t);
+    };
+    att.resize(n);
+    for (std::uint32_t h = 0; h < hp.n_heads; ++h) {
+        const float* qh = q.data() + std::size_t{h} * hd;
+        const std::size_t kvh = std::size_t{h / group} * hd;
+        const float sink = lay.attn_sinks[h];
+        float mx = sink;
+        for (std::uint32_t t = t0; t <= pos; ++t) {
+            const float* kt = krow(t) + kvh;
+            float sc = 0.0f;
+            for (std::uint32_t i = 0; i < hd; ++i) {
+                sc += qh[i] * kt[i];
+            }
+            att[t - t0] = sc * hp.kq_scale;
+            mx = std::max(mx, att[t - t0]);
+        }
+        double sum = 0.0;
+        for (float& a : att) {
+            a = std::exp(a - mx);
+            sum += a;
+        }
+        sum += std::exp(sink - mx);
+        const auto inv = static_cast<float>(1.0 / sum);
+        float* oh = out + std::size_t{h} * hd;
+        std::fill(oh, oh + hd, 0.0f);
+        for (std::uint32_t t = t0; t <= pos; ++t) {
+            const float* vt = vrow(t) + kvh;
+            const float a = att[t - t0] * inv;
+            for (std::uint32_t i = 0; i < hd; ++i) {
+                oh[i] += a * vt[i];
+            }
+        }
+    }
+}
+
+void gpt_oss_layer(const TransformerModel& m,
+                   const TransformerModel::Layer& lay,
+                   kv::PagedKvCache& cache, kv::PagedKvCache::Seq& seq,
+                   TransformerModel::Workspace& ws, std::uint32_t l,
+                   std::uint32_t pos) {
+    using namespace locus::backend;
+    const Hparams& hp = m.hparams();
+    const Ops op = m.ops();
+    const std::uint32_t E = hp.n_embd;
+    const std::size_t q_dim = std::size_t{hp.n_heads} * hp.head_dim;
+    const std::size_t kv_dim = std::size_t{hp.n_kv_heads} * hp.head_dim;
+
+    // Attention.
+    rmsnorm(ws.x, lay.attn_norm, hp.rms_eps, ws.xb);
+    std::span<float> q(ws.q.data(), q_dim);
+    thread_local std::vector<float> kbuf, vbuf;
+    kbuf.resize(kv_dim);
+    vbuf.resize(kv_dim);
+    matvec_mt(op, lay.wq, ws.xb, q);
+    matvec_mt(op, lay.wk, ws.xb, kbuf);
+    matvec_mt(op, lay.wv, ws.xb, vbuf);
+    add_bias(q, lay.wq_bias);
+    add_bias(kbuf, lay.wk_bias);
+    add_bias(vbuf, lay.wv_bias);
+    gpt_oss_attend(m, cache, seq, lay, l, pos, q, kbuf, vbuf,
+                   ws.out.data());
+    matvec_mt(op, lay.wo, {ws.out.data(), q_dim}, ws.xb2);
+    add_bias(ws.xb2, lay.wo_bias);
+    for (std::uint32_t i = 0; i < E; ++i) {
+        ws.x[i] += ws.xb2[i];
+    }
+
+    // MoE: biased router, softmax over the top k, biased experts.
+    rmsnorm(ws.x, lay.ffn_norm, hp.rms_eps, ws.xb);
+    std::span<float> logits(ws.router.data(), hp.n_expert);
+    op.matvec(lay.gate_inp, ws.xb, logits);
+    add_bias(logits, lay.gate_inp_bias);
+    thread_local std::vector<std::uint32_t> idx;
+    thread_local std::vector<float> wgt, bias;
+    gpt_oss_route(hp, logits, idx, wgt);
+    const std::uint32_t ff = hp.n_ff_exp;
+    std::span<float> gate(ws.gate.data(), ff), up(ws.up.data(), ff);
+    std::span<float> acc(ws.moe_acc.data(), E);
+    bias.resize(std::max(ff, E));
+    for (std::uint32_t k = 0; k < hp.n_expert_used; ++k) {
+        const std::uint32_t e = idx[k];
+        matvec_mt(op, lay.up_exps.expert(e), ws.xb, up);
+        dequant_row(lay.up_exps_bias, e, {bias.data(), ff});
+        add_bias(up, {bias.data(), ff});
+        matvec_mt(op, lay.gate_exps.expert(e), ws.xb, gate);
+        dequant_row(lay.gate_exps_bias, e, {bias.data(), ff});
+        add_bias(gate, {bias.data(), ff});
+        gpt_oss_swiglu(gate, up);
+        matvec_mt(op, lay.down_exps.expert(e), gate, ws.xb2);
+        dequant_row(lay.down_exps_bias, e, {bias.data(), E});
+        add_bias(ws.xb2, {bias.data(), E});
+        // llama.cpp's sum: the first weighted expert, then the others
+        // added in order.
+        for (std::uint32_t i = 0; i < E; ++i) {
+            const float v = ws.xb2[i] * wgt[k];
+            acc[i] = k == 0 ? v : acc[i] + v;
+        }
+    }
+    for (std::uint32_t i = 0; i < E; ++i) {
+        ws.x[i] += acc[i];
+    }
+}
+
 const ArchSpec kArchs[] = {
     {"llama",
      "Llama family (dense or Mixtral-style MoE, GQA)",
@@ -1864,6 +2171,11 @@ const ArchSpec kArchs[] = {
      &kolibri1_hparams, &kolibri1_attention_tensors, &kolibri1_attention,
      &llama_kv_dim, &kolibri1_layer, nullptr, nullptr, false, false,
      &kolibri1_layer_batch},
+    {"gpt-oss",
+     "gpt-oss (GQA + biases, attention sinks, SWA / global layers, "
+     "YaRN, top-k softmax MoE with biased clamped-SwiGLU experts)",
+     &gpt_oss_hparams, &gpt_oss_attention_tensors, &gpt_oss_attention,
+     &llama_kv_dim, &gpt_oss_layer},
     {"deepseek41",
      "DeepSeek-V4.1-Flash (hyper-connections, MQA with compressed / "
      "indexed history and sinks, Engram, sqrt-softplus MoE)",

@@ -24,7 +24,8 @@ small, vendored dependency set.
   Qwen3Guard), qwen3vl (Qwen3-VL's language model, text positions),
   qwen3moe, dbrx, muse-spark, deepseek41, kolibri1 (Kolibri-1),
   granite (Granite 3.x dense, as Granite Guardian; its scales keep it
-  off the GPU full forwards, so it runs per op there).
+  off the GPU full forwards, so it runs per op there), gpt-oss (CPU,
+  one token at a time).
 - **Weight formats:** GGUF with F32, F16, BF16, the legacy quants,
   K-quants, IQ quants, TQ1_0, TQ2_0 and MXFP4 (CPU only).
 - **Tokenizers:** SentencePiece, byte-level BPE (gpt2, llama3, qwen2
