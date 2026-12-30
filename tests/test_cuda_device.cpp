@@ -326,6 +326,41 @@ TEST_CASE("cuda host prefill GEMMs keep one dequant buffer",
     cuda_pool_reset();
 }
 
+TEST_CASE("cuda host prefill of IQ4_XS takes the GEMM", "[cuda][device]") {
+    if (!cuda_backend_usable() || !cuda_gemm_takes(TensorType::kIQ4_XS) ||
+        !cuda_prefill_gemm_on() || cuda_gemm_tight()) {
+        SKIP("no usable CUDA device or no prefill GEMM");
+    }
+    // i#1905: the host batch path (a model the CUDA forward does not
+    // take) tried the GEMM only for BF16 / F16, so IQ4_XS ran the batch
+    // kernel, which equals the per-token kernel bit for bit. Through the
+    // GEMM the sum order differs: within rounding of the per-token
+    // result, and not its bits.
+    constexpr std::uint32_t rows = 256, cols = 8 * 256, n = 48;
+    const auto x = random_floats(std::size_t{n} * cols, 1905);
+    const auto w = quant_rows(TensorType::kIQ4_XS, rows, cols, 19051);
+    const Mat m{TensorType::kIQ4_XS, w.data(), rows, cols};
+    cuda_pool_reset();
+    std::vector<float> got(std::size_t{rows} * n), tok(rows);
+    matvec_batch_cuda(m, x, got, n);
+    std::vector<float> want(got.size());  // row-major, as got
+    double ss = 0.0;
+    for (std::uint32_t t = 0; t < n; ++t) {
+        matvec_cuda(m, {x.data() + std::size_t{t} * cols, cols}, tok);
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            want[std::size_t{r} * n + t] = tok[r];
+            ss += double(tok[r]) * tok[r];
+        }
+    }
+    const double tol = 1e-4 * std::sqrt(ss / double(want.size())) + 1e-6;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        INFO("i " << i);
+        REQUIRE(std::abs(double(got[i]) - want[i]) <= tol);
+    }
+    CHECK_FALSE(same_bits(got, want));  // the GEMM ran, not the kernel
+    cuda_pool_reset();
+}
+
 TEST_CASE("cuda q8_0 activation quantizer equals the CPU's",
           "[cuda][device]") {
     if (!cuda_backend_usable()) {

@@ -4641,14 +4641,15 @@ bool run_batch_sliced(const Mat& w, std::span<const float> x_batch,
     if (has_tile_kernel(w.type)) {
         return run_tile(w, x_batch, out_batch, w_bytes, n);
     }
-    // BF16 / F16 from kGemmMinTokens tokens: the GEMM through run_tile
-    // (launch_tile tries launch_gemm first), as the device path does
-    // (i#1642). A weight the GEMM does not take (past kGemmMaxBytes,
-    // LOCUS_CUDA_GEMM=0, no cuBLAS) makes run_tile return false, and
-    // the batch kernel below writes all of out_batch.
+    // BF16 / F16 (i#1642) and IQ4_XS (i#1905) from kGemmMinTokens
+    // tokens: the GEMM through run_tile (launch_tile tries launch_gemm
+    // first), as the device path does. A weight the GEMM does not take
+    // (past kGemmMaxBytes, LOCUS_CUDA_GEMM=0, no cuBLAS) makes run_tile
+    // return false, and the batch kernel below writes all of out_batch.
     // The cheap launch_gemm conditions first, so a weight it refuses
     // does not stage x twice.
-    if (is_w16(w.type) && n >= kGemmMinTokens && w.cols % 2 == 0 &&
+    if (has_gemm_dequant(w.type) && n >= kGemmMinTokens &&
+        (!is_w16(w.type) || w.cols % 2 == 0) &&
         std::size_t{w.rows} * w.cols * sizeof(float) <= kGemmMaxBytes &&
         cuda_prefill_gemm_on() &&
         !g_gemm_tight.load(std::memory_order_relaxed) &&
