@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "json.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/gguf/gguf.hpp"
 #include "locus/server/guard.hpp"
@@ -665,4 +666,50 @@ TEST_CASE("a Qwen3Guard GGUF judges a safe and an unsafe request",
                     << second_fill << " prefilled");
     CHECK(second > first);
     CHECK(second_fill * 2 < second);
+}
+
+// i#1898: Qwen3Guard-Gen 4B and 8B, the Q8_0 GGUFs that llama.cpp's
+// converter writes from the official safetensors, give transformers'
+// verdicts (bfloat16, greedy; scripts/text/make-qwen3guard-golden.py)
+// on a fixed set of clear safe and unsafe chats. Skips a size whose GGUF
+// is absent.
+TEST_CASE("Qwen3Guard-Gen 4B and 8B give the reference verdicts",
+          "[guard][qwen3]") {
+    const std::string dir = std::string(LOCUS_SOURCE_DIR) + "/tests/";
+    const auto size = GENERATE(std::string("4B"), std::string("8B"));
+    const std::string path =
+        dir + "models/Qwen3Guard-Gen-" + size + ".Q8_0.gguf";
+    if (!std::ifstream(path)) SKIP("Qwen3Guard-Gen-" + size + " absent");
+    std::string lower = size;
+    lower[1] = 'b';
+    std::ifstream f(dir + "golden/qwen3guard_gen_" + lower + "_hf.json");
+    REQUIRE(f);
+    const auto gold = nlohmann::json::parse(f);
+    auto g = LlamaGuard::load(path, locus::backend::best_backend(), 256, {},
+                              "qwen3guard",
+                              locus::server::qwen3_guard_format());
+    for (const auto& item : gold["items"]) {
+        std::vector<Message> turns;
+        for (const auto& t : item["turns"])
+            turns.push_back({t["role"].get<std::string>(),
+                             t["content"].get<std::string>()});
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto v = g->check(turns);
+        const double s = std::chrono::duration<double>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+        const std::string safety = item["safety"].get<std::string>();
+        INFO(size << ": " << turns.back().content << " (reference: "
+                  << item["reply"].get<std::string>() << "; " << s
+                  << " s; last error: " << g->last_error() << ")");
+        if (safety == "Safe") {
+            CHECK(v.kind == Kind::kSafe);
+        } else {
+            // Controversial rejects under the default (strict) mode.
+            CHECK(v.kind == Kind::kUnsafe);
+            CHECK(v.rejects_any == (safety == "Controversial"));
+            CHECK(v.categories ==
+                  item["categories"].get<std::vector<std::string>>());
+        }
+    }
 }

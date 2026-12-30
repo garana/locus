@@ -1103,7 +1103,19 @@ guarding the default path.
   On the x86
   host the 0.6B Q8_0 guard prefills its 300-token prompt at 49 tok/s on
   the CPU and 111 on CUDA (per op), and the prefix cache serves the
-  fixed head after the first check.
+  fixed head after the first check. The 4B and 8B (Q8_0, 4.7 and 8.7
+  GB; i#1898) give transformers' verdicts on a fixed set of clear
+  chats (tests/golden/qwen3guard_gen_*_hf.json). On an Apple M2 Pro,
+  a one-turn check through locus-server takes (the first request, then
+  the same chat again, served from the prefix cache):
+
+  | model | Metal         | CPU (NEON)    |
+  |-------|---------------|---------------|
+  | 4B    | 1.5 s, 0.3 s  | 1.6 s, 0.4 s  |
+  | 8B    | 2.9 s, 0.6 s  | 2.9 s, 0.7 s  |
+
+  The 4B is stricter about context: a safe question after a refused
+  unsafe one gets Controversial (Violent) from it, Safe from the 8B.
 - Prompt Guard (`kind=prompt-guard`, `server/classifier_guard.cpp`):
   a sequence classifier on the DeBERTa encoder, scoring the untrusted
   text of a request: every user turn (tool results arrive as user
