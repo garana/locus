@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -17,29 +18,18 @@ using locus::gguf::GgufFile;
 using locus::gguf::TensorInfo;
 using locus::gguf::TensorType;
 
-/** Short ggml type name for a tensor's storage type. */
-const char* type_name(TensorType t) {
-    switch (t) {
-        case TensorType::kF32: return "F32";
-        case TensorType::kF16: return "F16";
-        case TensorType::kBF16: return "BF16";
-        case TensorType::kQ4_0: return "Q4_0";
-        case TensorType::kQ4_1: return "Q4_1";
-        case TensorType::kQ5_0: return "Q5_0";
-        case TensorType::kQ5_1: return "Q5_1";
-        case TensorType::kQ8_0: return "Q8_0";
-        case TensorType::kQ2_K: return "Q2_K";
-        case TensorType::kQ3_K: return "Q3_K";
-        case TensorType::kQ4_K: return "Q4_K";
-        case TensorType::kQ5_K: return "Q5_K";
-        case TensorType::kQ6_K: return "Q6_K";
-        case TensorType::kQ8_K: return "Q8_K";
-        case TensorType::kIQ2_XXS: return "IQ2_XXS";
-        case TensorType::kIQ3_XXS: return "IQ3_XXS";
-        case TensorType::kIQ1_S: return "IQ1_S";
-        case TensorType::kIQ4_XS: return "IQ4_XS";
-        default: return "?";
+/**
+ * @param t A tensor's storage type.
+ * @returns Its ggml name in upper case ("Q8_0", "MXFP4"), from the
+ *     library's full list (gguf::tensor_type_name).
+ */
+std::string type_name(TensorType t) {
+    std::string s(locus::gguf::tensor_type_name(t));
+    for (char& c : s) {
+        c = static_cast<char>(
+            std::toupper(static_cast<unsigned char>(c)));
     }
+    return s;
 }
 
 /** Human-readable byte size, e.g. "172 MB". */
@@ -118,7 +108,8 @@ int role_rank(const std::string& suffix) {
         {"attn_kv_a", 3},     {"attn_k", 3},
         {"attn_k_b", 3},      {"attn_kv_b", 4},
         {"attn_v", 4},        {"attn_v_b", 4},
-        {"attn_output", 9},   {"ffn_norm", 20},
+        {"attn_sinks", 8},    {"attn_output", 9},
+        {"post_attention_norm", 10}, {"ffn_norm", 20},
         {"ffn_gate_inp", 21}, {"ffn_gate", 22},
         {"ffn_up", 23},       {"ffn_down", 24},
         {"ffn_gate_shexp", 25}, {"ffn_up_shexp", 26},
@@ -137,6 +128,8 @@ enum Stage {
     S_ATTN_NORM,
     S_ATTN_PROJ,
     S_ATTN_OUT,
+    S_ATTN_SINK,
+    S_ATTN_POST,
     S_FFN_NORM,
     S_FFN_ROUTER,
     S_FFN_IN,
@@ -147,7 +140,10 @@ enum Stage {
 int stage_of(const std::string& s) {
     if (s.rfind("attn_norm", 0) == 0) return S_ATTN_NORM;
     if (s.rfind("attn_output", 0) == 0) return S_ATTN_OUT;
+    if (s.rfind("attn_sinks", 0) == 0) return S_ATTN_SINK;
     if (s.rfind("attn", 0) == 0) return S_ATTN_PROJ;
+    // gpt-oss: the norm after attention, in front of the FFN.
+    if (s.rfind("post_attention_norm", 0) == 0) return S_ATTN_POST;
     if (s.rfind("ffn_norm", 0) == 0) return S_FFN_NORM;
     if (s.rfind("ffn_gate_inp", 0) == 0) return S_FFN_ROUTER;
     if (s.rfind("ffn_down", 0) == 0) return S_FFN_OUT;
@@ -241,7 +237,7 @@ void emit_mermaid(const GgufFile& g) {
         const int id = nid++;
         std::printf("  n%d[\"%s<br/>%s | %s | %s\"]\n", id,
                     t->name.c_str(), shape_str(t->ne).c_str(),
-                    type_name(t->type),
+                    type_name(t->type).c_str(),
                     human_bytes(t->nbytes).c_str());
         return id;
     };
@@ -304,6 +300,8 @@ void emit_mermaid(const GgufFile& g) {
             int id;
             int stage;
             std::string fam;
+            std::string base;  ///< suffix without ".weight" / ".bias"
+            bool bias;
         };
         std::vector<BN> bn;
         for (const auto* t : rep) {
@@ -313,21 +311,32 @@ void emit_mermaid(const GgufFile& g) {
             const int id = nid++;
             std::printf("    n%d[\"%s<br/>%s | %s | %s\"]\n", id,
                         suf.c_str(), shape_str(t->ne).c_str(),
-                        type_name(t->type),
+                        type_name(t->type).c_str(),
                         human_bytes(t->nbytes).c_str());
-            bn.push_back({id, stage_of(suf), ffn_family(suf)});
+            const std::size_t dot = suf.rfind('.');
+            const std::string kind =
+                dot == std::string::npos ? "" : suf.substr(dot + 1);
+            bn.push_back({id, stage_of(suf), ffn_family(suf),
+                          suf.substr(0, dot), kind == "bias"});
         }
-        // Intra-block dataflow: norm -> projections -> attn_output
-        // -> ffn_norm -> (router ->) gate/up -> down, matched by
-        // FFN family so experts and shared experts wire separately.
+        // Intra-block dataflow between weights: norm -> projections
+        // -> attn_output (-> post_attention_norm) -> ffn_norm ->
+        // (router ->) gate/up -> down, matched by FFN family so
+        // experts and shared experts wire separately. A bias hangs
+        // off its weight and the sinks off attn_output, dotted.
         auto e = [](int a, int b) {
             if (a >= 0 && b >= 0) {
                 std::printf("    n%d --> n%d\n", a, b);
             }
         };
+        auto dotted = [](int a, int b) {
+            if (a >= 0 && b >= 0) {
+                std::printf("    n%d -.- n%d\n", a, b);
+            }
+        };
         auto first_stage = [&](int st) {
             for (const auto& x : bn) {
-                if (x.stage == st) {
+                if (x.stage == st && !x.bias) {
                     return x.id;
                 }
             }
@@ -335,23 +344,42 @@ void emit_mermaid(const GgufFile& g) {
         };
         const int an = first_stage(S_ATTN_NORM);
         const int ao = first_stage(S_ATTN_OUT);
+        const int ap = first_stage(S_ATTN_POST);
         const int fn = first_stage(S_FFN_NORM);
         const int fr = first_stage(S_FFN_ROUTER);
+        // The norm in front of the FFN: ffn_norm, else gpt-oss's
+        // post_attention_norm.
+        const int ffn_in = fn >= 0 ? fn : ap;
         for (const auto& x : bn) {
-            if (x.stage == S_ATTN_PROJ) {
+            if (x.bias) {
+                for (const auto& w : bn) {
+                    if (!w.bias && w.base == x.base) {
+                        dotted(w.id, x.id);
+                    }
+                }
+            } else if (x.stage == S_ATTN_PROJ) {
                 e(an, x.id);
                 e(x.id, ao);
+            } else if (x.stage == S_ATTN_SINK) {
+                dotted(x.id, ao);
             }
         }
-        e(ao, fn);
-        e(fn, fr);
+        if (ap >= 0) {
+            e(ao, ap);
+            if (fn >= 0) {
+                e(ap, fn);
+            }
+        } else {
+            e(ao, fn);
+        }
+        e(ffn_in, fr);
         for (const auto& x : bn) {
-            if (x.stage != S_FFN_IN) {
+            if (x.stage != S_FFN_IN || x.bias) {
                 continue;
             }
-            e(x.fam == "exps" && fr >= 0 ? fr : fn, x.id);
+            e(x.fam == "exps" && fr >= 0 ? fr : ffn_in, x.id);
             for (const auto& y : bn) {
-                if (y.stage == S_FFN_OUT && y.fam == x.fam) {
+                if (y.stage == S_FFN_OUT && y.fam == x.fam && !y.bias) {
                     e(x.id, y.id);
                 }
             }

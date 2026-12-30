@@ -34,6 +34,7 @@ add_executable(locus_tests
     test_gpu_profile.cpp
     test_fallbacks.cpp
     test_gguf.cpp
+    test_gguf_tool.cpp
     test_paged_cache.cpp
     test_kv_mirror.cpp
     test_cuda_attention.cpp
@@ -211,9 +212,10 @@ target_compile_definitions(locus_tests PRIVATE
     LOCUS_STAGE_BIN="$<TARGET_FILE:locus-stage>"
     LOCUS_RUN_BIN="$<TARGET_FILE:locus-run>"
     LOCUS_SERVER_BIN="$<TARGET_FILE:locus-server>"
+    LOCUS_GGUF_BIN="$<TARGET_FILE:locus-gguf>"
 )
 add_dependencies(locus_tests locus-auth-helper locus-prefix-helper
-                 locus-stage locus-run locus-server)
+                 locus-stage locus-run locus-server locus-gguf)
 
 add_test(NAME unit COMMAND locus_tests)
 

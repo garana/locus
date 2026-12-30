@@ -483,6 +483,18 @@ judges a prompt and then each reply token as it streams
 tools refuse its GGUF. `locus-stream-guard MODEL "USER" "REPLY"`
 prints the query verdict and one verdict per reply token.
 
+Inspect a model: `locus-gguf` reads any GGUF that locus loads (no
+conversion first):
+
+    locus-gguf model.gguf info           # metadata keys, then each tensor
+    locus-gguf model.gguf mermaid        # layer structure, Mermaid flowchart
+    locus-gguf model.gguf tensor NAME    # one tensor's shape, type, values
+    locus-gguf model.gguf tokens "TEXT"  # the token ids of a text
+
+`mermaid` prints the architecture, layer count, parameters and size,
+then one node per tensor (shape, type, size) and one block for all
+layers; paste it in a ` ```mermaid ` block on GitHub to draw it.
+
 A converter whose input lies in a Hugging Face cache snapshot records
 the repository and commit (`general.source.url`,
 `general.source.revision`; `scripts/hf_source.py`, tested by
