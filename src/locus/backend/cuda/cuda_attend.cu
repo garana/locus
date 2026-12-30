@@ -948,6 +948,12 @@ std::size_t cuda_attend_part_bytes() {
     return s.part_bytes;
 }
 
+std::size_t cuda_attend_io_bytes() {
+    AttendScratch& s = attend_scratch();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.q_bytes + s.out_bytes;
+}
+
 void cuda_attend_set_part_cap(std::size_t bytes) {
     AttendScratch& s = attend_scratch();
     std::lock_guard<std::mutex> lk(s.mu);
@@ -1003,23 +1009,28 @@ bool cuda_kv_attend(const KvAttend& a) {
     const std::size_t width = std::size_t{a.n_heads} * a.head_dim;
     const std::size_t q_floats = (a.n_q - 1) * a.q_stride + width;
     const std::size_t q_bytes = q_floats * sizeof(float);
-    if (!AttendScratch::grow(s.q, s.q_bytes, q_bytes) ||
-        !AttendScratch::grow(s.out, s.out_bytes, q_bytes) ||
-        !AttendScratch::grow(s.blocks, s.blocks_bytes,
-                             a.n_blocks * sizeof(std::uint32_t)) ||
-        !AttendScratch::grow(s.meta, s.meta_bytes,
-                             meta.size() * sizeof(std::uint32_t))) {
+    // device_io: q and out are the caller's device buffers (a CUDA
+    // forward), so neither is copied. Tables the caller already put on
+    // the device skip their upload (a pageable upload waits for the
+    // queued work). Only the buffers a call reads grow (i#1903): they
+    // are kept for the process, by a plain cudaMalloc, so a grow the
+    // call does not need could fail on a full card and send the chunk
+    // to the host.
+    const bool dev_tables = a.device_io && a.dev_blocks != nullptr &&
+                            a.dev_meta != nullptr;
+    if ((!a.device_io &&
+         (!AttendScratch::grow(s.q, s.q_bytes, q_bytes) ||
+          !AttendScratch::grow(s.out, s.out_bytes, q_bytes))) ||
+        (!dev_tables &&
+         (!AttendScratch::grow(s.blocks, s.blocks_bytes,
+                               a.n_blocks * sizeof(std::uint32_t)) ||
+          !AttendScratch::grow(s.meta, s.meta_bytes,
+                               meta.size() * sizeof(std::uint32_t))))) {
         return false;
     }
-    // device_io: q and out are the caller's device buffers (a CUDA
-    // forward), so neither is copied.
     const float* dq =
         a.device_io ? a.q : static_cast<const float*>(s.q);
     float* dout = a.device_io ? a.out : static_cast<float*>(s.out);
-    // Tables the caller already put on the device skip their upload (a
-    // pageable upload waits for the queued work).
-    const bool dev_tables = a.device_io && a.dev_blocks != nullptr &&
-                            a.dev_meta != nullptr;
     if ((!a.device_io &&
          !cuda_ok(cudaMemcpy(s.q, a.q, q_bytes, cudaMemcpyHostToDevice))) ||
         (!dev_tables &&

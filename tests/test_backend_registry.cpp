@@ -2310,6 +2310,35 @@ TEST_CASE("cuda_dev_const copies heap vectors and pools mapped ones",
         CHECK(cuda_pool_resident().first == 0);
         std::filesystem::remove(path);
     }
+    SECTION("a vector in a mapped file with no room for a page is copied") {
+        // i#1903: the pool's acquire gives null (here a 1-byte budget;
+        // also when another thread's first use put a page in while this
+        // one waited); the forward copies the vector for itself instead
+        // of failing, which sent the whole token to the host.
+        std::vector<float> v(2048, -0.5f);
+        const std::string path =
+            (std::filesystem::temp_directory_path() / "locus_i1903.bin")
+                .string();
+        {
+            std::ofstream f(path, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(v.data()),
+                    static_cast<std::streamsize>(v.size() * sizeof(float)));
+        }
+        struct Budget {
+            Budget() { cuda_pool_set_budget(1); }
+            ~Budget() { cuda_pool_set_budget(0); }
+        } budget;
+        {
+            locus::sys::MappedFile mf(path);
+            const auto* h = reinterpret_cast<const float*>(mf.bytes().data());
+            const float* d = cuda_dev_const(h, v.size());
+            REQUIRE(d != nullptr);
+            CHECK(read(d, v.size()) == v);
+            REQUIRE(cuda_dev_finish());
+            CHECK(cuda_pool_resident().first == 0);
+        }
+        std::filesystem::remove(path);
+    }
 }
 
 // i#1837: a heap weight nobody registered gets no page, as its buffer

@@ -529,6 +529,98 @@ TEST_CASE("cuda flash prefill leaves the two-pass partials alone",
           std::size_t{n_heads} * chunks * (hd + 2) * sizeof(float));
 }
 
+// i#1903: with device_io (the CUDA forward) q and out are the caller's
+// device buffers, so the host staging buffers must not grow: they are
+// kept for the process, and on a full card the grow failed and sent the
+// chunk to the host. The result equals a host-staged call's.
+TEST_CASE("cuda device_io attention leaves the host staging alone",
+          "[cuda][attention][mirror]") {
+    if (!locus::backend::cuda_backend_usable()) {
+        SKIP("no usable CUDA device");
+    }
+    std::mt19937 rng(1903);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    constexpr std::uint32_t hd = 64, n_kv = 2, grp = 4, layer = 0;
+    // 2048 queries of 512 floats: 4 MB of q, more than the other cases
+    // stage, so a grow would show.
+    constexpr std::uint32_t n_q = 2048;
+    PagedKvCache::Geometry g;
+    g.n_layers = 1;
+    g.kv_dim = n_kv * hd;
+    g.block_tokens = 16;
+    g.n_blocks = n_q / 16;
+    PagedKvCache cache(g);
+    void* dev = locus::backend::cuda_kv_mirror_alloc(
+        PagedKvCache::pool_floats(g), sizeof(float));
+    REQUIRE(dev != nullptr);
+    cache.attach_mirror({dev, &locus::backend::cuda_kv_mirror_store,
+                         &locus::backend::cuda_kv_mirror_free,
+                         &locus::backend::cuda_kv_mirror_commit});
+    Seq seq;
+    REQUIRE(cache.ensure_capacity(seq, n_q));
+    for (std::uint32_t t = 0; t < n_q; ++t) {
+        for (std::uint32_t i = 0; i < g.kv_dim; ++i) {
+            cache.k(seq, layer, t)[i] = ud(rng);
+            cache.v(seq, layer, t)[i] = ud(rng);
+        }
+    }
+    cache.sync_rows(seq, layer, 0, n_q);
+    const std::uint32_t n_heads = n_kv * grp;
+    const std::size_t w = std::size_t{n_heads} * hd;
+    std::vector<std::uint32_t> blocks(seq.blocks.begin(), seq.blocks.end());
+    std::vector<std::uint32_t> pos(n_q), tab(n_q, 0);
+    for (std::uint32_t i = 0; i < n_q; ++i) {
+        pos[i] = i;
+    }
+    std::vector<float> q(n_q * w), want(n_q * w), got(n_q * w);
+    for (auto& v : q) v = ud(rng);
+    locus::backend::KvAttend a;
+    a.mirror = cache.mirror_data();
+    a.blocks = blocks.data();
+    a.n_blocks = static_cast<std::uint32_t>(blocks.size());
+    a.block_stride = cache.block_floats();
+    a.layer_off = cache.layer_offset(layer);
+    a.v_off = cache.layer_floats() / 2;
+    a.block_tokens = g.block_tokens;
+    a.n_heads = n_heads;
+    a.n_kv_heads = n_kv;
+    a.head_dim = hd;
+    a.kq_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    a.n_q = n_q;
+    a.q_pos = pos.data();
+    a.q_table = tab.data();
+    a.q_stride = w;
+    float* dq = locus::backend::cuda_dev_alloc(q.size());
+    float* dout = locus::backend::cuda_dev_alloc(q.size());
+    REQUIRE(dq != nullptr);
+    REQUIRE(dout != nullptr);
+    REQUIRE(locus::backend::cuda_dev_upload(dq, q.data(), q.size()));
+    const std::size_t before = locus::backend::cuda_attend_io_bytes();
+    auto d = a;
+    d.device_io = true;
+    d.q = dq;
+    d.out = dout;
+    const bool dev_ok = locus::backend::cuda_kv_attend(d) &&
+                        locus::backend::cuda_dev_download(got.data(), dout,
+                                                          got.size());
+    const std::size_t after = locus::backend::cuda_attend_io_bytes();
+    locus::backend::cuda_dev_free(dq);
+    locus::backend::cuda_dev_free(dout);
+    REQUIRE(dev_ok);
+    CHECK(after == before);
+    // The old code would have grown it (unless an earlier case in the
+    // process left it larger: then the check says nothing).
+    CHECK(before < 2 * q.size() * sizeof(float));
+    a.q = q.data();
+    a.out = want.data();
+    REQUIRE(locus::backend::cuda_kv_attend(a));
+    CHECK(locus::backend::cuda_attend_io_bytes() >=
+          2 * q.size() * sizeof(float));
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        REQUIRE(got[i] == want[i]);
+    }
+}
+
 // i#1768: one call can carry several sequences' queries. Each run of
 // queries that share a block table (one sequence's prefill chunk) takes
 // the flash kernel, so two 256-token chunks deep in their sequences do
