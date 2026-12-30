@@ -773,6 +773,14 @@ void cuda_set_device(int ordinal);
 void cuda_pool_reset();
 
 /**
+ * Frees the GEMM slot of every idle scratch set on the current device
+ * (the step free_vram_for_kv takes first); the next GEMM grows one
+ * again. Tests use it to start from no GEMM scratch.
+ * @returns Whether any slot was freed; false on non-CUDA builds.
+ */
+bool cuda_scratch_trim();
+
+/**
  * Test seam (i#1751): `hook` runs before each CUDA weight pool upload,
  * on the uploading thread with the pool's lock released; returning
  * false fails that upload. nullptr removes it. No-op on non-CUDA

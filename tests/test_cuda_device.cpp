@@ -12,6 +12,7 @@
 
 #include "catch_amalgamated.hpp"
 #include "locus/backend/cpu_ops.hpp"
+#include "locus/backend/gpu_metrics.hpp"
 #include "locus/backend/variants.hpp"
 
 using namespace locus::backend;
@@ -288,6 +289,39 @@ TEST_CASE("cuda prefill GEMMs on two threads keep their own weights",
         INFO("rep " << rep);
         REQUIRE(same_bits(got[0], alone[0]));
         REQUIRE(same_bits(got[1], alone[1]));
+    }
+    cuda_pool_reset();
+}
+
+TEST_CASE("cuda host prefill GEMMs keep one dequant buffer",
+          "[cuda][device]") {
+    if (!cuda_backend_usable() || !cuda_gemm_takes(TensorType::kQ4_K) ||
+        !cuda_prefill_gemm_on() || cuda_gemm_tight()) {
+        SKIP("no usable CUDA device or no prefill GEMM");
+    }
+    // i#1904: on the host path run_tile holds a scratch lease while
+    // launch_gemm takes a second. Taken from the front of the free list,
+    // the two sets traded roles on each call, so the second call grew
+    // the other set's slot 0 to the dequant size too.
+    constexpr std::uint32_t rows = 512, cols = 8 * 256, n = 48;
+    const auto x = random_floats(std::size_t{n} * cols, 19);
+    const auto w = quant_rows(TensorType::kQ4_K, rows, cols, 1904);
+    const Mat m{TensorType::kQ4_K, w.data(), rows, cols};
+    cuda_pool_reset();
+    cuda_scratch_trim();  // no set holds a dequant buffer yet
+    auto& gm = gpu_metrics(GpuApi::kCuda);
+    const std::int64_t before = gm.held(MemKind::kScratch);
+    std::vector<float> first(std::size_t{rows} * n);
+    matvec_batch_cuda(m, x, first, n);
+    const std::int64_t held = gm.held(MemKind::kScratch);
+    // The GEMM ran: one set grew slot 0 to the dequantized weight.
+    REQUIRE(held - before >= std::int64_t{rows} * cols * 4);
+    for (int rep = 0; rep < 3; ++rep) {
+        std::vector<float> got(first.size());
+        matvec_batch_cuda(m, x, got, n);
+        INFO("rep " << rep);
+        REQUIRE(same_bits(got, first));
+        CHECK(gm.held(MemKind::kScratch) == held);
     }
     cuda_pool_reset();
 }
