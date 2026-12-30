@@ -26,7 +26,7 @@ small, vendored dependency set.
   granite (Granite 3.x dense, as Granite Guardian; its scales keep it
   off the GPU full forwards, so it runs per op there).
 - **Weight formats:** GGUF with F32, F16, BF16, the legacy quants,
-  K-quants, IQ quants, TQ1_0 and TQ2_0.
+  K-quants, IQ quants, TQ1_0, TQ2_0 and MXFP4 (CPU only).
 - **Tokenizers:** SentencePiece, byte-level BPE (gpt2, llama3, qwen2
   and refact pretokenizers), the T5 unigram model and BERT's WordPiece,
   with chat templates (the GGUF's, or `--chat-template NAME` for a GGUF

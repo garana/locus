@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "locus/backend/mxfp4.hpp"
 #include "locus/sys/env.hpp"
 #include "locus/sys/thread_pool.hpp"
 
@@ -725,6 +726,28 @@ float dot_iq4_nl(const std::byte* row, std::span<const float> x) {
         for (std::size_t i = 0; i < 16; ++i) {
             const float lo = kvalues_iq4nl[q[i] & 0x0f];
             const float hi = kvalues_iq4nl[q[i] >> 4];
+            s += lo * x[b * 32 + i] + hi * x[b * 32 + i + 16];
+        }
+        acc += d * s;
+    }
+    return acc;
+}
+
+/** MXFP4 (17B/32 elems, mxfp4.hpp): e | qs[16], laid out as IQ4_NL
+ *  with kMxfp4Values for the codebook and 2^(e - 128) for the scale.
+ *  Matches ggml dequantize_row_mxfp4. */
+float dot_mxfp4(const std::byte* row, std::span<const float> x) {
+    float acc = 0.0f;
+    const std::size_t nb = x.size() / 32;
+    for (std::size_t b = 0; b < nb; ++b) {
+        const std::byte* blk = row + b * kMxfp4BlockBytes;
+        const float d = mxfp4_scale(static_cast<std::uint8_t>(blk[0]));
+        const auto* q =
+            reinterpret_cast<const std::uint8_t*>(blk + 1);
+        float s = 0.0f;
+        for (std::size_t i = 0; i < 16; ++i) {
+            const float lo = kMxfp4Values[q[i] & 0x0f];
+            const float hi = kMxfp4Values[q[i] >> 4];
             s += lo * x[b * 32 + i] + hi * x[b * 32 + i + 16];
         }
         acc += d * s;
@@ -1585,6 +1608,8 @@ std::size_t row_bytes(const Mat& w) {
             return w.cols / 32ull * kQ5_0BlockBytes;
         case gguf::TensorType::kIQ4_NL:
             return w.cols / 32ull * kIQ4_NLBlockBytes;
+        case gguf::TensorType::kMXFP4:
+            return w.cols / 32ull * kMxfp4BlockBytes;
         case gguf::TensorType::kQ2_K:
         case gguf::TensorType::kQ3_K:
         case gguf::TensorType::kQ4_K:
@@ -2080,6 +2105,9 @@ void matvec(const Mat& w, std::span<const float> x,
             case gguf::TensorType::kIQ4_NL:
                 out[r] = dot_iq4_nl(row, x);
                 break;
+            case gguf::TensorType::kMXFP4:
+                out[r] = dot_mxfp4(row, x);
+                break;
             default:
                 out[r] = dot_k_quant(w, row, x);
                 break;
@@ -2226,6 +2254,17 @@ float unpack_block32(gguf::TensorType type, const std::byte* row,
             }
             return f16_to_f32(load_u16(blk));
         }
+        case T::kMXFP4: {
+            // The doubled E2M1 codes are exact int8s, so MXFP4 takes
+            // the Q8_0 activation path, as ggml's vec_dot_mxfp4_q8_0.
+            const std::byte* blk = row + b * kMxfp4BlockBytes;
+            const auto* qs = reinterpret_cast<const std::uint8_t*>(blk + 1);
+            for (int i = 0; i < 16; ++i) {
+                q[i] = kMxfp4Values[qs[i] & 0x0f];
+                q[i + 16] = kMxfp4Values[qs[i] >> 4];
+            }
+            return mxfp4_scale(static_cast<std::uint8_t>(blk[0]));
+        }
         default: {  // kIQ4_NL
             const std::byte* blk = row + b * kIQ4_NLBlockBytes;
             const auto* qs = reinterpret_cast<const std::uint8_t*>(blk + 2);
@@ -2266,7 +2305,7 @@ float vec_dot_block32_q8_0(gguf::TensorType type, const std::byte* row,
 bool is_q8_0_act_type(gguf::TensorType type) {
     using T = gguf::TensorType;
     return type == T::kQ8_0 || type == T::kQ4_0 || type == T::kQ5_0 ||
-           type == T::kIQ4_NL;
+           type == T::kIQ4_NL || type == T::kMXFP4;
 }
 
 bool is_q8k_type(gguf::TensorType type) {
@@ -2412,6 +2451,9 @@ void matvec_batch_scalar(const Mat& w, std::span<const float> x_batch,
                 case gguf::TensorType::kIQ4_NL:
                     o[t] = dot_iq4_nl(row, x);
                     break;
+                case gguf::TensorType::kMXFP4:
+                    o[t] = dot_mxfp4(row, x);
+                    break;
                 default:
                     o[t] = dot_k_quant(w, row, x);
                     break;
@@ -2481,6 +2523,20 @@ void dequant_row(const Mat& w, std::uint32_t row,
                     out[b * 32 + i] = d * kvalues_iq4nl[q[i] & 0x0f];
                     out[b * 32 + i + 16] =
                         d * kvalues_iq4nl[q[i] >> 4];
+                }
+            }
+            break;
+        }
+        case gguf::TensorType::kMXFP4: {
+            for (std::uint32_t b = 0; b < w.cols / 32; ++b) {
+                const std::byte* blk = p + b * kMxfp4BlockBytes;
+                const float d =
+                    mxfp4_scale(static_cast<std::uint8_t>(blk[0]));
+                const auto* q =
+                    reinterpret_cast<const std::uint8_t*>(blk + 1);
+                for (std::uint32_t i = 0; i < 16; ++i) {
+                    out[b * 32 + i] = d * kMxfp4Values[q[i] & 0x0f];
+                    out[b * 32 + i + 16] = d * kMxfp4Values[q[i] >> 4];
                 }
             }
             break;

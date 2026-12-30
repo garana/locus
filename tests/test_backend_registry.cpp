@@ -332,12 +332,13 @@ TEST_CASE("neon q8k matvec matches scalar q8k", "[backend]") {
     }
 }
 TEST_CASE("neon q8k block-32 dots match scalar q8k", "[backend]") {
-    // Q8_0 / Q4_0 / Q5_0 / IQ4_NL weights x a Q8_0 activation; 25
-    // blocks per row, so the odd-block scalar tail runs too.
+    // Q8_0 / Q4_0 / Q5_0 / IQ4_NL / MXFP4 weights x a Q8_0 activation;
+    // 25 blocks per row, so the odd-block scalar tail runs too.
     using TT = locus::gguf::TensorType;
     const std::uint32_t rows = 5, cols = 800;
     std::mt19937 rng(47);
     std::uniform_int_distribution<int> byte_d(0, 255);
+    std::uniform_int_distribution<int> e_d(118, 130);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     std::uniform_real_distribution<float> scale_d(0.001f, 0.05f);
     std::vector<float> x(cols);
@@ -348,13 +349,18 @@ TEST_CASE("neon q8k block-32 dots match scalar q8k", "[backend]") {
          {std::pair{TT::kQ8_0, std::size_t{34}},
           std::pair{TT::kQ4_0, std::size_t{18}},
           std::pair{TT::kQ5_0, std::size_t{22}},
-          std::pair{TT::kIQ4_NL, std::size_t{18}}}) {
+          std::pair{TT::kIQ4_NL, std::size_t{18}},
+          std::pair{TT::kMXFP4, std::size_t{17}}}) {
         std::vector<std::byte> w(static_cast<std::size_t>(rows) *
                                  (cols / 32) * bytes);
         for (auto& by : w) {
             by = static_cast<std::byte>(byte_d(rng));
         }
         for (std::size_t bl = 0; bl < w.size() / bytes; ++bl) {
+            if (type == TT::kMXFP4) {  // the E8M0 byte: 2^-10 .. 2^2
+                w[bl * bytes] = static_cast<std::byte>(e_d(rng));
+                continue;
+            }
             const std::uint16_t d = f32_to_f16(scale_d(rng));
             std::memcpy(w.data() + bl * bytes, &d, 2);
         }
@@ -814,13 +820,14 @@ TEST_CASE("avx2 q8k block-32 dots match scalar q8k and a batch the "
     if (!avx2_usable()) {
         SKIP("CPU lacks AVX2 / FMA / F16C (the avx2 kernels would fault)");
     }
-    // Q8_0 / Q4_0 / Q5_0 / IQ4_NL weights x Q8_0 activations. 19 rows
-    // are two eight-row groups and a short one; 7 tokens, two a pass
-    // and the last alone.
+    // Q8_0 / Q4_0 / Q5_0 / IQ4_NL / MXFP4 weights x Q8_0 activations.
+    // 19 rows are two eight-row groups and a short one; 7 tokens, two a
+    // pass and the last alone.
     using TT = locus::gguf::TensorType;
     const std::uint32_t rows = 19, cols = 800, n = 7;
     std::mt19937 rng(53);
     std::uniform_int_distribution<int> byte_d(0, 255);
+    std::uniform_int_distribution<int> e_d(118, 130);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     std::uniform_real_distribution<float> scale_d(0.001f, 0.05f);
     std::vector<float> xb(std::size_t{cols} * n);
@@ -831,13 +838,18 @@ TEST_CASE("avx2 q8k block-32 dots match scalar q8k and a batch the "
          {std::pair{TT::kQ8_0, std::size_t{34}},
           std::pair{TT::kQ4_0, std::size_t{18}},
           std::pair{TT::kQ5_0, std::size_t{22}},
-          std::pair{TT::kIQ4_NL, std::size_t{18}}}) {
+          std::pair{TT::kIQ4_NL, std::size_t{18}},
+          std::pair{TT::kMXFP4, std::size_t{17}}}) {
         std::vector<std::byte> w(static_cast<std::size_t>(rows) *
                                  (cols / 32) * bytes);
         for (auto& by : w) {
             by = static_cast<std::byte>(byte_d(rng));
         }
         for (std::size_t bl = 0; bl < w.size() / bytes; ++bl) {
+            if (type == TT::kMXFP4) {  // the E8M0 byte: 2^-10 .. 2^2
+                w[bl * bytes] = static_cast<std::byte>(e_d(rng));
+                continue;
+            }
             const std::uint16_t d = f32_to_f16(scale_d(rng));
             std::memcpy(w.data() + bl * bytes, &d, 2);
         }
@@ -861,6 +873,19 @@ TEST_CASE("avx2 q8k block-32 dots match scalar q8k and a batch the "
         // the model fills: each (row, token) the one-token bits.
         std::vector<float> got(std::size_t{rows} * n);
         matvec_batch_avx2_q8k(m, xb, got, n);
+        if (type == TT::kMXFP4) {
+            // No sse4 kernel (its batch layout refuses MXFP4): the batch
+            // from the avx2 quantize only.
+            QuantBatch none;
+            REQUIRE_FALSE(q8k_batch_size_sse4(m, n, none));
+            for (std::uint32_t r = 0; r < rows; ++r) {
+                for (std::uint32_t t = 0; t < n; ++t) {
+                    INFO("mxfp4 token " << t << " row " << r);
+                    REQUIRE(got[std::size_t{r} * n + t] == one[t][r]);
+                }
+            }
+            continue;
+        }
         QuantBatch qb;
         REQUIRE(q8k_batch_size_sse4(m, n, qb));
         q8k_batch_quantize_sse4(m, xb, 0, n, qb);

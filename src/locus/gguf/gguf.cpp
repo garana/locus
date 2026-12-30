@@ -54,6 +54,7 @@ TypeTraits traits(TensorType t) {
         // Ternary (BitNet b1.58); dequant kernels in cpu_ops.
         case TensorType::kTQ1_0: return {256, 54};
         case TensorType::kTQ2_0: return {256, 66};
+        case TensorType::kMXFP4: return {32, 17};
     }
     return {0, 0};
 }
@@ -448,6 +449,7 @@ std::string_view tensor_type_name(TensorType t) {
         case TensorType::kIQ1_M: return "iq1_m";
         case TensorType::kTQ1_0: return "tq1_0";
         case TensorType::kTQ2_0: return "tq2_0";
+        case TensorType::kMXFP4: return "mxfp4";
     }
     return "unknown";
 }
