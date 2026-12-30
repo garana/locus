@@ -174,7 +174,7 @@ const std::vector<Backend>& list() {
                       .mt_safe = false}});
         const bool cu = cuda_backend_usable();
         b.push_back({"cuda",
-                     "NVIDIA CUDA matvec (F32/Q8_0/Q2_K/Q4_K/Q5_K/"
+                     "NVIDIA CUDA matvec (F32/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/"
                      "Q6_K, IQ1_S/IQ1_M/IQ2_*/IQ3_XXS/IQ3_S/IQ4_NL/"
                      "IQ4_XS, TQ1_0/TQ2_0 on GPU, pooled weights; "
                      "other scalar)",
