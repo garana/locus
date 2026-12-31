@@ -230,6 +230,10 @@ std::vector<Chunk> pretokenize(std::string_view text,
     // (Qwen2/Qwen3) is llama3's split with single digits (`\p{N}`
     // instead of `\p{N}{1,3}`).
     const bool qwen2 = pre == "qwen2";
+    // refact (Granite 3.x): every digit is its own piece (`\p{N}` first),
+    // then the gpt-2 split on the text between digits, so no space
+    // joins a digit and a space run before a digit stays whole.
+    const bool refact = pre == "refact";
     // gpt-4o (o200k; Muse Spark) also splits case runs, as llama.cpp
     // does, with letters that are not a-z as "upper" and letters that
     // are not A-Z as "lower" (so non-ASCII is both):
@@ -240,7 +244,7 @@ std::vector<Chunk> pretokenize(std::string_view text,
     const bool llama3 = pre == "llama-bpe" || pre == "llama3" ||
                         pre == "deepseek-v3" || pre == "joyai-llm" ||
                         pre == "deepseek-r1-qwen" || qwen2 || gpt4o;
-    const std::size_t digit_cap = qwen2 ? 1 : 3;
+    const std::size_t digit_cap = qwen2 || refact ? 1 : 3;
     // \p{L} and \p{N} as Unicode defines them (i#1581: "a ²" splits
     // as "a", " ", "²"); gpt-4o keeps the loose ASCII-exact test.
     const auto is_letter = [gpt4o](std::uint32_t c) {
@@ -327,14 +331,14 @@ std::vector<Chunk> pretokenize(std::string_view text,
                 ++i;
             }
         } else if (is_digit(cps[i]) ||
-                   (!llama3 && cps[i] == ' ' && i + 1 < n &&
+                   (!llama3 && !refact && cps[i] == ' ' && i + 1 < n &&
                     is_digit(cps[i + 1]))) {
             if (cps[i] == ' ') {
                 ++i;
             }
             std::size_t run = 0;
             while (i < n && is_digit(cps[i]) &&
-                   (!llama3 || run < digit_cap)) {
+                   ((!llama3 && !refact) || run < digit_cap)) {
                 ++i;
                 ++run;
             }
@@ -372,9 +376,12 @@ std::vector<Chunk> pretokenize(std::string_view text,
                     has_nl = true;
                 }
             }
-            if (has_nl && last_nl + 1 == j) {
+            // refact has gpt-2's `\s+(?!\S)|\s+` only, so a newline run
+            // before a non-space also gives its last char to the next
+            // piece ("a\n\nb": "\n", "\n").
+            if (has_nl && last_nl + 1 == j && !refact) {
                 i = j;  // run ends in newlines: one chunk
-            } else if (j < n && j - i > 1) {
+            } else if (j < n && j - i > 1 && !(refact && is_digit(cps[j]))) {
                 i = j - 1;  // keep one space for the next word
             } else {
                 i = j;

@@ -1065,6 +1065,29 @@ void TransformerModel::scale_logits(std::span<float> logits) const {
     }
 }
 
+void TransformerModel::scale_embedding(std::span<float> x) const {
+    if (hp_.embd_scale != 1.0f) {
+        for (std::uint32_t i = 0; i < hp_.n_embd; ++i) {
+            x[i] *= hp_.embd_scale;
+        }
+    }
+}
+
+void TransformerModel::add_residual(float* x, const float* d,
+                                    std::size_t n) const {
+    // The plain add when the scale is 1, so other archs keep their bits.
+    if (hp_.residual_scale == 1.0f) {
+        for (std::size_t i = 0; i < n; ++i) {
+            x[i] += d[i];
+        }
+        return;
+    }
+    const float s = hp_.residual_scale;
+    for (std::size_t i = 0; i < n; ++i) {
+        x[i] += s * d[i];
+    }
+}
+
 void TransformerModel::forward_embedding(
     tok::TokenId token, std::span<const float> embd_in,
     kv::PagedKvCache& cache, kv::PagedKvCache::Seq& seq, Workspace& ws,
@@ -1237,9 +1260,7 @@ void TransformerModel::attend_one(const backend::Ops& op, const Layer& lay,
     // The attention output is wo.cols wide (n_heads * head_dim for GQA),
     // which ws.out (max of it and n_embd) can exceed.
     matvec_mt(op, lay.wo, {ws.out.data(), lay.wo.cols}, ws.xb2);
-    for (std::uint32_t i = 0; i < hp_.n_embd; ++i) {
-        x[i] += ws.xb2[i];
-    }
+    add_residual(x.data(), ws.xb2.data(), hp_.n_embd);
     lap.lap(l, Stage::kAttention);
 }
 
@@ -1359,9 +1380,7 @@ void TransformerModel::attend_plain_batch(
     // (sized for both).
     matvec_batch(op, lay.wo, {b.xb2.data(), std::size_t{n} * qd},
                  {b.q.data(), std::size_t{n} * E}, n);
-    for (std::size_t i = 0; i < static_cast<std::size_t>(n) * E; ++i) {
-        b.x[i] += b.q[i];
-    }
+    add_residual(b.x.data(), b.q.data(), static_cast<std::size_t>(n) * E);
     lap.lap(l, Stage::kAttention);
 }
 
@@ -1378,15 +1397,11 @@ void TransformerModel::ffn_one(const backend::Ops& op, const Layer& lay,
                           {ws.up.data(), hp_.n_ff},
                           {ws.gate.data(), hp_.n_ff});
         matvec_mt(op, lay.w_down, {ws.gate.data(), hp_.n_ff}, ws.xb2);
-        for (std::uint32_t i = 0; i < hp_.n_embd; ++i) {
-            ws.x[i] += ws.xb2[i];
-        }
+        add_residual(ws.x.data(), ws.xb2.data(), hp_.n_embd);
         lap.lap(l, Stage::kFfn);
     } else {
         moe_ffn(lay, ws, l);
-        for (std::uint32_t i = 0; i < hp_.n_embd; ++i) {
-            ws.x[i] += ws.moe_acc[i];
-        }
+        add_residual(ws.x.data(), ws.moe_acc.data(), hp_.n_embd);
         lap.lap(l, Stage::kMoe);
     }
 }
@@ -1414,9 +1429,7 @@ void TransformerModel::ffn_batch(const backend::Ops& op, const Layer& lay,
         matvec_batch(op, lay.w_down, b.gate, b.xb2, n);
         for_tokens(n, [&](std::uint32_t t) {
             const std::size_t o = static_cast<std::size_t>(t) * E;
-            for (std::size_t i = o; i < o + E; ++i) {
-                b.x[i] += b.xb2[i];
-            }
+            add_residual(b.x.data() + o, b.xb2.data() + o, E);
         });
         lap.lap(l, Stage::kFfn);
     } else {
@@ -1564,6 +1577,7 @@ void TransformerModel::forward_layers(tok::TokenId token,
     if (first && !embed_in) {
         op.dequant_row(embd_, static_cast<std::uint32_t>(token),
                        ws.x);
+        scale_embedding(ws.x);
         if (hp_.embd_norm) {
             backend::rmsnorm_unit(ws.x, hp_.rms_eps);
         }
@@ -1793,6 +1807,10 @@ void TransformerModel::project_head_batch(
                    {xbf.data() + o, E});
     }
     matvec_batch(op, out_w_, xbf, logits, n);
+    for (std::uint32_t t = 0; t < n; ++t) {
+        scale_logits(logits.subspan(std::size_t{t} * hp_.n_vocab,
+                                    hp_.n_vocab));
+    }
 }
 
 std::vector<MropePos> mrope_positions(std::uint32_t n_before,
@@ -2107,6 +2125,7 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
         } else {
             op.dequant_row(embd_, static_cast<std::uint32_t>(toks[t]),
                            {row, E});
+            scale_embedding({row, E});
         }
     }
     lap.lap(kNoLayer, Stage::kEmbed);
@@ -2322,9 +2341,7 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                 for_tokens(keep, [&](std::uint32_t t) {
                     const std::size_t o =
                         static_cast<std::size_t>(t0 + t) * E;
-                    for (std::size_t i = o; i < o + E; ++i) {
-                        x[i] += qb[i];
-                    }
+                    add_residual(x.data() + o, qb.data() + o, E);
                 });
             }
             lap.lap(l, Stage::kAttention);
@@ -2341,9 +2358,7 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
                 spec_->attention(*this, lay, cache, seq, ws, l, base + t);
                 ws.mrope_pos = nullptr;
                 matvec_mt(op, lay.wo, {ws.out.data(), lay.wo.cols}, ws.xb2);
-                for (std::uint32_t i = 0; i < E; ++i) {
-                    x[o + i] += ws.xb2[i];
-                }
+                add_residual(x.data() + o, ws.xb2.data(), E);
                 lap.lap(l, Stage::kAttention);
             }
         }
@@ -2384,9 +2399,7 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
             for_tokens(keep, [&](std::uint32_t t) {
                 const std::size_t o =
                     static_cast<std::size_t>(t0 + t) * E;
-                for (std::size_t i = o; i < o + E; ++i) {
-                    x[i] += xb2[i];
-                }
+                add_residual(x.data() + o, xb2.data() + o, E);
             });
             lap.lap(l, Stage::kFfn);
         } else {
@@ -2440,6 +2453,7 @@ void TransformerModel::forward_batch(std::span<const tok::TokenId> toks,
         const std::size_t last = static_cast<std::size_t>(n - 1) * E;
         apply_norm({x.data() + last, E}, out_norm_, hp_.rms_eps, ws.xb);
         matvec_mt(op, out_w_, ws.xb, logits);
+        scale_logits(logits.first(hp_.n_vocab));
     }
     lap.lap(kNoLayer, Stage::kHead);
     seq.n_tokens = base + n;
@@ -2576,9 +2590,10 @@ void TransformerModel::forward_batch_decode(
     StageLap lap(stage_metrics_.get());  // wall time per part (i#285)
     constexpr std::uint32_t kNoLayer = StageMetrics::kNoLayer;
     for (std::uint32_t t = 0; t < n; ++t) {
-        op.dequant_row(embd_, static_cast<std::uint32_t>(toks[t]),
-                       {b.x.data() + static_cast<std::size_t>(t) * E,
-                        E});
+        const std::span<float> row(
+            b.x.data() + static_cast<std::size_t>(t) * E, E);
+        op.dequant_row(embd_, static_cast<std::uint32_t>(toks[t]), row);
+        scale_embedding(row);
     }
     lap.lap(kNoLayer, Stage::kEmbed);
 
@@ -2694,9 +2709,10 @@ void TransformerModel::forward_batch_layers(
                 static_cast<std::uint32_t>(toks[t]) >= hp_.n_vocab) {
                 throw std::invalid_argument("token id out of vocab");
             }
-            op.dequant_row(embd_, static_cast<std::uint32_t>(toks[t]),
-                           {b.x.data() + static_cast<std::size_t>(t) * E,
-                            E});
+            const std::span<float> row(
+                b.x.data() + static_cast<std::size_t>(t) * E, E);
+            op.dequant_row(embd_, static_cast<std::uint32_t>(toks[t]), row);
+            scale_embedding(row);
         }
     } else {
         std::copy_n(hidden_in.data(),
@@ -3641,9 +3657,7 @@ void TransformerModel::moe_ffn_batch(const Layer& lay,
             const std::size_t o = static_cast<std::size_t>(t) * E;
             std::copy_n(xbf.data() + o, E, ws.xb.data());
             moe_ffn(lay, ws, layer);
-            for (std::uint32_t i = 0; i < E; ++i) {
-                x[o + i] += ws.moe_acc[i];
-            }
+            add_residual(x.data() + o, ws.moe_acc.data(), E);
         }
         return;
     }
@@ -3948,10 +3962,8 @@ void TransformerModel::moe_ffn_batch(const Layer& lay,
                 acc[i] += g * st[i];
             }
         }
-        float* xt = x.data() + static_cast<std::size_t>(t) * E;
-        for (std::uint32_t i = 0; i < E; ++i) {
-            xt[i] += acc[i];
-        }
+        add_residual(x.data() + static_cast<std::size_t>(t) * E, acc.data(),
+                     E);
     }
 }
 

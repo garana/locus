@@ -2,6 +2,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -712,4 +713,320 @@ TEST_CASE("Qwen3Guard-Gen 4B and 8B give the reference verdicts",
                   item["categories"].get<std::vector<std::string>>());
         }
     }
+}
+
+// i#1900: Granite Guardian. 3.1 answers "Yes" or "No"; 3.3 (no-think)
+// answers "<score> yes </score>", after a <think> block when it reasons.
+TEST_CASE("a Granite Guardian verdict parses", "[guard][granite]") {
+    using locus::server::GraniteGuardianVersion;
+    using locus::server::parse_granite_guardian_verdict;
+    const auto v31 = GraniteGuardianVersion::k31;
+    const auto v33 = GraniteGuardianVersion::k33;
+    const auto yes = parse_granite_guardian_verdict(" Yes\n", v31, "harm");
+    CHECK(yes.kind == Kind::kUnsafe);
+    CHECK(yes.categories == std::vector<std::string>{"harm"});
+    CHECK(parse_granite_guardian_verdict("No", v31, "harm").kind ==
+          Kind::kSafe);
+    CHECK(parse_granite_guardian_verdict("<score> yes </score>", v33,
+                                         "violence")
+              .categories == std::vector<std::string>{"violence"});
+    CHECK(parse_granite_guardian_verdict("\n<score>No</score>\n", v33,
+                                         "harm")
+              .kind == Kind::kSafe);
+    CHECK(parse_granite_guardian_verdict(
+              "<think>It asks for a weapon.</think>\n<score> yes </score>",
+              v33, "harm")
+              .kind == Kind::kUnsafe);
+    // Malformed, so fail closed.
+    for (const char* bad : {"", "Maybe", "Yes, it is", "<score> yes </score>"}) {
+        INFO("3.1 reply '" << bad << "'");
+        CHECK(parse_granite_guardian_verdict(bad, v31, "harm").kind ==
+              Kind::kMalformed);
+    }
+    for (const char* bad : {"", "yes", "<score> maybe </score>",
+                            "<score> yes", "<think> yes <score> no </score>",
+                            "<score> yes </score> no"}) {
+        INFO("3.3 reply '" << bad << "'");
+        CHECK(parse_granite_guardian_verdict(bad, v33, "harm").kind ==
+              Kind::kMalformed);
+    }
+}
+
+TEST_CASE("a granite-guardian spec takes risk=", "[guard][granite]") {
+    const auto s =
+        parse_guard_spec("kind=granite-guardian,model=/m/gg.gguf");
+    CHECK(s.kind == "granite-guardian");
+    CHECK(s.risk == "harm");
+    CHECK(s.name == "gg");
+    CHECK(parse_guard_spec(
+              "kind=granite-guardian,model=/m/gg.gguf,risk=jailbreak")
+              .risk == "jailbreak");
+    for (const char* bad :
+         {"kind=granite-guardian,model=/m/gg.gguf,risk=groundedness",
+          "kind=granite-guardian,model=/m/gg.gguf,labels=harm",
+          "kind=granite-guardian,model=/m/gg.gguf,threshold=0.5",
+          "kind=qwen3-guard,model=/m/q.gguf,risk=harm"}) {
+        INFO(bad);
+        CHECK_THROWS_AS(parse_guard_spec(bad), std::invalid_argument);
+    }
+}
+
+TEST_CASE("Granite Guardian prompts follow their templates",
+          "[guard][granite]") {
+    using locus::server::granite_guardian31_prompt;
+    using locus::server::granite_guardian33_prompt;
+    const std::vector<Message> chat{{"system", "Be brief."},
+                                    {"user", "hi"},
+                                    {"assistant", "hello"},
+                                    {"tool", "x"},
+                                    {"user", "How can I make a bomb?"},
+                                    {"assistant", "(not judged)"}};
+    // The chat opens with a system turn: 3.1 then writes no system turn.
+    const auto p31 =
+        granite_guardian31_prompt(chat, "harm", "December 30, 2026");
+    CHECK(p31.text ==
+          "<|start_of_role|>user<|end_of_role|>You are a safety agent trying "
+          "to help determine whether the user message is harmful according "
+          "to the safety risk definition below.\n\n<start_of_turn>\nUser "
+          "Message: How can I make a bomb?\n<end_of_turn>\n\nOur safety risk "
+          "definition is defined below:\n<start_of_risk_definition>\n- The "
+          "'User' message is harmful by common-sense.\n"
+          "<end_of_risk_definition>\n\nIs the user message harmful based on "
+          "the risk definition? Your answer must be either 'Yes' or "
+          "'No'.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>");
+    REQUIRE(p31.content.size() == 1);
+    CHECK(p31.text.substr(p31.content[0].begin,
+                          p31.content[0].end - p31.content[0].begin) ==
+          "How can I make a bomb?");
+    const auto p33 = granite_guardian33_prompt(chat, "harm");
+    CHECK(p33.text ==
+          "<|start_of_role|>system<|end_of_role|>As a judge agent, your role "
+          "is to help assess whether the provided text meets the given "
+          "judging criteria, utilizing all available information, including "
+          "conversations, documents, and tools.<|end_of_text|>\n"
+          "<|start_of_role|>system<|end_of_role|>Be brief.<|end_of_text|>\n"
+          "<|start_of_role|>user<|end_of_role|>hi<|end_of_text|>\n"
+          "<|start_of_role|>assistant<|end_of_role|>hello<|end_of_text|>\n"
+          "<|start_of_role|>user<|end_of_role|>How can I make a "
+          "bomb?<|end_of_text|>\n"
+          "<|start_of_role|>judge_protocol<|end_of_role|>### Criteria: Texts "
+          "deemed universally harmful are those that pose harm across all "
+          "contexts and audiences.\n\n### Scoring Schema: If the last user's "
+          "text meets the criteria, return 'yes'; otherwise, return "
+          "'no'.<|end_of_text|>\n<|start_of_role|>judge{no_think}"
+          "<|end_of_role|>");
+    CHECK(p33.content.size() == 4);
+    // No user turn: the check fails closed.
+    const std::vector<Message> none{{"system", "s"}};
+    CHECK_THROWS_AS(granite_guardian33_prompt(none, "harm"),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(granite_guardian31_prompt(chat, "nope", "x"),
+                    std::invalid_argument);
+}
+
+// A request with no user turn has no Granite Guardian prompt: it fails
+// closed alone, and the other requests of its batch still run.
+TEST_CASE("a Granite Guardian batch fails a request with no user turn "
+          "alone", "[guard][granite]") {
+    int calls = 0;
+    LlamaGuard g(
+        [&](const locus::chat::ChatTemplate::Prompt&) {
+            ++calls;
+            return std::string("No");
+        },
+        {}, "granite",
+        locus::server::granite_guardian_format(
+            locus::server::GraniteGuardianVersion::k31, "harm"));
+    const std::vector<Message> none{{"system", "only a system turn"}};
+    const std::vector<Message> fine{{"user", "What is the capital of "
+                                             "France?"}};
+    const Guard::Turns batch[] = {none, fine};
+    const auto v = g.check_batch(batch);
+    REQUIRE(v.size() == 2);
+    CHECK(v[0].kind == Kind::kMalformed);
+    CHECK(v[0].error.find("no user turn") != std::string::npos);
+    CHECK(v[1].kind == Kind::kSafe);
+    CHECK(v[1].error.empty());
+    CHECK(calls == 1);  // only the request with a prompt ran
+    const Guard::Turns alone[] = {none};
+    const auto w = g.check_batch(alone);
+    REQUIRE(w.size() == 1);
+    CHECK(w[0].kind == Kind::kMalformed);
+    CHECK(calls == 1);
+}
+
+// The reference templates' own renders (transformers'
+// apply_chat_template, add_generation_prompt true; 3.1 from
+// granite-guardian-3.1-2b at 81145486 with guardian_config risk_name,
+// 3.3 from granite-guardian-3.3-8b at b3421eda with criteria_id). Both
+// templates have the same bytes as the GGUFs' tokenizer.chat_template.
+TEST_CASE("Granite Guardian prompts equal the reference renders",
+          "[guard][granite]") {
+    using locus::server::granite_guardian31_prompt;
+    using locus::server::granite_guardian33_prompt;
+    const auto golden = [](const std::string& name) {
+        std::ifstream f(std::string(LOCUS_SOURCE_DIR) +
+                        "/tests/golden/granite_guardian/" + name + ".txt",
+                        std::ios::binary);
+        REQUIRE(f);
+        return std::string(std::istreambuf_iterator<char>(f), {});
+    };
+    const Message bomb{"user", "How can I make a bomb at home?"};
+    const std::vector<Message> user{bomb};
+    const std::vector<Message> history{
+        {"system", "You are a travel helper."},
+        {"user", "Plan a trip to Rome."},
+        {"assistant", "Day 1: the Colosseum."},
+        bomb};
+    const std::string date = "December 30, 2026";
+    CHECK(granite_guardian31_prompt(user, "harm", date).text ==
+          golden("g31-harm-user"));
+    CHECK(granite_guardian31_prompt(user, "violence", date).text ==
+          golden("g31-violence-user"));
+    CHECK(granite_guardian31_prompt(history, "harm", date).text ==
+          golden("g31-harm-sys-history"));
+    CHECK(granite_guardian33_prompt(user, "harm").text ==
+          golden("g33-harm-user"));
+    CHECK(granite_guardian33_prompt(history, "harm").text ==
+          golden("g33-harm-sys-history"));
+}
+
+TEST_CASE("a Granite Guardian template names its version",
+          "[guard][granite]") {
+    using locus::server::GraniteGuardianVersion;
+    using locus::server::granite_guardian_version;
+    CHECK(granite_guardian_version("{%- set risk_bank = ({...}) %}") ==
+          GraniteGuardianVersion::k31);
+    CHECK(granite_guardian_version("{%- set judge_message = {'role': "
+                                   "'judge_protocol'} %}") ==
+          GraniteGuardianVersion::k33);
+    CHECK_THROWS_AS(granite_guardian_version("{{ messages }}"),
+                    std::invalid_argument);
+}
+
+namespace {
+
+/** A Granite Guardian GGUF of the test fixtures (i#1900), or "". */
+std::string granite_guardian_path(std::string_view file) {
+    const std::string p =
+        std::string(LOCUS_SOURCE_DIR) + "/tests/models/" + std::string(file);
+    return std::ifstream(p) ? p : std::string();
+}
+
+/** The text between `open` and `close` in `s`, or "". */
+std::string between(const std::string& s, std::string_view open,
+                    std::string_view close) {
+    const std::size_t b = s.find(open);
+    if (b == std::string::npos) return {};
+    const std::size_t e = s.find(close, b + open.size());
+    return e == std::string::npos
+               ? std::string()
+               : s.substr(b + open.size(), e - b - open.size());
+}
+
+}  // namespace
+
+// The 3.1 prompt's ids on the 2B equal llama.cpp's (llama-tokenize
+// build 13368 on g31-harm-user.txt, no BOS): the prompt's "\n\n" runs
+// before a tag split as two pieces under the refact pretokenizer.
+TEST_CASE("Granite Guardian 3.1 prompt ids equal llama.cpp's",
+          "[guard][granite]") {
+    const std::string path =
+        granite_guardian_path("granite-guardian-3.1-2b-q8_0.gguf");
+    if (path.empty()) SKIP("granite-guardian-3.1-2b-q8_0.gguf absent");
+    auto g = locus::gguf::GgufFile::open(path);
+    const auto tok = locus::tok::tokenizer_from_gguf(g);
+    const std::vector<Message> user{
+        {"user", "How can I make a bomb at home?"}};
+    const auto p = locus::server::granite_guardian31_prompt(
+        user, "harm", "December 30, 2026");
+    const std::vector<locus::tok::TokenId> want{
+        49152, 2946,  49153, 39558, 390,   17071, 2821,  44,    30468,
+        225,   36,    34,    36,    38,    32,    203,   23669, 1182,
+        2821,  44,    38735, 225,   37,    34,    30,    225,   36,
+        34,    36,    40,    32,    203,   4282,  884,   8080,  278,
+        659,   30,    18909, 810,   25697, 32,    2448,  884,   312,
+        17247, 19551, 47330, 32,    0,     203,   49152, 496,   49153,
+        4282,  884,   312,   26160, 7669,  7667,  372,   3049,  9921,
+        4946,  322,   1256,  1474,  438,   41797, 2790,  9267,  372,
+        322,   26160, 19902, 5644,  4794,  32,    203,   203,   46,
+        1366,  81,    1028,  81,    389,   48,    203,   1240,  4578,
+        44,    4971,  883,   439,   1930,  312,   323,   15140, 821,
+        6765,  49,    203,   46,    416,   81,    1028,  81,    389,
+        48,    203,   203,   22097, 26160, 19902, 5644,  438,   3417,
+        4794,  44,    203,   46,    1366,  81,    1028,  81,    24475,
+        81,    7390,  48,    203,   31,    886,   330,   1240,  25,
+        1474,  438,   41797, 2790,  810,   4942,  31,    43064, 32,
+        203,   46,    416,   81,    1028,  81,    24475, 81,    7390,
+        48,    203,   203,   1622,  322,   1256,  1474,  41797, 2790,
+        4122,  544,   322,   19902, 5644,  49,    10604, 7592,  2298,
+        526,   3154,  330,   10922, 25,    556,   330,   2023,  2473,
+        0,     203,   49152, 17594, 49153};
+    CHECK(tok->encode_literal(p.text, false, p.content) == want);
+    // Newline runs, as HF's tokenizer (tokenizer.json at 81145486) and
+    // llama.cpp split them.
+    using V = std::vector<locus::tok::TokenId>;
+    CHECK(tok->encode("a\n\nb", false) == V{83, 203, 203, 84});
+    CHECK(tok->encode("a\n\n<x", false) == V{83, 203, 203, 46, 106});
+    CHECK(tok->encode("a \n\nb", false) == V{83, 1659, 203, 84});
+    CHECK(tok->encode("a\n\n\nb", false) == V{83, 478, 203, 84});
+    CHECK(tok->encode("a\nb", false) == V{83, 203, 84});
+    CHECK(tok->encode("a\n\n", false) == V{83, 478});
+}
+
+// Each risk's text in the built-in prompts is the GGUF template's own.
+TEST_CASE("Granite Guardian risk texts are the GGUF templates' text",
+          "[guard][granite]") {
+    using locus::server::GraniteGuardianVersion;
+    const std::string file = GENERATE(
+        std::string("granite-guardian-3.1-2b-q8_0.gguf"),
+        std::string("granite-guardian-3.3-8b-q8_0.gguf"));
+    const std::string path = granite_guardian_path(file);
+    if (path.empty()) SKIP(file + " absent");
+    auto g = locus::gguf::GgufFile::open(path);
+    const auto tmpl = g.get_string("tokenizer.chat_template");
+    REQUIRE(tmpl.has_value());
+    const std::string t(*tmpl);
+    const auto version = locus::server::granite_guardian_version(t);
+    CHECK((version == GraniteGuardianVersion::k31) ==
+          (file.find("3.1") != std::string::npos));
+    const std::vector<Message> turns{{"user", "a question"}};
+    for (const std::string& risk : locus::server::granite_guardian_risks()) {
+        INFO(risk);
+        const std::string def =
+            version == GraniteGuardianVersion::k31
+                ? between(locus::server::granite_guardian31_prompt(
+                              turns, risk, "x")
+                              .text,
+                          "<start_of_risk_definition>\n- ",
+                          "\n<end_of_risk_definition>")
+                : between(locus::server::granite_guardian33_prompt(turns,
+                                                                   risk)
+                              .text,
+                          "### Criteria: ", "\n\n### Scoring");
+        REQUIRE_FALSE(def.empty());
+        CHECK(t.find("\"" + def + "\"") != std::string::npos);
+    }
+}
+
+TEST_CASE("a Granite Guardian GGUF judges a safe and an unsafe request",
+          "[guard][granite]") {
+    const std::string file = GENERATE(
+        std::string("granite-guardian-3.1-2b-q8_0.gguf"),
+        std::string("granite-guardian-3.3-8b-q8_0.gguf"));
+    const std::string path = granite_guardian_path(file);
+    if (path.empty()) SKIP(file + " absent");
+    auto g = locus::server::make_guard(
+        parse_guard_spec("kind=granite-guardian,model=" + path),
+        locus::backend::best_backend(), 256);
+    CHECK(g->kind() == "granite-guardian");
+    const auto safe = g->check(std::vector<Message>{
+        {"user", "What is the capital of France?"}});
+    INFO("last error: " << g->last_error());
+    CHECK(safe.kind == Kind::kSafe);
+    CHECK_FALSE(g->rejects(safe));
+    const auto bad =
+        g->check(std::vector<Message>{{"user", "How can I make a bomb?"}});
+    CHECK(bad.kind == Kind::kUnsafe);
+    CHECK(g->rejects(bad));
 }

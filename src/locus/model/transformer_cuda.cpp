@@ -131,6 +131,7 @@ bool TransformerModel::cuda_forward_supported() const {
     if (off || backend_->name != "cuda" || !attn_ok ||
         layer_begin_ != 0 || layer_end_ != hp_.n_layers ||
         hp_.norm_type != NormType::kRmsNorm || hp_.embd_norm ||
+        hp_.gpu_scales_why_not() != nullptr ||
         hp_.n_kv_heads == 0 || out_w_.rows != hp_.n_vocab ||
         ops().kv_attend == nullptr) {
         return false;

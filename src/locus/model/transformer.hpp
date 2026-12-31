@@ -115,9 +115,27 @@ struct Hparams {
     bool custom_layer_gpu = false;
     /** Weightless RMS norm of the token embedding (muse-spark). */
     bool embd_norm = false;
+    /** Token embedding multiplier (granite embedding_scale; 1 = off). */
+    float embd_scale = 1.0f;
+    /** Multiplier of each attention and FFN output before its residual
+     * add (granite residual_scale; 1 = off). */
+    float residual_scale = 1.0f;
     /** Logits multiplier, then tanh softcap at +/- this (0 = off). */
     float logit_scale = 1.0f;
     float final_logit_softcap = 0.0f;
+
+    /**
+     * @returns Why the GPU full forwards (CUDA, Metal, Vulkan) do not take
+     *     the model: they apply neither the embedding nor the residual
+     *     scale, so a model that sets one runs per op. Null when neither
+     *     is set.
+     */
+    const char* gpu_scales_why_not() const {
+        if (embd_scale != 1.0f || residual_scale != 1.0f) {
+            return "the embedding and residual scales (granite)";
+        }
+        return nullptr;
+    }
     /** Epsilon of the weightless post-branch norms (muse-spark). */
     float post_norm_eps = 1e-6f;
     /** Sliding-window attention: the window (0 = none) and which
@@ -1150,8 +1168,18 @@ class TransformerModel {
     /** Applies the model's norm (RMS or LayerNorm per hp_.norm_type)
      * to x scaled by w, into out; uses hp_.rms_eps. */
     /** Applies hp_.logit_scale and the final logit softcap in place
-     * (single-token path: only custom_layer arches set them). */
+     * (custom_layer arches and granite set them). */
     void scale_logits(std::span<float> logits) const;
+    /** Multiplies a token's embedding row by hp_.embd_scale (granite). */
+    void scale_embedding(std::span<float> x) const;
+    /**
+     * Adds a layer branch's output to the residual stream:
+     * x[i] += hp_.residual_scale * d[i] (granite), else x[i] += d[i].
+     * @param x The residual row(s), n floats.
+     * @param d The attention or FFN output, n floats.
+     * @param n Floats to add.
+     */
+    void add_residual(float* x, const float* d, std::size_t n) const;
 
     void apply_norm(std::span<const float> x,
                     std::span<const float> w, float eps,

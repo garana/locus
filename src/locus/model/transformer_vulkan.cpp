@@ -750,8 +750,12 @@ bool vulkan_hparams_supported(const model::Hparams& hp) {
     // single-token forward only, unless the GPU forward implements it
     // (custom_layer_gpu: kolibri1). Sliding layers rope at their own
     // base; the window needs the decode kernels' first position.
+    // The embedding, residual and logit scales (granite): the Vulkan
+    // forwards apply none of them, so such a model runs per op.
     const bool mla = hp.arch == model::Arch::kDeepseek2;
     return (!hp.custom_layer || hp.custom_layer_gpu) &&
+           hp.gpu_scales_why_not() == nullptr && hp.logit_scale == 1.0f &&
+           hp.final_logit_softcap == 0.0f &&
            (hp.swa_window == 0 || hp.swa_layers.size() == hp.n_layers) &&
            hp.norm_type == model::NormType::kRmsNorm &&
            hp.idx_top_k == 0 && vk::attn_width_fits(hp.head_dim) &&

@@ -827,6 +827,7 @@ std::string TransformerModel::metal_forward_why_not() const {
     }
     if (hp_.norm_type != NormType::kRmsNorm) return "a norm other than RMS";
     if (hp_.embd_norm) return "a norm on the embeddings";
+    if (const char* s = hp_.gpu_scales_why_not()) return s;
     if (hp_.n_kv_heads == 0 || hp_.n_heads % hp_.n_kv_heads != 0) {
         return "its head counts";
     }

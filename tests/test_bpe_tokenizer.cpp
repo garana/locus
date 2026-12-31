@@ -206,6 +206,50 @@ TEST_CASE("bpe pretokenizers: gpt-4o splits case runs and keeps "
     REQUIRE(tok_for("llama3").encode("t's", false) == V{5, 6, 7});
 }
 
+// i#1900: refact (Granite 3.x) splits every digit first, then the gpt-2
+// split on the text between the digits. Merges "1 2", "Ġ 1" (a space and
+// a digit), "Ġ Ġ" and "' s" show the chunks: gpt2 keeps the digit run,
+// joins a space to a digit and leaves one space of a run for the next
+// piece; refact does none of that. The contraction stays a piece in both.
+TEST_CASE("bpe pretokenizers: refact splits each digit and keeps spaces "
+          "off digits",
+          "[tok]") {
+    auto tok_for = [](const char* pre) {
+        BpeTokenizer::Config cfg;
+        // 0 x, 1 Ġ, 2 "1", 3 "2", 4 "12", 5 Ġ1, 6 ĠĠ, 7 ', 8 s, 9 's,
+        // 10 t, 11 Ċ, 12 ĊĊ, 13 a, 14 b
+        cfg.tokens = {"x",           "\xC4\xA0",          "1",
+                      "2",           "12",                "\xC4\xA0" "1",
+                      "\xC4\xA0\xC4\xA0", "'",            "s",
+                      "'s",          "t",                 "\xC4\x8A",
+                      "\xC4\x8A\xC4\x8A", "a",            "b"};
+        cfg.types = std::vector<std::int32_t>(cfg.tokens.size(), 1);
+        cfg.merges = {"1 2", "\xC4\xA0 1", "\xC4\xA0 \xC4\xA0", "' s",
+                      "\xC4\x8A \xC4\x8A"};
+        cfg.pre = pre;
+        return BpeTokenizer(std::move(cfg));
+    };
+    using V = std::vector<TokenId>;
+    const auto refact = tok_for("refact");
+    const auto gpt2 = tok_for("gpt2");
+    REQUIRE(refact.encode("x12", false) == V{0, 2, 3});
+    REQUIRE(gpt2.encode("x12", false) == V{0, 4});
+    REQUIRE(refact.encode("x 1", false) == V{0, 1, 2});
+    REQUIRE(gpt2.encode("x 1", false) == V{0, 5});
+    REQUIRE(refact.encode("x  1", false) == V{0, 6, 2});
+    REQUIRE(gpt2.encode("x  1", false) == V{0, 1, 5});
+    REQUIRE(refact.encode("2121", false) == V{3, 2, 3, 2});
+    REQUIRE(refact.encode("t's", false) == V{10, 9});
+    REQUIRE(gpt2.encode("t's", false) == V{10, 9});
+    // `\s+(?!\S)`: a newline run before a non-space leaves its last
+    // char for the next piece (llama.cpp on Granite: "a\n\nb" is
+    // a, \n, \n, b); a run at the end stays whole.
+    REQUIRE(refact.encode("a\n\nb", false) == V{13, 11, 11, 14});
+    REQUIRE(refact.encode("a\n\n\nb", false) == V{13, 12, 11, 14});
+    REQUIRE(refact.encode("a\n\n", false) == V{13, 12});
+    REQUIRE(refact.encode("a\n\n1", false) == V{13, 12, 2});
+}
+
 // i#226, model-free: merges "1 2" and "\n \n" (Ċ Ċ in the byte
 // alphabet) would join across the deepseek-llm split points. It splits
 // every digit and isolates every newline, so neither merge applies;

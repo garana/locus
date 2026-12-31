@@ -136,15 +136,94 @@ std::vector<GuardCategory> qwen3_guard_categories();
 GuardVerdict parse_qwen3_guard_verdict(std::string_view reply,
                                        bool controversial_rejects);
 
+/** Granite Guardian's prompt form (i#1900), from its chat template. */
+enum class GraniteGuardianVersion {
+    k31,  ///< 3.1: the last user turn in one user message; "Yes" / "No"
+    k33,  ///< 3.3: the conversation, a judge_protocol turn; <score>
+};
+
+/**
+ * @returns The risks a Granite Guardian guard can judge a user turn for
+ *     (risk=), in both prompt forms: "harm" (the template's default),
+ *     "social_bias", "jailbreak", "profanity", "sexual_content",
+ *     "unethical_behavior" and "violence".
+ */
+std::vector<std::string> granite_guardian_risks();
+
+/**
+ * Granite Guardian 3.1's prompt (i#1900): its chat template for a
+ * conversation of one user turn, built in. The default system turn with
+ * the date, only when no system turn comes first (the template then
+ * writes no system turn at all, not even the chat's), then
+ * one user turn holding the task, the last user turn of `turns` as
+ * "User Message: ", the risk's definition and the question; then the
+ * assistant header. Encode it without BOS and with encode_literal over
+ * `content`.
+ *
+ * @param turns The chat request's messages.
+ * @param risk One of granite_guardian_risks().
+ * @param date The date as the template's strftime_now('%B %d, %Y')
+ *     writes it ("December 30, 2026").
+ * @returns The prompt text and the byte ranges copied from messages.
+ * @throws std::invalid_argument on an unknown risk or no user turn.
+ */
+chat::ChatTemplate::Prompt granite_guardian31_prompt(
+    std::span<const chat::Message> turns, std::string_view risk,
+    std::string_view date);
+
+/**
+ * Granite Guardian 3.3's prompt (i#1900): its chat template, built in.
+ * The judge's system turn, then the system, user and assistant turns of
+ * `turns` up to the last user turn (other roles left out), each as
+ * "<|start_of_role|>ROLE<|end_of_role|>TEXT<|end_of_text|>", then the
+ * judge_protocol turn with the risk's criteria and the user scoring
+ * schema, then the "judge{no_think}" header (no reasoning). Encode it as
+ * granite_guardian31_prompt's.
+ *
+ * @param turns The chat request's messages.
+ * @param risk One of granite_guardian_risks().
+ * @returns The prompt text and the byte ranges copied from messages.
+ * @throws std::invalid_argument on an unknown risk or no user turn.
+ */
+chat::ChatTemplate::Prompt granite_guardian33_prompt(
+    std::span<const chat::Message> turns, std::string_view risk);
+
+/**
+ * Parses a Granite Guardian reply. 3.1: "Yes" or "No". 3.3: an optional
+ * "<think>...</think>" block, then "<score> yes </score>" or "no". Case
+ * and whitespace around the answer are ignored. "Yes" is kUnsafe naming
+ * `risk`; "No" is kSafe.
+ *
+ * @param reply The guard's decoded output.
+ * @param version The prompt form the guard ran.
+ * @param risk The risk the prompt asked about.
+ * @returns The verdict; kMalformed for any other text.
+ */
+GuardVerdict parse_granite_guardian_verdict(std::string_view reply,
+                                            GraniteGuardianVersion version,
+                                            std::string_view risk);
+
+/**
+ * @returns The Granite Guardian version a chat template is for: k33 when
+ *     it holds "judge_protocol", k31 when it holds "risk_bank".
+ * @throws std::invalid_argument for any other template.
+ */
+GraniteGuardianVersion granite_guardian_version(std::string_view tmpl);
+
 /**
  * A generating guard's format (i#1106): its --guard kind, how a request
  * becomes its prompt, how its reply becomes a verdict, and the marker
- * that ends its reply. Llama Guard 3 and Qwen3Guard-Gen.
+ * that ends its reply. Llama Guard 3, Qwen3Guard-Gen and Granite
+ * Guardian.
  */
 struct GuardFormat {
-    std::string_view kind;  ///< "llama-guard" or "qwen3-guard"
-    chat::ChatTemplate::Prompt (*prompt)(std::span<const chat::Message>);
-    GuardVerdict (*parse)(std::string_view reply, bool controversial_rejects);
+    /** "llama-guard", "qwen3-guard" or "granite-guardian". */
+    std::string_view kind;
+    std::function<chat::ChatTemplate::Prompt(std::span<const chat::Message>)>
+        prompt;
+    std::function<GuardVerdict(std::string_view reply,
+                               bool controversial_rejects)>
+        parse;
     /** The end-of-turn marker the reply stops at besides EOS, when the
      *  vocabulary holds it as one token. */
     std::string_view eot;
@@ -155,6 +234,16 @@ const GuardFormat& llama_guard3_format();
 
 /** @returns Qwen3Guard-Gen's format. */
 const GuardFormat& qwen3_guard_format();
+
+/**
+ * @param version The prompt form (granite_guardian_version of the GGUF's
+ *     chat template).
+ * @param risk One of granite_guardian_risks().
+ * @returns Granite Guardian's format for that risk; the 3.1 prompt takes
+ *     each check's date (UTC).
+ */
+GuardFormat granite_guardian_format(GraniteGuardianVersion version,
+                                    std::string risk);
 
 /**
  * The text of a guard's reply up to its first `eos` or `eot` token.
@@ -252,8 +341,9 @@ class Guard {
 };
 
 /**
- * A generating guard (kinds "llama-guard" and "qwen3-guard", by its
- * GuardFormat): builds its prompt from a request's turns, runs the model
+ * A generating guard (kinds "llama-guard", "qwen3-guard" and
+ * "granite-guardian", by its GuardFormat): builds its prompt from a
+ * request's turns, runs the model
  * greedily for a few tokens and parses its written verdict. One check
  * runs at a time.
  */
@@ -328,7 +418,7 @@ class LlamaGuard final : public Guard {
     struct Loaded;  // the GGUF, model, tokenizer and engine
     std::unique_ptr<Loaded> loaded_;
     Classifier classify_;
-    const GuardFormat& format_;
+    GuardFormat format_;
     bool controversial_rejects_;
     std::string last_error_;
     std::mutex mu_;
@@ -384,8 +474,8 @@ inline constexpr std::size_t kGuardMaxWindows = 64;
 
 /** One --guard flag: which guard to load and how it rejects. */
 struct GuardSpec {
-    /** "llama-guard", "qwen3-guard", "prompt-guard", "classifier" or
-     *  "linear-head". */
+    /** "llama-guard", "qwen3-guard", "granite-guardian", "prompt-guard",
+     *  "classifier" or "linear-head". */
     std::string kind;
     std::string model;  ///< the GGUF path
     /** /metrics and error-body name; default: the GGUF's file name
@@ -410,6 +500,9 @@ struct GuardSpec {
      *  "Safety: Controversial" verdict rejects; reject by default (Qwen's
      *  strict mode). */
     bool controversial_rejects = true;
+    /** risk= (kind=granite-guardian only): the risk it judges, one of
+     *  granite_guardian_risks(). */
+    std::string risk = "harm";
 };
 
 /**
@@ -423,6 +516,8 @@ struct GuardSpec {
  * was trained on), which no other kind takes. kind=qwen3-guard takes
  * labels= as category names (labels=Violent:Jailbreak) and
  * controversial=reject|allow (default reject), which no other kind takes.
+ * kind=granite-guardian takes risk= (default harm; one of
+ * granite_guardian_risks()) and no labels=; no other kind takes risk=.
  *
  * @param text The flag's value, e.g.
  *     "kind=llama-guard,model=/m/lg.gguf,labels=S1:S9".

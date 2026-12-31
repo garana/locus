@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -121,6 +122,36 @@ void llama_hparams(const gguf::GgufFile& g, const std::string& p,
     hp.expert_weights_norm = true;  // Mixtral renormalizes
     hp.kq_scale =
         1.0f / std::sqrt(static_cast<float>(hp.head_dim));
+}
+
+// ----------------------------------------------------------------
+// granite (IBM Granite 3.x dense: llama plus four scales)
+// ----------------------------------------------------------------
+
+/** Reads a granite scale; a granite file without it is refused, so a
+ *  missing key does not run as 1 (a silently wrong model). */
+float granite_scale(const gguf::GgufFile& g, const std::string& key) {
+    const float v =
+        get_float(g, key, std::numeric_limits<float>::quiet_NaN());
+    if (!std::isfinite(v) || v <= 0.0f) {
+        throw gguf::Error("granite: missing or bad " + key);
+    }
+    return v;
+}
+
+void granite_hparams(const gguf::GgufFile& g, const std::string& p,
+                     Hparams& hp) {
+    llama_hparams(g, p, hp);
+    if (hp.n_expert > 0) {
+        // granitemoe is its own arch in GGUF; refuse experts here.
+        throw gguf::Error("granite: experts are not supported");
+    }
+    hp.embd_scale = granite_scale(g, p + "embedding_scale");
+    hp.residual_scale = granite_scale(g, p + "residual_scale");
+    // The score scale replaces 1 / sqrt(head_dim); the logits are
+    // divided by logit_scale, and locus multiplies.
+    hp.kq_scale = granite_scale(g, p + "attention.scale");
+    hp.logit_scale = 1.0f / granite_scale(g, p + "logit_scale");
 }
 
 void llama_attention_tensors(const gguf::GgufFile& g,
@@ -1768,6 +1799,13 @@ const ArchSpec kArchs[] = {
     {"llama",
      "Llama family (dense or Mixtral-style MoE, GQA)",
      &llama_hparams, &llama_attention_tensors, &llama_attention,
+     &llama_kv_dim, nullptr, nullptr, nullptr, true},
+    // Granite Guardian 3.1 / 3.3 (i#1900): llama's attention, tensors and
+    // batch paths; the GPU full forwards decline its scales.
+    {"granite",
+     "IBM Granite 3.x dense (llama plus embedding, residual, attention "
+     "and logit scales)",
+     &granite_hparams, &llama_attention_tensors, &llama_attention,
      &llama_kv_dim, nullptr, nullptr, nullptr, true},
     {"deepseek2",
      "DeepSeek-V2 family (MLA latent attention, DeepSeek MoE)",

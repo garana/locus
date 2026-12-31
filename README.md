@@ -22,11 +22,13 @@ small, vendored dependency set.
   (MLA), glm-dsa, qwen2, qwen2vl (Qwen2.5-VL's language model, with
   M-RoPE for image tokens on the CPU), qwen2moe, qwen3 (dense, as
   Qwen3Guard), qwen3vl (Qwen3-VL's language model, text positions),
-  qwen3moe, dbrx, muse-spark, deepseek41, kolibri1 (Kolibri-1).
+  qwen3moe, dbrx, muse-spark, deepseek41, kolibri1 (Kolibri-1),
+  granite (Granite 3.x dense, as Granite Guardian; its scales keep it
+  off the GPU full forwards, so it runs per op there).
 - **Weight formats:** GGUF with F32, F16, BF16, the legacy quants,
   K-quants, IQ quants, TQ1_0 and TQ2_0.
-- **Tokenizers:** SentencePiece, byte-level BPE (gpt2, llama3 and
-  qwen2 pretokenizers), the T5 unigram model and BERT's WordPiece,
+- **Tokenizers:** SentencePiece, byte-level BPE (gpt2, llama3, qwen2
+  and refact pretokenizers), the T5 unigram model and BERT's WordPiece,
   with chat templates (the GGUF's, or `--chat-template NAME` for a GGUF
   that has none or one read as another family), llama.cpp's families
   including the Mistral ones, and gpt-oss's harmony (text chats, no
@@ -453,6 +455,10 @@ sees it; a flagged request gets a 400 (docs/CLIENTS.md):
     (Apache-2.0, ungated; its category names as labels);
     `controversial=allow` lets its Controversial verdict through,
     which rejects by default whatever `labels=` names;
+  - `kind=granite-guardian,model=P[,risk=R]` for Granite Guardian 3.1
+    or 3.3 (Apache-2.0, ungated; the prompt form follows the GGUF's
+    chat template); R is `harm` (default), `social_bias`, `jailbreak`,
+    `profanity`, `sexual_content`, `unethical_behavior` or `violence`;
   - `kind=prompt-guard,model=P,labels=INJECTION@0.9[,threshold=T]` for
     a DeBERTa classifier such as Prompt Guard (from
     `scripts/text/convert-deberta.py`; its labels from the model, each
@@ -467,8 +473,9 @@ sees it; a flagged request gets a 400 (docs/CLIENTS.md):
     (the safe stand-in for a SetFit head, which is a pickle).
 - `max_windows=` raises a classifier's window cap (64).
 - They run in order and any one can reject. Guards run on the chat
-  model's worker, between its steps; each llama-guard or qwen3-guard
-  guard holds its own KV pool (`--ctx`, else 4096 positions).
+  model's worker, between its steps; each llama-guard, qwen3-guard or
+  granite-guardian guard holds its own KV pool (`--ctx`, else 4096
+  positions).
 
 A converter whose input lies in a Hugging Face cache snapshot records
 the repository and commit (`general.source.url`,
