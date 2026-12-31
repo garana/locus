@@ -146,9 +146,10 @@ struct StreamGuardHeads {
 class StreamGuard {
   public:
     /**
-     * @param m The body, loaded from the guard GGUF (CPU or CUDA
-     *     backend: embed() reads the hidden state). It must outlive
-     *     the guard.
+     * @param m The body, loaded from the guard GGUF, on a backend
+     *     whose forward leaves the hidden state for embed() (CPU,
+     *     CUDA, Metal; embed() refuses Vulkan). It must outlive the
+     *     guard.
      * @param heads The heads of the same GGUF, copied (about 4 MB for
      *     the 0.6B), so a temporary may be passed.
      * @param n_blocks KV blocks of the guard's own cache.
