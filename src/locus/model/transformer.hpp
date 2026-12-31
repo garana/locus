@@ -747,6 +747,9 @@ class TransformerModel {
      * @param out n_embd floats.
      * @param alive Empty, or polled before each chunk: false stops
      *     the run (the seq keeps what ran; the caller releases it).
+     * @param hidden_only true: the last token's head computes one row,
+     *     not n_vocab (a caller that reads only the hidden state, such
+     *     as the stream guard's heads); out is the same either way.
      * @returns false when alive stopped the run (out unset).
      * @throws std::invalid_argument on an empty batch, wrong `out`
      *     size, or a backend without a CPU-driver forward.
@@ -756,7 +759,8 @@ class TransformerModel {
     bool embed(std::span<const tok::TokenId> tokens,
                kv::PagedKvCache& cache, kv::PagedKvCache::Seq& seq,
                Workspace& ws, std::span<float> out,
-               const std::function<bool()>& alive = {}) const;
+               const std::function<bool()>& alive = {},
+               bool hidden_only = false) const;
 
     /**
      * Runs N tokens of one sequence in a single pass (R10 batched
@@ -1273,11 +1277,18 @@ class TransformerModel {
                    std::uint32_t l, BatchBufs& b, std::uint32_t n,
                    Workspace& ws, metrics::StageLap& lap) const;
 
-    /** Layer readahead before layer l runs: pages in layer l+1's
+    /**
+     * Layer readahead before layer l runs: pages in layer l+1's
      * static weights, or the output head after a final stage's last
-     * layer (madvise and, with a weight pager, op.prefetch). */
+     * layer (madvise and, with a weight pager, op.prefetch).
+     * @param head The head view the step multiplies by: out_w_, or its
+     *     requested rows. Prefetching the whole head for a row view
+     *     made the pool swap the two pages each token, and a tied
+     *     model re-upload its embedding table (i#1899).
+     */
     void prefetch_after(const backend::Ops& op, std::uint32_t l,
-                        std::uint32_t layer_end, bool last) const;
+                        std::uint32_t layer_end, bool last,
+                        const backend::Mat& head) const;
 
     /** forward_batch_layers on Vulkan: multi-sequence passes of at most
      * 8, else one GPU forward per sequence; all or nothing on the seq

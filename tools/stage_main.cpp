@@ -16,6 +16,7 @@
 #include "locus/backend/variants.hpp"
 #include "locus/config/config_file.hpp"
 #include "locus/gguf/gguf.hpp"
+#include "locus/model/stream_guard.hpp"
 #include "locus/model/transformer.hpp"
 #include "locus/pipeline/net.hpp"
 #include "locus/pipeline/stage.hpp"
@@ -214,6 +215,7 @@ int main(int argc, char** argv) {
             locus::backend::cuda_set_device(dev.device);
         }
         auto g = locus::gguf::GgufFile::open(opt.model);
+        locus::model::refuse_stream_guard(g, "locus-stage");
         // Slice-only loading: this process wires up only layers
         // [begin, end) (its share of the model), so cluster memory is
         // ~1x the model. hparams().n_layers stays the full count, so

@@ -21,6 +21,7 @@
 #include "locus/engine/disk_prefix_key.hpp"
 #include "locus/pipeline/handshake.hpp"
 #include "locus/gguf/gguf.hpp"
+#include "locus/model/stream_guard.hpp"
 #include "locus/model/transformer.hpp"
 #include "locus/server/server.hpp"
 #include "locus/sys/features.hpp"
@@ -256,6 +257,7 @@ OpenAI + Anthropic compatible inference server (default port 8080):
             return 2;
         }
         auto g = locus::gguf::GgufFile::open(model_path);
+        locus::model::refuse_stream_guard(g, "locus-server");
         auto model = locus::model::TransformerModel::load(g);
         // On Apple the default follows the model (i#867).
         std::string why;

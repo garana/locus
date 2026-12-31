@@ -15,6 +15,7 @@
 #include "locus/pipeline/handshake.hpp"
 #include "locus/engine/engine.hpp"
 #include "locus/gguf/gguf.hpp"
+#include "locus/model/stream_guard.hpp"
 #include "locus/model/transformer.hpp"
 #include "locus/metrics/moe_stats.hpp"
 #include "locus/pipeline/expert_client.hpp"
@@ -153,6 +154,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         auto g = locus::gguf::GgufFile::open(model_path);
+        locus::model::refuse_stream_guard(g, "locus-run");
         auto model = locus::model::TransformerModel::load(g);
         // On Apple the default follows the model (i#867).
         std::string why;
