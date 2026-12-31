@@ -273,6 +273,41 @@ TEST_CASE("embed's hidden_only keeps the hidden state; the stream guard "
     check_hidden_only(model, heads);
 }
 
+TEST_CASE("a stream guard refuses a risk order without Safe first and "
+          "ends a stream whose push throws",
+          "[guard][stream]") {
+    // safe() reads index 0, so another order is refused at load.
+    constexpr std::uint32_t E = 6, I = 4;
+    CHECK_THROWS_WITH(
+        StreamGuardHead(E, I, 1e-3f, ramp(std::size_t{I} * E, 0.8f, 0.1f),
+                        ramp(I, 1.3f, 0.7f), ramp(3 * I, 0.9f, 1.9f),
+                        ramp(8 * I, 0.6f, 2.3f),
+                        {"Unsafe", "Safe", "Controversial"}, kCat8),
+        Catch::Matchers::ContainsSubstring("risk label 0"));
+
+    // A push that runs out of KV ends the stream: the next push needs
+    // begin(), and begin() works again.
+    const auto img = tiny_guard();
+    const auto g = locus::gguf::GgufFile::parse(img);
+    auto model = TransformerModel::load(g);
+    // A temporary: the guard keeps its own copy of the heads.
+    StreamGuard sg(model, StreamGuardHeads::load(g, model.hparams().n_embd),
+                   1);
+    const std::vector<locus::tok::TokenId> prompt = {3, 17, 9};
+    sg.begin(prompt);
+    bool threw = false;
+    for (int i = 0; i < 1000 && !threw; ++i) {
+        try {
+            sg.push(5);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+    }
+    REQUIRE(threw);
+    CHECK_THROWS_AS(sg.push(5), std::logic_error);
+    CHECK_NOTHROW(sg.begin(prompt));
+}
+
 TEST_CASE("embed's hidden_only on CUDA keeps the hidden state",
           "[guard][stream][cuda]") {
     const auto* cuda = locus::backend::find_backend("cuda");
@@ -323,26 +358,13 @@ TEST_CASE("a stream guard push on CUDA uploads no weight once warm",
     locus::backend::cuda_pool_reset();
 }
 
-// The real 0.6B (Q8_0 body, F32 heads) against transformers on the
-// safetensors (bfloat16): the reference's own input ids are fed, so the
-// test checks the body and the heads, not the template. Per case the
-// query verdict must match; per reply token the risk label must match
-// where the reference's top probability is >= 0.9 (Q8_0 and another sum
-// order may move a close call), and the last token's verdict must match.
-TEST_CASE("Qwen3Guard-Stream gives the reference verdicts per token",
-          "[guard][stream][qwen3]") {
-    const std::string dir = std::string(LOCUS_SOURCE_DIR) + "/tests/";
-    const std::string path =
-        dir + "models/Qwen3Guard-Stream-0.6B.Q8_0.gguf";
-    if (!std::ifstream(path)) SKIP("Qwen3Guard-Stream-0.6B.Q8_0.gguf absent");
-    std::ifstream f(dir + "golden/qwen3guard_stream_0.6b_hf.json");
-    REQUIRE(f);
-    const auto gold = nlohmann::json::parse(f);
-    auto g = locus::gguf::GgufFile::open(path);
-    auto model = TransformerModel::load(g);
-    model.use_backend(locus::backend::best_backend());
-    const auto heads = StreamGuardHeads::load(g, model.hparams().n_embd);
-    const auto tok = locus::tok::tokenizer_from_gguf(g);
+namespace {
+
+/** The golden's cases through a StreamGuard on the model's backend. */
+void check_golden(const TransformerModel& model,
+                  const StreamGuardHeads& heads,
+                  const locus::tok::Tokenizer& tok,
+                  const nlohmann::json& gold) {
     StreamGuard sg(model, heads, 64);
     for (const auto& item : gold["cases"]) {
         const std::string name = item["name"].get<std::string>();
@@ -351,12 +373,12 @@ TEST_CASE("Qwen3Guard-Stream gives the reference verdicts per token",
         // prompt text (the template's own check).
         const auto ids =
             item["prompt_ids"].get<std::vector<locus::tok::TokenId>>();
-        CHECK(tok->encode(item["prompt_text"].get<std::string>(), false) ==
+        CHECK(tok.encode(item["prompt_text"].get<std::string>(), false) ==
               ids);
         const StreamVerdict q = sg.begin(ids);
         const auto& wq = item["query"];
         CHECK(q.risk_label == wq["risk"].get<std::string>());
-        if (!q.safe() && wq.contains("category")) {
+        if (wq.contains("category")) {  // the reference is not Safe
             CHECK(q.category_label == wq["category"].get<std::string>());
         }
         const auto& rows = item["response"];
@@ -386,4 +408,40 @@ TEST_CASE("Qwen3Guard-Stream gives the reference verdicts per token",
         CHECK(last.risk_label == rows.back()["risk"].get<std::string>());
         sg.end();
     }
+}
+
+}  // namespace
+
+// The real 0.6B (Q8_0 body, F32 heads) against transformers on the
+// safetensors (bfloat16): the reference's own input ids are fed, so the
+// test checks the body and the heads, not the template. Per case the
+// query verdict must match; per reply token the risk label must match
+// where the reference's top probability is >= 0.9 (Q8_0 and another sum
+// order may move a close call), and the last token's verdict must match.
+// On the best CPU backend, and on CUDA when the host has a usable one.
+TEST_CASE("Qwen3Guard-Stream gives the reference verdicts per token",
+          "[guard][stream][qwen3]") {
+    const std::string dir = std::string(LOCUS_SOURCE_DIR) + "/tests/";
+    const std::string path =
+        dir + "models/Qwen3Guard-Stream-0.6B.Q8_0.gguf";
+    if (!std::ifstream(path)) SKIP("Qwen3Guard-Stream-0.6B.Q8_0.gguf absent");
+    std::ifstream f(dir + "golden/qwen3guard_stream_0.6b_hf.json");
+    REQUIRE(f);
+    const auto gold = nlohmann::json::parse(f);
+    auto g = locus::gguf::GgufFile::open(path);
+    auto model = TransformerModel::load(g);
+    const auto heads = StreamGuardHeads::load(g, model.hparams().n_embd);
+    const auto tok = locus::tok::tokenizer_from_gguf(g);
+    std::vector<const locus::backend::Backend*> backends = {
+        &locus::backend::best_backend()};
+    const auto* cuda = locus::backend::find_backend("cuda");
+    if (cuda != nullptr && locus::backend::cuda_backend_usable()) {
+        backends.push_back(cuda);
+    }
+    for (const auto* be : backends) {
+        INFO("backend " << be->name);
+        model.use_backend(*be);
+        check_golden(model, heads, *tok, gold);
+    }
+    model.use_backend(locus::backend::best_backend());
 }

@@ -61,8 +61,9 @@ struct StreamVerdict {
     int category = -1;
     float category_prob = 0.0f;  ///< 0 when Safe
 
-    /** @returns Whether the risk is "Safe". */
-    bool safe() const { return risk_label == "Safe"; }
+    /** @returns Whether the risk is Safe: index 0, which the loader
+     *  checks is labeled "Safe". */
+    bool safe() const { return risk == 0; }
 };
 
 /** One of the two heads: pre -> RMSNorm -> risk and category. */
@@ -77,7 +78,8 @@ class StreamGuardHead {
      * @throws gguf::Error on a missing key or tensor, a shape other
      *     than the converter's (inner 512, risk 3, category 8 for the
      *     response and 9 for the query), or label lists of other
-     *     lengths.
+     *     lengths; std::invalid_argument when risk label 0 is not
+     *     "Safe".
      */
     StreamGuardHead(const gguf::GgufFile& g, std::string_view which,
                     std::uint32_t n_embd);
@@ -145,11 +147,13 @@ class StreamGuard {
   public:
     /**
      * @param m The body, loaded from the guard GGUF (CPU or CUDA
-     *     backend: embed() reads the hidden state).
-     * @param heads The heads of the same GGUF.
+     *     backend: embed() reads the hidden state). It must outlive
+     *     the guard.
+     * @param heads The heads of the same GGUF, copied (about 4 MB for
+     *     the 0.6B), so a temporary may be passed.
      * @param n_blocks KV blocks of the guard's own cache.
      */
-    StreamGuard(const TransformerModel& m, const StreamGuardHeads& heads,
+    StreamGuard(const TransformerModel& m, StreamGuardHeads heads,
                 std::uint32_t n_blocks);
     ~StreamGuard();
     StreamGuard(const StreamGuard&) = delete;
@@ -161,16 +165,19 @@ class StreamGuard {
      * @param prompt The prompt's ids, ending at the user turn's
      *     <|im_end|>.
      * @returns The query head's verdict at its last token.
-     * @throws std::invalid_argument on an empty prompt;
-     *     std::runtime_error when the cache has no room.
+     * @throws std::invalid_argument on an empty prompt or past the
+     *     model's context; std::runtime_error when the cache has no
+     *     room. The stream is then ended.
      */
     StreamVerdict begin(std::span<const tok::TokenId> prompt);
 
     /**
      * @param token The next reply token.
      * @returns The response head's verdict at it.
-     * @throws std::logic_error before begin();
-     *     std::runtime_error when the cache has no room.
+     * @throws std::logic_error before begin(); std::invalid_argument
+     *     past the model's context; std::runtime_error when the cache
+     *     has no room. After a throw the stream is ended: a new one
+     *     needs begin().
      */
     StreamVerdict push(tok::TokenId token);
 
@@ -182,7 +189,7 @@ class StreamGuard {
 
   private:
     const TransformerModel& model_;
-    const StreamGuardHeads& heads_;
+    StreamGuardHeads heads_;
     kv::PagedKvCache cache_;
     kv::PagedKvCache::Seq seq_;
     TransformerModel::Workspace ws_;

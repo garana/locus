@@ -111,6 +111,12 @@ StreamGuardHead::StreamGuardHead(const gguf::GgufFile& g,
     risk_lab_ = labels(g, p + "risk_labels", kRisk);
     cat_lab_ = labels(g, p + "category_labels", nc);
     pre_ = matrix(g, p + "pre.weight", kInner, n_embd);
+    const gguf::TensorInfo* norm =
+        image::require_tensor(g, "stream guard", p + "norm.weight");
+    if (norm->n_dims != 1 || norm->ne[0] != kInner) {
+        throw gguf::Error("stream guard: " + p + "norm.weight is not " +
+                          std::to_string(kInner) + " values");
+    }
     norm_ = image::read_floats(g, "stream guard", p + "norm.weight", kInner);
     risk_ = matrix(g, p + "risk.weight", kRisk, kInner);
     cat_ = matrix(g, p + "category.weight",
@@ -146,6 +152,13 @@ void StreamGuardHead::check() const {
         cat_.size() != cat_lab_.size() * inner_) {
         throw std::invalid_argument("stream guard: head shapes disagree");
     }
+    // safe() reads index 0: a converter with another order or name
+    // fails here, not as every verdict unsafe.
+    if (risk_lab_[0] != "Safe") {
+        throw std::invalid_argument(
+            "stream guard: risk label 0 must be \"Safe\", not \"" +
+            risk_lab_[0] + "\"");
+    }
 }
 
 void StreamGuardHead::logits(std::span<const float> hidden,
@@ -158,6 +171,9 @@ void StreamGuardHead::logits(std::span<const float> hidden,
     std::vector<float> y(inner_);
     matvec(pre_, hidden, y);
     // Qwen3RMSNorm: in f32, x / sqrt(mean(x^2) + eps), times the weight.
+    // A bf16 reference casts back to bf16 before the weight multiply;
+    // locus keeps f32 (and sums in double) on purpose: the golden
+    // compares labels, not bits.
     double ss = 0.0;
     for (const float v : y) {
         ss += double(v) * v;
@@ -201,11 +217,10 @@ StreamGuardHeads StreamGuardHeads::load(const gguf::GgufFile& g,
                             StreamGuardHead(g, "query", n_embd)};
 }
 
-StreamGuard::StreamGuard(const TransformerModel& m,
-                         const StreamGuardHeads& heads,
+StreamGuard::StreamGuard(const TransformerModel& m, StreamGuardHeads heads,
                          std::uint32_t n_blocks)
     : model_(m),
-      heads_(heads),
+      heads_(std::move(heads)),
       cache_(m.make_cache(n_blocks)),
       ws_(m.make_workspace()),
       hidden_(m.hparams().n_embd) {}
@@ -231,7 +246,12 @@ StreamVerdict StreamGuard::push(tok::TokenId token) {
     if (!open_) {
         throw std::logic_error("stream guard: push before begin");
     }
-    model_.embed({&token, 1}, cache_, seq_, ws_, hidden_, {}, true);
+    try {
+        model_.embed({&token, 1}, cache_, seq_, ws_, hidden_, {}, true);
+    } catch (...) {
+        end();  // a partial step leaves the sequence unusable
+        throw;
+    }
     return heads_.response.judge(hidden_);
 }
 

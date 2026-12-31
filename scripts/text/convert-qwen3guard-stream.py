@@ -25,7 +25,8 @@ converter, which writes the qwen3 body in the layout locus loads:
      (scripts/hf_source.py), as the other converters write.
 
 Any config this does not handle (another inner size or label count,
-attention bias, sliding window) is refused rather than converted wrong.
+Safe not the first risk level, attention bias, sliding window) is
+refused rather than converted wrong.
 
     scripts/pyenv/run-offline.sh convert \\
         scripts/text/convert-qwen3guard-stream.py prepare \\
@@ -64,6 +65,7 @@ HEADS = {
         "category_map": "response_category_map",
         "n_risk": "num_risk_level",
         "n_category": "num_category",
+        "categories": 8,
     },
     "query": {
         "pre": "query_risk_level_category_pre.weight",
@@ -74,8 +76,11 @@ HEADS = {
         "category_map": "query_category_map",
         "n_risk": "num_query_risk_level",
         "n_category": "num_query_category",
+        "categories": 9,
     },
 }
+# locus loads 3 risk levels with Safe at index 0 (StreamGuardHead).
+RISKS = 3
 COPIED = ["generation_config.json", "merges.txt", "tokenizer.json",
           "tokenizer_config.json", "vocab.json"]
 
@@ -100,6 +105,13 @@ def read_config(model):
                 die("%s does not hold %s labels" % (head[m], head[n]))
             if sorted(int(k) for k in labels) != list(range(len(labels))):
                 die("%s is not keyed 0..n-1" % head[m])
+        if cfg[head["n_risk"]] != RISKS or labels_of(
+                cfg, head["risk_map"])[0] != "Safe":
+            die("%s is not %d levels with Safe first"
+                % (head["risk_map"], RISKS))
+        if cfg[head["n_category"]] != head["categories"]:
+            die("%s is not %d categories"
+                % (head["category_map"], head["categories"]))
     return cfg
 
 

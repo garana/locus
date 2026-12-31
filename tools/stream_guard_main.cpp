@@ -89,7 +89,10 @@ int main(int argc, char** argv) {
         const auto prompt_ids = tok->encode_literal(prompt, false, {&u, 1});
         const std::string rhead =
             "\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
-        const std::string reply = argv[3];
+        // The template writes the last assistant turn's content with
+        // its leading newlines stripped (content.lstrip('\n')).
+        std::string reply = argv[3];
+        reply.erase(0, reply.find_first_not_of('\n'));
         const std::string rtext = rhead + reply + "<|im_end|>\n";
         const locus::tok::TextRange r{rhead.size(),
                                       rhead.size() + reply.size()};
