@@ -148,6 +148,25 @@ TEST_CASE("empty special token does not stall encode", "[tok]") {
     REQUIRE(tok.encode("abc", false) == std::vector<TokenId>{7});
 }
 
+// i#1923: llama.cpp refuses a pre name it does not know; locus loads it
+// (with a warning on stderr) and keeps the generic split with llama3's
+// newline rule, so "a\n\nb" keeps the newline run whole.
+TEST_CASE("bpe from_gguf loads an unknown pre name", "[tok]") {
+    // a, b, Ċ, ĊĊ
+    const std::vector<std::string_view> toks = {"a", "b", "\xC4\x8A",
+                                                "\xC4\x8A\xC4\x8A"};
+    const std::vector<std::string_view> merges = {"\xC4\x8A \xC4\x8A"};
+    GgufBuilder b;
+    b.header(0, 4)
+        .kv_string("tokenizer.ggml.model", "gpt2")
+        .kv_str_array("tokenizer.ggml.tokens", toks)
+        .kv_str_array("tokenizer.ggml.merges", merges)
+        .kv_string("tokenizer.ggml.pre", "no-such-pre");
+    auto g = locus::gguf::GgufFile::parse(b.bytes());
+    const auto tok = BpeTokenizer::from_gguf(g);
+    REQUIRE(tok.encode("a\n\nb", false) == std::vector<TokenId>{0, 3, 1});
+}
+
 TEST_CASE("bpe from_gguf rejects a non-string token entry", "[tok]") {
     // #59-C: token array elements must be strings; a non-string
     // element (crafted GGUF) is rejected, not silently coerced to "".
@@ -182,6 +201,21 @@ TEST_CASE("bpe pretokenizers: qwen2 is llama3 with single digits",
     REQUIRE(tok_for("qwen2").encode(".a12", false) == V{4, 2, 3});
     REQUIRE(tok_for("llama3").encode(".a12", false) == V{4, 5});
     REQUIRE(tok_for("gpt2").encode(".a12", false) == V{0, 1, 5});
+    // i#1923: the other pre names that llama.cpp gives these regexes.
+    for (const char* pre : {"deepseek-r1-qwen", "kormo", "f2llmv2", "megrez",
+                            "stablelm2", "hunyuan", "solar-open", "grok-2",
+                            "bailingmoe", "bailingmoe2", "llada-moe"}) {
+        INFO(pre);
+        REQUIRE(tok_for(pre).encode(".a12", false) == V{4, 2, 3});
+    }
+    for (const char* pre : {"lfm2", "minicpm5"}) {
+        INFO(pre);
+        REQUIRE(tok_for(pre).encode(".a12", false) == V{4, 5});
+    }
+    for (const char* pre : {"jina-v1-en", "jina-v2-code", "roberta-bpe"}) {
+        INFO(pre);
+        REQUIRE(tok_for(pre).encode(".a12", false) == V{0, 1, 5});
+    }
 }
 
 TEST_CASE("bpe pretokenizers: gpt-4o splits case runs and keeps "
@@ -205,6 +239,12 @@ TEST_CASE("bpe pretokenizers: gpt-4o splits case runs and keeps "
     REQUIRE(tok_for("llama3").encode("foBar", false) == V{0, 8, 3, 4});
     REQUIRE(tok_for("gpt-4o").encode("t's", false) == V{9, 7});
     REQUIRE(tok_for("llama3").encode("t's", false) == V{5, 6, 7});
+    // i#1923: llama.cpp gives these names the GPT4O regex.
+    for (const char* pre : {"llama4", "kanana2", "talkie", "minimax-m2"}) {
+        INFO(pre);
+        REQUIRE(tok_for(pre).encode("foBar", false) == V{0, 1, 2, 3, 4});
+        REQUIRE(tok_for(pre).encode("t's", false) == V{9, 7});
+    }
 }
 
 // i#1900: refact (Granite 3.x) splits every digit first, then the gpt-2
@@ -249,6 +289,14 @@ TEST_CASE("bpe pretokenizers: refact splits each digit and keeps spaces "
     REQUIRE(refact.encode("a\n\n\nb", false) == V{13, 12, 11, 14});
     REQUIRE(refact.encode("a\n\n", false) == V{13, 12});
     REQUIRE(refact.encode("a\n\n1", false) == V{13, 12, 2});
+    // i#1923: llama.cpp gives these names refact's regexes.
+    for (const char* pre : {"starcoder", "command-r", "smollm", "codeshell",
+                            "exaone", "minerva-7b", "mellum2"}) {
+        INFO(pre);
+        REQUIRE(tok_for(pre).encode("x12", false) == V{0, 2, 3});
+        REQUIRE(tok_for(pre).encode("x  1", false) == V{0, 6, 2});
+        REQUIRE(tok_for(pre).encode("a\n\nb", false) == V{13, 11, 11, 14});
+    }
     // i#1918: gpt2 splits a newline run the same way; llama3's
     // `\s*[\r\n]+` keeps it whole.
     const auto llama3 = tok_for("llama3");
