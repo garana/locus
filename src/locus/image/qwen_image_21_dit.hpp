@@ -31,12 +31,15 @@ namespace locus::image {
  */
 class QwenImage21Dit {
   public:
-    /** The prefix's per-layer keys and values (after RoPE), and the next
-     *  free RoPE position. */
+    /** The prefix's per-layer keys and values (after RoPE) as IEEE
+     *  binary16, half the F32 size (i#1897: ten 1024 x 1024 edit
+     *  references take 25 GiB, not 50), and the next free RoPE
+     *  position. */
     struct Prefix {
         std::uint32_t n = 0;       ///< tokens
         std::uint32_t next = 0;    ///< the position after the prefix
-        std::vector<std::vector<float>> k, v;  ///< per layer, n x width
+        /** Per layer, n x width binary16 values. */
+        std::vector<std::vector<std::uint16_t>> k, v;
     };
 
     /** @throws gguf::Error on a missing or misshapen tensor or key. */
@@ -58,6 +61,8 @@ class QwenImage21Dit {
      *
      * @param text n_text rows of context_dim() floats.
      * @throws std::invalid_argument on a bad size.
+     * @throws std::range_error when a key or value is out of the
+     *     binary16 range (|x| > 65504).
      */
     Prefix prefill(std::span<const float> text, std::uint32_t n_text,
                    const backend::Ops& op) const;
@@ -84,6 +89,7 @@ class QwenImage21Dit {
      *     channels() floats each.
      * @param grids Each image's latent grid (even sides).
      * @throws std::invalid_argument on mismatched sizes.
+     * @throws std::range_error as prefill().
      */
     Prefix prefill_edit(std::span<const float> text, std::uint32_t n_text,
                         std::span<const std::uint32_t> pad_rows,
@@ -97,15 +103,15 @@ class QwenImage21Dit {
      * then norm_out and proj_out. Token (r, c) sits at RoPE position
      * (p.next, r - (gh - gh / 2), c - (gw - gw / 2)).
      *
-     * @param p The prefix. Each layer's k and v grow by the target's
-     *     gh * gw rows, which every step overwrites, so the prefix rows
-     *     are not copied per step; one Prefix takes one step at a time.
+     * @param p The prefix; not changed. Each layer widens its prefix
+     *     rows to F32 into one scratch of (p.n + gh * gw) rows, which
+     *     every layer reuses and the step frees when it returns.
      * @param latents gh * gw rows of channels() floats, row-major.
      * @param t The timestep in [0, 1] (the scheduler's t / 1000).
      * @param out gh * gw rows of channels() floats.
      * @throws std::invalid_argument on a bad size.
      */
-    void step(Prefix& p, std::span<const float> latents,
+    void step(const Prefix& p, std::span<const float> latents,
               std::uint32_t gh, std::uint32_t gw, float t,
               const backend::Ops& op, std::span<float> out) const;
 

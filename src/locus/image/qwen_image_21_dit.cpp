@@ -1,6 +1,7 @@
 #include "locus/image/qwen_image_21_dit.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +29,46 @@ void gated_add(std::span<float> x, std::span<const float> g,
         float* xr = &x[t * w];
         const float* orow = &o[t * w];
         for (std::uint32_t i = 0; i < w; ++i) xr[i] += g[i] * orow[i];
+    });
+}
+
+/** The values per thread-pool item of to_half and widen. */
+constexpr std::size_t kHalfChunk = std::size_t{1} << 16;
+
+/**
+ * Packs src into dst as binary16, chunks in parallel.
+ *
+ * @throws std::range_error when a value is not finite in binary16
+ *     (|x| > 65504, inf or NaN): a loud error, not a wrong image.
+ */
+void to_half(std::span<const float> src, std::vector<std::uint16_t>& dst) {
+    dst.resize(src.size());
+    std::atomic<bool> bad{false};
+    const std::size_t chunks = (src.size() + kHalfChunk - 1) / kHalfChunk;
+    dense::parallel(chunks, [&](std::size_t c) {
+        const std::size_t e = std::min(src.size(), (c + 1) * kHalfChunk);
+        bool any = false;
+        for (std::size_t i = c * kHalfChunk; i < e; ++i) {
+            dst[i] = backend::f32_to_f16(src[i]);
+            any |= (dst[i] & 0x7c00u) == 0x7c00u;
+        }
+        if (any) bad.store(true, std::memory_order_relaxed);
+    });
+    if (bad.load()) {
+        throw std::range_error(std::string(kName) +
+                               ": a prefix key or value is out of the "
+                               "binary16 range");
+    }
+}
+
+/** dst[i] = the float of src[i], chunks in parallel. */
+void widen(std::span<const std::uint16_t> src, std::span<float> dst) {
+    const std::size_t chunks = (src.size() + kHalfChunk - 1) / kHalfChunk;
+    dense::parallel(chunks, [&](std::size_t c) {
+        const std::size_t e = std::min(src.size(), (c + 1) * kHalfChunk);
+        for (std::size_t i = c * kHalfChunk; i < e; ++i) {
+            dst[i] = backend::f16_to_f32(src[i]);
+        }
     });
 }
 
@@ -384,9 +425,11 @@ QwenImage21Dit::Prefix QwenImage21Dit::run_prefix(
     p.next = next;
     p.k.resize(blocks_.size());
     p.v.resize(blocks_.size());
+    std::vector<float> k, v;
     for (std::size_t l = 0; l < blocks_.size(); ++l) {
-        block(blocks_[l], x, n, mod, c, s, {}, {}, 0, horizon, op, &p.k[l],
-              &p.v[l]);
+        block(blocks_[l], x, n, mod, c, s, {}, {}, 0, horizon, op, &k, &v);
+        to_half(k, p.k[l]);
+        to_half(v, p.v[l]);
     }
     return p;
 }
@@ -474,7 +517,7 @@ QwenImage21Dit::Prefix QwenImage21Dit::prefill_edit(
                       horizon, static_cast<std::uint32_t>(position), op);
 }
 
-void QwenImage21Dit::step(Prefix& p, std::span<const float> latents,
+void QwenImage21Dit::step(const Prefix& p, std::span<const float> latents,
                           std::uint32_t gh, std::uint32_t gw, float t,
                           const backend::Ops& op, std::span<float> out) const {
     const std::uint32_t n = gh * gw;
@@ -503,13 +546,20 @@ void QwenImage21Dit::step(Prefix& p, std::span<const float> latents,
     }
     std::vector<float> c, s;
     rope(pos, n, c, s);
-    // Each layer's prefix keys and values get room for the target's n
-    // rows once (a later step of the same size reuses it).
-    const std::size_t rows = (std::size_t{p.n} + n) * width_;
+    // One F32 scratch of prefix + target rows serves every layer: the
+    // layer's binary16 prefix widens into the first p.n rows and the
+    // block writes the target's rows after them. Freed on return.
+    const std::size_t pre = std::size_t{p.n} * width_;
+    const std::size_t rows = pre + std::size_t{n} * width_;
+    std::vector<float> kv_k(rows), kv_v(rows);
     for (std::size_t l = 0; l < blocks_.size(); ++l) {
-        p.k[l].resize(rows);
-        p.v[l].resize(rows);
-        block(blocks_[l], x, n, mod, c, s, p.k[l], p.v[l], p.n, {}, op,
+        if (p.k[l].size() != pre || p.v[l].size() != pre) {
+            throw std::invalid_argument(
+                "qwen image 21: a prefix layer has the wrong size");
+        }
+        widen(p.k[l], std::span<float>(kv_k).first(pre));
+        widen(p.v[l], std::span<float>(kv_v).first(pre));
+        block(blocks_[l], x, n, mod, c, s, kv_k, kv_v, p.n, {}, op,
               nullptr, nullptr);
     }
     // norm_out: LayerNorm scaled by (1 + scale), then proj_out.

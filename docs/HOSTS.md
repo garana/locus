@@ -422,10 +422,12 @@ available memory fell to 22.7 GiB, and swap use grew by 1.3 GiB during
 the run.
 
 A whole edit with ten 1024 x 1024 references does not fit this host:
-the DiT keeps its prefix's keys and values in F32 (2 x 32 blocks x 4096
-x 4 B, 1 MiB a token), and those references make 40960 latent tokens
-plus the encoder's 10332 rows, about 50 GiB. At 512 x 512 they make
-10240 plus 2652, about 12.6 GiB.
+the DiT keeps its prefix's keys and values in F16 (2 x 32 blocks x 4096
+x 2 B, 512 KiB a token), and those references make 40960 latent tokens
+plus the encoder's 10332 rows, about 25 GiB. A step adds one layer's
+keys and values in F32 (prefix and target rows, about 1.7 GiB there),
+and the Q8_0 DiT takes 7 GiB. At 512 x 512 the prefix is 10240 plus
+2652 tokens, about 6.3 GiB.
 
 ## Raspberry Pi 5
 

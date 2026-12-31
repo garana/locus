@@ -238,10 +238,21 @@ TEST_CASE("qwen image 21 transformer matches diffusers on 2 blocks",
     auto p = dit.prefill(text, kText, op);
     REQUIRE(p.n == kText);
     REQUIRE(p.next == kText);
-    std::vector<float> out(n_img * 64), again(out.size());
+    // The prefix keeps binary16 prefix rows only (i#1897).
+    REQUIRE(p.k.size() == 2);
+    CHECK(p.k[1].size() == std::size_t{kText} * ctx);
+    std::vector<float> out(n_img * 64), again(out.size()), other(out.size());
     dit.step(p, lat, kGh, kGw, kT, op, out);
+    // Another target between two equal ones: the step's scratch keeps
+    // no earlier target's rows, and both layers read their own prefix
+    // rows through it.
+    auto lat2 = lat;
+    for (float& v : lat2) v = -v;
+    dit.step(p, lat2, kGh, kGw, kT, op, other);
+    CHECK(other != out);
     dit.step(p, lat, kGh, kGw, kT, op, again);
     CHECK(again == out);
+    CHECK(p.k[1].size() == std::size_t{kText} * ctx);
 
     double err = 0.0, norm = 0.0;
     for (std::size_t i = 0; i < out.size(); ++i) {
@@ -251,7 +262,9 @@ TEST_CASE("qwen image 21 transformer matches diffusers on 2 blocks",
     }
     const double rel = std::sqrt(err / norm);
     WARN("output error " << rel << " relative rms");
-    CHECK(rel <= 1e-4);
+    // The prefix keeps K and V in binary16 (i#1897), which rounds each
+    // value by up to 2^-11 relative; one step's raw output shows it.
+    CHECK(rel <= 1e-3);
     REQUIRE_THROWS_AS(dit.step(p, lat, kGh, kGw + 1, kT, op, out),
                       std::invalid_argument);
     REQUIRE_THROWS_AS(dit.prefill(text, kText + 1, op), std::invalid_argument);
@@ -304,7 +317,8 @@ TEST_CASE("qwen image 21 transformer with a condition image matches "
     }
     const double rel = std::sqrt(err / norm);
     WARN("output error " << rel << " relative rms");
-    CHECK(rel <= 1e-4);
+    // The binary16 prefix (i#1897): see the 2-block case.
+    CHECK(rel <= 1e-3);
     // A split run of pads is refused.
     pads[1] = kPad0 + 5;
     REQUIRE_THROWS_AS(dit.prefill_edit(text, kText, pads, cond,
