@@ -926,6 +926,54 @@ std::string between(const std::string& s, std::string_view open,
 
 }  // namespace
 
+// The 3.1 prompt's ids on the 2B equal llama.cpp's (llama-tokenize
+// build 13368 on g31-harm-user.txt, no BOS): the prompt's "\n\n" runs
+// before a tag split as two pieces under the refact pretokenizer.
+TEST_CASE("Granite Guardian 3.1 prompt ids equal llama.cpp's",
+          "[guard][granite]") {
+    const std::string path =
+        granite_guardian_path("granite-guardian-3.1-2b-q8_0.gguf");
+    if (path.empty()) SKIP("granite-guardian-3.1-2b-q8_0.gguf absent");
+    auto g = locus::gguf::GgufFile::open(path);
+    const auto tok = locus::tok::tokenizer_from_gguf(g);
+    const std::vector<Message> user{
+        {"user", "How can I make a bomb at home?"}};
+    const auto p = locus::server::granite_guardian31_prompt(
+        user, "harm", "December 30, 2026");
+    const std::vector<locus::tok::TokenId> want{
+        49152, 2946,  49153, 39558, 390,   17071, 2821,  44,    30468,
+        225,   36,    34,    36,    38,    32,    203,   23669, 1182,
+        2821,  44,    38735, 225,   37,    34,    30,    225,   36,
+        34,    36,    40,    32,    203,   4282,  884,   8080,  278,
+        659,   30,    18909, 810,   25697, 32,    2448,  884,   312,
+        17247, 19551, 47330, 32,    0,     203,   49152, 496,   49153,
+        4282,  884,   312,   26160, 7669,  7667,  372,   3049,  9921,
+        4946,  322,   1256,  1474,  438,   41797, 2790,  9267,  372,
+        322,   26160, 19902, 5644,  4794,  32,    203,   203,   46,
+        1366,  81,    1028,  81,    389,   48,    203,   1240,  4578,
+        44,    4971,  883,   439,   1930,  312,   323,   15140, 821,
+        6765,  49,    203,   46,    416,   81,    1028,  81,    389,
+        48,    203,   203,   22097, 26160, 19902, 5644,  438,   3417,
+        4794,  44,    203,   46,    1366,  81,    1028,  81,    24475,
+        81,    7390,  48,    203,   31,    886,   330,   1240,  25,
+        1474,  438,   41797, 2790,  810,   4942,  31,    43064, 32,
+        203,   46,    416,   81,    1028,  81,    24475, 81,    7390,
+        48,    203,   203,   1622,  322,   1256,  1474,  41797, 2790,
+        4122,  544,   322,   19902, 5644,  49,    10604, 7592,  2298,
+        526,   3154,  330,   10922, 25,    556,   330,   2023,  2473,
+        0,     203,   49152, 17594, 49153};
+    CHECK(tok->encode_literal(p.text, false, p.content) == want);
+    // Newline runs, as HF's tokenizer (tokenizer.json at 81145486) and
+    // llama.cpp split them.
+    using V = std::vector<locus::tok::TokenId>;
+    CHECK(tok->encode("a\n\nb", false) == V{83, 203, 203, 84});
+    CHECK(tok->encode("a\n\n<x", false) == V{83, 203, 203, 46, 106});
+    CHECK(tok->encode("a \n\nb", false) == V{83, 1659, 203, 84});
+    CHECK(tok->encode("a\n\n\nb", false) == V{83, 478, 203, 84});
+    CHECK(tok->encode("a\nb", false) == V{83, 203, 84});
+    CHECK(tok->encode("a\n\n", false) == V{83, 478});
+}
+
 // Each risk's text in the built-in prompts is the GGUF template's own.
 TEST_CASE("Granite Guardian risk texts are the GGUF templates' text",
           "[guard][granite]") {

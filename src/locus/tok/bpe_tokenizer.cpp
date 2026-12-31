@@ -376,7 +376,10 @@ std::vector<Chunk> pretokenize(std::string_view text,
                     has_nl = true;
                 }
             }
-            if (has_nl && last_nl + 1 == j) {
+            // refact has gpt-2's `\s+(?!\S)|\s+` only, so a newline run
+            // before a non-space also gives its last char to the next
+            // piece ("a\n\nb": "\n", "\n").
+            if (has_nl && last_nl + 1 == j && !refact) {
                 i = j;  // run ends in newlines: one chunk
             } else if (j < n && j - i > 1 && !(refact && is_digit(cps[j]))) {
                 i = j - 1;  // keep one space for the next word

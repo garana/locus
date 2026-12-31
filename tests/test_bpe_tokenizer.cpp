@@ -216,13 +216,16 @@ TEST_CASE("bpe pretokenizers: refact splits each digit and keeps spaces "
           "[tok]") {
     auto tok_for = [](const char* pre) {
         BpeTokenizer::Config cfg;
-        // 0 x, 1 Ġ, 2 "1", 3 "2", 4 "12", 5 Ġ1, 6 ĠĠ, 7 ', 8 s, 9 's, 10 t
+        // 0 x, 1 Ġ, 2 "1", 3 "2", 4 "12", 5 Ġ1, 6 ĠĠ, 7 ', 8 s, 9 's,
+        // 10 t, 11 Ċ, 12 ĊĊ, 13 a, 14 b
         cfg.tokens = {"x",           "\xC4\xA0",          "1",
                       "2",           "12",                "\xC4\xA0" "1",
                       "\xC4\xA0\xC4\xA0", "'",            "s",
-                      "'s",          "t"};
+                      "'s",          "t",                 "\xC4\x8A",
+                      "\xC4\x8A\xC4\x8A", "a",            "b"};
         cfg.types = std::vector<std::int32_t>(cfg.tokens.size(), 1);
-        cfg.merges = {"1 2", "\xC4\xA0 1", "\xC4\xA0 \xC4\xA0", "' s"};
+        cfg.merges = {"1 2", "\xC4\xA0 1", "\xC4\xA0 \xC4\xA0", "' s",
+                      "\xC4\x8A \xC4\x8A"};
         cfg.pre = pre;
         return BpeTokenizer(std::move(cfg));
     };
@@ -238,6 +241,13 @@ TEST_CASE("bpe pretokenizers: refact splits each digit and keeps spaces "
     REQUIRE(refact.encode("2121", false) == V{3, 2, 3, 2});
     REQUIRE(refact.encode("t's", false) == V{10, 9});
     REQUIRE(gpt2.encode("t's", false) == V{10, 9});
+    // `\s+(?!\S)`: a newline run before a non-space leaves its last
+    // char for the next piece (llama.cpp on Granite: "a\n\nb" is
+    // a, \n, \n, b); a run at the end stays whole.
+    REQUIRE(refact.encode("a\n\nb", false) == V{13, 11, 11, 14});
+    REQUIRE(refact.encode("a\n\n\nb", false) == V{13, 12, 11, 14});
+    REQUIRE(refact.encode("a\n\n", false) == V{13, 12});
+    REQUIRE(refact.encode("a\n\n1", false) == V{13, 12, 2});
 }
 
 // i#226, model-free: merges "1 2" and "\n \n" (Ċ Ċ in the byte
