@@ -234,8 +234,11 @@ def attach(args):
         writer.add_string(k, v)
 
     for t in reader.tensors:
-        writer.add_tensor(t.name, t.data, raw_shape=list(reversed(
-            [int(d) for d in t.shape])), raw_dtype=t.tensor_type)
+        # raw_shape is the byte shape of the data for a quantized type
+        # (the writer turns it back into elements), as gguf-py's
+        # gguf_new_metadata.py copies tensors.
+        writer.add_tensor(t.name, t.data, raw_shape=t.data.shape,
+                          raw_dtype=t.tensor_type)
     for which, h in HEADS.items():
         p = "guard.%s." % which
         nr, nc = cfg[h["n_risk"]], cfg[h["n_category"]]

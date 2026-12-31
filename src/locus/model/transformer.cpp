@@ -1636,7 +1636,8 @@ bool TransformerModel::embed(std::span<const tok::TokenId> tokens,
                        kv::PagedKvCache& cache,
                        kv::PagedKvCache::Seq& seq, Workspace& ws,
                        std::span<float> out,
-                       const std::function<bool()>& alive) const {
+                       const std::function<bool()>& alive,
+                       bool hidden_only) const {
     if (tokens.empty()) {
         throw std::invalid_argument("embed: empty input");
     }
@@ -1682,7 +1683,10 @@ bool TransformerModel::embed(std::span<const tok::TokenId> tokens,
         return false;
     }
     reserve(1);
-    forward(tokens.back(), cache, seq, ws, logits);
+    // hidden_only: one head row (the hidden state is the same; only
+    // the logits, which embed drops, differ).
+    forward(tokens.back(), cache, seq, ws, logits,
+            hidden_only ? LogitRows{0, 1} : LogitRows{});
     std::copy_n(ws.xb.data(), hp_.n_embd, out.data());
     return true;
 }

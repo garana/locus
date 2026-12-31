@@ -142,6 +142,7 @@ add_executable(locus_tests
     test_image_lora.cpp
     test_model_headers.cpp
     test_guard.cpp
+    test_stream_guard.cpp
     test_classifier_guard.cpp
     test_pixart_dit.cpp
     test_seq_dispatch.cpp

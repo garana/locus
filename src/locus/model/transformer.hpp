@@ -747,6 +747,9 @@ class TransformerModel {
      * @param out n_embd floats.
      * @param alive Empty, or polled before each chunk: false stops
      *     the run (the seq keeps what ran; the caller releases it).
+     * @param hidden_only true: the last token's head computes one row,
+     *     not n_vocab (a caller that reads only the hidden state, such
+     *     as the stream guard's heads); out is the same either way.
      * @returns false when alive stopped the run (out unset).
      * @throws std::invalid_argument on an empty batch, wrong `out`
      *     size, or a backend without a CPU-driver forward.
@@ -756,7 +759,8 @@ class TransformerModel {
     bool embed(std::span<const tok::TokenId> tokens,
                kv::PagedKvCache& cache, kv::PagedKvCache::Seq& seq,
                Workspace& ws, std::span<float> out,
-               const std::function<bool()>& alive = {}) const;
+               const std::function<bool()>& alive = {},
+               bool hidden_only = false) const;
 
     /**
      * Runs N tokens of one sequence in a single pass (R10 batched

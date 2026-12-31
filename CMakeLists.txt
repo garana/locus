@@ -155,6 +155,7 @@ add_library(locus
     src/locus/model/gbnf.cpp
     src/locus/model/grammar_constraint.cpp
     src/locus/model/json_schema_gbnf.cpp
+    src/locus/model/stream_guard.cpp
     src/locus/model/transformer.cpp
     src/locus/model/transformer_cuda.cpp
     src/locus/model/transformer_metal.cpp
@@ -275,6 +276,9 @@ target_include_directories(locus-server SYSTEM PRIVATE third_party/json)
 
 add_executable(locus-gguf tools/gguf_info_main.cpp)
 target_link_libraries(locus-gguf PRIVATE locus)
+
+add_executable(locus-stream-guard tools/stream_guard_main.cpp)
+target_link_libraries(locus-stream-guard PRIVATE locus)
 
 add_executable(locus-embed tools/embed_main.cpp)
 target_link_libraries(locus-embed PRIVATE locus)

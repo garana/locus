@@ -13,6 +13,7 @@
 #include "locus/engine/engine.hpp"
 #include "locus/server/classifier_guard.hpp"
 #include "locus/gguf/gguf.hpp"
+#include "locus/model/stream_guard.hpp"
 #include "locus/model/transformer.hpp"
 #include "locus/tok/tokenizer.hpp"
 
@@ -596,7 +597,8 @@ struct LlamaGuard::Loaded {
     Loaded(const std::string& path, const backend::Backend& backend,
            std::uint32_t n_blocks, std::string_view eot_marker)
         : file(gguf::GgufFile::open(path)),
-          model(model::TransformerModel::load(file)),
+          model((model::refuse_stream_guard(file, "guard"),
+                 model::TransformerModel::load(file))),
           tok(tok::tokenizer_from_gguf(file)),
           engine(use(model, backend), tok->eos_id(), config(n_blocks)),
           eot(end_of_turn(*tok, eot_marker)) {}

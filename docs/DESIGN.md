@@ -1142,6 +1142,21 @@ guarding the default path.
   `<start_of_risk_definition>` and their ends) are plain text, not
   special tokens, so a user message can type them and fake a risk
   block; the reference template has the same weakness.
+- Qwen3Guard-Stream (`model/stream_guard.hpp`, i#1899): a qwen3 body
+  whose final normed hidden state of each token feeds two heads
+  (512-wide pre projection, RMSNorm, then 3 risk and 8 or 9 category
+  rows) in place of the LM head. `StreamGuard::begin` runs the prompt
+  up to and with the user turn's `<|im_end|>` and reads the query
+  head there; each `push` runs one reply token on the kept KV and
+  reads the response head, so a reply is judged as it streams. It
+  rides on `TransformerModel::embed` with `hidden_only`, which
+  computes one head row in place of the vocabulary's (the tied head
+  is unused). The GGUF is llama.cpp's qwen3 body plus `guard.*` keys
+  and F32 head tensors (`scripts/text/convert-qwen3guard-stream.py`);
+  `guard.kind` marks it, and locus-server, locus-run, locus-stage and
+  the generating guards refuse it as a chat model. The category is
+  reported only when the risk is not Safe, as the model card reads
+  it. The server does not use it yet.
 - Prompt Guard (`kind=prompt-guard`, `server/classifier_guard.cpp`):
   a sequence classifier on the DeBERTa encoder, scoring the untrusted
   text of a request: every user turn (tool results arrive as user

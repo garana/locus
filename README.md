@@ -477,6 +477,12 @@ sees it; a flagged request gets a 400 (docs/CLIENTS.md):
   granite-guardian guard holds its own KV pool (`--ctx`, else 4096
   positions).
 
+Qwen3Guard-Stream (from `scripts/text/convert-qwen3guard-stream.py`)
+judges a prompt and then each reply token as it streams
+(`model::StreamGuard`); the server does not use it yet, and the chat
+tools refuse its GGUF. `locus-stream-guard MODEL "USER" "REPLY"`
+prints the query verdict and one verdict per reply token.
+
 A converter whose input lies in a Hugging Face cache snapshot records
 the repository and commit (`general.source.url`,
 `general.source.revision`; `scripts/hf_source.py`, tested by
