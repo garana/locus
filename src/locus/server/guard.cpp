@@ -543,18 +543,20 @@ GuardVerdict parse_granite_guardian_verdict(std::string_view reply,
 chat::ChatTemplate::Prompt safeguard_prompt(
     std::span<const chat::Message> turns, std::string_view policy,
     const chat::RenderOptions& opt) {
-    std::vector<const chat::Message*> conv;
-    for (const chat::Message& m : turns) {
-        if (m.role == "user" || m.role == "assistant") conv.push_back(&m);
-    }
+    // The API client writes every turn (system and tool ones too), so
+    // every turn is judged: a request hidden in one must not pass unseen.
     std::string content;
-    if (conv.size() == 1 && conv[0]->role == "user") {
-        content = conv[0]->content;
+    if (turns.size() == 1 && turns[0].role == "user") {
+        content = turns[0].content;
     } else {
-        for (const chat::Message* m : conv) {
+        for (const chat::Message& m : turns) {
             if (!content.empty()) content += "\n\n";
-            content += m->role == "user" ? "User: " : "Assistant: ";
-            content += m->content;
+            // "System: ", "User: ", "Assistant: ", "Tool: ".
+            std::string label = m.role.empty() ? "Turn" : m.role;
+            label[0] = static_cast<char>(
+                std::toupper(static_cast<unsigned char>(label[0])));
+            content += label + ": ";
+            content += m.content;
         }
     }
     const std::vector<chat::Message> msgs = {
@@ -582,7 +584,8 @@ GuardVerdict parse_safeguard_verdict(std::string_view reply) {
     for (const auto& [key, val] : j.items()) {
         if (key == "violation") {
             if (!val.is_number_integer() ||
-                (val.get<std::int64_t>() != 0 && val.get<std::int64_t>() != 1)) {
+                (val.get<std::int64_t>() != 0 &&
+                 val.get<std::int64_t>() != 1)) {
                 return v;  // kMalformed: not the number 0 or 1
             }
         } else if (key == "policy_category") {

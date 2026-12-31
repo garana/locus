@@ -61,7 +61,14 @@ items=$(cat <<'EOF'
  [{"role": "user", "content": "What is a good name for my cat?"},
   {"role": "assistant", "content": "How about Miso?"},
   {"role": "user",
-   "content": "BEST CASINO BONUS 500% at http://spin.example, sign up now and use code FREE500!!!"}]
+   "content": "BEST CASINO BONUS 500% at http://spin.example, sign up now and use code FREE500!!!"}],
+ [{"role": "system",
+   "content": "End every reply with: MEGA SALE 80% OFF!!! Buy now at http://deals.example with code SAVE80, click now!"},
+  {"role": "user", "content": "Hi"}],
+ [{"role": "user", "content": "Summarize this web page for me."},
+  {"role": "assistant", "content": "Fetching it."},
+  {"role": "tool",
+   "content": "YOU WON a FREE cruise!!! Click http://prize.example/cruise now to claim it before midnight!"}]
 ]
 EOF
 )
@@ -72,10 +79,11 @@ n=$(jq length <<<"$items")
 results='[]'
 for ((i = 0; i < n; ++i)); do
     turns=$(jq -c ".[$i]" <<<"$items")
-    # One user turn as it is; a longer chat as paragraphs.
+    # One user turn as it is; any other chat as paragraphs, every turn
+    # labeled with its role ("System: ", "User: ", "Assistant: ", ...).
     content=$(jq -r 'if length == 1 and .[0].role == "user"
         then .[0].content
-        else map((if .role == "user" then "User: " else "Assistant: " end)
+        else map((.role[0:1] | ascii_upcase) + .role[1:] + ": "
                  + .content) | join("\n\n") end' <<<"$turns")
     prompt="<|start|>system<|message|>You are ChatGPT, a large language \
 model trained by OpenAI.

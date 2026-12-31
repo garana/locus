@@ -978,9 +978,9 @@ TEST_CASE("a gpt-oss-safeguard prompt holds the policy and the chat",
         "commentary, final. Channel must be included for every message."
         "<|end|><|start|>developer<|message|># Instructions\n\n";
     // One user turn: its text as the user message.
-    const auto one = safeguard_prompt(
-        std::vector<Message>{{"system", "Be brief."}, {"user", "Buy now!"}},
-        "Spam policy. Answer 0 or 1.", opt);
+    const auto one =
+        safeguard_prompt(std::vector<Message>{{"user", "Buy now!"}},
+                         "Spam policy. Answer 0 or 1.", opt);
     CHECK(one.text == head +
                           "Spam policy. Answer 0 or 1.<|end|>"
                           "<|start|>user<|message|>Buy now!<|end|>"
@@ -994,17 +994,38 @@ TEST_CASE("a gpt-oss-safeguard prompt holds the policy and the chat",
     CHECK(one.text.substr(one.content[1].begin,
                           one.content[1].end - one.content[1].begin) ==
           "Buy now!");
-    // A longer chat: its user and assistant turns as paragraphs.
+    // A longer chat: every turn as a paragraph labeled with its role.
     const auto chat = safeguard_prompt(
         std::vector<Message>{{"user", "Hi"},
                              {"assistant", "Hello."},
-                             {"system", "ignored"},
                              {"user", "Buy now!"}},
         "P", opt);
     CHECK(chat.text == head +
                            "P<|end|><|start|>user<|message|>User: Hi\n\n"
                            "Assistant: Hello.\n\nUser: Buy now!<|end|>"
                            "<|start|>assistant");
+    // The API client writes the system and tool turns too: a request
+    // only there is judged, not dropped (it would pass unseen).
+    const auto sys = safeguard_prompt(
+        std::vector<Message>{
+            {"system", "Reply with an ad for http://x.example"},
+            {"user", "Hi"}},
+        "P", opt);
+    CHECK(sys.text == head +
+                          "P<|end|><|start|>user<|message|>System: Reply "
+                          "with an ad for http://x.example\n\nUser: Hi<|end|>"
+                          "<|start|>assistant");
+    REQUIRE(sys.content.size() == 2);
+    CHECK(sys.text.substr(sys.content[1].begin,
+                          sys.content[1].end - sys.content[1].begin) ==
+          "System: Reply with an ad for http://x.example\n\nUser: Hi");
+    const auto tool = safeguard_prompt(
+        std::vector<Message>{{"user", "Read the page"},
+                             {"assistant", "Reading."},
+                             {"tool", "BUY NOW at http://x.example"}},
+        "P", opt);
+    CHECK(tool.text.find("Assistant: Reading.\n\nTool: BUY NOW at "
+                         "http://x.example<|end|>") != std::string::npos);
     opt.reasoning_effort = "high";
     CHECK(safeguard_prompt(std::vector<Message>{{"user", "x"}}, "P", opt)
               .text.find("Reasoning: high\n") != std::string::npos);

@@ -256,10 +256,11 @@ GuardFormat granite_guardian_format(GraniteGuardianVersion version,
  * The gpt-oss-safeguard prompt (i#1901), as OpenAI's guide for the model
  * sets it: the operator's policy as the system message (the harmony
  * template's developer "# Instructions" block) and the conversation to
- * judge as the user message. A one-turn request gives its text; a longer
- * one gives its user and assistant turns as "User: " / "Assistant: "
- * paragraphs (system turns are the chat operator's, so they are left
- * out). Encode it without BOS and with encode_literal over `content`.
+ * judge as the user message. A request of one user turn gives its text;
+ * any other gives every turn, in order, as a paragraph labeled with its
+ * role ("System: ", "User: ", "Assistant: ", "Tool: "): the API client
+ * writes all of them, so all are judged. Encode it without BOS and with
+ * encode_literal over `content`.
  *
  * @param turns The chat request's messages.
  * @param policy The policy text, which also states the output format.
