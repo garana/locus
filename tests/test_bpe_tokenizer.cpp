@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "catch_amalgamated.hpp"
@@ -273,6 +274,78 @@ TEST_CASE("bpe pretokenizers: refact splits each digit and keeps spaces "
     REQUIRE(tok_for("tekken").encode("a\n\nb", false) == V{13, 12, 14});
     REQUIRE(tok_for("gpt-2").encode("a\n\nb", false) == V{13, 11, 11, 14});
     REQUIRE(tok_for("olmo").encode("a\n\nb", false) == V{13, 11, 11, 14});
+}
+
+// i#1921: kimi-k2 (Moonlight) is llama3's split, but a Han run is its
+// own piece, a contraction joins the word before it, and there is no
+// contraction piece of its own. Merges "中 a", "n '" and "s x" show the
+// pieces. In the byte alphabet "中" (E4 B8 AD) is "ä", "¸", "Ń".
+TEST_CASE("bpe pretokenizers: kimi-k2 splits Han runs and joins "
+          "contractions",
+          "[tok]") {
+    auto tok_for = [](const char* pre) {
+        BpeTokenizer::Config cfg;
+        // 0 a, 1 ä, 2 ¸, 3 Ń, 4 ä¸, 5 中, 6 中a, 7 d, 8 o, 9 n, 10 ',
+        // 11 t, 12 n', 13 s, 14 x, 15 sx
+        cfg.tokens = {"a",
+                      "\xC3\xA4",
+                      "\xC2\xB8",
+                      "\xC5\x83",
+                      "\xC3\xA4\xC2\xB8",
+                      "\xC3\xA4\xC2\xB8\xC5\x83",
+                      "\xC3\xA4\xC2\xB8\xC5\x83" "a",
+                      "d", "o", "n", "'", "t", "n'", "s", "x", "sx"};
+        cfg.types = std::vector<std::int32_t>(cfg.tokens.size(), 1);
+        cfg.merges = {"\xC3\xA4 \xC2\xB8", "\xC3\xA4\xC2\xB8 \xC5\x83",
+                      "\xC3\xA4\xC2\xB8\xC5\x83 a", "n '", "s x"};
+        cfg.pre = pre;
+        return BpeTokenizer(std::move(cfg));
+    };
+    using V = std::vector<TokenId>;
+    const auto kimi = tok_for("kimi-k2");
+    const auto llama3 = tok_for("llama3");
+    REQUIRE(kimi.encode("\xE4\xB8\xAD" "a", false) == V{5, 0});
+    REQUIRE(llama3.encode("\xE4\xB8\xAD" "a", false) == V{6});
+    REQUIRE(kimi.encode("don't", false) == V{7, 8, 12, 11});
+    REQUIRE(llama3.encode("don't", false) == V{7, 8, 9, 10, 11});
+    REQUIRE(kimi.encode("'sx", false) == V{10, 15});
+    REQUIRE(llama3.encode("'sx", false) == V{10, 13, 14});
+}
+
+// i#1921: kimi-k2 against llama-tokenize (llama.cpp e8e6c7a, no BOS) on
+// Moonlight-16B-A3B. A word with two ids is two merges in one piece.
+TEST_CASE("kimi-k2 pre-tokenizer matches llama.cpp on Moonlight",
+          "[tok][e2e]") {
+    const std::string model = std::string(LOCUS_SOURCE_DIR) +
+                              "/tests/models/moonlight-16b-a3b-q4_k_m.gguf";
+    if (!std::filesystem::exists(model)) {
+        SKIP("moonlight-16b-a3b-q4_k_m.gguf absent");
+    }
+    const auto g = locus::gguf::GgufFile::open(model);
+    const auto tok = locus::tok::tokenizer_from_gguf(g);
+    using V = std::vector<TokenId>;
+    const std::vector<std::pair<std::string, V>> cases = {
+        {"a\n\nb", {64, 382, 65}},
+        {"x1212", {87, 15260, 17}},
+        {"a.\n\nb", {64, 1481, 65}},
+        {"HelloWorld", {19180, 14350}},
+        {"fooBAR", {10570, 44894}},
+        {"HTTPServer", {88148, 4022}},
+        {"don't", {88709}},
+        {"DON'T", {35, 1034, 64833}},
+        {"\xE4\xB8\xAD\xE6\x96\x87" "abc", {16717, 8497}},
+        {"abc\xE4\xB8\xAD\xE6\x96\x87" "def", {8497, 16717, 1166}},
+        {"\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE3\x81\xAE\xE3\x83\x86"
+         "\xE3\x82\xAD\xE3\x82\xB9\xE3\x83\x88",
+         {4546, 63011, 4663, 25875, 32045, 33360}},
+        {"x \xE4\xB8\xAD", {87, 220, 435}},
+        {"\xC3\x9Cn\xC3\xAF" "c\xC3\xB6" "d\xC3\xA9",
+         {89743, 77, 44187, 66, 5954, 67, 1941}},
+    };
+    for (const auto& [text, ids] : cases) {
+        INFO(text);
+        CHECK(tok->encode(text, false) == ids);
+    }
 }
 
 // i#226, model-free: merges "1 2" and "\n \n" (Ċ Ċ in the byte
