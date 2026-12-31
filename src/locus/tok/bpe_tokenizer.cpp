@@ -241,9 +241,16 @@ std::vector<Chunk> pretokenize(std::string_view text,
     // C is a case-insensitive contraction suffix (there is no
     // standalone one), and punctuation runs also take trailing '/'.
     const bool gpt4o = pre == "gpt-4o";
+    // glm4 and chatglm-bpe (GLM), dbrx and smaug-bpe take llama3's
+    // regex in llama.cpp. kimi-k2 (Moonlight) is llama3's split plus
+    // case runs and \p{Han}+ runs, which locus does not split yet
+    // (i#1921).
     const bool llama3 = pre == "llama-bpe" || pre == "llama3" ||
                         pre == "deepseek-v3" || pre == "joyai-llm" ||
-                        pre == "deepseek-r1-qwen" || qwen2 || gpt4o;
+                        pre == "deepseek-r1-qwen" || pre == "glm4" ||
+                        pre == "chatglm-bpe" || pre == "dbrx" ||
+                        pre == "smaug-bpe" || pre == "kimi-k2" ||
+                        qwen2 || gpt4o;
     const std::size_t digit_cap = qwen2 || refact ? 1 : 3;
     // \p{L} and \p{N} as Unicode defines them (i#1581: "a ²" splits
     // as "a", " ", "²"); gpt-4o keeps the loose ASCII-exact test.
@@ -376,10 +383,11 @@ std::vector<Chunk> pretokenize(std::string_view text,
                     has_nl = true;
                 }
             }
-            // refact has gpt-2's `\s+(?!\S)|\s+` only, so a newline run
-            // before a non-space also gives its last char to the next
-            // piece ("a\n\nb": "\n", "\n").
-            if (has_nl && last_nl + 1 == j && !refact) {
+            // `\s*[\r\n]+` is llama3's only. gpt-2 (and refact) has
+            // `\s+(?!\S)|\s+`, so a newline run before a non-space
+            // gives its last char to the next piece ("a\n\nb": "\n",
+            // "\n").
+            if (has_nl && last_nl + 1 == j && llama3) {
                 i = j;  // run ends in newlines: one chunk
             } else if (j < n && j - i > 1 && !(refact && is_digit(cps[j]))) {
                 i = j - 1;  // keep one space for the next word
