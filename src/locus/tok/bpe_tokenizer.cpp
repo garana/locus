@@ -122,6 +122,13 @@ constexpr std::array<CpRange, 6> kDsPunct = {{
 constexpr std::array<CpRange, 3> kDsCjk = {{
     {0x4E00, 0x9FA5}, {0x800, 0x4E00}, {0xAC00, 0xD7FF},
 }};
+// The kimi-k2 pre-tokenizer's Han class: llama.cpp's unicode_cpt_is_han
+// ranges (Hiragana and Katakana are not in it).
+constexpr std::array<CpRange, 9> kKimiHan = {{
+    {0x4E00, 0x9FFF}, {0x3400, 0x4DBF}, {0x20000, 0x2A6DF},
+    {0x2A700, 0x2B73F}, {0x2B740, 0x2B81F}, {0x2B820, 0x2CEAF},
+    {0x2CEB0, 0x2EBEF}, {0xF900, 0xFAFF}, {0x2F800, 0x2FA1F},
+}};
 
 /**
  * The deepseek-llm pre-tokenizer (Janus-Pro / DeepSeek-LLM), as its
@@ -242,9 +249,7 @@ std::vector<Chunk> pretokenize(std::string_view text,
     // standalone one), and punctuation runs also take trailing '/'.
     const bool gpt4o = pre == "gpt-4o";
     // The names llama.cpp gives the llama3 regex (LLAMA3, CHATGLM4,
-    // DBRX, SMAUG) take it here too. kimi-k2 (Moonlight) is llama3's
-    // split plus case runs and \p{Han}+ runs, which locus does not
-    // split yet (i#1921).
+    // DBRX, SMAUG) take it here too.
     static constexpr std::array<std::string_view, 17> kLlama3Names = {
         "llama-bpe",    "llama3",   "llama-v3",         "deepseek-v3",
         "joyai-llm",    "deepseek-r1-qwen", "falcon3",  "falcon-h1",
@@ -274,6 +279,19 @@ std::vector<Chunk> pretokenize(std::string_view text,
     };
     const auto is_digit = [gpt4o](std::uint32_t c) {
         return gpt4o ? is_digit_ascii(c) : is_numeric(c);
+    };
+    // kimi-k2 (Moonlight) is the llama3 split with three changes, as
+    // llama.cpp's unicode_regex_split_custom_kimi_k2 does it (its regex
+    // comment has case runs, but the code does not split by case):
+    // a Han run is its own piece and ends a word, a contraction joins
+    // the word before it ("don't" is one piece), and there is no
+    // contraction piece of its own.
+    const bool kimi = pre == "kimi-k2";
+    const auto is_han = [](std::uint32_t c) {
+        return c >= 0x3400 && in_class(kKimiHan, c);
+    };
+    const auto word_letter = [&](std::uint32_t c) {
+        return is_letter(c) && !(kimi && is_han(c));
     };
     auto is_upper = [&](std::size_t k) {
         return is_letter(cps[k]) && !(cps[k] >= 'a' && cps[k] <= 'z');
@@ -309,7 +327,11 @@ std::vector<Chunk> pretokenize(std::string_view text,
 
     while (i < n) {
         const std::size_t start = i;
-        if (gpt4o && (is_letter(cps[i]) ||
+        if (kimi && is_han(cps[i])) {
+            while (i < n && is_han(cps[i])) {
+                ++i;
+            }
+        } else if (gpt4o && (is_letter(cps[i]) ||
                       (cps[i] != '\r' && cps[i] != '\n' &&
                        !is_digit(cps[i]) && i + 1 < n &&
                        is_letter(cps[i + 1])))) {
@@ -337,20 +359,24 @@ std::vector<Chunk> pretokenize(std::string_view text,
             if (i < n) {
                 i += is_contraction(i);
             }
-        } else if (std::size_t len = gpt4o ? 0 : is_contraction(i)) {
+        } else if (std::size_t len =
+                       gpt4o || kimi ? 0 : is_contraction(i)) {
             i += len;
-        } else if (is_letter(cps[i]) ||
+        } else if (word_letter(cps[i]) ||
                    // llama3: `[^\r\n\p{L}\p{N}]?\p{L}+` -- any
                    // single non-CRLF non-letter non-digit char
                    // (including a space or tab) prefixes a run.
                    (llama3 && cps[i] != '\r' && cps[i] != '\n' &&
                     !is_digit(cps[i]) && i + 1 < n &&
-                    is_letter(cps[i + 1])) ||
+                    word_letter(cps[i + 1])) ||
                    (!llama3 && cps[i] == ' ' && i + 1 < n &&
                     is_letter(cps[i + 1]))) {
             ++i;  // the optional prefix char
-            while (i < n && is_letter(cps[i])) {
+            while (i < n && word_letter(cps[i])) {
                 ++i;
+            }
+            if (kimi && i < n) {
+                i += is_contraction(i);
             }
         } else if (is_digit(cps[i]) ||
                    (!llama3 && !refact && cps[i] == ' ' && i + 1 < n &&
