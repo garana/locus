@@ -241,16 +241,31 @@ std::vector<Chunk> pretokenize(std::string_view text,
     // C is a case-insensitive contraction suffix (there is no
     // standalone one), and punctuation runs also take trailing '/'.
     const bool gpt4o = pre == "gpt-4o";
-    // glm4 and chatglm-bpe (GLM), dbrx and smaug-bpe take llama3's
-    // regex in llama.cpp. kimi-k2 (Moonlight) is llama3's split plus
-    // case runs and \p{Han}+ runs, which locus does not split yet
-    // (i#1921).
-    const bool llama3 = pre == "llama-bpe" || pre == "llama3" ||
-                        pre == "deepseek-v3" || pre == "joyai-llm" ||
-                        pre == "deepseek-r1-qwen" || pre == "glm4" ||
-                        pre == "chatglm-bpe" || pre == "dbrx" ||
-                        pre == "smaug-bpe" || pre == "kimi-k2" ||
-                        qwen2 || gpt4o;
+    // The names llama.cpp gives the llama3 regex (LLAMA3, CHATGLM4,
+    // DBRX, SMAUG) take it here too. kimi-k2 (Moonlight) is llama3's
+    // split plus case runs and \p{Han}+ runs, which locus does not
+    // split yet (i#1921).
+    static constexpr std::array<std::string_view, 17> kLlama3Names = {
+        "llama-bpe",    "llama3",   "llama-v3",         "deepseek-v3",
+        "joyai-llm",    "deepseek-r1-qwen", "falcon3",  "falcon-h1",
+        "midm-2.0",     "jina-v5-nano",     "glm4",     "glm5",
+        "chatglm-bpe",  "dbrx",     "smaug-bpe",        "kimi-k2",
+        "qwen2"};
+    const bool llama3 =
+        gpt4o || std::find(kLlama3Names.begin(), kLlama3Names.end(),
+                           pre) != kLlama3Names.end();
+    // The names llama.cpp gives the gpt-2 regex (DEFAULT, GPT2, MPT,
+    // OLMO, JAIS, TRILLION, GRANITE_DOCLING; "gpt-2" is also a GGUF with
+    // no pre key) have no `\s*[\r\n]+`; neither has refact. Every other
+    // name keeps it, as nearly every newer regex has it.
+    static constexpr std::array<std::string_view, 19> kGpt2Names = {
+        "gpt-2",       "gpt2",     "default",    "phi-2",
+        "jina-es",     "jina-de",  "gigachat",   "jina-v2-es",
+        "jina-v2-de",  "a.x-4.0",  "mellum",     "modern-bert",
+        "exaone4",     "mpt",      "olmo",       "jais",
+        "trillion",    "granite-docling",        "refact"};
+    const bool nl_run = std::find(kGpt2Names.begin(), kGpt2Names.end(),
+                                  pre) == kGpt2Names.end();
     const std::size_t digit_cap = qwen2 || refact ? 1 : 3;
     // \p{L} and \p{N} as Unicode defines them (i#1581: "a ²" splits
     // as "a", " ", "²"); gpt-4o keeps the loose ASCII-exact test.
@@ -383,11 +398,10 @@ std::vector<Chunk> pretokenize(std::string_view text,
                     has_nl = true;
                 }
             }
-            // `\s*[\r\n]+` is llama3's only. gpt-2 (and refact) has
-            // `\s+(?!\S)|\s+`, so a newline run before a non-space
-            // gives its last char to the next piece ("a\n\nb": "\n",
-            // "\n").
-            if (has_nl && last_nl + 1 == j && llama3) {
+            // Without `\s*[\r\n]+` (the gpt-2 names), `\s+(?!\S)|\s+`
+            // gives a newline run's last char to the next piece before
+            // a non-space ("a\n\nb": "\n", "\n").
+            if (has_nl && last_nl + 1 == j && nl_run) {
                 i = j;  // run ends in newlines: one chunk
             } else if (j < n && j - i > 1 && !(refact && is_digit(cps[j]))) {
                 i = j - 1;  // keep one space for the next word

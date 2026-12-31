@@ -258,14 +258,21 @@ TEST_CASE("bpe pretokenizers: refact splits each digit and keeps spaces "
             V{13, 11, 11, 14});
     REQUIRE(llama3.encode("a\n\nb", false) == V{13, 12, 14});
     REQUIRE(llama3.encode("a\n\n", false) == V{13, 12});
-    for (const char* pre : {"glm4", "chatglm-bpe", "dbrx", "smaug-bpe",
-                            "kimi-k2"}) {
+    for (const char* pre : {"glm4", "glm5", "chatglm-bpe", "dbrx",
+                            "smaug-bpe", "kimi-k2", "llama-v3", "falcon3",
+                            "falcon-h1", "midm-2.0", "jina-v5-nano"}) {
         INFO(pre);
         REQUIRE(tok_for(pre).encode("a\n\nb", false) == V{13, 12, 14});
         // llama3's digit runs: at most 3 digits a piece (121, 2).
         REQUIRE(tok_for(pre).encode("x1212", false) == V{0, 4, 2, 3});
     }
     REQUIRE(gpt2.encode("x1212", false) == V{0, 4, 4});
+    // A name locus does not know keeps the newline rule, which nearly
+    // every newer regex has; a gpt-2 name (and "gpt-2", which a GGUF
+    // with no pre key gets) does not.
+    REQUIRE(tok_for("tekken").encode("a\n\nb", false) == V{13, 12, 14});
+    REQUIRE(tok_for("gpt-2").encode("a\n\nb", false) == V{13, 11, 11, 14});
+    REQUIRE(tok_for("olmo").encode("a\n\nb", false) == V{13, 11, 11, 14});
 }
 
 // i#226, model-free: merges "1 2" and "\n \n" (Ċ Ċ in the byte
