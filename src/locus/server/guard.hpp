@@ -152,8 +152,9 @@ std::vector<std::string> granite_guardian_risks();
 
 /**
  * Granite Guardian 3.1's prompt (i#1900): its chat template for a
- * conversation of one user turn, built in. The system turn with the
- * date (the template writes it when no system turn comes first), then
+ * conversation of one user turn, built in. The default system turn with
+ * the date, only when no system turn comes first (the template then
+ * writes no system turn at all, not even the chat's), then
  * one user turn holding the task, the last user turn of `turns` as
  * "User Message: ", the risk's definition and the question; then the
  * assistant header. Encode it without BOS and with encode_literal over

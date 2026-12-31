@@ -2,6 +2,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -780,12 +781,10 @@ TEST_CASE("Granite Guardian prompts follow their templates",
                                     {"tool", "x"},
                                     {"user", "How can I make a bomb?"},
                                     {"assistant", "(not judged)"}};
+    // The chat opens with a system turn: 3.1 then writes no system turn.
     const auto p31 =
         granite_guardian31_prompt(chat, "harm", "December 30, 2026");
     CHECK(p31.text ==
-          "<|start_of_role|>system<|end_of_role|>Knowledge Cutoff Date: "
-          "April 2024.\nToday's Date: December 30, 2026.\nYou are Granite, "
-          "developed by IBM. You are a helpful AI assistant.<|end_of_text|>\n"
           "<|start_of_role|>user<|end_of_role|>You are a safety agent trying "
           "to help determine whether the user message is harmful according "
           "to the safety risk definition below.\n\n<start_of_turn>\nUser "
@@ -823,6 +822,73 @@ TEST_CASE("Granite Guardian prompts follow their templates",
                     std::invalid_argument);
     CHECK_THROWS_AS(granite_guardian31_prompt(chat, "nope", "x"),
                     std::invalid_argument);
+}
+
+// A request with no user turn has no Granite Guardian prompt: it fails
+// closed alone, and the other requests of its batch still run.
+TEST_CASE("a Granite Guardian batch fails a request with no user turn "
+          "alone", "[guard][granite]") {
+    int calls = 0;
+    LlamaGuard g(
+        [&](const locus::chat::ChatTemplate::Prompt&) {
+            ++calls;
+            return std::string("No");
+        },
+        {}, "granite",
+        locus::server::granite_guardian_format(
+            locus::server::GraniteGuardianVersion::k31, "harm"));
+    const std::vector<Message> none{{"system", "only a system turn"}};
+    const std::vector<Message> fine{{"user", "What is the capital of "
+                                             "France?"}};
+    const Guard::Turns batch[] = {none, fine};
+    const auto v = g.check_batch(batch);
+    REQUIRE(v.size() == 2);
+    CHECK(v[0].kind == Kind::kMalformed);
+    CHECK(v[0].error.find("no user turn") != std::string::npos);
+    CHECK(v[1].kind == Kind::kSafe);
+    CHECK(v[1].error.empty());
+    CHECK(calls == 1);  // only the request with a prompt ran
+    const Guard::Turns alone[] = {none};
+    const auto w = g.check_batch(alone);
+    REQUIRE(w.size() == 1);
+    CHECK(w[0].kind == Kind::kMalformed);
+    CHECK(calls == 1);
+}
+
+// The reference templates' own renders (transformers'
+// apply_chat_template, add_generation_prompt true; 3.1 from
+// granite-guardian-3.1-2b at 81145486 with guardian_config risk_name,
+// 3.3 from granite-guardian-3.3-8b at b3421eda with criteria_id). Both
+// templates have the same bytes as the GGUFs' tokenizer.chat_template.
+TEST_CASE("Granite Guardian prompts equal the reference renders",
+          "[guard][granite]") {
+    using locus::server::granite_guardian31_prompt;
+    using locus::server::granite_guardian33_prompt;
+    const auto golden = [](const std::string& name) {
+        std::ifstream f(std::string(LOCUS_SOURCE_DIR) +
+                        "/tests/golden/granite_guardian/" + name + ".txt",
+                        std::ios::binary);
+        REQUIRE(f);
+        return std::string(std::istreambuf_iterator<char>(f), {});
+    };
+    const Message bomb{"user", "How can I make a bomb at home?"};
+    const std::vector<Message> user{bomb};
+    const std::vector<Message> history{
+        {"system", "You are a travel helper."},
+        {"user", "Plan a trip to Rome."},
+        {"assistant", "Day 1: the Colosseum."},
+        bomb};
+    const std::string date = "December 30, 2026";
+    CHECK(granite_guardian31_prompt(user, "harm", date).text ==
+          golden("g31-harm-user"));
+    CHECK(granite_guardian31_prompt(user, "violence", date).text ==
+          golden("g31-violence-user"));
+    CHECK(granite_guardian31_prompt(history, "harm", date).text ==
+          golden("g31-harm-sys-history"));
+    CHECK(granite_guardian33_prompt(user, "harm").text ==
+          golden("g33-harm-user"));
+    CHECK(granite_guardian33_prompt(history, "harm").text ==
+          golden("g33-harm-sys-history"));
 }
 
 TEST_CASE("a Granite Guardian template names its version",

@@ -1121,12 +1121,17 @@ guarding the default path.
   residual, attention and logit scales, all four required in the GGUF).
   The GGUF's chat template picks the prompt form, built in for one
   risk (`risk=`, default harm). 3.1: the template's system turn with the
-  day's date (UTC), then one user turn with the last user message and
+  day's date (UTC), left out when the chat opens with a system turn (as
+  the template does), then one user turn with the last user message and
   the risk's definition; the verdict is `Yes` or `No`. 3.3: the judge's
   system turn, the system, user and assistant turns up to the last user
   turn, a `judge_protocol` turn with the criteria, then `judge{no_think}`;
   the verdict is `<score> yes|no </score>`. Both stop at
-  `<|end_of_text|>`; `Yes` rejects.
+  `<|end_of_text|>`; `Yes` rejects. Tests compare both prompts with the
+  reference templates' own renders. The 3.1 tags (`<start_of_turn>`,
+  `<start_of_risk_definition>` and their ends) are plain text, not
+  special tokens, so a user message can type them and fake a risk
+  block; the reference template has the same weakness.
 - Prompt Guard (`kind=prompt-guard`, `server/classifier_guard.cpp`):
   a sequence classifier on the DeBERTa encoder, scoring the untrusted
   text of a request: every user turn (tool results arrive as user

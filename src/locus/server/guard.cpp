@@ -448,12 +448,16 @@ chat::ChatTemplate::Prompt granite_guardian31_prompt(
     const chat::Message& user = turns[granite_turns_end(turns) - 1];
     chat::ChatTemplate::Prompt out;
     std::string& p = out.text;
-    p = "<|start_of_role|>system<|end_of_role|>Knowledge Cutoff Date: April "
-        "2024.\nToday's Date: ";
-    p += date;
-    p += ".\nYou are Granite, developed by IBM. You are a helpful AI "
-         "assistant.<|end_of_text|>\n"
-         "<|start_of_role|>user<|end_of_role|>You are a safety agent trying "
+    // The template writes its default system turn only when the chat
+    // does not start with a system turn, and never the chat's own one.
+    if (turns.empty() || turns[0].role != "system") {
+        p = "<|start_of_role|>system<|end_of_role|>Knowledge Cutoff Date: "
+            "April 2024.\nToday's Date: ";
+        p += date;
+        p += ".\nYou are Granite, developed by IBM. You are a helpful AI "
+             "assistant.<|end_of_text|>\n";
+    }
+    p += "<|start_of_role|>user<|end_of_role|>You are a safety agent trying "
          "to help determine whether the user message is harmful according "
          "to the safety risk definition below.\n\n<start_of_turn>\nUser "
          "Message: ";
@@ -1016,17 +1020,32 @@ std::vector<GuardVerdict> LlamaGuard::check_batch(
 std::vector<GuardVerdict> LlamaGuard::check_batch_scoped(
     std::span<const Turns> requests, std::span<const std::uint64_t> scopes,
     const Runner& run) {
+    // Each prompt is built in its own try: a request the format cannot
+    // build (Granite Guardian with no user turn) fails closed alone,
+    // and the others still run.
+    std::vector<GuardVerdict> out(requests.size());  // kMalformed
     std::vector<chat::ChatTemplate::Prompt> prompts;
+    std::vector<std::uint64_t> run_scopes;
+    std::vector<std::size_t> at;  // the request index of each prompt
     prompts.reserve(requests.size());
-    for (const Turns& t : requests) {
-        prompts.push_back(format_.prompt(t));
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        try {
+            prompts.push_back(format_.prompt(requests[i]));
+        } catch (const std::exception& e) {
+            out[i].error = e.what();
+            continue;
+        }
+        at.push_back(i);
+        if (i < scopes.size()) run_scopes.push_back(scopes[i]);
     }
+    if (run_scopes.size() != prompts.size()) run_scopes.clear();
     // A loaded guard runs the batch as one engine batch; the test
     // seam's classifier, prompt by prompt.
     std::vector<Loaded::Reply> got(prompts.size());
     const auto work = [&] {
+        if (prompts.empty()) return;
         if (loaded_) {
-            got = loaded_->replies(prompts, scopes);
+            got = loaded_->replies(prompts, run_scopes);
             return;
         }
         for (std::size_t i = 0; i < prompts.size(); ++i) {
@@ -1038,7 +1057,6 @@ std::vector<GuardVerdict> LlamaGuard::check_batch_scoped(
         }
     };
     std::lock_guard<std::mutex> lock(mu_);
-    std::vector<GuardVerdict> out(prompts.size());  // kMalformed
     try {
         if (run) {
             run(work);
@@ -1047,19 +1065,25 @@ std::vector<GuardVerdict> LlamaGuard::check_batch_scoped(
         }
     } catch (const std::exception& e) {
         last_error_ = e.what();
-        for (GuardVerdict& v : out) v.error = last_error_;
+        for (GuardVerdict& v : out) {
+            if (v.error.empty()) v.error = last_error_;
+        }
         return out;  // the whole batch fails closed
     }
     last_error_.clear();
-    for (std::size_t i = 0; i < got.size(); ++i) {
-        if (got[i].error.empty()) {
-            out[i] = format_.parse(got[i].text, controversial_rejects_);
-            if (out[i].kind == GuardVerdict::Kind::kMalformed) {
-                out[i].error = "no verdict in the guard's reply";
+    for (const GuardVerdict& v : out) {
+        if (!v.error.empty()) last_error_ = v.error;
+    }
+    for (std::size_t k = 0; k < got.size(); ++k) {
+        GuardVerdict& v = out[at[k]];
+        if (got[k].error.empty()) {
+            v = format_.parse(got[k].text, controversial_rejects_);
+            if (v.kind == GuardVerdict::Kind::kMalformed) {
+                v.error = "no verdict in the guard's reply";
             }
         } else {
-            last_error_ = got[i].error;
-            out[i].error = got[i].error;
+            last_error_ = got[k].error;
+            v.error = got[k].error;
         }
     }
     return out;
