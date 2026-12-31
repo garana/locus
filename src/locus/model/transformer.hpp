@@ -1277,11 +1277,18 @@ class TransformerModel {
                    std::uint32_t l, BatchBufs& b, std::uint32_t n,
                    Workspace& ws, metrics::StageLap& lap) const;
 
-    /** Layer readahead before layer l runs: pages in layer l+1's
+    /**
+     * Layer readahead before layer l runs: pages in layer l+1's
      * static weights, or the output head after a final stage's last
-     * layer (madvise and, with a weight pager, op.prefetch). */
+     * layer (madvise and, with a weight pager, op.prefetch).
+     * @param head The head view the step multiplies by: out_w_, or its
+     *     requested rows. Prefetching the whole head for a row view
+     *     made the pool swap the two pages each token, and a tied
+     *     model re-upload its embedding table (i#1899).
+     */
     void prefetch_after(const backend::Ops& op, std::uint32_t l,
-                        std::uint32_t layer_end, bool last) const;
+                        std::uint32_t layer_end, bool last,
+                        const backend::Mat& head) const;
 
     /** forward_batch_layers on Vulkan: multi-sequence passes of at most
      * 8, else one GPU forward per sequence; all or nothing on the seq

@@ -1223,8 +1223,8 @@ void TransformerModel::forward(tok::TokenId token,
 }
 
 void TransformerModel::prefetch_after(const backend::Ops& op, std::uint32_t l,
-                                      std::uint32_t layer_end,
-                                      bool last) const {
+                                      std::uint32_t layer_end, bool last,
+                                      const backend::Mat& head) const {
     // The same one-step-ahead schedule feeds both tiers: madvise (SSD
     // -> page cache) and, on backends with a weight pager, op.prefetch
     // (host -> device).
@@ -1241,10 +1241,10 @@ void TransformerModel::prefetch_after(const backend::Ops& op, std::uint32_t l,
         }
     } else if (last) {
         if (advise_weights_) {
-            advise_mat(out_w_);
+            advise_mat(head);
         }
         if (op.prefetch != nullptr) {
-            op.prefetch(out_w_);
+            op.prefetch(head);
         }
     }
 }
@@ -1592,11 +1592,19 @@ void TransformerModel::forward_layers(tok::TokenId token,
     // Routed experts are covered separately at selection time
     // (moe_ffn). Prefetch stays within this stage's owned layers.
     const bool layer_ra = readahead_enabled();
+    // The head view the final stage multiplies by: the whole head, or
+    // only the requested rows (e.g. speech's audio band).
+    const bool whole_head =
+        rows.end == 0 || (rows.begin == 0 && rows.end == hp_.n_vocab);
+    const Mat head =
+        !last || whole_head
+            ? out_w_
+            : mat_rows(out_w_, rows.begin, rows.end - rows.begin);
 
     for (std::uint32_t l = layer_begin; l < layer_end; ++l) {
         const Layer& lay = layers_[l];
         if (layer_ra) {
-            prefetch_after(op, l, layer_end, last);
+            prefetch_after(op, l, layer_end, last, head);
             lap.lap(l, Stage::kPrefetch);
         }
         if (spec_->layer != nullptr) {
@@ -1615,12 +1623,11 @@ void TransformerModel::forward_layers(tok::TokenId token,
         // (image/janus.cpp), so keep it there.
         apply_norm(ws.x, out_norm_, hp_.rms_eps, ws.xb);
         lap.lap(kNoLayer, Stage::kNorm);
-        if (rows.end == 0 || (rows.begin == 0 && rows.end == hp_.n_vocab)) {
+        if (whole_head) {
             matvec_mt(op, out_w_, ws.xb, out);
         } else {
-            // Only the requested head rows (e.g. speech's audio band).
-            matvec_mt(op, mat_rows(out_w_, rows.begin, rows.end - rows.begin),
-                      ws.xb, out.subspan(rows.begin, rows.end - rows.begin));
+            matvec_mt(op, head, ws.xb,
+                      out.subspan(rows.begin, rows.end - rows.begin));
         }
         scale_logits(out);
         lap.lap(kNoLayer, Stage::kHead);

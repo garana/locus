@@ -12,6 +12,7 @@
 
 #include "catch_amalgamated.hpp"
 #include "json.hpp"
+#include "locus/backend/pool_claim.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/backend/variants.hpp"
 #include "locus/gguf/gguf.hpp"
@@ -285,6 +286,41 @@ TEST_CASE("embed's hidden_only on CUDA keeps the hidden state",
     const auto heads = StreamGuardHeads::load(g, model.hparams().n_embd);
     check_hidden_only(model, heads);
     model.use_backend(locus::backend::best_backend());
+}
+
+// The step's head is one row of output.weight, the same pointer with
+// fewer bytes. Readahead prefetched the whole head, and the pool, which
+// keeps one page per pointer when neither is pinned, then swapped the
+// two pages on every token (a 0.6B guard re-uploaded its 165 MB tied
+// embedding per token on CUDA). Once warm, a push uploads nothing.
+TEST_CASE("a stream guard push on CUDA uploads no weight once warm",
+          "[guard][stream][cuda]") {
+    const auto* cuda = locus::backend::find_backend("cuda");
+    if (cuda == nullptr || !locus::backend::cuda_backend_usable()) {
+        SKIP("no usable CUDA device");
+    }
+    const auto img = tiny_guard();
+    // A heap model: the pool keeps its pages only inside a claim.
+    const locus::backend::PoolClaim claim(img.data(), img.size());
+    REQUIRE(claim.active());
+    const auto g = locus::gguf::GgufFile::parse(img);
+    auto model = TransformerModel::load(g);
+    model.use_backend(*cuda);
+    const auto heads = StreamGuardHeads::load(g, model.hparams().n_embd);
+    locus::backend::cuda_pool_reset();
+    {
+        StreamGuard sg(model, heads, 16);
+        sg.begin(std::vector<locus::tok::TokenId>{3, 17, 9, 30});
+        sg.push(5);
+        sg.push(41);
+        const std::uint64_t warm = locus::backend::cuda_pool_uploaded();
+        for (const locus::tok::TokenId t : {12, 7, 33, 2}) {
+            sg.push(t);
+        }
+        CHECK(locus::backend::cuda_pool_uploaded() == warm);
+    }
+    model.use_backend(locus::backend::best_backend());
+    locus::backend::cuda_pool_reset();
 }
 
 // The real 0.6B (Q8_0 body, F32 heads) against transformers on the
