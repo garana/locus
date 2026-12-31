@@ -1,8 +1,10 @@
 #pragma once
 
+#include <cstdint>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "locus/model/transformer.hpp"
 
@@ -120,6 +122,29 @@ struct ArchSpec {
      */
     bool qwen3_attention = false;
 };
+
+/**
+ * gpt-oss's routing: the top n_expert_used of the biased router logits
+ * (the lowest index on a tie), weighed by a softmax over those logits
+ * alone, times expert_weights_scale.
+ *
+ * @param hp The model's hparams (n_expert, n_expert_used, scale).
+ * @param logits The n_expert router logits, bias included.
+ * @param idx Out: the picked experts, best first.
+ * @param wgt Out: their weights.
+ */
+void gpt_oss_route(const Hparams& hp, std::span<const float> logits,
+                   std::vector<std::uint32_t>& idx,
+                   std::vector<float>& wgt);
+
+/**
+ * gpt-oss's clamped SwiGLU in place: with x = min(gate, 7) and
+ * y = clamp(up, -7, 7), gate = x * sigmoid(1.702 x) * (y + 1).
+ *
+ * @param gate The gate projection (bias in); the output.
+ * @param up The up projection (bias in), as long as gate.
+ */
+void gpt_oss_swiglu(std::span<float> gate, std::span<const float> up);
 
 /** @returns All implemented architectures. */
 std::span<const ArchSpec> archs();

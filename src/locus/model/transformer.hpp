@@ -1012,6 +1012,13 @@ class TransformerModel {
         /** kolibri1: RMS norm weight on the attention output, before
          *  the residual (its FFN one is post_ffw_norm). */
         std::span<const float> post_attn_norm;
+        /** gpt-oss: the attention output bias, the router bias and
+         *  the expert biases (one row per expert: n_ff_exp wide for
+         *  gate and up, n_embd for down; any float type). The sinks
+         *  are attn_sinks; the pre-FFN norm (post_attention_norm in
+         *  the GGUF) is ffn_norm. */
+        std::span<const float> wo_bias, gate_inp_bias;
+        backend::Mat gate_exps_bias, up_exps_bias, down_exps_bias;
 
         /** deepseek41: attention sinks, grouped output LoRA, mHC
          * mixes (fn / base / scale per sublayer), the KV compressor
