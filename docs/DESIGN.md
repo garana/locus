@@ -180,8 +180,18 @@ mistral-v1, -v3, -v3-tekken, -v7 and -v7-tekken (#1204), zephyr,
 deepseek, deepseek2, deepseek-coder; llama.cpp's names and rules) and
 rendered by a hardcoded formatter, string for string as llama.cpp's
 `llm_chat_apply_template`; an unknown template falls back
-to plain concatenation. `locus-server --chat-template NAME` picks a
-family for a GGUF that has no template (older Llama 2 conversions,
+to plain concatenation. harmony (gpt-oss, #1901) follows the model's
+own Jinja for text chats: its system block holds the UTC date, so the
+prompt changes at 00:00 UTC (cached prefixes miss once a day), and
+`reasoning_effort` sets its "Reasoning:" line. Its reply is split by
+token id: the final channel is the content, the analysis and
+commentary channels are reasoning (`reasoning_content` on the chat
+route; dropped on the Anthropic and Responses routes). Tools are
+refused with this family until harmony's tool format is rendered, and
+so are output formats: a grammar mask cannot pass the markers, which
+decode to nothing.
+`locus-server --chat-template NAME` picks a family for a GGUF that
+has no template (older Llama 2 conversions,
 #1152) or whose template reads as another family (a Mistral GGUF with
 the old `'[INST] '` template is llama2 by llama.cpp's rules too).
 Endpoints that run the model on their own

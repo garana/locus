@@ -29,6 +29,54 @@ namespace locus::server {
 
 using nlohmann::json;
 
+chat::RenderOptions OpenAiServer::harmony_render_options(
+    const json& body) const {
+    chat::RenderOptions o;
+    if (!harmony_chat() || !body.is_object()) {
+        return o;
+    }
+    // Chat Completions: reasoning_effort; Responses: reasoning.effort.
+    const json* ep = nullptr;
+    if (body.contains("reasoning_effort")) {
+        ep = &body["reasoning_effort"];
+    } else if (body.contains("reasoning") && body["reasoning"].is_object() &&
+               body["reasoning"].contains("effort")) {
+        ep = &body["reasoning"]["effort"];
+    }
+    if (ep == nullptr) {
+        return o;
+    }
+    const json& e = *ep;
+    if (!e.is_string() || (e != "low" && e != "medium" && e != "high")) {
+        throw std::invalid_argument(
+            "reasoning_effort must be \"low\", \"medium\" or \"high\"");
+    }
+    o.reasoning_effort = e.get<std::string>();
+    return o;
+}
+
+void OpenAiServer::refuse_harmony_grammar(const OutputGrammar& g) const {
+    if (harmony_chat() && g) {
+        throw std::invalid_argument(
+            "an output format (response_format, text.format) is not "
+            "supported with the harmony chat format yet");
+    }
+}
+
+std::string OpenAiServer::reply_text(std::span<const tok::TokenId> ids,
+                                     std::string* reasoning) const {
+    if (!harmony_) {
+        return tok_.decode(ids);
+    }
+    chat::HarmonyReply hr = *harmony_;
+    std::vector<tok::TokenId> r, c;
+    hr.split(ids, r, c);
+    if (reasoning != nullptr) {
+        *reasoning = tok_.decode(r);
+    }
+    return tok_.decode(c);
+}
+
 // Both endpoints share one implementation; `chat` only changes
 // how the prompt is built and how the response is shaped. Auth runs
 // in the head stage; ctx.identity carries the authenticated id here.
@@ -70,13 +118,19 @@ void OpenAiServer::handle_completions(const http::Request& req,
             auto msgs = parse_messages(body["messages"], &tool_history);
             guard_turns = msgs;
             tools = parse_tools(body, /*anthropic=*/false);
+            if (harmony_chat() && (!tools.empty() || tool_history)) {
+                throw std::invalid_argument(
+                    "tools are not supported with the harmony chat "
+                    "format yet");
+            }
             if (!tools.empty()) {
                 msgs.insert(msgs.begin(),
                             {"system",
                              render_tools_system(tools) +
                                  (tool_history ? kToolResultNote : "")});
             }
-            prompt = opt_.chat_template.render(msgs);
+            prompt = opt_.chat_template.render(msgs, true,
+                                               harmony_render_options(body));
         } else if (!chat) {
             if (!body.contains("prompt") ||
                 !body["prompt"].is_string()) {
@@ -91,6 +145,7 @@ void OpenAiServer::handle_completions(const http::Request& req,
         stream = body.value("stream", false);
         if (!vision) {
             grammar = output_grammar(body, req.body);
+            refuse_harmony_grammar(grammar);
         }
         lp = read_logprobs(body, chat);
         // In the try: a number past the float range is a 400.
@@ -178,7 +233,11 @@ void OpenAiServer::handle_completions(const http::Request& req,
                 "application/json");
             return;
         }
-        std::string text = tok_.decode(v.generated);
+        // harmony (gpt-oss): the final channel is the answer, the
+        // others are reasoning.
+        std::string reasoning;
+        const std::string text = chat ? reply_text(v.generated, &reasoning)
+                                      : tok_.decode(v.generated);
         const bool hit_eos =
             !v.generated.empty() &&
             v.generated.back() == tok_.eos_id();
@@ -203,6 +262,9 @@ void OpenAiServer::handle_completions(const http::Request& req,
                         {"content", text}}},
                       {"finish_reason",
                        hit_eos ? "stop" : "length"}};
+            if (!reasoning.empty()) {
+                choice["message"]["reasoning_content"] = reasoning;
+            }
         } else {
             choice = {{"index", 0},
                       {"text", text},
@@ -284,16 +346,25 @@ void OpenAiServer::handle_completions(const http::Request& req,
     auto tools_sp =
         std::make_shared<std::vector<ToolSpec>>(std::move(tools));
     const bool buffer_tools = chat && !tools_sp->empty();
+    // harmony (gpt-oss): the reply's channels split by token, with the
+    // reasoning streamed as reasoning_content deltas.
+    std::shared_ptr<chat::HarmonyReply> hr_sp;
+    auto think_carry = std::make_shared<tok::Utf8Carry>();
+    if (harmony_ && chat) {
+        hr_sp = std::make_shared<chat::HarmonyReply>(*harmony_);
+    }
     gr.step =
         [this, id, chat, rid, sse_object, state, carry, tools_sp,
-         buffer_tools](const EngineLoop::View& v, std::string& payload) {
-            const auto emit = [&](const std::string& piece) {
+         buffer_tools, hr_sp, think_carry](const EngineLoop::View& v,
+                                           std::string& payload) {
+            const auto emit = [&](const std::string& piece,
+                                  const char* key = "content") {
                 if (piece.empty()) {
                     return;
                 }
                 json delta = chat ? json{{"index", 0},
                                          {"delta",
-                                          {{"content", piece}}}}
+                                          {{key, piece}}}}
                                   : json{{"index", 0},
                                          {"text", piece}};
                 json chunk{{"id", rid},
@@ -310,10 +381,18 @@ void OpenAiServer::handle_completions(const http::Request& req,
                     if (t == tok_.eos_id()) {
                         continue;
                     }
-                    emit(carry->push(tok_.decode({&t, 1})));
+                    using Part = chat::HarmonyReply::Part;
+                    const Part part = hr_sp ? hr_sp->push(t) : Part::kContent;
+                    if (part == Part::kContent) {
+                        emit(carry->push(tok_.decode({&t, 1})));
+                    } else if (part == Part::kReasoning) {
+                        emit(think_carry->push(tok_.decode({&t, 1})),
+                             "reasoning_content");
+                    }
                 }
                 // Any end (a cancel too) sends what is held.
                 if (engine::is_terminal(v.status)) {
+                    emit(think_carry->flush(), "reasoning_content");
                     emit(carry->flush());
                 }
             }
@@ -443,12 +522,18 @@ void OpenAiServer::handle_messages(const http::Request& req,
             vision_ || qwen_vision_ ? ImageParts::kDecode
                                     : ImageParts::kRefuse);
         if (!vision) {
-            constraint =
-                output_constraint(output_grammar(body, req.body));
+            OutputGrammar grammar = output_grammar(body, req.body);
+            refuse_harmony_grammar(grammar);
+            constraint = output_constraint(std::move(grammar));
             bool tool_history = false;
             auto msgs = parse_anthropic_messages(body, &tool_history);
             guard_turns = msgs;
             tools = parse_tools(body, /*anthropic=*/true);
+            if (harmony_chat() && (!tools.empty() || tool_history)) {
+                throw std::invalid_argument(
+                    "tools are not supported with the harmony chat "
+                    "format yet");
+            }
             if (!tools.empty()) {
                 msgs.insert(msgs.begin(),
                             {"system",
@@ -544,7 +629,7 @@ void OpenAiServer::handle_messages(const http::Request& req,
                 "application/json");
             return;
         }
-        const std::string text = tok_.decode(v.generated);
+        const std::string text = reply_text(v.generated);
         const bool hit_eos =
             !v.generated.empty() &&
             v.generated.back() == tok_.eos_id();
@@ -596,8 +681,11 @@ void OpenAiServer::handle_messages(const http::Request& req,
         bool started = false;
         // Holds a character split across tokens (i#1744).
         tok::Utf8Carry carry;
+        // harmony (gpt-oss): only the final channel streams.
+        std::optional<chat::HarmonyReply> hr;
     };
     auto st = std::make_shared<St>();
+    st->hr = harmony_;
     auto tools_sp =
         std::make_shared<std::vector<ToolSpec>>(std::move(tools));
     // With tools, buffer until the whole completion is parsed:
@@ -654,7 +742,9 @@ void OpenAiServer::handle_messages(const http::Request& req,
                 for (std::size_t i = st->emitted;
                      i < v.generated.size(); ++i) {
                     const tok::TokenId t = v.generated[i];
-                    if (t == tok_.eos_id()) {
+                    if (t == tok_.eos_id() ||
+                        (st->hr && st->hr->push(t) !=
+                                       chat::HarmonyReply::Part::kContent)) {
                         continue;
                     }
                     emit(st->carry.push(tok_.decode({&t, 1})));
@@ -799,10 +889,18 @@ void OpenAiServer::handle_responses(const http::Request& req,
     OutputGrammar grammar;  // text.format
     model::SamplingParams sampling;
     std::uint64_t seed = 0;
+    chat::RenderOptions render_opt;
     try {
         body = http::parse_json(req.body);
         rq = parse_responses_request(body);
+        if (harmony_chat() && (!rq.tools.empty() || rq.tool_history)) {
+            throw std::invalid_argument(
+                "tools are not supported with the harmony chat "
+                "format yet");
+        }
+        render_opt = harmony_render_options(body);
         grammar = output_grammar(body, req.body);
+        refuse_harmony_grammar(grammar);
         // In the try: a number past the float range is a 400.
         std::tie(sampling, seed) = parse_sampling(body);
     } catch (const std::exception& e) {
@@ -822,7 +920,8 @@ void OpenAiServer::handle_responses(const http::Request& req,
         set_guard_error(res, flagged->first, flagged->second, false);
         return;
     }
-    const auto prompt = opt_.chat_template.render(rq.messages);
+    const auto prompt =
+        opt_.chat_template.render(rq.messages, true, render_opt);
     auto prompt_ids =
         tok_.encode_literal(prompt.text, true, prompt.content);
     const auto n_prompt = static_cast<std::uint32_t>(prompt_ids.size());
@@ -852,7 +951,7 @@ void OpenAiServer::handle_responses(const http::Request& req,
     auto settle = [this, r, rq_sp](const EngineLoop::View& v) {
         const bool hit_eos = !v.generated.empty() &&
                              v.generated.back() == tok_.eos_id();
-        r->text = tok_.decode(v.generated);
+        r->text = reply_text(v.generated);
         r->call = detect_tool_call(r->text, rq_sp->tools);
         if (r->call) r->text.clear();
         r->incomplete = !hit_eos && !r->call;
@@ -903,8 +1002,11 @@ void OpenAiServer::handle_responses(const http::Request& req,
         bool opened = false;
         // Holds a character split across tokens (i#1744).
         tok::Utf8Carry carry;
+        // harmony (gpt-oss): only the final channel streams.
+        std::optional<chat::HarmonyReply> hr;
     };
     auto st = std::make_shared<St>();
+    st->hr = harmony_;
     gr.step = [this, r, rq_sp, settle, st](const EngineLoop::View& v,
                                            std::string& payload) {
         const bool live = rq_sp->tools.empty();
@@ -916,6 +1018,10 @@ void OpenAiServer::handle_responses(const http::Request& req,
             for (std::size_t i = st->seen; i < v.generated.size(); ++i) {
                 const tok::TokenId t = v.generated[i];
                 if (t == tok_.eos_id()) continue;
+                if (st->hr && st->hr->push(t) !=
+                                  chat::HarmonyReply::Part::kContent) {
+                    continue;
+                }
                 if (!st->opened) {
                     payload += st->sse.message_open(*r);
                     st->opened = true;

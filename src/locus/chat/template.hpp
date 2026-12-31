@@ -17,6 +17,16 @@ struct Message {
     std::string content;
 };
 
+/** Values some template families put in the prompt besides the
+ *  messages. */
+struct RenderOptions {
+    /** harmony: the "Reasoning: " line (low, medium or high). */
+    std::string reasoning_effort = "medium";
+    /** harmony: the "Current date: " line, YYYY-MM-DD; empty takes
+     *  today's UTC date. */
+    std::string date;
+};
+
 /**
  * Chat prompt formatter (DESIGN.md R2). The GGUF
  * `tokenizer.chat_template` Jinja source is not executed;
@@ -57,7 +67,10 @@ class ChatTemplate {
         kDeepSeek,  // <<U+FF5C>User<U+FF5C>> markers (DeepSeek-V3)
         kDeepSeek2, // "User: " / "Assistant: " (DeepSeek-V2)
         kDeepSeekCoder,  // "### Instruction:" / <|EOT|> (Coder V1)
+        kHarmony,   // <|start|>role<|message|>...<|end|> (gpt-oss)
     };
+
+    using RenderOptions = chat::RenderOptions;
 
     ChatTemplate() = default;
     explicit ChatTemplate(Family family) : family_(family) {}
@@ -96,9 +109,13 @@ class ChatTemplate {
     /**
      * As apply(), and records each message's content range, for
      * tok::Tokenizer::encode_literal().
+     *
+     * @param opt Values for families that need more than the
+     *     messages (harmony's date and reasoning effort).
      */
     Prompt render(std::span<const Message> messages,
-                  bool add_assistant_prompt = true) const;
+                  bool add_assistant_prompt = true,
+                  const RenderOptions& opt = {}) const;
 
     Family family() const { return family_; }
 

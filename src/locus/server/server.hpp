@@ -13,6 +13,7 @@
 
 #include "json.hpp"
 #include "locus/auth/auth_client.hpp"
+#include "locus/chat/harmony.hpp"
 #include "locus/chat/template.hpp"
 #include "locus/embed/embedding_model.hpp"
 #include "locus/engine/engine.hpp"
@@ -570,12 +571,50 @@ class OpenAiServer {
      */
     std::optional<std::pair<std::string, GuardVerdict>> guard_flags(
         std::span<const chat::Message> turns, std::uint64_t scope);
+    /**
+     * The template options of a chat request: for harmony, the OpenAI
+     * `reasoning_effort` (Responses: `reasoning.effort`): "low",
+     * "medium" or "high"; medium when absent. Other families ignore
+     * the field.
+     *
+     * @throws std::invalid_argument on another effort value.
+     */
+    chat::RenderOptions harmony_render_options(
+        const nlohmann::json& body) const;
+    /**
+     * The text of a chat reply. For harmony, only its final channel;
+     * the other channels go to `reasoning` when given.
+     *
+     * @param ids The generated tokens.
+     * @param reasoning Out (optional): the reasoning text.
+     */
+    std::string reply_text(std::span<const tok::TokenId> ids,
+                           std::string* reasoning = nullptr) const;
+    /**
+     * Refuses an output grammar under the harmony template: the mask
+     * would block harmony's control tokens, so the reply could never
+     * open its final channel.
+     *
+     * @throws std::invalid_argument when chats are harmony and g is set.
+     */
+    void refuse_harmony_grammar(const OutputGrammar& g) const;
+    /** @returns Whether chats render with the harmony template. */
+    bool harmony_chat() const {
+        return opt_.chat_template.family() ==
+               chat::ChatTemplate::Family::kHarmony;
+    }
     /** The gate test_hold_model_lock names; throws on an unknown name. */
     ModelGate& gate_named(const std::string& name);
 
     const model::TransformerModel& model_;
     const tok::Tokenizer& tok_;
     Options opt_;
+    /** The reply splitter each request copies, for a harmony chat
+     *  template (gpt-oss); empty for every other family. */
+    std::optional<chat::HarmonyReply> harmony_ =
+        opt_.chat_template.family() == chat::ChatTemplate::Family::kHarmony
+            ? chat::HarmonyReply::from(tok_)
+            : std::nullopt;
     /**
      * The model routes' gates (i#1745), one budget for all: every
      * holder or waiter takes one HTTP worker from it, and it leaves two

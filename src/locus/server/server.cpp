@@ -984,6 +984,12 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
       opt_(std::move(opt)),
       loop_(m, tok.eos_id(), resolve_engine_cfg(opt_), engine_slots(opt_)),
       n_vocab_(m.hparams().n_vocab) {
+    if (harmony_chat() && !harmony_) {
+        std::fprintf(stderr,
+                     "locus-server: warning: the harmony chat template on "
+                     "a vocab without its markers as single tokens; "
+                     "replies are not split into reasoning and content\n");
+    }
     if (!opt_.auth_helper_argv.empty()) {
         std::vector<std::unique_ptr<sys::HelperConnection>> conns;
         for (std::size_t i = 0;
