@@ -116,7 +116,7 @@ std::vector<std::byte> tiny_guard(std::uint64_t risk_rows = 3,
 // The heads as the reference computes them: pre, Qwen3RMSNorm in f32
 // (x / sqrt(mean(x^2) + eps) * w), then the risk and category rows; a
 // scalar recomputation here in double.
-TEST_CASE("stream guard heads compute pre, RMSNorm and the two rows",
+TEST_CASE("stream guard heads compute pre and RMSNorm then the two rows",
           "[guard][stream]") {
     constexpr std::uint32_t E = 6, I = 4;
     const float eps = 1e-3f;
