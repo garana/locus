@@ -1335,7 +1335,12 @@ guarding the default path.
   past rows are dequantized into scratch, so the attention math is the
   f32 path's. Checked by cosine similarity (Q8 above 0.999). F16 KV
   also runs on the GPU for GQA models. MLA already shrinks the KV
-  cache, so its quantized path is low priority (#63).
+  cache, so its quantized path is low priority (#63). The Qwen-Image
+  2.1 DiT keeps its prefix K and V in F16 (i#1897), widened a layer at
+  a time into scratch: 512 KiB a token in place of 1 MiB. One step's
+  output moves up to 3.4e-4 relative rms from F32; a decoded image
+  moves 3.8e-5 (text to image) and 1.1e-5 (an edit). A value out of
+  the F16 range stops the prefill.
 - More architectures and quant types: qwen2moe, qwen3moe, dbrx, glm-
   dsa, muse-spark, deepseek41, kolibri1; ternary TQ1_0 / TQ2_0 and
   the IQ family.

@@ -262,7 +262,9 @@ TEST_CASE("qwen image 21 transformer matches diffusers on 2 blocks",
     }
     const double rel = std::sqrt(err / norm);
     WARN("output error " << rel << " relative rms");
-    CHECK(rel <= 1e-4);
+    // The prefix keeps K and V in binary16 (i#1897), which rounds each
+    // value by up to 2^-11 relative; one step's raw output shows it.
+    CHECK(rel <= 1e-3);
     REQUIRE_THROWS_AS(dit.step(p, lat, kGh, kGw + 1, kT, op, out),
                       std::invalid_argument);
     REQUIRE_THROWS_AS(dit.prefill(text, kText + 1, op), std::invalid_argument);
@@ -315,7 +317,8 @@ TEST_CASE("qwen image 21 transformer with a condition image matches "
     }
     const double rel = std::sqrt(err / norm);
     WARN("output error " << rel << " relative rms");
-    CHECK(rel <= 1e-4);
+    // The binary16 prefix (i#1897): see the 2-block case.
+    CHECK(rel <= 1e-3);
     // A split run of pads is refused.
     pads[1] = kPad0 + 5;
     REQUIRE_THROWS_AS(dit.prefill_edit(text, kText, pads, cond,
