@@ -14,6 +14,7 @@
 
 #include "iq_grids.h"
 #include "locus/backend/cpu_ops.hpp"
+#include "locus/backend/mxfp4.hpp"
 
 namespace locus::backend {
 // matvec_neon_dotprod.cpp compiles this file again with the dot-product
@@ -469,10 +470,31 @@ inline int8x16_t q6_codes(uint8x16_t low, uint8x16_t high) {
                     vdupq_n_s8(32));
 }
 
+/** @returns The bytes of one block of a block-32 type with a Q8_0
+ *  activation (Q8_0, Q5_0, MXFP4; Q4_0 and IQ4_NL are 18). */
+inline std::size_t block32_bytes(gguf::TensorType type) {
+    switch (type) {
+        case gguf::TensorType::kQ8_0: return 34;
+        case gguf::TensorType::kQ5_0: return 22;
+        case gguf::TensorType::kMXFP4: return kMxfp4BlockBytes;
+        default: return 18;
+    }
+}
+
 /** One block-32 weight block as 2 x 16 int8 values (low, high
- *  halves) and its f16 scale. */
+ *  halves) and its scale (f16, or MXFP4's E8M0 byte). */
 inline float unpack_block32_neon(gguf::TensorType type, const std::byte* blk,
                                  int8x16_t& lo, int8x16_t& hi) {
+    if (type == gguf::TensorType::kMXFP4) {
+        // e, then 16 code bytes through the doubled E2M1 table, as
+        // scalar unpack_block32.
+        const uint8x16_t v =
+            vld1q_u8(reinterpret_cast<const std::uint8_t*>(blk + 1));
+        const int8x16_t tbl = vld1q_s8(kMxfp4Values);
+        lo = vqtbl1q_s8(tbl, vandq_u8(v, vdupq_n_u8(0x0f)));
+        hi = vqtbl1q_s8(tbl, vshrq_n_u8(v, 4));
+        return mxfp4_scale(static_cast<std::uint8_t>(blk[0]));
+    }
     const float d = half_to_float(load_u16(blk));
     const auto* q = reinterpret_cast<const std::uint8_t*>(blk + 2);
     if (type == gguf::TensorType::kQ8_0) {
@@ -1886,9 +1908,7 @@ void matvec_neon_q8k(const Mat& w, std::span<const float> x,
         d8.resize(nb);
         q8.resize(x.size());
         quantize_activation_q8_0_neon(x, d8.data(), q8.data());
-        const std::size_t bb = w.type == gguf::TensorType::kQ8_0   ? 34
-                               : w.type == gguf::TensorType::kQ5_0 ? 22
-                                                                   : 18;
+        const std::size_t bb = block32_bytes(w.type);
         for (std::uint32_t r = 0; r < w.rows; ++r) {
             out[r] = row_block32_q8_0_neon(w.type, w.data + r * nb * bb, bb,
                                            nb, d8.data(), q8.data());
@@ -2131,9 +2151,7 @@ void matvec_q8k_batch_pre_neon(const Mat& w, const QuantBatch& b,
         const std::size_t nb = cols / 32;
         const std::vector<float>& d8 = b.d;
         const std::vector<std::int8_t>& q8 = b.qs;
-        const std::size_t bb = w.type == gguf::TensorType::kQ8_0   ? 34
-                               : w.type == gguf::TensorType::kQ5_0 ? 22
-                                                                   : 18;
+        const std::size_t bb = block32_bytes(w.type);
         const std::uint32_t tile = q8_token_tile(cols);
         for (std::uint32_t t0 = 0; t0 < n; t0 += tile) {
             const std::uint32_t t1 = std::min(n, t0 + tile);

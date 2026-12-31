@@ -14,6 +14,7 @@
 #include "catch_amalgamated.hpp"
 #include "locus/backend/accelerate.hpp"
 #include "locus/backend/cpu_ops.hpp"
+#include "locus/backend/mxfp4.hpp"
 #include "locus/backend/registry.hpp"
 #include "locus/backend/repack.hpp"
 #include "locus/backend/variants.hpp"
@@ -740,6 +741,92 @@ TEST_CASE("IQ4_NL 32-elem matvec matches dequant_row and CUDA",
         for (std::uint32_t r = 0; r < rows; ++r) {
             REQUIRE(got[r] ==
                     Approx(mv[r]).epsilon(1e-4).margin(1e-4));
+        }
+    }
+}
+
+// MXFP4 (i#1901): the E8M0 scale at its edges, one block against the
+// OCP spec's own form (E2M1 value x 2^(e - 127)), so a swap of the
+// halved scale and the doubled table would show, and the matvec paths.
+TEST_CASE("MXFP4 scale decodes E8M0 as ggml", "[ops][mxfp4]") {
+    CHECK(mxfp4_scale(0) == std::ldexp(1.0f, -128));
+    CHECK(mxfp4_scale(1) == std::ldexp(1.0f, -127));
+    CHECK(mxfp4_scale(2) == std::ldexp(1.0f, -126));
+    CHECK(mxfp4_scale(127) == 0.5f);
+    CHECK(mxfp4_scale(128) == 1.0f);
+    CHECK(mxfp4_scale(254) == std::ldexp(1.0f, 126));
+    // The spec's NaN code: 2^127, as ggml (mxfp4.hpp).
+    CHECK(mxfp4_scale(255) == std::ldexp(1.0f, 127));
+}
+
+TEST_CASE("MXFP4 block decodes to the spec values", "[ops][mxfp4]") {
+    // E2M1 (sign, 2 exponent bits, 1 mantissa bit) as the spec lists.
+    constexpr float kE2M1[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,
+                                 4.0f,  6.0f,  -0.0f, -0.5f, -1.0f, -1.5f,
+                                 -2.0f, -3.0f, -4.0f, -6.0f};
+    for (const int e : {0, 1, 100, 127, 128, 131, 200}) {
+        INFO("e " << e);
+        // Weight i has code i % 16, weight i + 16 code 15 - i % 16, so
+        // both nibbles take all 16 codes.
+        std::vector<std::byte> blk(kMxfp4BlockBytes);
+        blk[0] = static_cast<std::byte>(e);
+        for (int i = 0; i < 16; ++i) {
+            blk[1 + i] = static_cast<std::byte>(i | ((15 - i) << 4));
+        }
+        const Mat m{TensorType::kMXFP4, blk.data(), 1, 32};
+        REQUIRE(mat_row_bytes(m) == kMxfp4BlockBytes);
+        std::vector<float> dq(32);
+        dequant_row(m, 0, dq);
+        for (int i = 0; i < 16; ++i) {
+            REQUIRE(dq[i] == std::ldexp(kE2M1[i], e - 127));
+            REQUIRE(dq[i + 16] == std::ldexp(kE2M1[15 - i], e - 127));
+        }
+    }
+}
+
+TEST_CASE("MXFP4 matvec matches dequant_row q8 and CUDA", "[ops][mxfp4]") {
+    constexpr std::uint32_t rows = 5, nblk = 9, cols = nblk * 32;
+    std::mt19937 rng(39);
+    std::uniform_int_distribution<int> byte_d(0, 255);
+    std::uniform_int_distribution<int> e_d(118, 130);
+    std::uniform_real_distribution<float> xd(-1.0f, 1.0f);
+    std::vector<float> x(cols);
+    for (auto& v : x) {
+        v = xd(rng);
+    }
+    std::vector<std::byte> w(std::size_t{rows} * nblk * kMxfp4BlockBytes);
+    for (auto& b : w) {
+        b = static_cast<std::byte>(byte_d(rng));
+    }
+    for (std::uint32_t i = 0; i < rows * nblk; ++i) {
+        w[i * kMxfp4BlockBytes] = static_cast<std::byte>(e_d(rng));
+    }
+    const Mat m{TensorType::kMXFP4, w.data(), rows, cols};
+    REQUIRE(is_q8_0_act_type(TensorType::kMXFP4));
+    std::vector<float> mv(rows), q8(rows), dq(cols);
+    matvec(m, x, mv);
+    matvec_q8k(m, x, q8);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        dequant_row(m, r, dq);
+        float ref = 0.0f, mag = 0.0f;
+        for (std::uint32_t i = 0; i < cols; ++i) {
+            ref += dq[i] * x[i];
+            mag += std::fabs(dq[i] * x[i]);
+        }
+        INFO("row " << r);
+        REQUIRE(mv[r] == Approx(ref).margin(1e-4 * mag));
+        // The Q8_0 activation rounds x to 8 bits: about 1 / 254 of the
+        // row's absolute products.
+        REQUIRE(q8[r] == Approx(ref).margin(mag / 100.0f));
+    }
+    if (cuda_backend_usable()) {
+        // No CUDA kernel: the weight has no device size, so the host
+        // path runs (never MXFP4 bytes read as floats, i#1902).
+        cuda_pool_reset();
+        std::vector<float> got(rows);
+        matvec_cuda(m, x, got);
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            REQUIRE(got[r] == Approx(mv[r]).epsilon(1e-4).margin(1e-4));
         }
     }
 }

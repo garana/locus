@@ -151,6 +151,7 @@ inline void print_quants() {
         {T::kIQ4_XS, "IQ4_XS", "iq"},
         {T::kTQ1_0, "TQ1_0", "ternary/BitNet"},
         {T::kTQ2_0, "TQ2_0", "ternary/BitNet"},
+        {T::kMXFP4, "MXFP4", "microscaling fp4"},
     };
     std::printf("quantization types (loadable weight formats):\n");
     for (const Q& q : kQuants) {

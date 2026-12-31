@@ -26,6 +26,7 @@
 
 #include "iq_grids.h"
 #include "locus/backend/cpu_ops.hpp"
+#include "locus/backend/mxfp4.hpp"
 
 #if defined(__clang__)
 #pragma clang attribute push( \

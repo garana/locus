@@ -138,6 +138,9 @@ enum class TensorType : std::uint32_t {
     kTQ1_0 = 34,
     /** Ternary, 2 bits per weight; 2.0625 bpw. */
     kTQ2_0 = 35,
+    /** MXFP4: 32 E2M1 codes and one E8M0 scale (backend/mxfp4.hpp);
+     *  4.25 bpw. */
+    kMXFP4 = 39,
 };
 
 /**

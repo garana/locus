@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "iq_grids.h"
+#include "locus/backend/mxfp4.hpp"
 
 #if defined(__clang__)
 #pragma clang attribute push(__attribute__((target("avx2,fma,f16c"))), \
@@ -248,6 +249,29 @@ struct DecIQ4NL {
     }
 };
 
+/** MXFP4 (17 B blocks, mxfp4.hpp): the codes at blk + 1 through the
+ *  doubled E2M1 table, as scalar unpack_block32; the scale is the E8M0
+ *  byte at blk (kE8M0), not an f16. */
+struct DecMXFP4 {
+    static constexpr std::size_t kBlk = kMxfp4BlockBytes;
+    static constexpr int kOff = 0;
+    static constexpr bool kE8M0 = true;
+    __m256i operator()(const std::byte* blk) const {
+        const __m128i b =
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 1));
+        const __m256i nib =
+            _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(b, 4), b),
+                             _mm256_set1_epi8(0x0f));
+        const __m128i t = _mm_loadu_si128(
+            reinterpret_cast<const __m128i*>(kMxfp4Values));
+        return _mm256_shuffle_epi8(_mm256_set_m128i(t, t), nib);
+    }
+};
+
+/** Whether Dec's scale is an E8M0 byte (MXFP4) rather than an f16. */
+template <class Dec>
+constexpr bool kE8M0Scale = requires { Dec::kE8M0; };
+
 /** Q5_0 (22 B blocks): nibble k as Q4_0's, bit k of the 32-bit qh as
  *  its fifth bit, unsigned; the weight is q - 16. */
 struct DecQ5_0 {
@@ -336,16 +360,25 @@ void pack_group32(const Mat& w, std::uint32_t r0, const Dec& dec,
     }
     for (std::size_t b = 0; b < nb; ++b) {
         __m256i u[8];
+        alignas(32) float e[8];
         alignas(16) std::uint16_t h[8];
         for (int l = 0; l < 8; ++l) {
             const std::byte* blk = row[l] + b * Dec::kBlk;
             u[l] = dec(blk);
-            h[l] = load_u16(blk);
+            if constexpr (kE8M0Scale<Dec>) {
+                e[l] = mxfp4_scale(static_cast<std::uint8_t>(blk[0]));
+            } else {
+                h[l] = load_u16(blk);
+            }
         }
         transpose8x32(u, g[b].w);
-        // F16C: exact, as f16_to_f32.
-        g[b].d = _mm256_cvtph_ps(
-            _mm_load_si128(reinterpret_cast<const __m128i*>(h)));
+        if constexpr (kE8M0Scale<Dec>) {
+            g[b].d = _mm256_load_ps(e);
+        } else {
+            // F16C: exact, as f16_to_f32.
+            g[b].d = _mm256_cvtph_ps(
+                _mm_load_si128(reinterpret_cast<const __m128i*>(h)));
+        }
     }
 }
 
@@ -439,7 +472,8 @@ bool block32_type(const Mat& w) {
     using T = gguf::TensorType;
     return w.cols % 32 == 0 &&
            (w.type == T::kQ8_0 || w.type == T::kQ4_0 ||
-            w.type == T::kIQ4_NL || w.type == T::kQ5_0);
+            w.type == T::kIQ4_NL || w.type == T::kQ5_0 ||
+            w.type == T::kMXFP4);
 }
 
 /** Calls f with w's block-32 decoder. */
@@ -452,6 +486,8 @@ void with_dec(const Mat& w, const F& f) {
         f(DecQ5_0{});
     } else if (w.type == T::kIQ4_NL) {
         f(DecIQ4NL{});
+    } else if (w.type == T::kMXFP4) {
+        f(DecMXFP4{});
     } else {
         f(DecQ4_0{});
     }
@@ -1962,8 +1998,17 @@ void matvec_avx2_q8k(const Mat& w, std::span<const float> x,
 }
 
 bool q8k_batch_size_avx2(const Mat& w, std::uint32_t n, QuantBatch& b) {
+    if (block32_type(w)) {
+        // Q8_0 activations per token, as the sse4 block-32 layout; sized
+        // here, as sse4 has no MXFP4 path.
+        b.n = n;
+        b.d.resize(std::size_t{w.cols} / 32 * n);
+        b.qs.resize(std::size_t{w.cols} * n);
+        b.bsums.clear();
+        b.q6off.clear();
+        return true;
+    }
     if (!k_type(w)) {
-        // Block-32 types read the sse4 layout as it is.
         return sse4k::q8k_batch_size_sse4(w, n, b);
     }
     const std::size_t nb = w.cols / 256;
@@ -1978,6 +2023,15 @@ bool q8k_batch_size_avx2(const Mat& w, std::uint32_t n, QuantBatch& b) {
 void q8k_batch_quantize_avx2(const Mat& w, std::span<const float> x_batch,
                              std::uint32_t t0, std::uint32_t t1,
                              QuantBatch& b) {
+    if (block32_type(w)) {
+        const std::size_t nb = w.cols / 32;
+        for (std::uint32_t t = t0; t < t1; ++t) {
+            quantize_activation_q8_0(x_batch.subspan(t * w.cols, w.cols),
+                                     b.d.data() + t * nb,
+                                     b.qs.data() + t * w.cols);
+        }
+        return;
+    }
     if (!k_type(w)) {
         sse4k::q8k_batch_quantize_sse4(w, x_batch, t0, t1, b);
         return;
@@ -2035,7 +2089,19 @@ void matvec_batch_avx2_q8k(const Mat& w, std::span<const float> x_batch,
         return;
     }
     thread_local QuantBatch b;
-    q8k_batch_size_avx2(w, n, b);
+    if (!q8k_batch_size_avx2(w, n, b)) {
+        // Not sized: n per-token calls, scattered row-major, so b is
+        // never read in a layout another type left in it.
+        thread_local std::vector<float> tmp;
+        tmp.resize(w.rows);
+        for (std::uint32_t t = 0; t < n; ++t) {
+            matvec_avx2_q8k(w, x_batch.subspan(t * w.cols, w.cols), tmp);
+            for (std::uint32_t r = 0; r < w.rows; ++r) {
+                out_batch[std::size_t{r} * n + t] = tmp[r];
+            }
+        }
+        return;
+    }
     q8k_batch_quantize_avx2(w, x_batch, 0, n, b);
     matvec_q8k_batch_pre_avx2(w, b, out_batch, n);
 }

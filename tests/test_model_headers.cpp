@@ -61,6 +61,7 @@ TEST_CASE("tensor type names match ggml's", "[model_headers]") {
     CHECK(locus::gguf::tensor_type_name(TensorType::kQ4_K) == "q4_k");
     CHECK(locus::gguf::tensor_type_name(TensorType::kIQ2_XXS) == "iq2_xxs");
     CHECK(locus::gguf::tensor_type_name(TensorType::kTQ2_0) == "tq2_0");
+    CHECK(locus::gguf::tensor_type_name(TensorType::kMXFP4) == "mxfp4");
     CHECK(locus::gguf::tensor_type_name(static_cast<TensorType>(99)) ==
           "unknown");
 }
