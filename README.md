@@ -385,6 +385,18 @@ of these hold:
 `--capabilities` lists the architectures, backends, weight formats and
 tokenizers of the build.
 
+Inspect a model: `locus-gguf` reads any GGUF that locus loads (no
+conversion first):
+
+    locus-gguf model.gguf info           # metadata, then the tensor count
+    locus-gguf model.gguf mermaid        # layer structure, Mermaid flowchart
+    locus-gguf model.gguf tensor NAME    # shape, type, byte size, first byte
+    locus-gguf model.gguf tokens "TEXT"  # the token ids of a text
+
+`mermaid` prints the architecture, layer count, parameters and size,
+then one node per tensor (shape, type, size) and one block for all
+layers; paste it in a ` ```mermaid ` block on GitHub to draw it.
+
 Network:
 
 - The server listens on 127.0.0.1; `--host ADDR` picks an address and
