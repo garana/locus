@@ -104,7 +104,8 @@ small, vendored dependency set.
   the same character or scene in a new picture, or HiDream-O1-Image on
   one to eight reference images (its Qwen3-VL vision tower reads them;
   their patches join the target's), or Qwen-Image 2.1 on one to ten
-  (its text encoder reads them; their latents join its prefix), or
+  (its text encoder reads them; their latents join its prefix, whose
+  keys and values stay in F16), or
   FLUX.2 klein or dev on one to ten (their VAE latents join the image
   tokens), or Ideogram 4.6 dev on one to ten (their VAE latents join
   its sequence; snapback then restores the pixels the edit did not

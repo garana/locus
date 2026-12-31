@@ -238,10 +238,21 @@ TEST_CASE("qwen image 21 transformer matches diffusers on 2 blocks",
     auto p = dit.prefill(text, kText, op);
     REQUIRE(p.n == kText);
     REQUIRE(p.next == kText);
-    std::vector<float> out(n_img * 64), again(out.size());
+    // The prefix keeps binary16 prefix rows only (i#1897).
+    REQUIRE(p.k.size() == 2);
+    CHECK(p.k[1].size() == std::size_t{kText} * ctx);
+    std::vector<float> out(n_img * 64), again(out.size()), other(out.size());
     dit.step(p, lat, kGh, kGw, kT, op, out);
+    // Another target between two equal ones: the step's scratch keeps
+    // no earlier target's rows, and both layers read their own prefix
+    // rows through it.
+    auto lat2 = lat;
+    for (float& v : lat2) v = -v;
+    dit.step(p, lat2, kGh, kGw, kT, op, other);
+    CHECK(other != out);
     dit.step(p, lat, kGh, kGw, kT, op, again);
     CHECK(again == out);
+    CHECK(p.k[1].size() == std::size_t{kText} * ctx);
 
     double err = 0.0, norm = 0.0;
     for (std::size_t i = 0; i < out.size(); ++i) {

@@ -104,7 +104,7 @@ std::vector<float> QwenImage21Pipeline::generate_from(
 }
 
 std::vector<float> QwenImage21Pipeline::denoise(
-    QwenImage21Dit::Prefix& prefix, std::span<const float> noise,
+    const QwenImage21Dit::Prefix& prefix, std::span<const float> noise,
     const Request& r, const backend::Ops& op, const backend::Ops& vae_op,
     const std::function<bool()>& alive, Timing* timing) const {
     const std::uint32_t gh = r.height / 16, gw = r.width / 16, n = gh * gw;

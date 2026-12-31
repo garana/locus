@@ -158,7 +158,7 @@ class QwenImage21Pipeline {
     /** The loop (on op) and the decode (on vae_op) from a filled prefix;
      *  adds the steps' time to timing->denoise and the VAE's to
      *  timing->decode. */
-    std::vector<float> denoise(QwenImage21Dit::Prefix& prefix,
+    std::vector<float> denoise(const QwenImage21Dit::Prefix& prefix,
                                std::span<const float> noise,
                                const Request& r, const backend::Ops& op,
                                const backend::Ops& vae_op,
