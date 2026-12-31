@@ -167,6 +167,76 @@ TEST_CASE("bpe from_gguf loads an unknown pre name", "[tok]") {
     REQUIRE(tok.encode("a\n\nb", false) == std::vector<TokenId>{0, 3, 1});
 }
 
+// i#1927: llama.cpp's ignore_merges takes a piece that is a whole token
+// in the vocab as that token, with no merges. "abc" is a token here, but
+// the merges reach only "ab".
+TEST_CASE("bpe ignore_merges takes a whole normal token", "[tok]") {
+    // "été" after the byte map: Ã © t Ã ©.
+    const std::string ete = "\xC3\x83\xC2\xA9t\xC3\x83\xC2\xA9";
+    const auto make = [&](std::string_view pre, std::int32_t abc_type) {
+        BpeTokenizer::Config cfg;
+        cfg.tokens = {"a", "b", "c", "ab", "abc",
+                      "\xC3\x83", "\xC2\xA9", "t", ete};
+        cfg.types = {1, 1, 1, 1, abc_type, 1, 1, 1, 1};
+        cfg.merges = {"a b"};
+        cfg.pre = pre;
+        return BpeTokenizer(cfg);
+    };
+    for (const char* pre : {"llama3", "falcon3", "glm4", "minicpm5"}) {
+        INFO(pre);
+        const auto tok = make(pre, 1);
+        REQUIRE(tok.encode("abc", false) == std::vector<TokenId>{4});
+        REQUIRE(tok.encode("\xC3\xA9t\xC3\xA9", false) ==
+                std::vector<TokenId>{8});
+    }
+    for (const char* pre : {"gpt-2", "qwen2", "kimi-k2"}) {
+        INFO(pre);
+        const auto tok = make(pre, 1);
+        REQUIRE(tok.encode("abc", false) == std::vector<TokenId>{3, 2});
+        REQUIRE(tok.encode("\xC3\xA9t\xC3\xA9", false) ==
+                std::vector<TokenId>{5, 6, 7, 5, 6});
+    }
+    // A control or user-defined token is never taken: literal "abc"
+    // stays text.
+    const locus::tok::TextRange all{0, 3};
+    for (std::int32_t type : {3, 4}) {
+        INFO(type);
+        const auto tok = make("llama3", type);
+        REQUIRE(tok.encode_literal("abc", false, {&all, 1}, true) ==
+                std::vector<TokenId>{3, 2});
+    }
+}
+
+// i#1927: with no add_bos_token key, llama.cpp adds BOS by pre name; the
+// key, when present, wins.
+TEST_CASE("bpe from_gguf add_bos default follows the pre name", "[tok]") {
+    const auto load = [](std::string_view pre, int add_bos) {
+        const std::vector<std::string_view> toks = {"<s>", "a"};
+        const std::vector<std::string_view> merges = {"a a"};
+        GgufBuilder b;
+        b.header(0, add_bos < 0 ? 4 : 5)
+            .kv_string("tokenizer.ggml.model", "gpt2")
+            .kv_str_array("tokenizer.ggml.tokens", toks)
+            .kv_str_array("tokenizer.ggml.merges", merges)
+            .kv_string("tokenizer.ggml.pre", pre);
+        if (add_bos >= 0) {
+            b.kv_bool("tokenizer.ggml.add_bos_token", add_bos != 0);
+        }
+        auto g = locus::gguf::GgufFile::parse(b.bytes());
+        return BpeTokenizer::from_gguf(g).encode("a", true);
+    };
+    for (const char* pre : {"llama3", "falcon3", "lfm2", "chameleon"}) {
+        INFO(pre);
+        REQUIRE(load(pre, -1) == std::vector<TokenId>{0, 1});
+    }
+    for (const char* pre : {"gpt-2", "qwen2", "minicpm5", "glm4"}) {
+        INFO(pre);
+        REQUIRE(load(pre, -1) == std::vector<TokenId>{1});
+    }
+    REQUIRE(load("falcon3", 0) == std::vector<TokenId>{1});
+    REQUIRE(load("gpt-2", 1) == std::vector<TokenId>{0, 1});
+}
+
 TEST_CASE("bpe from_gguf rejects a non-string token entry", "[tok]") {
     // #59-C: token array elements must be strings; a non-string
     // element (crafted GGUF) is rejected, not silently coerced to "".

@@ -253,6 +253,23 @@ constexpr std::array<std::string_view, 21> kGpt2Names = {
     "trillion",    "granite-docling",        "jina-v1-en",
     "jina-v2-code", "roberta-bpe"};
 
+// The pre names for which llama.cpp sets ignore_merges: a piece that is
+// a whole token in the vocab becomes that token, with no merges. Some
+// of these names do not have their own split in locus yet.
+constexpr std::array<std::string_view, 19> kIgnoreMergesNames = {
+    "llama3",     "llama-v3",    "llama-bpe",   "falcon3",
+    "falcon-h1",  "midm-2.0",    "jina-v5-nano", "lfm2",
+    "minicpm5",   "glm4",        "glm5",        "tekken",
+    "pixtral",    "tekken-num3", "youtu",       "qwen4",
+    "inkling2",   "granite-embed-multi-97m",    "nemotron-3.5-embed"};
+// The pre names for which llama.cpp adds BOS when the GGUF has no
+// tokenizer.ggml.add_bos_token key.
+constexpr std::array<std::string_view, 13> kAddBosNames = {
+    "llama3",    "llama-v3",     "llama-bpe", "falcon3",
+    "falcon-h1", "midm-2.0",     "jina-v5-nano", "lfm2",
+    "tekken",    "pixtral",      "tekken-num3", "chameleon",
+    "nemotron-3.5-embed"};
+
 template <std::size_t N>
 bool has_name(const std::array<std::string_view, N>& names,
               std::string_view pre) {
@@ -471,7 +488,9 @@ std::vector<Chunk> pretokenize(std::string_view text,
 
 }  // namespace
 
-BpeTokenizer::BpeTokenizer(Config config) : cfg_(std::move(config)) {
+BpeTokenizer::BpeTokenizer(Config config)
+    : cfg_(std::move(config)),
+      ignore_merges_(has_name(kIgnoreMergesNames, cfg_.pre)) {
     const std::size_t n = cfg_.tokens.size();
     if (n == 0) {
         throw std::invalid_argument("empty vocabulary");
@@ -579,13 +598,10 @@ BpeTokenizer BpeTokenizer::from_gguf(const gguf::GgufFile& g) {
     };
     cfg.bos = id_of("tokenizer.ggml.bos_token_id", 0);
     cfg.eos = id_of("tokenizer.ggml.eos_token_id", 0);
-    // When the key is absent, llama.cpp defaults add_bos by
-    // pretokenizer family: the llama3 family prepends BOS, the
-    // rest of the BPE world (deepseek, gpt2, ...) does not.
-    const bool bos_default =
-        cfg.pre == "llama-bpe" || cfg.pre == "llama3";
+    // When the key is absent, llama.cpp defaults add_bos by pre name
+    // (kAddBosNames); the key, when present, wins.
     cfg.add_bos = g.get_bool("tokenizer.ggml.add_bos_token")
-                      .value_or(bos_default);
+                      .value_or(has_name(kAddBosNames, cfg.pre));
     return BpeTokenizer(std::move(cfg));
 }
 
@@ -612,6 +628,18 @@ void BpeTokenizer::bpe_word(std::string_view word,
     }
     if (syms.empty()) {
         return;
+    }
+    // ignore_merges (llama.cpp): a piece that is a whole token becomes
+    // that token. A control or user-defined token is never taken here,
+    // so literal text cannot become a special token.
+    if (ignore_merges_) {
+        const auto it = token_to_id_.find(text);
+        if (it != token_to_id_.end() &&
+            type_of(it->second) != TokenType::kControl &&
+            type_of(it->second) != TokenType::kUserDefined) {
+            out.push_back(it->second);
+            return;
+        }
     }
     syms.back().next = -1;
     const auto piece = [&](const Sym& s) {
