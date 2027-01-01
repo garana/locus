@@ -61,10 +61,13 @@ std::string byte_map(std::string_view raw) {
  * merge joins each two neighbour pieces, so two pieces that the split
  * keeps in one come out as one token. A piece must not repeat its first
  * two bytes later on ("    ", two Katakana chars): the first merge then
- * applies twice, and the chain breaks.
+ * applies twice, and the chain breaks, unless `extra` adds the merge
+ * that joins the two halves ({"IMG", "IMG"}, in raw text).
  */
-std::vector<std::string> split_pieces(const char* pre, std::string_view text,
-                                      const std::vector<std::string>& want) {
+std::vector<std::string> split_pieces(
+    const char* pre, std::string_view text,
+    const std::vector<std::string>& want,
+    const std::vector<std::pair<std::string, std::string>>& extra = {}) {
     BpeTokenizer::Config cfg;
     for (unsigned b = 0; b < 256; ++b) {
         cfg.tokens.push_back(byte_map(std::string(1, static_cast<char>(b))));
@@ -83,6 +86,9 @@ std::vector<std::string> split_pieces(const char* pre, std::string_view text,
         const std::string b = byte_map(want[k + 1]);
         cfg.merges.push_back(a + " " + b);
         cfg.tokens.push_back(a + b);
+    }
+    for (const auto& [l, r] : extra) {
+        cfg.merges.push_back(byte_map(l) + " " + byte_map(r));
     }
     cfg.pre = pre;
     const BpeTokenizer tok(std::move(cfg));
@@ -814,6 +820,53 @@ TEST_CASE("bpe pretokenizers: classes from llama.cpp's table", "[tok]") {
     // prefix of the letter run.
     same("llama3", "a" + ogham + ogham + "b", {"a", ogham, ogham + "b"});
     same("gpt-4o", "a" + ogham + "b", {"a", ogham + "b"});
+}
+
+TEST_CASE("bpe pretokenizers: the regex pass lists", "[tok]") {
+    // i#1934: pre names that llama.cpp splits with a list of passes,
+    // each on the pieces of the one before.
+    using S = std::vector<std::string>;
+    using M = std::vector<std::pair<std::string, std::string>>;
+    const auto same = [](const char* pre, std::string_view text,
+                         const S& want, const M& extra = {}) {
+        INFO(pre << " " << text);
+        CHECK(split_pieces(pre, text, want, extra) == want);
+    };
+    const std::string han = "\xE4\xB8\xAD\xE6\x96\x87";  // U+4E2D U+6587
+    // deepseek-coder: [\r\n], \s?\p{L}+, \s?\p{P}+, the CJK run,
+    // \p{N}. The Han run is a letter run first, then cut from "ab".
+    same("deepseek-coder", "a\nb", {"a", "\n", "b"});
+    same("deepseek-coder", "a, b", {"a", ",", " b"});
+    same("deepseek-coder", "x 12", {"x", " ", "1", "2"});
+    same("deepseek-coder", han + "ab", {han, "ab"});
+    // spark2_5: no newline tail after punctuation, and one [\r\n].
+    // The last \p{N} pass cuts the num3 pieces again.
+    same("spark2_5", "abc1234", {"abc", "1", "2", "3", "4"});
+    same("spark2_5", "a.\nb", {"a", ".", "\n", "b"});
+    same("spark2_5", " \n\nx", {" \n", "\n", "x"});
+    same("deepseek-v3", "a.\nb", {"a", ".\n", "b"});
+    // laguna: a newline run joins the text after it, then qwen2; qwen2
+    // alone gives "x", ".\n", "y".
+    same("laguna", "x.\ny", {"x", ".", "\n", "y"});
+    same("laguna", "a\r\n\r\nb c", {"a", "\r\n\r\n", "b", " c"},
+         {{"\r\n", "\r\n"}});
+    // poro group: <space>?[^\s<stop>]+; viking then \p{N}.
+    same("poro-chat", "Hello, world!", {"Hello", ",", " world", "!"});
+    same("bloom", "a  b", {"a", " ", " b"});
+    same("gpt3-finnish", "x\xE2\x80\xA6y(z)",
+         {"x", "\xE2\x80\xA6", "y", "(", "z", ")"});
+    same("poro-chat", "12 34", {"12", " 34"});
+    same("viking", "12 34", {"1", "2", " ", "3", "4"});
+    // chameleon: later passes also cut a sentinel piece, as in
+    // llama.cpp (the special-token split takes real sentinels first).
+    same("chameleon", "<sentinel:12>",
+         {"<", "sentinel", ":", "1", "2", ">"});
+    same("chameleon", "xIMGIMGABZ", {"x", "IMGIMGABZ"},
+         {{"IMG", "IMG"}});
+    same("chameleon", "a    b", {"a", "    ", "b"}, {{"  ", "  "}});
+    same("chameleon", "a   b", {"a", "  ", " b"});
+    same("chameleon", "a,b", {"a", ",", "b"});
+    same("chameleon", "x1y", {"x", "1", "y"});
 }
 
 // i#1930: ids from llama-tokenize (--no-bos) on a vocab-only GGUF made
