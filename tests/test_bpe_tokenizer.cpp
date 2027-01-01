@@ -337,7 +337,8 @@ TEST_CASE("bpe pretokenizers: qwen2 is llama3 with single digits",
     // i#1923: the other pre names that llama.cpp gives these regexes.
     for (const char* pre : {"deepseek-r1-qwen", "kormo", "f2llmv2", "megrez",
                             "stablelm2", "hunyuan", "solar-open", "grok-2",
-                            "bailingmoe", "bailingmoe2", "llada-moe"}) {
+                            "bailingmoe", "bailingmoe2", "llada-moe",
+                            "domyn-edge"}) {
         INFO(pre);
         REQUIRE(tok_for(pre).encode(".a12", false) == V{4, 2, 3});
     }
@@ -373,10 +374,15 @@ TEST_CASE("bpe pretokenizers: gpt-4o splits case runs and keeps "
     REQUIRE(tok_for("gpt-4o").encode("t's", false) == V{9, 7});
     REQUIRE(tok_for("llama3").encode("t's", false) == V{5, 6, 7});
     // i#1923: llama.cpp gives these names the GPT4O regex.
-    for (const char* pre : {"llama4", "kanana2", "talkie", "minimax-m2"}) {
+    for (const char* pre : {"llama4", "kanana2", "talkie", "minimax-m2",
+                            "inkling2", "granite-embed-multi-97m"}) {
         INFO(pre);
         REQUIRE(tok_for(pre).encode("foBar", false) == V{0, 1, 2, 3, 4});
         REQUIRE(tok_for(pre).encode("t's", false) == V{9, 7});
+        // i#1931: a combining mark (U+0301) after a capital stays in the
+        // case run, as GRANITE_EMB_MULTI's [\p{L}\p{M}] has it.
+        const std::vector<std::string> mark = {"E\xCC\x81t", " a"};
+        CHECK(split_pieces(pre, "E\xCC\x81t a", mark) == mark);
     }
 }
 
