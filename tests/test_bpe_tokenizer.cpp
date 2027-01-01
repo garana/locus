@@ -975,6 +975,12 @@ TEST_CASE("bpe pretokenizers: jais-2 zonos3 exaone-moe and raon", "[tok]") {
     same("exaone-moe", "a1b", {"a", "1", "b"});
     same("exaone-moe", "a.\n\nb", {"a", ".\n", "\n", "b"});
     same("exaone-moe", "e\xCC\x81", {"\xC3\xA9"});
+    // A bad byte is U+FFFD (i#1945) before NFC and the split.
+    const std::string rep = "\xEF\xBF\xBD";  // U+FFFD
+    const M rep2 = {{rep, rep}};
+    same("exaone-moe", "e\xCC\x81\xD9", {"\xC3\xA9", rep});
+    same("exaone-moe", "a\x80" "b", {"a", rep + "b"});
+    same("exaone-moe", "a\xE6\xBC", {"a", rep + rep}, rep2);
     // raon: CJK runs apart from other letters, digits in threes from
     // the right, NFC (Hangul jamo compose to a syllable).
     const std::string han = "\xE6\xBC\xA2\xE5\xAD\x97";  // U+6F22 U+5B57
@@ -985,6 +991,9 @@ TEST_CASE("bpe pretokenizers: jais-2 zonos3 exaone-moe and raon", "[tok]") {
     same("raon", "a, b", {"a", ",", " b"});
     same("raon", "e\xCC\x81x", {"\xC3\xA9x"});
     same("raon", "\xE1\x84\x80\xE1\x85\xA1", {"\xEA\xB0\x80"});
+    same("raon", "e\xCC\x81\xD9", {"\xC3\xA9", rep});
+    same("raon", "a\x80" "b", {"a", rep, "b"});
+    same("raon", "a\xE6\xBC", {"a", rep + rep}, rep2);
 }
 
 TEST_CASE("bpe pretokenizers: afmoe and superbpe digit groups", "[tok]") {

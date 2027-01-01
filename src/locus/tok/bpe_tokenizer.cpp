@@ -534,8 +534,9 @@ std::size_t space_end(const std::vector<std::uint32_t>& cps, std::size_t i,
 
 std::vector<Chunk> pretokenize(std::string_view text, const std::string& pre);
 
-// i#1934: pre names that llama.cpp splits with a list of regex passes,
-// each on the pieces of the one before (pretokenize_passes).
+// i#1934: pre names that llama.cpp splits with one regex or a list of
+// regex passes, each on the pieces of the one before
+// (pretokenize_passes).
 constexpr std::array<std::string_view, 13> kPassNames = {
     "deepseek-coder", "spark2_5",     "laguna",    "poro-chat",
     "bloom",          "gpt3-finnish", "viking",    "chameleon",
