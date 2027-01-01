@@ -786,6 +786,36 @@ TEST_CASE("bpe pretokenizers: the default and falcon passes", "[tok]") {
     CHECK(load("default") == V{0, 1, 2, 3, 4});
 }
 
+TEST_CASE("bpe pretokenizers: classes from llama.cpp's table", "[tok]") {
+    // i#1938: \p{L}, \p{N} and \s come from llama.cpp's table. A letter
+    // or digit added in Unicode 16 or 17 is undefined there (so it acts
+    // as punctuation), and U+1680 (Ogham space mark) is a space.
+    using S = std::vector<std::string>;
+    const auto same = [](const char* pre, std::string_view text,
+                         const S& want) {
+        INFO(pre << " " << text);
+        CHECK(split_pieces(pre, text, want) == want);
+    };
+    const std::string l16 = "\xE0\xB1\x9C";        // U+0C5C, a letter
+    const std::string d16 = "\xF0\x9C\xB3\xB0";    // U+1CCF0, a digit
+    const std::string d16b = "\xF0\x96\xB5\xB0";   // U+16D70, a digit
+    const std::string ogham = "\xE1\x9A\x80";      // U+1680
+    // The letter is a prefix char on llama3 and a punct run on gpt-2.
+    same("llama3", "a" + l16 + "b", {"a", l16 + "b"});
+    same("gpt-2", "a" + l16 + "b", {"a", l16, "b"});
+    // The digit does not join an ASCII digit run.
+    same("llama3", "1" + d16, {"1", d16});
+    same("minicpm5", "1" + d16, {"1", d16});
+    // refact cuts each digit; two undefined chars are one punct run.
+    same("refact", "a" + d16 + d16b, {"a", d16 + d16b});
+    // deepseek-llm's \p{N} pass cuts each digit; here none is cut.
+    same("deepseek-llm", d16 + d16b, {d16 + d16b});
+    // U+1680 is a space: \s+(?!\S) takes the first, the second is the
+    // prefix of the letter run.
+    same("llama3", "a" + ogham + ogham + "b", {"a", ogham, ogham + "b"});
+    same("gpt-4o", "a" + ogham + "b", {"a", ogham + "b"});
+}
+
 // i#1930: ids from llama-tokenize (--no-bos) on a vocab-only GGUF made
 // from DeepSeek-V4.1-Flash's tokenizer keys (pre joyai-llm).
 TEST_CASE("deepseek3 pre-tokenizer matches llama.cpp on JoyAI",
