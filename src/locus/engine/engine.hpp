@@ -211,6 +211,9 @@ class Engine {
          * crash). Raise it to retain unconsumed results longer at the
          * cost of memory. */
         std::uint32_t max_retained_terminal = 1024;
+        /** A second token that ends a request, as EOS does; -1: none
+         *  (a gpt-oss guard stops at <|call|> as at <|return|>). */
+        tok::TokenId stop = -1;
     };
 
     /**

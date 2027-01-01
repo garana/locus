@@ -473,6 +473,11 @@ sees it; a flagged request gets a 400 (docs/CLIENTS.md):
     or 3.3 (Apache-2.0, ungated; the prompt form follows the GGUF's
     chat template); R is `harm` (default), `social_bias`, `jailbreak`,
     `profanity`, `sexual_content`, `unethical_behavior` or `violence`;
+  - `kind=gpt-oss-safeguard,model=P,policy=FILE[,reasoning=low]` for
+    gpt-oss-safeguard (Apache-2.0): it judges the conversation by the
+    policy in FILE, which also states the output ("0" or "1", or JSON
+    with `violation`); a violation rejects; `reasoning=` is low (the
+    default), medium or high;
   - `kind=prompt-guard,model=P,labels=INJECTION@0.9[,threshold=T]` for
     a DeBERTa classifier such as Prompt Guard (from
     `scripts/text/convert-deberta.py`; its labels from the model, each
@@ -487,9 +492,9 @@ sees it; a flagged request gets a 400 (docs/CLIENTS.md):
     (the safe stand-in for a SetFit head, which is a pickle).
 - `max_windows=` raises a classifier's window cap (64).
 - They run in order and any one can reject. Guards run on the chat
-  model's worker, between its steps; each llama-guard, qwen3-guard or
-  granite-guardian guard holds its own KV pool (`--ctx`, else 4096
-  positions).
+  model's worker, between its steps; each generating guard
+  (llama-guard, qwen3-guard, granite-guardian, gpt-oss-safeguard)
+  holds its own KV pool (`--ctx`, else 4096 positions).
 
 Qwen3Guard-Stream (from `scripts/text/convert-qwen3guard-stream.py`)
 judges a prompt and then each reply token as it streams

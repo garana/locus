@@ -1157,6 +1157,21 @@ guarding the default path.
   the generating guards refuse it as a chat model. The category is
   reported only when the risk is not Safe, as the model card reads
   it. The server does not use it yet.
+- gpt-oss-safeguard (`kind=gpt-oss-safeguard`, i#1901): the same
+  generating guard, on the gpt-oss arch, with the harmony template and
+  the operator's policy (`policy=FILE`) as its developer message, as
+  OpenAI's guide for the model sets it; the conversation to judge is
+  the user message (one user turn as it is; any other chat as one
+  paragraph a turn, labeled "System: ", "User: ", "Assistant: " or
+  "Tool: ", since the API client writes every turn). A label typed
+  inside a turn can fake a turn edge, but the guard still judges all
+  the text. The policy states the output: "0" or
+  "1", or JSON whose `violation` is 0 or 1 (an optional
+  `policy_category` becomes the verdict's category). The model reasons
+  in the analysis channel first, so a reply may take 2048 tokens; only
+  the final channel is parsed, and a reply without one, cut at the
+  cap, or with any other text fails closed. `reasoning=low` by default.
+  The policy text stays out of logs and metrics.
 - Prompt Guard (`kind=prompt-guard`, `server/classifier_guard.cpp`):
   a sequence classifier on the DeBERTa encoder, scoring the untrusted
   text of a request: every user turn (tool results arrive as user

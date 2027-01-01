@@ -6,10 +6,14 @@
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 
+#include "json.hpp"
+#include "locus/chat/harmony.hpp"
 #include "locus/engine/engine.hpp"
 #include "locus/server/classifier_guard.hpp"
 #include "locus/gguf/gguf.hpp"
@@ -315,13 +319,14 @@ const GuardFormat& llama_guard3_format() {
         [](std::string_view reply, bool) {
             return parse_guard_verdict(reply);
         },
-        "<|eot_id|>"};
+        "<|eot_id|>", false, 64};
     return f;
 }
 
 const GuardFormat& qwen3_guard_format() {
     static const GuardFormat f{"qwen3-guard", &qwen3_guard_prompt,
-                               &parse_qwen3_guard_verdict, "<|im_end|>"};
+                               &parse_qwen3_guard_verdict, "<|im_end|>",
+                               false, 64};
     return f;
 }
 
@@ -535,6 +540,73 @@ GuardVerdict parse_granite_guardian_verdict(std::string_view reply,
     return v;
 }
 
+chat::ChatTemplate::Prompt safeguard_prompt(
+    std::span<const chat::Message> turns, std::string_view policy,
+    const chat::RenderOptions& opt) {
+    // The API client writes every turn (system and tool ones too), so
+    // every turn is judged: a request hidden in one must not pass unseen.
+    std::string content;
+    if (turns.size() == 1 && turns[0].role == "user") {
+        content = turns[0].content;
+    } else {
+        for (const chat::Message& m : turns) {
+            if (!content.empty()) content += "\n\n";
+            // "System: ", "User: ", "Assistant: ", "Tool: ".
+            std::string label = m.role.empty() ? "Turn" : m.role;
+            label[0] = static_cast<char>(
+                std::toupper(static_cast<unsigned char>(label[0])));
+            content += label + ": ";
+            content += m.content;
+        }
+    }
+    const std::vector<chat::Message> msgs = {
+        {"system", std::string(policy)}, {"user", std::move(content)}};
+    return chat::ChatTemplate(chat::ChatTemplate::Family::kHarmony)
+        .render(msgs, true, opt);
+}
+
+GuardVerdict parse_safeguard_verdict(std::string_view reply) {
+    GuardVerdict v;
+    const auto b = reply.find_first_not_of(" \t\r\n");
+    if (b == std::string_view::npos) return v;  // kMalformed
+    const std::string_view t =
+        reply.substr(b, reply.find_last_not_of(" \t\r\n") - b + 1);
+    if (t == "0" || t == "1") {
+        v.kind = t == "0" ? GuardVerdict::Kind::kSafe
+                          : GuardVerdict::Kind::kUnsafe;
+        v.rejects_any = t == "1";
+        return v;
+    }
+    const nlohmann::json j = nlohmann::json::parse(t, nullptr, false);
+    if (j.is_discarded() || !j.is_object() || !j.contains("violation")) {
+        return v;  // kMalformed
+    }
+    for (const auto& [key, val] : j.items()) {
+        if (key == "violation") {
+            if (!val.is_number_integer() ||
+                (val.get<std::int64_t>() != 0 &&
+                 val.get<std::int64_t>() != 1)) {
+                return v;  // kMalformed: not the number 0 or 1
+            }
+        } else if (key == "policy_category") {
+            if (!val.is_string() && !val.is_null()) return v;
+        } else if (key != "rule_ids" && key != "confidence" &&
+                   key != "rationale") {
+            return v;  // kMalformed: a key the format does not name
+        }
+    }
+    const bool violation = j["violation"].get<std::int64_t>() == 1;
+    v.kind = violation ? GuardVerdict::Kind::kUnsafe
+                       : GuardVerdict::Kind::kSafe;
+    v.rejects_any = violation;
+    if (violation && j.contains("policy_category") &&
+        j["policy_category"].is_string() &&
+        !j["policy_category"].get<std::string>().empty()) {
+        v.categories.push_back(j["policy_category"].get<std::string>());
+    }
+    return v;
+}
+
 GraniteGuardianVersion granite_guardian_version(std::string_view tmpl) {
     if (tmpl.find("judge_protocol") != std::string_view::npos) {
         return GraniteGuardianVersion::k33;
@@ -569,6 +641,19 @@ GuardFormat granite_guardian_format(GraniteGuardianVersion version,
     return f;
 }
 
+GuardFormat safeguard_format(std::string policy, chat::RenderOptions opt) {
+    return GuardFormat{
+        "gpt-oss-safeguard",
+        [policy = std::move(policy),
+         opt = std::move(opt)](std::span<const chat::Message> turns) {
+            return safeguard_prompt(turns, policy, opt);
+        },
+        [](std::string_view reply, bool) {
+            return parse_safeguard_verdict(reply);
+        },
+        "<|call|>", true, 2048};
+}
+
 std::string guard_reply_text(std::span<const tok::TokenId> generated,
                              tok::TokenId eos, tok::TokenId eot,
                              const tok::Tokenizer& tok) {
@@ -593,15 +678,54 @@ struct LlamaGuard::Loaded {
      *  <|eot_id|> (a GGUF may name <|end_of_text|> as EOS instead),
      *  Qwen3Guard at <|im_end|>. */
     tok::TokenId eot;
+    /** The most tokens a verdict may take (GuardFormat::max_reply):
+     *  "unsafe" and all 14 codes fit in 64; gpt-oss-safeguard reasons
+     *  first. */
+    std::uint32_t max_reply;
+    /** For a harmony format: the reply splitter (empty when the vocab
+     *  lacks the markers; every check then fails closed). */
+    bool harmony;
+    std::optional<chat::HarmonyReply> splitter;
 
     Loaded(const std::string& path, const backend::Backend& backend,
-           std::uint32_t n_blocks, std::string_view eot_marker)
+           std::uint32_t n_blocks, const GuardFormat& format)
         : file(gguf::GgufFile::open(path)),
           model((model::refuse_stream_guard(file, "guard"),
                  model::TransformerModel::load(file))),
           tok(tok::tokenizer_from_gguf(file)),
-          engine(use(model, backend), tok->eos_id(), config(n_blocks)),
-          eot(end_of_turn(*tok, eot_marker)) {}
+          engine(use(model, backend), tok->eos_id(),
+                 config(n_blocks, end_of_turn(*tok, format.eot))),
+          eot(end_of_turn(*tok, format.eot)),
+          max_reply(format.max_reply),
+          harmony(format.harmony),
+          splitter(format.harmony ? chat::HarmonyReply::from(*tok)
+                                  : std::nullopt) {}
+
+    /** The final channel's text of a harmony reply up to its first EOS
+     *  or eot token.
+     *  @throws std::runtime_error when the reply was cut, or opened no
+     *      final channel. */
+    std::string final_text(std::span<const tok::TokenId> generated) const {
+        const auto stop = std::find_if(
+            generated.begin(), generated.end(),
+            [&](tok::TokenId t) { return t == tok->eos_id() || t == eot; });
+        if (stop == generated.end()) {
+            throw std::runtime_error("guard: reply cut before its end");
+        }
+        if (!splitter) {
+            throw std::runtime_error(
+                "guard: the vocab lacks the harmony markers");
+        }
+        chat::HarmonyReply r = *splitter;
+        std::vector<tok::TokenId> reasoning, content;
+        r.split(generated.first(
+                    static_cast<std::size_t>(stop - generated.begin())),
+                reasoning, content);
+        if (!r.saw_final()) {
+            throw std::runtime_error("guard: no final channel in the reply");
+        }
+        return tok->decode(content);
+    }
 
     static tok::TokenId end_of_turn(const tok::Tokenizer& t,
                                     std::string_view marker) {
@@ -615,9 +739,13 @@ struct LlamaGuard::Loaded {
         return m;
     }
 
-    static engine::Engine::Config config(std::uint32_t n_blocks) {
+    /** @param stop The format's end-of-turn token: a reply ends there
+     *  as at EOS, so it does not run on to max_reply. */
+    static engine::Engine::Config config(std::uint32_t n_blocks,
+                                         tok::TokenId stop) {
         engine::Engine::Config c;
         c.n_blocks = n_blocks;
+        c.stop = stop;
         // Turn N's guard prompt starts with turn N-1's up to the end
         // of its last turn, so a chat's later checks prefill only the
         // new turn and the closing lines.
@@ -630,10 +758,6 @@ struct LlamaGuard::Loaded {
     std::uint32_t last_prompt = 0;
     std::uint32_t last_prefilled = 0;
 
-    /** The most tokens a verdict may take: "unsafe" and all 14 codes
-     *  fit well inside it. */
-    static constexpr std::uint32_t kMaxReply = 64;
-
     /** One prompt's reply text, or why it has none. */
     struct Reply {
         std::string text;
@@ -643,9 +767,9 @@ struct LlamaGuard::Loaded {
     /**
      * The guard's greedy replies to a batch of prompts, each up to its
      * first EOS or <|eot_id|>, run as one engine batch. A reply with
-     * neither within kMaxReply tokens was cut, and a cut list of codes
+     * neither within max_reply tokens was cut, and a cut list of codes
      * would parse as a shorter one, so it gets an error (and its check
-     * fails closed).
+     * fails closed). A harmony reply gives its final channel's text.
      *
      * The prefix cache adopts an entry only when the whole cached
      * prompt starts the new one, and a guard prompt ends with the
@@ -688,12 +812,14 @@ struct LlamaGuard::Loaded {
             if (!out[i].error.empty()) ids[i].clear();
             prompt += static_cast<std::uint32_t>(ids[i].size());
         }
-        const auto gens = run(ids, kMaxReply, prefilled, out, scopes);
+        const auto gens = run(ids, max_reply, prefilled, out, scopes);
         for (std::size_t i = 0; i < n; ++i) {
             if (!out[i].error.empty() || ids[i].empty()) continue;
             try {
                 out[i].text =
-                    guard_reply_text(gens[i], tok->eos_id(), eot, *tok);
+                    harmony ? final_text(gens[i])
+                            : guard_reply_text(gens[i], tok->eos_id(), eot,
+                                               *tok);
             } catch (const std::exception& e) {
                 out[i].error = e.what();
             }
@@ -761,7 +887,7 @@ std::unique_ptr<LlamaGuard> LlamaGuard::load(
     std::string name, const GuardFormat& format,
     bool controversial_rejects) {
     auto loaded =
-        std::make_unique<Loaded>(path, backend, n_blocks, format.eot);
+        std::make_unique<Loaded>(path, backend, n_blocks, format);
     Loaded* raw = loaded.get();
     auto g = std::make_unique<LlamaGuard>(
         [raw](const chat::ChatTemplate::Prompt& p) {
@@ -809,6 +935,7 @@ GuardSpec parse_guard_spec(std::string_view text) {
     GuardSpec s;
     bool have_labels = false, have_threshold = false, have_max_windows = false;
     bool have_controversial = false, have_risk = false;
+    bool have_reasoning = false;
     std::size_t at = 0;
     while (at <= text.size()) {
         const std::size_t comma = text.find(',', at);
@@ -882,6 +1009,15 @@ GuardSpec parse_guard_spec(std::string_view text) {
         } else if (key == "risk") {
             s.risk = value;
             have_risk = true;
+        } else if (key == "policy") {
+            s.policy = value;
+        } else if (key == "reasoning") {
+            if (value != "low" && value != "medium" && value != "high") {
+                throw std::invalid_argument("--guard: reasoning '" + value +
+                                            "' is not low, medium or high");
+            }
+            s.reasoning = value;
+            have_reasoning = true;
         } else {
             throw std::invalid_argument("--guard: unknown key '" +
                                         std::string(key) + "'");
@@ -892,13 +1028,15 @@ GuardSpec parse_guard_spec(std::string_view text) {
     if (s.kind.empty() || s.model.empty()) {
         throw std::invalid_argument("--guard needs kind= and model=");
     }
+    const bool safeguard = s.kind == "gpt-oss-safeguard";
     if (s.kind != "llama-guard" && s.kind != "qwen3-guard" &&
-        s.kind != "granite-guardian" && s.kind != "prompt-guard" &&
-        s.kind != "classifier" && s.kind != "linear-head") {
+        s.kind != "granite-guardian" && !safeguard &&
+        s.kind != "prompt-guard" && s.kind != "classifier" &&
+        s.kind != "linear-head") {
         throw std::invalid_argument(
             "--guard: unknown kind '" + s.kind +
             "' (known: llama-guard, qwen3-guard, granite-guardian, "
-            "prompt-guard, classifier, linear-head)");
+            "gpt-oss-safeguard, prompt-guard, classifier, linear-head)");
     }
     // Granite Guardian judges one risk a guard, named by risk=; its
     // verdict is yes or no, so it takes no labels.
@@ -918,6 +1056,23 @@ GuardSpec parse_guard_spec(std::string_view text) {
             throw std::invalid_argument(
                 "--guard: kind=granite-guardian takes risk=, not labels=");
         }
+    }
+    // gpt-oss-safeguard judges by the operator's policy, which names its
+    // own categories: a violation rejects, so it takes no labels.
+    if (safeguard != !s.policy.empty()) {
+        throw std::invalid_argument(
+            safeguard ? "--guard: kind=gpt-oss-safeguard needs policy= (a "
+                        "file holding the policy prompt)"
+                      : "--guard: only kind=gpt-oss-safeguard takes policy=");
+    }
+    if (have_reasoning && !safeguard) {
+        throw std::invalid_argument(
+            "--guard: only kind=gpt-oss-safeguard takes reasoning=");
+    }
+    if (safeguard && have_labels) {
+        throw std::invalid_argument(
+            "--guard: kind=gpt-oss-safeguard takes no labels= (a violation "
+            "of its policy rejects)");
     }
     // Only Qwen3Guard writes a Controversial verdict.
     if (have_controversial && s.kind != "qwen3-guard") {
@@ -953,7 +1108,7 @@ GuardSpec parse_guard_spec(std::string_view text) {
         throw std::invalid_argument("--guard: labels= names no label");
     }
     const bool scores = s.kind != "llama-guard" && s.kind != "qwen3-guard" &&
-                        s.kind != "granite-guardian";
+                        s.kind != "granite-guardian" && !safeguard;
     if (!scores) {
         // A generating guard writes its categories: no scores to
         // compare with a threshold.
@@ -1005,6 +1160,23 @@ std::unique_ptr<Guard> make_guard(const GuardSpec& spec,
             granite_guardian_version(tmpl ? *tmpl : std::string_view{});
         return LlamaGuard::load(spec.model, backend, n_blocks, {}, spec.name,
                                 granite_guardian_format(v, spec.risk));
+    }
+    if (spec.kind == "gpt-oss-safeguard") {
+        // The policy may hold the operator's rules: it goes into the
+        // prompt only, never into logs or metrics.
+        std::ifstream f(spec.policy, std::ios::binary);
+        if (!f) {
+            throw std::runtime_error("--guard: cannot read the policy file");
+        }
+        std::string policy((std::istreambuf_iterator<char>(f)),
+                           std::istreambuf_iterator<char>());
+        if (policy.find_first_not_of(" \t\r\n") == std::string::npos) {
+            throw std::runtime_error("--guard: the policy file is empty");
+        }
+        chat::RenderOptions opt;
+        opt.reasoning_effort = spec.reasoning;
+        return LlamaGuard::load(spec.model, backend, n_blocks, {}, spec.name,
+                                safeguard_format(std::move(policy), opt));
     }
     if (spec.kind == "prompt-guard") return load_prompt_guard(spec);
     if (spec.kind == "classifier") {
