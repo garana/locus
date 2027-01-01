@@ -1250,7 +1250,11 @@ std::vector<TokenId> BpeTokenizer::encode_literal(
     }
     split_specials(
         text, specials, literal,
-        [&](std::string_view seg) {
+        [&](std::string_view raw) {
+            // As llama.cpp, each invalid UTF-8 byte becomes U+FFFD
+            // before the split (i#1945).
+            const std::string text_ok = utf8_or_fffd(raw);
+            const std::string_view seg = text_ok;
             for (const auto& [b, e] : pretokenize(seg, cfg_.pre)) {
                 bpe_word(seg.substr(b, e - b), out);
             }
