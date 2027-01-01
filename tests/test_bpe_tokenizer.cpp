@@ -941,6 +941,75 @@ TEST_CASE("bpe pretokenizers: o200k words split on Unicode case",
     same("kimi-k2", "a" + han1 + "b", {"a", han1, "b"});
 }
 
+TEST_CASE("bpe pretokenizers: afmoe and superbpe digit groups", "[tok]") {
+    // i#1934: the two splits that read \p{Nd} (the decimal bit), as
+    // llama.cpp 6ea86e8416. U+00B2 is \p{N} but not \p{Nd}.
+    using S = std::vector<std::string>;
+    using M = std::vector<std::pair<std::string, std::string>>;
+    const auto same = [](const char* pre, std::string_view text,
+                         const S& want, const M& extra = {}) {
+        INFO(pre << " " << text);
+        CHECK(split_pieces(pre, text, want, extra) == want);
+    };
+    const std::string sq = "\xC2\xB2";  // U+00B2
+    // superbpe: only number runs are cut; a cut goes before each group
+    // of three decimal digits that ends the run.
+    same("superbpe", "hello world 1234567",
+         {"hello world ", "1", "234", "567"});
+    same("superbpe", "ab12" + sq + "345c", {"ab", "12" + sq, "345", "c"});
+    same("superbpe", "1234" + sq, {"1", "234" + sq});
+    same("superbpe", "123456", {"123", "456"});  // no cut at the start
+    same("superbpe", "a1234567b", {"a", "1", "234", "567", "b"});
+    // afmoe: digit groups from the right, script runs, then the
+    // deepseek3 words.
+    same("afmoe", "hello 1234567", {"hello", " ", "1", "234", "567"});
+    same("afmoe", "x" + sq + "1234", {"x", sq, "1", "234"});
+    // U+0661 to U+0664 (Arabic-Indic digits) are \p{Nd} too.
+    same("afmoe", "\xD9\xA1\xD9\xA2\xD9\xA3\xD9\xA4",
+         {"\xD9\xA1", "\xD9\xA2\xD9\xA3\xD9\xA4"});
+    // U+0E2A U+0E27 U+0E31: each starts with E0 B8, which BPE merges
+    // first, so the rebuild needs the extra merges.
+    const std::string thai = "\xE0\xB8\xAA\xE0\xB8\xA7\xE0\xB8\xB1";
+    same("afmoe", "ab" + thai, {"ab", thai},
+         {{"\xE0\xB8\xAA", "\xE0\xB8"},
+          {"\xE0\xB8\xAA\xE0\xB8", "\xA7"},
+          {"\xE0\xB8\xAA\xE0\xB8\xA7", "\xE0\xB8"},
+          {"\xE0\xB8\xAA\xE0\xB8\xA7\xE0\xB8", "\xB1"}});
+    const std::string hangul = "\xED\x95\x9C\xEA\xB5\xAD";  // U+D55C U+AD6D
+    const std::string han = "\xE4\xB8\xAD\xE5\x9B\xBD";     // U+4E2D U+56FD
+    same("afmoe", hangul + han, {hangul, han});
+    same("afmoe", "a.b", {"a", ".b"});
+}
+
+// The afmoe and superbpe digit passes read each decimal run once, not
+// from every cut: 1M digits took about 5e11 steps with the scan from
+// each place. Now they encode in well under the bound.
+TEST_CASE("bpe pretokenizers: afmoe and superbpe digit runs are linear",
+          "[tok]") {
+    BpeTokenizer::Config cfg;
+    cfg.tokens = {"1", "11", "111"};
+    cfg.types = std::vector<std::int32_t>(cfg.tokens.size(), 1);
+    cfg.merges = {"1 1", "11 1"};
+    const std::string text(1000000, '1');
+    for (const char* pre : {"superbpe", "afmoe"}) {
+        INFO(pre);
+        cfg.pre = pre;
+        const BpeTokenizer tok(cfg);
+        using V = std::vector<TokenId>;
+        REQUIRE(tok.encode("1111", false) == V{0, 2});
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto ids = tok.encode(text, false);
+        const double s = std::chrono::duration<double>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+        // 1M = 1 + 3 * 333333: "1", then 333333 pieces of "111".
+        REQUIRE(ids.size() == 333334);
+        CHECK(ids.front() == 0);
+        CHECK(ids.back() == 2);
+        CHECK(s < 10.0);
+    }
+}
+
 // i#1930: ids from llama-tokenize (--no-bos) on a vocab-only GGUF made
 // from DeepSeek-V4.1-Flash's tokenizer keys (pre joyai-llm).
 TEST_CASE("deepseek3 pre-tokenizer matches llama.cpp on JoyAI",

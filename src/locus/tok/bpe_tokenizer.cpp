@@ -460,9 +460,37 @@ std::vector<Chunk> pretokenize(std::string_view text, const std::string& pre);
 
 // i#1934: pre names that llama.cpp splits with a list of regex passes,
 // each on the pieces of the one before (pretokenize_passes).
-constexpr std::array<std::string_view, 8> kPassNames = {
-    "deepseek-coder", "spark2_5", "laguna",  "poro-chat",
-    "bloom",          "gpt3-finnish", "viking", "chameleon"};
+constexpr std::array<std::string_view, 10> kPassNames = {
+    "deepseek-coder", "spark2_5",     "laguna", "poro-chat", "bloom",
+    "gpt3-finnish",   "viking",       "chameleon", "afmoe", "superbpe"};
+
+/** `\p{Nd}`: a decimal digit (llama.cpp's decimal bit). */
+bool is_decimal(std::uint32_t c) {
+    return (cpt_flags(c) & cpt::kDecimal) != 0;
+}
+
+/**
+ * The script group of c for afmoe's script runs, or 0: 1 CJK (with
+ * kana, halfwidth kana and Kangxi radicals), 2 Thai, 3 Lao, 4 Khmer,
+ * 5 Myanmar, 6 Hangul.
+ */
+int afmoe_script(std::uint32_t c) {
+    const auto in = [c](std::uint32_t lo, std::uint32_t hi) {
+        return c >= lo && c <= hi;
+    };
+    if (in(0x4E00, 0x9FFF) || in(0x3400, 0x4DBF) || in(0xF900, 0xFAFF) ||
+        in(0x3040, 0x30FF) || in(0xFF65, 0xFF9F) || in(0x2F00, 0x2FDF)) {
+        return 1;
+    }
+    if (in(0x0E00, 0x0E7F)) return 2;
+    if (in(0x0E80, 0x0EFF)) return 3;
+    if (in(0x1780, 0x17FF)) return 4;
+    if (in(0x1000, 0x109F) || in(0xAA60, 0xAA7F) || in(0xA9E0, 0xA9FF)) {
+        return 5;
+    }
+    if (in(0xAC00, 0xD7AF) || in(0x1100, 0x11FF)) return 6;
+    return 0;
+}
 
 /**
  * The pass lists of llama.cpp (llama_vocab_get_bpe_pre at 6ea86e8416)
@@ -477,7 +505,12 @@ constexpr std::array<std::string_view, 8> kPassNames = {
  * - poro-chat, bloom, gpt3-finnish, viking: <space>?[^\s(|.,!?…。，、
  *   ।۔،)]+; viking then \p{N};
  * - chameleon: <sentinel:[0-9]+>, IMGIMG[A-I]{1,4}Z, [\t\n] or four or
- *   two spaces, \p{N}, one \p{P} or ASCII punct char, then gpt-2.
+ *   two spaces, \p{N}, one \p{P} or ASCII punct char, then gpt-2;
+ * - afmoe: \p{N}+, \p{Nd}{1,3}(?=(?:\p{Nd}{3})*(?!\p{Nd})), a run of
+ *   one script (afmoe_script), then the deepseek3 word alternation;
+ * - superbpe: \p{N}+, then the empty match (?=(\d{3})+(?!\d)): a cut
+ *   before each group of three decimal digits that ends a digit run,
+ *   so other text stays whole and a piece can span words.
  * Classes are llama.cpp's own (cpt_flags).
  */
 std::vector<Chunk> pretokenize_passes(std::string_view text,
@@ -558,6 +591,67 @@ std::vector<Chunk> pretokenize_passes(std::string_view text,
             return k;
         });
         split_by(pieces, "qwen2");
+    } else if (pre == "afmoe" || pre == "superbpe") {
+        split_stage(pieces, run_match(cps, is_number_cpt));  // \p{N}+
+        if (pre == "superbpe") {
+            // An empty match cuts only before its place: at each p whose
+            // decimal run has 3k codepoints (k >= 1) up to its end. Each
+            // run is read once, so a long run costs linear time.
+            std::vector<CpPiece> next;
+            next.reserve(pieces.size());
+            for (const CpPiece& p : pieces) {
+                std::size_t from = p.b;
+                std::size_t s = p.b;
+                while (s < p.e) {
+                    if (!is_decimal(cps[s])) {
+                        ++s;
+                        continue;
+                    }
+                    std::size_t t = s;
+                    while (t < p.e && is_decimal(cps[t])) ++t;
+                    // The first cut at or after s, with (t - k) % 3 == 0.
+                    std::size_t k = s + (t - s) % 3;
+                    if (k == p.b) k += 3;
+                    for (; k + 3 <= t; k += 3) {
+                        next.push_back({from, k});
+                        from = k;
+                    }
+                    s = t;
+                }
+                next.push_back({from, p.e});
+            }
+            pieces.swap(next);
+        } else {
+            // \p{Nd}{1,3} with a multiple of 3 digits after it. The end
+            // of the last decimal run read is kept, so the group starts
+            // of one run cost linear time, not quadratic.
+            std::size_t run_b = 0;
+            std::size_t run_e = 0;
+            split_stage(pieces,
+                        [&](std::size_t, std::size_t e, std::size_t i) {
+                            if (!is_decimal(cps[i])) return i;
+                            if (i < run_b || i >= run_e) {
+                                run_b = i;
+                                run_e = i;
+                                while (run_e < e && is_decimal(cps[run_e])) {
+                                    ++run_e;
+                                }
+                            }
+                            const std::size_t len = run_e - i;
+                            return i + (len % 3 != 0 ? len % 3 : 3);
+                        });
+            split_stage(pieces,
+                        [&cps](std::size_t, std::size_t e, std::size_t i) {
+                            const int g = afmoe_script(cps[i]);
+                            std::size_t k = i;
+                            while (g != 0 && k < e &&
+                                   afmoe_script(cps[k]) == g) {
+                                ++k;
+                            }
+                            return k;
+                        });
+            split_stage(pieces, ds3_words(cps, false));
+        }
     } else if (pre == "chameleon") {
         const auto lit = [&cps](std::size_t i, std::size_t e,
                                 std::string_view s) {
