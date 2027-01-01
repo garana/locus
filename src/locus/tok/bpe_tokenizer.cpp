@@ -512,9 +512,12 @@ std::vector<Chunk> pretokenize(std::string_view text,
         if (cps[at] != '\'' || at + 1 >= n) {
             return 0;
         }
+        // The llama3 path (qwen2, gpt-4o and kimi-k2 too) matches
+        // `(?i:'s|...)`; the gpt-2 regex (and refact, and the generic
+        // split) has the plain `'s|...`, so "IT'S" is "IT", "'", "S".
         auto low = [&](std::size_t k) {
             std::uint32_t c = cps[k];
-            return c >= 'A' && c <= 'Z' ? c + 32 : c;
+            return llama3 && c >= 'A' && c <= 'Z' ? c + 32 : c;
         };
         const std::uint32_t c1 = low(at + 1);
         if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {

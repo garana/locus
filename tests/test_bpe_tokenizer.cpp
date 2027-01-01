@@ -588,6 +588,28 @@ TEST_CASE("bpe pretokenizers: deepseek3 and minicpm5 cut digits first",
                        kana_han) == S{"\xE3\x82\xAB\xE6\xBC\xA2" "abc"});
 }
 
+// i#1929: the gpt-2 regex matches contractions in lowercase only; the
+// llama3 regex matches them in any case.
+TEST_CASE("bpe pretokenizers: gpt-2 contractions are case-sensitive",
+          "[tok]") {
+    using S = std::vector<std::string>;
+    const S plain = {"IT", "'", "S", " it", "'s", " I", "'", "LL"};
+    const S any_case = {"IT", "'S", " it", "'s", " I", "'LL"};
+    // "'rE": the second letter of a two-letter suffix counts too.
+    const S plain2 = {"we", "'", "rE"};
+    const S any_case2 = {"we", "'rE"};
+    for (const char* pre : {"gpt-2", "olmo", "starcoder", "no-such-pre"}) {
+        INFO(pre);
+        CHECK(split_pieces(pre, "IT'S it's I'LL", plain) == plain);
+        CHECK(split_pieces(pre, "we'rE", plain2) == plain2);
+    }
+    for (const char* pre : {"llama3", "qwen2", "minicpm5"}) {
+        INFO(pre);
+        CHECK(split_pieces(pre, "IT'S it's I'LL", any_case) == any_case);
+        CHECK(split_pieces(pre, "we'rE", any_case2) == any_case2);
+    }
+}
+
 // i#1930: ids from llama-tokenize (--no-bos) on a vocab-only GGUF made
 // from DeepSeek-V4.1-Flash's tokenizer keys (pre joyai-llm).
 TEST_CASE("deepseek3 pre-tokenizer matches llama.cpp on JoyAI",
