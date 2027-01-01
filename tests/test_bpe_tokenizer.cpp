@@ -1065,6 +1065,93 @@ TEST_CASE("bpe pretokenizers: afmoe and superbpe digit runs are linear",
     }
 }
 
+TEST_CASE("bpe pretokenizers: flint youtu and tiny_aya first passes",
+          "[tok]") {
+    // i#1934: first passes, then the o200k words on each piece, as
+    // llama.cpp 6ea86e8416 (flint's words from
+    // unicode_split_flint_words).
+    using S = std::vector<std::string>;
+    const auto same = [](const char* pre, std::string_view text,
+                         const S& want) {
+        INFO(pre << " " << text);
+        CHECK(split_pieces(pre, text, want) == want);
+    };
+    const std::string nihon = "\xE6\x97\xA5\xE6\x9C\xAC";  // U+65E5 U+672C
+    const std::string zhong = "\xE4\xB8\xAD";               // U+4E2D
+    // flint: \p{N}{1,3} and the CJK run come first.
+    same("flint", "abc1234", {"abc", "123", "4"});
+    same("flint", nihon + "abc", {nihon, "abc"});
+    same("flint", "HelloWorld", {"Hello", "World"});
+    // The punct run is [\p{P}\p{S}]+ with a [\r\n]* tail, and no '/'.
+    same("flint", "a!\n/b", {"a", "!\n", "/b"});
+    same("gpt-4o", "a!\n/b", {"a", "!\n/", "b"});
+    // A control char that no rule takes is a gap piece; the gap ends
+    // where a rule matches again (U+0002 is the prefix of "b").
+    same("flint", "a\x01\x02" "b", {"a", "\x01", "\x02" "b"});
+    same("flint", "a\x01\x02\x03 b", {"a", "\x01\x02\x03", " b"});
+    same("gpt-4o", "a\x01\x02" "b", {"a", "\x01\x02", "b"});
+    // A space before such a char is a whitespace piece of its own.
+    same("flint", "a \x02" "b", {"a", " ", "\x02" "b"});
+    same("gpt-4o", "a \x02" "b", {"a", " \x02", "b"});
+
+    // youtu: runs of Hangul, CJK punctuation, Bopomofo and CJK, then
+    // gpt-4o with single digits.
+    const std::string hangul = "\xED\x95\x9C\xEA\xB5\xAD";  // U+D55C U+AD6D
+    const std::string comma = "\xEF\xBC\x8C";              // U+FF0C
+    const std::string ideo_comma = "\xE3\x80\x81";         // U+3001
+    const std::string tone = "\xE3\x80\xAE";               // U+302E
+    const std::string bopo = "\xE3\x84\x85\xE3\x84\x86";   // U+3105 U+3106
+    same("youtu", hangul + "abc", {hangul, "abc"});
+    same("youtu", "a" + comma + "b", {"a", comma, "b"});
+    same("gpt-4o", "a" + comma + "b", {"a", comma + "b"});
+    same("youtu", "x123", {"x", "1", "2", "3"});
+    // U+302E is in the Hangul and the punctuation group: it stays in a
+    // punctuation or Hangul run, and after CJK it starts a Hangul run.
+    same("youtu", "a" + ideo_comma + tone + "b",
+         {"a", ideo_comma + tone, "b"});
+    same("youtu", hangul + tone, {hangul + tone});
+    same("youtu", zhong + tone, {zhong, tone});
+    same("youtu", bopo + zhong, {bopo, zhong});
+
+    // tiny_aya, cohere2moe: digit groups of 3 from the right, only for
+    // a decimal run that no word char (\p{L}, \p{M}, \p{N}, '_')
+    // follows; then gpt-4o.
+    const std::string ar = "\xD9\xA1\xD9\xA2\xD9\xA3\xD9\xA4";  // U+0661..4
+    for (const char* pre : {"tiny_aya", "cohere2moe"}) {
+        same(pre, "1234567", {"1", "234", "567"});
+        same(pre, "12345 x", {"12", "345", " x"});
+        same(pre, "a1234 b", {"a", "1", "234", " b"});
+        same(pre, "1234.", {"1", "234", "."});
+        same(pre, "1234abc", {"123", "4", "abc"});
+        same(pre, "1234_", {"123", "4", "_"});
+        same(pre, "12\xC2\xB2", {"12\xC2\xB2"});  // U+00B2 is \p{N}
+        same(pre, ar, {"\xD9\xA1", "\xD9\xA2\xD9\xA3\xD9\xA4"});
+    }
+}
+
+TEST_CASE("bpe pretokenizers: tiny_aya digit runs are linear", "[tok]") {
+    // A long decimal run that a letter follows has no match at any
+    // place; each run is read once, not from every place.
+    BpeTokenizer::Config cfg;
+    cfg.tokens = {"1", "11", "111", "a"};
+    cfg.types = std::vector<std::int32_t>(cfg.tokens.size(), 1);
+    cfg.merges = {"1 1", "11 1"};
+    cfg.pre = "tiny_aya";
+    const BpeTokenizer tok(cfg);
+    const std::string text = std::string(1000000, '1') + "a";
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto ids = tok.encode(text, false);
+    const double s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+            .count();
+    // gpt-4o's \p{N}{1,3} from the left: 333333 x "111", "1", then "a".
+    REQUIRE(ids.size() == 333335);
+    CHECK(ids[0] == 2);
+    CHECK(ids[333333] == 0);
+    CHECK(ids.back() == 3);
+    CHECK(s < 10.0);
+}
+
 // i#1930: ids from llama-tokenize (--no-bos) on a vocab-only GGUF made
 // from DeepSeek-V4.1-Flash's tokenizer keys (pre joyai-llm).
 TEST_CASE("deepseek3 pre-tokenizer matches llama.cpp on JoyAI",

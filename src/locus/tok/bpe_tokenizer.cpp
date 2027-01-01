@@ -890,6 +890,98 @@ std::vector<Chunk> pretokenize_passes(std::string_view text,
     return out;
 }
 
+// i#1934: pre names that llama.cpp splits with first passes, then the
+// o200k words (gpt-4o's alternation, or flint's) on each piece:
+// - flint: \p{N}{1,3}, [一-龥぀-ゟ゠-ヿ]+, then the words;
+// - youtu: runs of Hangul, CJK punctuation, Bopomofo or CJK
+//   (youtu_in), then gpt-4o with \p{N} for \p{N}{1,3};
+// - tiny_aya, cohere2moe: \d{1,3}(?=(?:\d{3})*\b) (aya_digits), then
+//   gpt-4o.
+constexpr std::array<std::string_view, 4> kO200kPassNames = {
+    "flint", "youtu", "tiny_aya", "cohere2moe"};
+
+/**
+ * If c is in group g of youtu's first pass (llama.cpp 6ea86e8416): 1
+ * Hangul, 2 CJK punctuation, 3 Bopomofo, 4 CJK and kana. U+302E and
+ * U+302F are in groups 1 and 2.
+ */
+bool youtu_in(int g, std::uint32_t c) {
+    const auto in = [c](std::uint32_t lo, std::uint32_t hi) {
+        return c >= lo && c <= hi;
+    };
+    switch (g) {
+        case 1:
+            return in(0x1100, 0x11FF) || in(0x302E, 0x302F) ||
+                   in(0x3131, 0x318E) || in(0x3200, 0x321E) ||
+                   in(0x3260, 0x327E) || in(0xA960, 0xA97C) ||
+                   in(0xAC00, 0xD7A3) || in(0xD7B0, 0xD7C6) ||
+                   in(0xD7CB, 0xD7FB) || in(0xFFA0, 0xFFBE) ||
+                   in(0xFFC2, 0xFFC7) || in(0xFFCA, 0xFFCF) ||
+                   in(0xFFD2, 0xFFD7) || in(0xFFDA, 0xFFDC);
+        case 2:
+            return c == 0xFF01 || c == 0x2026 || c == 0x201C ||
+                   c == 0x201D || c == 0x2018 || c == 0x2019 ||
+                   c == 0x2014 || c == 0xFF1A || c == 0xFF1B ||
+                   c == 0xFF0C || in(0x3001, 0x303F) || in(0xFE30, 0xFE4F);
+        case 3:
+            return in(0x3105, 0x312F);
+        case 4:
+            return is_cjk_kana(c);
+        default:
+            return false;
+    }
+}
+
+/**
+ * The first group of youtu's alternation that holds c, or 0. A run
+ * goes on while its own group holds the next char, so U+302E after
+ * CJK punctuation stays in that run.
+ */
+int youtu_script(std::uint32_t c) {
+    if (c < 0x1100) return 0;
+    for (int g = 1; g <= 4; ++g) {
+        if (youtu_in(g, c)) return g;
+    }
+    return 0;
+}
+
+/**
+ * The match function of tiny_aya's \d{1,3}(?=(?:\d{3})*\b), \d being
+ * \p{Nd} and \b the change between a word char (\p{L}, \p{M}, \p{N} or
+ * '_') and another char, or the piece end. The char before the
+ * boundary is a digit, so the lookahead holds only at the end of the
+ * decimal run, and only when no word char follows the run. Then the
+ * match takes len % 3 digits, or 3. Each run is read once.
+ */
+auto aya_digits(const std::vector<std::uint32_t>& cps) {
+    return [&cps, run_b = std::size_t{0}, run_e = std::size_t{0},
+            ok = false](std::size_t, std::size_t e, std::size_t i) mutable {
+        const auto decimal = [](std::uint32_t c) {
+            return (cpt_flags(c) & cpt::kDecimal) != 0;
+        };
+        if (!decimal(cps[i])) return i;
+        if (i < run_b || i >= run_e) {
+            run_b = run_e = i;
+            while (run_e < e && decimal(cps[run_e])) ++run_e;
+            const std::uint32_t next = run_e < e ? cps[run_e] : 0;
+            const bool word =
+                run_e < e &&
+                (next == '_' ||
+                 (cpt_flags(next) &
+                  (cpt::kLetter | cpt::kAccentMark | cpt::kNumber)) != 0);
+            ok = !word;
+        }
+        if (!ok) return i;
+        const std::size_t len = run_e - i;
+        return i + (len % 3 != 0 ? len % 3 : 3);
+    };
+}
+
+void split_words(const std::string& pre,
+                 const std::vector<std::uint32_t>& cps,
+                 const std::vector<std::size_t>& offs, std::size_t from,
+                 std::size_t to, std::vector<Chunk>& out);
+
 /**
  * Hand-rolled equivalent of the llama3/gpt2 split regexes over
  * decoded codepoints. `cps`/`offs` hold the codepoints of the
@@ -987,7 +1079,48 @@ std::vector<Chunk> pretokenize(std::string_view text,
         }
         return out;
     }
-    const std::size_t n = cps.size();
+    std::vector<Chunk> out;
+    if (has_name(kO200kPassNames, pre)) {
+        std::vector<CpPiece> pieces;
+        if (!cps.empty()) pieces.push_back({0, cps.size()});
+        if (pre == "flint") {
+            split_stage(pieces, num3_match(cps, is_number_cpt));
+            split_stage(pieces, run_match(cps, is_cjk_kana));
+        } else if (pre == "youtu") {
+            split_stage(pieces, [&cps](std::size_t, std::size_t e,
+                                       std::size_t i) {
+                const int g = youtu_script(cps[i]);
+                std::size_t k = i;
+                while (g != 0 && k < e && youtu_in(g, cps[k])) ++k;
+                return k;
+            });
+        } else {
+            split_stage(pieces, aya_digits(cps));
+        }
+        for (const CpPiece& p : pieces) {
+            split_words(pre, cps, offs, p.b, p.e, out);
+        }
+        return out;
+    }
+    split_words(pre, cps, offs, 0, cps.size(), out);
+    return out;
+}
+
+/**
+ * The byte-level word split of the llama3 family (llama3, qwen2,
+ * gpt-4o, kimi-k2, the gpt-2 names, refact and the generic split) on
+ * the codepoints [from, to); it appends its chunks to out. The
+ * kO200kPassNames run it on each piece of their first passes: flint
+ * (punct run [\p{P}\p{S}]+ with a [\r\n]* tail and no
+ * ` ?[^\s\p{L}\p{N}]+` run, no number piece, and a char that no rule
+ * takes stays in a gap piece), youtu (gpt-4o with
+ * single digits), tiny_aya and cohere2moe (gpt-4o).
+ */
+void split_words(const std::string& pre,
+                 const std::vector<std::uint32_t>& cps,
+                 const std::vector<std::size_t>& offs, std::size_t from,
+                 std::size_t to, std::vector<Chunk>& out) {
+    const std::size_t n = to;
     // llama3 caps digit runs at 3 and allows one leading
     // non-letter before a letter run; gpt-2 style does not. qwen2
     // (Qwen2/Qwen3) is llama3's split with single digits (`\p{N}`
@@ -1003,12 +1136,20 @@ std::vector<Chunk> pretokenize(std::string_view text,
     //   [^\r\n\p{L}\p{N}]?U*L+C? | [^\r\n\p{L}\p{N}]?U+L*C?
     // C is a case-insensitive contraction suffix (there is no
     // standalone one), and punctuation runs also take trailing '/'.
-    const bool gpt4o = has_name(kGpt4oNames, pre);
+    // The kO200kPassNames have the same words.
+    const bool gpt4o =
+        has_name(kGpt4oNames, pre) || has_name(kO200kPassNames, pre);
+    const bool flint = pre == "flint";
+    const bool youtu = pre == "youtu";
     const bool llama3 = gpt4o || qwen2 || has_name(kLlama3Names, pre);
     // The gpt-2 names and refact have no `\s*[\r\n]+`. Every other name
     // keeps it, as nearly every newer regex has it.
     const bool nl_run = !refact && !has_name(kGpt2Names, pre);
-    const std::size_t digit_cap = qwen2 || refact ? 1 : 3;
+    const std::size_t digit_cap = qwen2 || refact || youtu ? 1 : 3;
+    // flint's punct run: [\p{P}\p{S}].
+    const auto is_ps = [](std::uint32_t c) {
+        return (cpt_flags(c) & (cpt::kPunctuation | cpt::kSymbol)) != 0;
+    };
     // \p{L} and \p{N} from llama.cpp's table (i#1581: "a ²" splits as
     // "a", " ", "²").
     const auto is_letter = is_letter_cpt;
@@ -1132,8 +1273,7 @@ std::vector<Chunk> pretokenize(std::string_view text,
         return end;
     };
 
-    std::vector<Chunk> out;
-    std::size_t i = 0;
+    std::size_t i = from;
     auto is_contraction = [&](std::size_t at) -> std::size_t {
         if (cps[at] != '\'' || at + 1 >= n) {
             return 0;
@@ -1206,8 +1346,29 @@ std::vector<Chunk> pretokenize(std::string_view text,
                 ++i;
                 ++run;
             }
+        } else if (flint && (is_ps(cps[i]) || (cps[i] == ' ' && i + 1 < n &&
+                                               is_ps(cps[i + 1])))) {
+            // flint: ` ?[\p{P}\p{S}]+[\r\n]*`.
+            if (cps[i] == ' ') {
+                ++i;
+            }
+            while (i < n && is_ps(cps[i])) {
+                ++i;
+            }
+            while (i < n && (cps[i] == '\r' || cps[i] == '\n')) {
+                ++i;
+            }
+        } else if (flint && !is_ws(cps[i])) {
+            // flint: no rule takes this char (a control char, for
+            // example). It and the next chars that no rule takes make
+            // one gap piece, as in llama.cpp's unicode_split_flint_words.
+            ++i;
+            while (i < n && !is_ws(cps[i]) && !is_ps(cps[i]) &&
+                   case_word(i) == kNoWord) {
+                ++i;
+            }
         } else if (!is_ws(cps[i]) ||
-                   (cps[i] == ' ' && i + 1 < n &&
+                   (!flint && cps[i] == ' ' && i + 1 < n &&
                     !is_ws(cps[i + 1]) &&
                     !punct_stop(cps[i + 1]) &&
                     !is_digit(cps[i + 1]))) {
@@ -1222,7 +1383,7 @@ std::vector<Chunk> pretokenize(std::string_view text,
             if (llama3 && !no_punct_nl) {
                 while (i < n &&
                        (cps[i] == '\r' || cps[i] == '\n' ||
-                        (gpt4o && cps[i] == '/'))) {
+                        (gpt4o && !flint && cps[i] == '/'))) {
                     ++i;
                 }
             }
@@ -1270,7 +1431,6 @@ std::vector<Chunk> pretokenize(std::string_view text,
         }
         out.push_back({offs[start], offs[i]});
     }
-    return out;
 }
 
 }  // namespace
@@ -1381,7 +1541,8 @@ BpeTokenizer BpeTokenizer::from_gguf(const gguf::GgufFile& g) {
         !has_name(kRefactNames, cfg.pre) &&
         !has_name(kGpt4oNames, cfg.pre) &&
         !has_name(kDeepseek3Names, cfg.pre) &&
-        !has_name(kPassNames, cfg.pre)) {
+        !has_name(kPassNames, cfg.pre) &&
+        !has_name(kO200kPassNames, cfg.pre)) {
         std::fprintf(stderr,
                      "locus: unknown tokenizer pre type \"%s\": it takes "
                      "the generic split, which can differ from the "
