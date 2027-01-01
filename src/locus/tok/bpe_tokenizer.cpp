@@ -1070,7 +1070,8 @@ BpeTokenizer BpeTokenizer::from_gguf(const gguf::GgufFile& g) {
         !has_name(kQwen2Names, cfg.pre) &&
         !has_name(kRefactNames, cfg.pre) &&
         !has_name(kGpt4oNames, cfg.pre) &&
-        !has_name(kDeepseek3Names, cfg.pre)) {
+        !has_name(kDeepseek3Names, cfg.pre) &&
+        !has_name(kPassNames, cfg.pre)) {
         std::fprintf(stderr,
                      "locus: unknown tokenizer pre type \"%s\": it takes "
                      "the generic split, which can differ from the "
