@@ -21,10 +21,10 @@ namespace locus::tok {
  * byte-to-unicode mapping -> lowest-rank-first pair merging over
  * `tokenizer.ggml.merges` -> vocab lookup.
  *
- * Letters and numbers are Unicode's \p{L} and \p{N} (Unicode 17.0),
- * except for gpt-4o, where every non-ASCII codepoint but a space is
- * a letter and numbers are ASCII digits. Golden-tested against the HF
- * tokenizer and llama.cpp (see tests).
+ * Letters, numbers, spaces and case come from llama.cpp's Unicode
+ * table (third_party/llama/unicode-data.cpp), as llama.cpp's splits
+ * use them. Golden-tested against the HF tokenizer and llama.cpp (see
+ * tests).
  */
 class BpeTokenizer final : public Tokenizer {
   public:
