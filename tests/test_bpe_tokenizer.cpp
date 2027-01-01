@@ -277,11 +277,12 @@ TEST_CASE("bpe from_gguf add_bos default follows the pre name", "[tok]") {
         const std::vector<std::string_view> toks = {"<s>", "a"};
         const std::vector<std::string_view> merges = {"a a"};
         GgufBuilder b;
-        b.header(0, add_bos < 0 ? 4 : 5)
+        b.header(0, add_bos < 0 ? 5 : 6)
             .kv_string("tokenizer.ggml.model", "gpt2")
             .kv_str_array("tokenizer.ggml.tokens", toks)
             .kv_str_array("tokenizer.ggml.merges", merges)
-            .kv_string("tokenizer.ggml.pre", pre);
+            .kv_string("tokenizer.ggml.pre", pre)
+            .kv_u32("tokenizer.ggml.bos_token_id", 0);
         if (add_bos >= 0) {
             b.kv_bool("tokenizer.ggml.add_bos_token", add_bos != 0);
         }
@@ -298,6 +299,49 @@ TEST_CASE("bpe from_gguf add_bos default follows the pre name", "[tok]") {
     }
     REQUIRE(load("falcon3", 0) == std::vector<TokenId>{1});
     REQUIRE(load("gpt-2", 1) == std::vector<TokenId>{0, 1});
+    // With the key, the GLM names add the BOS too, as in llama.cpp.
+    REQUIRE(load("glm4", 1) == std::vector<TokenId>{0, 1});
+}
+
+// i#1936: with no bos or eos id key, llama.cpp takes token 11 (when the
+// vocab holds it), and no BOS for glm4, glm5, chatglm-bpe and inkling2.
+TEST_CASE("bpe from_gguf special ids default as llama.cpp", "[tok]") {
+    const auto load = [](std::string_view pre, std::size_t n, bool eos) {
+        std::vector<std::string> toks;
+        for (std::size_t i = 0; i < n; ++i) {
+            toks.push_back("t" + std::to_string(i));
+        }
+        toks[1] = "a";
+        const std::vector<std::string_view> views(toks.begin(), toks.end());
+        const std::vector<std::string_view> merges = {"a a"};
+        GgufBuilder b;
+        b.header(0, eos ? 6 : 5)
+            .kv_string("tokenizer.ggml.model", "gpt2")
+            .kv_str_array("tokenizer.ggml.tokens", views)
+            .kv_str_array("tokenizer.ggml.merges", merges)
+            .kv_string("tokenizer.ggml.pre", pre)
+            .kv_bool("tokenizer.ggml.add_bos_token", true);
+        if (eos) {
+            b.kv_u32("tokenizer.ggml.eos_token_id", 3);
+        }
+        auto g = locus::gguf::GgufFile::parse(b.bytes());
+        return BpeTokenizer::from_gguf(g);
+    };
+    using V = std::vector<TokenId>;
+    const auto big = load("llama3", 16, false);
+    CHECK(big.bos_id() == 11);
+    CHECK(big.eos_id() == 11);
+    CHECK(big.encode("a", true) == V{11, 1});
+    for (const char* pre : {"glm4", "glm5", "chatglm-bpe", "inkling2"}) {
+        INFO(pre);
+        CHECK(load(pre, 16, false).encode("a", true) == V{1});
+    }
+    // A vocab without token 11: no BOS, and eos stays 0.
+    const auto small = load("llama3", 4, false);
+    CHECK(small.encode("a", true) == V{1});
+    CHECK(small.eos_id() == 0);
+    // The eos key wins.
+    CHECK(load("llama3", 16, true).eos_id() == 3);
 }
 
 TEST_CASE("bpe from_gguf rejects a non-string token entry", "[tok]") {
@@ -373,15 +417,16 @@ TEST_CASE("bpe pretokenizers: gpt-4o splits case runs and keeps "
     REQUIRE(tok_for("llama3").encode("foBar", false) == V{0, 8, 3, 4});
     REQUIRE(tok_for("gpt-4o").encode("t's", false) == V{9, 7});
     REQUIRE(tok_for("llama3").encode("t's", false) == V{5, 6, 7});
+    // i#1931: a combining mark (U+0301) after a capital stays in the
+    // case run, as llama.cpp's o200k upper and lower classes hold \p{M}.
+    const std::vector<std::string> mark = {"E\xCC\x81t", " a"};
+    CHECK(split_pieces("gpt-4o", "E\xCC\x81t a", mark) == mark);
     // i#1923: llama.cpp gives these names the GPT4O regex.
     for (const char* pre : {"llama4", "kanana2", "talkie", "minimax-m2",
                             "inkling2", "granite-embed-multi-97m"}) {
         INFO(pre);
         REQUIRE(tok_for(pre).encode("foBar", false) == V{0, 1, 2, 3, 4});
         REQUIRE(tok_for(pre).encode("t's", false) == V{9, 7});
-        // i#1931: a combining mark (U+0301) after a capital stays in the
-        // case run, as GRANITE_EMB_MULTI's [\p{L}\p{M}] has it.
-        const std::vector<std::string> mark = {"E\xCC\x81t", " a"};
         CHECK(split_pieces(pre, "E\xCC\x81t a", mark) == mark);
     }
 }

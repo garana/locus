@@ -275,6 +275,10 @@ constexpr std::array<std::string_view, 13> kAddBosNames = {
     "falcon-h1", "midm-2.0",     "jina-v5-nano", "lfm2",
     "tekken",    "pixtral",      "tekken-num3", "chameleon",
     "nemotron-3.5-embed"};
+// The pre names for which llama.cpp has no BOS when the GGUF has no
+// tokenizer.ggml.bos_token_id key.
+constexpr std::array<std::string_view, 4> kNoBosNames = {
+    "glm4", "glm5", "chatglm-bpe", "inkling2"};
 
 template <std::size_t N>
 bool has_name(const std::array<std::string_view, N>& names,
@@ -762,16 +766,39 @@ BpeTokenizer BpeTokenizer::from_gguf(const gguf::GgufFile& g) {
                      "model's\n",
                      cfg.pre.c_str());
     }
-    auto id_of = [&](std::string_view key, TokenId fallback) {
-        auto v = g.get_uint(key);
-        return v ? static_cast<TokenId>(*v) : fallback;
-    };
-    cfg.bos = id_of("tokenizer.ggml.bos_token_id", 0);
-    cfg.eos = id_of("tokenizer.ggml.eos_token_id", 0);
+    // With no id key, llama.cpp takes 11 for bos and eos (when the vocab
+    // holds it), and no BOS for kNoBosNames. Where llama.cpp has no
+    // BOS, locus keeps id 0 and never adds it.
+    const bool has11 = cfg.tokens.size() > 11;
+    const auto bos_key = g.get_uint("tokenizer.ggml.bos_token_id");
+    const auto eos_key = g.get_uint("tokenizer.ggml.eos_token_id");
+    const bool no_bos =
+        !bos_key && (has_name(kNoBosNames, cfg.pre) || !has11);
+    cfg.bos = bos_key ? static_cast<TokenId>(*bos_key) : no_bos ? 0 : 11;
+    cfg.eos = eos_key ? static_cast<TokenId>(*eos_key) : has11 ? 11 : 0;
+    if (!eos_key) {
+        std::fprintf(stderr,
+                     "locus: no tokenizer.ggml.eos_token_id key: eos is "
+                     "token %d, as in llama.cpp\n",
+                     cfg.eos);
+    }
     // When the key is absent, llama.cpp defaults add_bos by pre name
     // (kAddBosNames); the key, when present, wins.
-    cfg.add_bos = g.get_bool("tokenizer.ggml.add_bos_token")
-                      .value_or(has_name(kAddBosNames, cfg.pre));
+    const bool want_bos = g.get_bool("tokenizer.ggml.add_bos_token")
+                              .value_or(has_name(kAddBosNames, cfg.pre));
+    cfg.add_bos = want_bos && !no_bos;
+    if (want_bos && !bos_key) {
+        if (no_bos) {
+            std::fprintf(stderr,
+                         "locus: no tokenizer.ggml.bos_token_id key: no "
+                         "BOS is added\n");
+        } else {
+            std::fprintf(stderr,
+                         "locus: no tokenizer.ggml.bos_token_id key: BOS "
+                         "is token %d, as in llama.cpp\n",
+                         cfg.bos);
+        }
+    }
     return BpeTokenizer(std::move(cfg));
 }
 
