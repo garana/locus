@@ -352,6 +352,97 @@ auto num3_match(const std::vector<std::uint32_t>& cps, IsNum num) {
     };
 }
 
+/** `[cls]+`: a match of every codepoint for which in is true. */
+template <typename In>
+auto run_match(const std::vector<std::uint32_t>& cps, In in) {
+    return [&cps, in](std::size_t, std::size_t e, std::size_t i) {
+        std::size_t k = i;
+        while (k < e && in(cps[k])) ++k;
+        return k;
+    };
+}
+
+/** `[一-龥぀-ゟ゠-ヿ]`: CJK (to U+9FA5), Hiragana and Katakana. */
+bool is_cjk_kana(std::uint32_t c) {
+    return (c >= 0x4E00 && c <= 0x9FA5) || (c >= 0x3040 && c <= 0x30FF);
+}
+
+/**
+ * The word alternation of deepseek3 (and of spark2_5) as one split
+ * stage, with llama.cpp's classes (cpt_flags):
+ *   [!-/:-@[-`{-~][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+ *     | <space>?[\p{P}\p{S}]+T | W | \s+(?!\S) | \s+
+ * deepseek3: T is [\r\n]* and W is \s*[\r\n]+. spark2_5: T is empty
+ * and W is [\r\n] (one char).
+ * @param cps the text's codepoints.
+ * @param spark true for the spark2_5 form.
+ * @returns the match function for split_stage.
+ */
+auto ds3_words(const std::vector<std::uint32_t>& cps, bool spark) {
+    return [&cps, spark](std::size_t, std::size_t e, std::size_t i) {
+        const auto has = [](std::uint32_t c, unsigned bits) {
+            return (cpt_flags(c) & bits) != 0U;
+        };
+        const auto is_lm = [&](std::uint32_t c) {
+            return has(c, cpt::kLetter | cpt::kAccentMark);
+        };
+        const auto is_ps = [&](std::uint32_t c) {
+            return has(c, cpt::kPunctuation | cpt::kSymbol);
+        };
+        const auto is_crlf = [](std::uint32_t c) {
+            return c == '\r' || c == '\n';
+        };
+        const auto ascii_alpha = [](std::uint32_t c) {
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        };
+        const auto ascii_punct = [](std::uint32_t c) {
+            return (c >= '!' && c <= '/') || (c >= ':' && c <= '@') ||
+                   (c >= '[' && c <= '`') || (c >= '{' && c <= '~');
+        };
+        const std::uint32_t c = cps[i];
+        // [!-/:-@[-`{-~][A-Za-z]+
+        if (ascii_punct(c) && i + 1 < e && ascii_alpha(cps[i + 1])) {
+            std::size_t k = i + 1;
+            while (k < e && ascii_alpha(cps[k])) ++k;
+            return k;
+        }
+        // [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+        const bool prefix = !is_crlf(c) && !has(c, cpt::kLetter) &&
+                            !is_ps(c);
+        std::size_t k = i;
+        if (prefix && i + 1 < e && is_lm(cps[i + 1])) {
+            k = i + 1;
+        }
+        if (is_lm(cps[k])) {
+            while (k < e && is_lm(cps[k])) ++k;
+            return k;
+        }
+        // <space>?[\p{P}\p{S}]+T
+        k = i;
+        if (c == ' ' && i + 1 < e && is_ps(cps[i + 1])) k = i + 1;
+        if (is_ps(cps[k])) {
+            while (k < e && is_ps(cps[k])) ++k;
+            while (!spark && k < e && is_crlf(cps[k])) ++k;
+            return k;
+        }
+        if (spark && is_crlf(c)) {
+            return i + 1;  // W: [\r\n]
+        }
+        if (!is_ws(c)) {
+            return i;
+        }
+        std::size_t w = i;
+        while (w < e && is_ws(cps[w])) ++w;
+        // W: \s*[\r\n]+, up to the last CR or LF of the whitespace run.
+        for (std::size_t j = w; !spark && j > i; --j) {
+            if (is_crlf(cps[j - 1])) return j;
+        }
+        // \s+(?!\S), else \s+ (one char).
+        if (w == e || w - i < 2) return w;
+        return w - 1;
+    };
+}
+
 /**
  * The deepseek3 pre-tokenizer (llama.cpp's DEEPSEEK3_LLM, JOYAI_LLM,
  * HUNYUAN_DENSE and HY_V4): three regex splits, each on the pieces of
@@ -366,82 +457,185 @@ auto num3_match(const std::vector<std::uint32_t>& cps, IsNum num) {
 std::vector<Chunk> pretokenize_deepseek3(
     const std::vector<std::uint32_t>& cps,
     const std::vector<std::size_t>& offs) {
-    const auto flags = [](std::uint32_t c) { return cpt_flags(c); };
-    const auto is_num = [&](std::uint32_t c) {
-        return (flags(c) & cpt::kNumber) != 0;
-    };
-    const auto is_lm = [&](std::uint32_t c) {
-        return (flags(c) & (cpt::kLetter | cpt::kAccentMark)) != 0;
-    };
-    const auto is_ps = [&](std::uint32_t c) {
-        return (flags(c) & (cpt::kPunctuation | cpt::kSymbol)) != 0;
-    };
-    const auto is_space = [&](std::uint32_t c) {
-        return (flags(c) & cpt::kWhitespace) != 0;
-    };
+    std::vector<CpPiece> pieces;
+    if (!cps.empty()) pieces.push_back({0, cps.size()});
+    split_stage(pieces, num3_match(cps, is_number_cpt));
+    split_stage(pieces, run_match(cps, is_cjk_kana));
+    split_stage(pieces, ds3_words(cps, false));
+    std::vector<Chunk> out;
+    out.reserve(pieces.size());
+    for (const CpPiece& p : pieces) out.push_back({offs[p.b], offs[p.e]});
+    return out;
+}
+
+std::vector<Chunk> pretokenize(std::string_view text, const std::string& pre);
+
+// i#1934: pre names that llama.cpp splits with a list of regex passes,
+// each on the pieces of the one before (pretokenize_passes).
+constexpr std::array<std::string_view, 8> kPassNames = {
+    "deepseek-coder", "spark2_5", "laguna",  "poro-chat",
+    "bloom",          "gpt3-finnish", "viking", "chameleon"};
+
+/**
+ * The pass lists of llama.cpp (llama_vocab_get_bpe_pre at 6ea86e8416)
+ * for the kPassNames:
+ * - deepseek-coder: [\r\n], \s?\p{L}+, \s?\p{P}+,
+ *   [一-龥ࠀ-一가-퟿]+, \p{N};
+ * - spark2_5: \p{N}{1,3}, [一-龥぀-ゟ゠-ヿ]+, the deepseek3 word
+ *   alternation with no newline tail after punctuation and one [\r\n]
+ *   (ds3_words), \p{N};
+ * - laguna: a newline run with the text after it up to the next
+ *   newline ((?:\r?\n)+ merged with the next piece), then qwen2;
+ * - poro-chat, bloom, gpt3-finnish, viking: <space>?[^\s(|.,!?…。，、
+ *   ।۔،)]+; viking then \p{N};
+ * - chameleon: <sentinel:[0-9]+>, IMGIMG[A-I]{1,4}Z, [\t\n] or four or
+ *   two spaces, \p{N}, one \p{P} or ASCII punct char, then gpt-2.
+ * Classes are llama.cpp's own (cpt_flags).
+ */
+std::vector<Chunk> pretokenize_passes(std::string_view text,
+                                      const std::string& pre,
+                                      const std::vector<std::uint32_t>& cps,
+                                      const std::vector<std::size_t>& offs) {
     const auto is_crlf = [](std::uint32_t c) {
         return c == '\r' || c == '\n';
     };
-    const auto ascii_alpha = [](std::uint32_t c) {
-        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    const auto is_punct = [](std::uint32_t c) {
+        return (cpt_flags(c) & cpt::kPunctuation) != 0;
     };
-    const auto ascii_punct = [](std::uint32_t c) {
-        return (c >= '!' && c <= '/') || (c >= ':' && c <= '@') ||
-               (c >= '[' && c <= '`') || (c >= '{' && c <= '~');
+    const auto one = [&cps](auto in) {
+        return [&cps, in](std::size_t, std::size_t, std::size_t i) {
+            return in(cps[i]) ? i + 1 : i;
+        };
+    };
+    // `\s?[cls]+`: a whitespace char joins only when a class run
+    // follows it.
+    const auto ws_run = [&cps](auto in) {
+        return [&cps, in](std::size_t, std::size_t e, std::size_t i) {
+            std::size_t k = i;
+            if (is_ws(cps[i]) && i + 1 < e && in(cps[i + 1])) {
+                k = i + 1;
+            } else if (!in(cps[i])) {
+                return i;
+            }
+            while (k < e && in(cps[k])) ++k;
+            return k;
+        };
+    };
+    // Another split (by pre name) on each piece; its byte chunks map
+    // back to codepoint indices through offs.
+    const auto split_by = [&](std::vector<CpPiece>& pieces,
+                              const char* name) {
+        const auto cp_at = [&](std::size_t byte) {
+            return static_cast<std::size_t>(
+                std::lower_bound(offs.begin(), offs.end(), byte) -
+                offs.begin());
+        };
+        std::vector<CpPiece> next;
+        next.reserve(pieces.size());
+        for (const CpPiece& p : pieces) {
+            const std::size_t b = offs[p.b];
+            for (const Chunk& c :
+                 pretokenize(text.substr(b, offs[p.e] - b), name)) {
+                next.push_back({cp_at(b + c.begin), cp_at(b + c.end)});
+            }
+        }
+        pieces.swap(next);
     };
     std::vector<CpPiece> pieces;
     if (!cps.empty()) pieces.push_back({0, cps.size()});
-    split_stage(pieces, num3_match(cps, is_num));
-    split_stage(pieces, [&](std::size_t, std::size_t e, std::size_t i) {
-        const auto cjk = [](std::uint32_t c) {
-            return (c >= 0x4E00 && c <= 0x9FA5) ||
-                   (c >= 0x3040 && c <= 0x309F) ||
-                   (c >= 0x30A0 && c <= 0x30FF);
+    if (pre == "deepseek-coder") {
+        split_stage(pieces, one(is_crlf));
+        split_stage(pieces, ws_run(is_letter_cpt));
+        split_stage(pieces, ws_run(is_punct));
+        split_stage(pieces, run_match(cps, [](std::uint32_t c) {
+                        return in_class(kDsCjk, c);
+                    }));
+        split_stage(pieces, one(is_number_cpt));
+    } else if (pre == "spark2_5") {
+        split_stage(pieces, num3_match(cps, is_number_cpt));
+        split_stage(pieces, run_match(cps, is_cjk_kana));
+        split_stage(pieces, ds3_words(cps, true));
+        split_stage(pieces, one(is_number_cpt));
+    } else if (pre == "laguna") {
+        split_stage(pieces, [&](std::size_t, std::size_t e, std::size_t i) {
+            // (?:\r?\n)+ then ([^\r\n] | \r(?!\n))*
+            const auto crlf_at = [&](std::size_t k) {
+                return cps[k] == '\n' ||
+                       (cps[k] == '\r' && k + 1 < e && cps[k + 1] == '\n');
+            };
+            std::size_t k = i;
+            while (k < e && crlf_at(k)) k += cps[k] == '\r' ? 2 : 1;
+            if (k == i) return i;
+            while (k < e && !crlf_at(k)) ++k;
+            return k;
+        });
+        split_by(pieces, "qwen2");
+    } else if (pre == "chameleon") {
+        const auto lit = [&cps](std::size_t i, std::size_t e,
+                                std::string_view s) {
+            if (e - i < s.size()) return false;
+            for (std::size_t k = 0; k < s.size(); ++k) {
+                if (cps[i + k] != static_cast<std::uint32_t>(
+                                      static_cast<unsigned char>(s[k]))) {
+                    return false;
+                }
+            }
+            return true;
         };
-        std::size_t k = i;
-        while (k < e && cjk(cps[k])) ++k;
-        return k;
-    });
-    split_stage(pieces, [&](std::size_t, std::size_t e, std::size_t i) {
-        const std::uint32_t c = cps[i];
-        // [!-/:-@[-`{-~][A-Za-z]+
-        if (ascii_punct(c) && i + 1 < e && ascii_alpha(cps[i + 1])) {
-            std::size_t k = i + 1;
-            while (k < e && ascii_alpha(cps[k])) ++k;
+        // <sentinel:[0-9]+>
+        split_stage(pieces, [&](std::size_t, std::size_t e, std::size_t i) {
+            if (!lit(i, e, "<sentinel:")) return i;
+            std::size_t k = i + 10;
+            const std::size_t d = k;
+            while (k < e && is_digit_ascii(cps[k])) ++k;
+            return k > d && k < e && cps[k] == '>' ? k + 1 : i;
+        });
+        // IMGIMG[A-I]{1,4}Z
+        split_stage(pieces, [&](std::size_t, std::size_t e, std::size_t i) {
+            if (!lit(i, e, "IMGIMG")) return i;
+            std::size_t k = i + 6;
+            while (k < e && k - (i + 6) < 4 && cps[k] >= 'A' &&
+                   cps[k] <= 'I') {
+                ++k;
+            }
+            return k > i + 6 && k < e && cps[k] == 'Z' ? k + 1 : i;
+        });
+        // [\t\n] | four spaces | two spaces
+        split_stage(pieces, [&](std::size_t, std::size_t e, std::size_t i) {
+            if (cps[i] == '\t' || cps[i] == '\n') return i + 1;
+            if (lit(i, e, "    ")) return i + 4;
+            return lit(i, e, "  ") ? i + 2 : i;
+        });
+        split_stage(pieces, one(is_number_cpt));
+        split_stage(pieces, one([&](std::uint32_t c) {
+                        return is_punct(c) ||
+                               (c >= '!' && c <= '/') ||
+                               (c >= ':' && c <= '@') ||
+                               (c >= '[' && c <= '`') ||
+                               (c >= '{' && c <= '~');
+                    }));
+        split_by(pieces, "gpt-2");
+    } else {
+        // poro-chat, bloom, gpt3-finnish, viking: <space>?[^\s<stop>]+
+        const auto word = [](std::uint32_t c) {
+            constexpr std::array<std::uint32_t, 14> kStop = {
+                '(', '|', '.', ',', '!', '?', 0x2026, 0x3002, 0xFF0C,
+                0x3001, 0x0964, 0x06D4, 0x060C, ')'};
+            return !is_ws(c) &&
+                   std::find(kStop.begin(), kStop.end(), c) == kStop.end();
+        };
+        split_stage(pieces, [&](std::size_t, std::size_t e, std::size_t i) {
+            std::size_t k = i;
+            if (cps[i] == ' ' && i + 1 < e && word(cps[i + 1])) {
+                k = i + 1;
+            } else if (!word(cps[i])) {
+                return i;
+            }
+            while (k < e && word(cps[k])) ++k;
             return k;
-        }
-        // [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
-        const bool prefix = !is_crlf(c) && !(flags(c) & cpt::kLetter) &&
-                            !is_ps(c);
-        std::size_t k = i;
-        if (prefix && i + 1 < e && is_lm(cps[i + 1])) {
-            k = i + 1;
-        }
-        if (is_lm(cps[k])) {
-            while (k < e && is_lm(cps[k])) ++k;
-            return k;
-        }
-        // <space>?[\p{P}\p{S}]+[\r\n]*
-        k = i;
-        if (c == ' ' && i + 1 < e && is_ps(cps[i + 1])) k = i + 1;
-        if (is_ps(cps[k])) {
-            while (k < e && is_ps(cps[k])) ++k;
-            while (k < e && is_crlf(cps[k])) ++k;
-            return k;
-        }
-        if (!is_space(c)) {
-            return i;
-        }
-        std::size_t w = i;
-        while (w < e && is_space(cps[w])) ++w;
-        // \s*[\r\n]+: up to the last CR or LF of the whitespace run.
-        for (std::size_t j = w; j > i; --j) {
-            if (is_crlf(cps[j - 1])) return j;
-        }
-        // \s+(?!\S), else \s+ (one char).
-        if (w == e || w - i < 2) return w;
-        return w - 1;
-    });
+        });
+        if (pre == "viking") split_stage(pieces, one(is_number_cpt));
+    }
     std::vector<Chunk> out;
     out.reserve(pieces.size());
     for (const CpPiece& p : pieces) out.push_back({offs[p.b], offs[p.e]});
@@ -467,6 +661,9 @@ std::vector<Chunk> pretokenize(std::string_view text,
     }
     if (has_name(kDeepseek3Names, pre)) {
         return pretokenize_deepseek3(cps, offs);
+    }
+    if (has_name(kPassNames, pre)) {
+        return pretokenize_passes(text, pre, cps, offs);
     }
     if (pre == "minicpm5") {
         // \p{N}{1,3} first, then the llama3 split on each piece, so a
@@ -873,7 +1070,8 @@ BpeTokenizer BpeTokenizer::from_gguf(const gguf::GgufFile& g) {
         !has_name(kQwen2Names, cfg.pre) &&
         !has_name(kRefactNames, cfg.pre) &&
         !has_name(kGpt4oNames, cfg.pre) &&
-        !has_name(kDeepseek3Names, cfg.pre)) {
+        !has_name(kDeepseek3Names, cfg.pre) &&
+        !has_name(kPassNames, cfg.pre)) {
         std::fprintf(stderr,
                      "locus: unknown tokenizer pre type \"%s\": it takes "
                      "the generic split, which can differ from the "
