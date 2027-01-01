@@ -944,11 +944,14 @@ std::vector<Chunk> pretokenize(std::string_view text,
                     has_nl = true;
                 }
             }
-            // Without `\s*[\r\n]+` (the gpt-2 names), `\s+(?!\S)|\s+`
-            // gives a newline run's last char to the next piece before
-            // a non-space ("a\n\nb": "\n", "\n").
-            if (has_nl && last_nl + 1 == j && nl_run) {
-                i = j;  // run ends in newlines: one chunk
+            // `\s*[\r\n]+` takes the run up to its last CR or LF, and
+            // the rest of the run is a new piece ("\n  x": "\n", " ",
+            // " x"), as llama.cpp's unicode_split_llama3 (i#1948).
+            // Without it (the gpt-2 names), `\s+(?!\S)|\s+` gives a
+            // newline run's last char to the next piece before a
+            // non-space ("a\n\nb": "\n", "\n").
+            if (has_nl && nl_run) {
+                i = last_nl + 1;
             } else if (j < n && j - i > 1 && !(refact && is_digit(cps[j]))) {
                 i = j - 1;  // keep one space for the next word
             } else {
