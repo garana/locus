@@ -305,6 +305,71 @@ std::uint32_t next_cp(std::string_view s, std::size_t& i) {
     return cp;
 }
 
+std::uint32_t next_cp_or_fffd(std::string_view s, std::size_t& i) {
+    const auto b = [&](std::size_t k) {
+        return static_cast<std::uint32_t>(static_cast<unsigned char>(s[k]));
+    };
+    const auto cont = [&](std::size_t k) {
+        return k < s.size() && (b(k) & 0xc0) == 0x80;
+    };
+    const std::uint32_t c = b(i);
+    if ((c & 0x80) == 0) {
+        i += 1;
+        return c;
+    }
+    if ((c & 0x40) != 0) {
+        if ((c & 0x20) == 0) {
+            if (cont(i + 1)) {
+                const std::uint32_t r = ((c & 0x1f) << 6) | (b(i + 1) & 0x3f);
+                if (r >= 0x80) {
+                    i += 2;
+                    return r;
+                }
+            }
+        } else if ((c & 0x10) == 0) {
+            if (cont(i + 1) && cont(i + 2)) {
+                const std::uint32_t r = ((c & 0x0f) << 12) |
+                                        ((b(i + 1) & 0x3f) << 6) |
+                                        (b(i + 2) & 0x3f);
+                if (r >= 0x800) {
+                    i += 3;
+                    return r;
+                }
+            }
+        } else if ((c & 0x08) == 0) {
+            if (cont(i + 1) && cont(i + 2) && cont(i + 3)) {
+                const std::uint32_t r =
+                    ((c & 0x07) << 18) | ((b(i + 1) & 0x3f) << 12) |
+                    ((b(i + 2) & 0x3f) << 6) | (b(i + 3) & 0x3f);
+                if (r >= 0x10000 && r <= 0x10ffff) {
+                    i += 4;
+                    return r;
+                }
+            }
+        }
+    }
+    i += 1;
+    return 0xFFFD;
+}
+
+std::string utf8_or_fffd(std::string_view s) {
+    // A sequence that decodes has the same bytes as its re-encoding
+    // (no overlong form passes), so only rejected bytes change.
+    std::string out;
+    std::size_t done = 0;  // s[0, done) is in out
+    for (std::size_t i = 0; i < s.size();) {
+        const std::size_t at = i;
+        if (next_cp_or_fffd(s, i) == 0xFFFD && i == at + 1) {
+            out.append(s.substr(done, at - done));
+            out += "\xef\xbf\xbd";
+            done = i;
+        }
+    }
+    if (done == 0) return std::string(s);
+    out.append(s.substr(done));
+    return out;
+}
+
 void append_utf8(std::string& out, std::uint32_t cp) {
     if (cp < 0x80) {
         out += static_cast<char>(cp);

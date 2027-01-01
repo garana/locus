@@ -1061,3 +1061,77 @@ TEST_CASE("bpe pretokenizers: a whitespace run up to its last newline",
          {"f", "():\n", "   ", " return"});
     same("gpt-2", "a\n  b", {"a", "\n ", " b"});
 }
+
+// i#1945: llama.cpp's decode rule (unicode_cpts_from_utf8): a bad
+// sequence gives one U+FFFD and consumes one byte; overlong forms and
+// values over U+10FFFF are bad; surrogates pass.
+TEST_CASE("utf8_or_fffd follows llama.cpp's decode rule", "[tok]") {
+    using locus::tok::utf8_or_fffd;
+    const std::string r = "\xef\xbf\xbd";
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {"plain", "plain"},
+        {"\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80",  // U+E9 U+20AC U+1F600
+         "\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80"},
+        {"a" + r + "b", "a" + r + "b"},  // a real U+FFFD stays
+        {"a\x80" "b", "a" + r + "b"},    // lone continuation byte
+        {"a\xd9", "a" + r},              // cut 2-byte lead at the end
+        {"a\xc0\x80" "b", "a" + r + r + "b"},  // overlong: two
+        {"a\xed\xa0\x80" "b", "a\xed\xa0\x80" "b"},  // surrogate passes
+        {"\xe2\x82" "a", r + r + "a"},   // cut 3-byte lead: two
+        {"a\xf8" "b", "a" + r + "b"},    // lead F8..FF
+        {"a\xff" "b", "a" + r + "b"},
+        {"a\xf4\x90\x80\x80" "b", "a" + r + r + r + r + "b"},  // >10FFFF
+    };
+    for (const auto& [in, want] : cases) {
+        INFO(in);
+        CHECK(utf8_or_fffd(in) == want);
+    }
+}
+
+// i#1945, model-free: the byte-level split sees U+FFFD, not the raw
+// byte, so the tokens decode to EF BF BD.
+TEST_CASE("bpe: an invalid UTF-8 byte encodes as U+FFFD", "[tok]") {
+    BpeTokenizer::Config cfg;
+    for (unsigned b = 0; b < 256; ++b) {
+        cfg.tokens.push_back(byte_map(std::string(1, static_cast<char>(b))));
+    }
+    cfg.types = std::vector<std::int32_t>(cfg.tokens.size(), 1);
+    for (const char* pre : {"gpt2", "llama3", "deepseek-llm", "joyai-llm"}) {
+        INFO(pre);
+        cfg.pre = pre;
+        const BpeTokenizer tok(cfg);
+        CHECK(tok.decode(tok.encode("a\xd9 b", false)) ==
+              "a\xef\xbf\xbd b");
+        CHECK(tok.decode(tok.encode("\xe2\x82" "a", false)) ==
+              "\xef\xbf\xbd\xef\xbf\xbd" "a");
+    }
+}
+
+// i#1945: ids from llama-tokenize (--no-bos) at llama.cpp 6ea86e8416 on
+// the JoyAI vocab (pre joyai-llm). 2808 is U+FFFD, 4341 two of it,
+// 10878 four; a surrogate keeps its three bytes (172 257 225).
+TEST_CASE("invalid UTF-8 matches llama.cpp on JoyAI", "[tok][e2e]") {
+    const std::string model =
+        std::string(LOCUS_SOURCE_DIR) + "/tests/models/joyai-vocab.gguf";
+    if (!std::filesystem::exists(model)) {
+        SKIP("joyai-vocab.gguf absent");
+    }
+    const auto g = locus::gguf::GgufFile::open(model);
+    const auto tok = locus::tok::tokenizer_from_gguf(g);
+    using V = std::vector<TokenId>;
+    const std::vector<std::pair<std::string, V>> cases = {
+        {"a\x80" "b", {67, 2808, 68}},
+        {"a\xd9", {67, 2808}},
+        {"a\xc0\x80" "b", {67, 4341, 68}},
+        {"a\xed\xa0\x80" "b", {67, 172, 257, 225, 68}},
+        {"\xe2\x82" "a", {4341, 67}},
+        {"a\xf8" "b", {67, 2808, 68}},
+        {"a\xf4\x90\x80\x80" "b", {67, 10878, 68}},
+        {"a\xef\xbf\xbd" "b", {67, 2808, 68}},
+        {"'\xd9'", {9, 2808, 9}},
+    };
+    for (const auto& [text, ids] : cases) {
+        INFO(text);
+        CHECK(tok->encode(text, false) == ids);
+    }
+}
