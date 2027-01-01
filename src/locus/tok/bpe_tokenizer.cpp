@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <queue>
 #include <stdexcept>
 
@@ -214,6 +215,50 @@ std::vector<Chunk> pretokenize_deepseek_llm(
     return out;
 }
 
+// The pre names, grouped by the split rule that llama.cpp
+// (llama-vocab.cpp) gives them; a group here holds only names whose
+// llama.cpp regex gives the same pieces as the locus rule.
+//
+// qwen2 (QWEN2, STABLELM2, HUNYUAN, SOLAR_OPEN, GROK_2, BAILINGMOE):
+// llama3's split with single digits.
+constexpr std::array<std::string_view, 12> kQwen2Names = {
+    "qwen2",     "deepseek-r1-qwen", "kormo",      "f2llmv2",
+    "megrez",    "stablelm2",        "hunyuan",    "solar-open",
+    "grok-2",    "bailingmoe",       "bailingmoe2", "llada-moe"};
+// refact (REFACT, STARCODER, COMMAND_R, SMOLLM, CODESHELL, EXAONE,
+// MINERVA, MELLUM2): each digit first, then the gpt-2 split.
+constexpr std::array<std::string_view, 8> kRefactNames = {
+    "refact",    "starcoder", "command-r", "smollm",
+    "codeshell", "exaone",    "minerva-7b", "mellum2"};
+// gpt-4o (GPT4O, MINIMAX_M2).
+constexpr std::array<std::string_view, 5> kGpt4oNames = {
+    "gpt-4o", "llama4", "kanana2", "talkie", "minimax-m2"};
+// llama3 (LLAMA3, CHATGLM4, DBRX, SMAUG; MINICPM5's digit pass and its
+// llama3 regex give llama3's pieces). deepseek-v3 and joyai-llm are
+// DEEPSEEK3_LLM in llama.cpp; their ids equal llama3's on every input
+// tried (i#1923). kimi-k2 adds its own rules (i#1921).
+constexpr std::array<std::string_view, 17> kLlama3Names = {
+    "llama-bpe",   "llama3",       "llama-v3",  "lfm2",
+    "deepseek-v3", "joyai-llm",    "falcon3",   "falcon-h1",
+    "midm-2.0",    "jina-v5-nano", "glm4",      "glm5",
+    "chatglm-bpe", "dbrx",         "smaug-bpe", "kimi-k2",
+    "minicpm5"};
+// gpt-2 (DEFAULT, GPT2, MPT, OLMO, JAIS, TRILLION, GRANITE_DOCLING;
+// "gpt-2" is also a GGUF with no pre key).
+constexpr std::array<std::string_view, 21> kGpt2Names = {
+    "gpt-2",       "gpt2",     "default",    "phi-2",
+    "jina-es",     "jina-de",  "gigachat",   "jina-v2-es",
+    "jina-v2-de",  "a.x-4.0",  "mellum",     "modern-bert",
+    "exaone4",     "mpt",      "olmo",       "jais",
+    "trillion",    "granite-docling",        "jina-v1-en",
+    "jina-v2-code", "roberta-bpe"};
+
+template <std::size_t N>
+bool has_name(const std::array<std::string_view, N>& names,
+              std::string_view pre) {
+    return std::find(names.begin(), names.end(), pre) != names.end();
+}
+
 /**
  * Hand-rolled equivalent of the llama3/gpt2 split regexes over
  * decoded codepoints. `cps`/`offs` hold the codepoints of the
@@ -236,41 +281,22 @@ std::vector<Chunk> pretokenize(std::string_view text,
     // non-letter before a letter run; gpt-2 style does not. qwen2
     // (Qwen2/Qwen3) is llama3's split with single digits (`\p{N}`
     // instead of `\p{N}{1,3}`).
-    const bool qwen2 = pre == "qwen2";
+    const bool qwen2 = has_name(kQwen2Names, pre);
     // refact (Granite 3.x): every digit is its own piece (`\p{N}` first),
     // then the gpt-2 split on the text between digits, so no space
     // joins a digit and a space run before a digit stays whole.
-    const bool refact = pre == "refact";
+    const bool refact = has_name(kRefactNames, pre);
     // gpt-4o (o200k; Muse Spark) also splits case runs, as llama.cpp
     // does, with letters that are not a-z as "upper" and letters that
     // are not A-Z as "lower" (so non-ASCII is both):
     //   [^\r\n\p{L}\p{N}]?U*L+C? | [^\r\n\p{L}\p{N}]?U+L*C?
     // C is a case-insensitive contraction suffix (there is no
     // standalone one), and punctuation runs also take trailing '/'.
-    const bool gpt4o = pre == "gpt-4o";
-    // The names llama.cpp gives the llama3 regex (LLAMA3, CHATGLM4,
-    // DBRX, SMAUG) take it here too.
-    static constexpr std::array<std::string_view, 17> kLlama3Names = {
-        "llama-bpe",    "llama3",   "llama-v3",         "deepseek-v3",
-        "joyai-llm",    "deepseek-r1-qwen", "falcon3",  "falcon-h1",
-        "midm-2.0",     "jina-v5-nano",     "glm4",     "glm5",
-        "chatglm-bpe",  "dbrx",     "smaug-bpe",        "kimi-k2",
-        "qwen2"};
-    const bool llama3 =
-        gpt4o || std::find(kLlama3Names.begin(), kLlama3Names.end(),
-                           pre) != kLlama3Names.end();
-    // The names llama.cpp gives the gpt-2 regex (DEFAULT, GPT2, MPT,
-    // OLMO, JAIS, TRILLION, GRANITE_DOCLING; "gpt-2" is also a GGUF with
-    // no pre key) have no `\s*[\r\n]+`; neither has refact. Every other
-    // name keeps it, as nearly every newer regex has it.
-    static constexpr std::array<std::string_view, 19> kGpt2Names = {
-        "gpt-2",       "gpt2",     "default",    "phi-2",
-        "jina-es",     "jina-de",  "gigachat",   "jina-v2-es",
-        "jina-v2-de",  "a.x-4.0",  "mellum",     "modern-bert",
-        "exaone4",     "mpt",      "olmo",       "jais",
-        "trillion",    "granite-docling",        "refact"};
-    const bool nl_run = std::find(kGpt2Names.begin(), kGpt2Names.end(),
-                                  pre) == kGpt2Names.end();
+    const bool gpt4o = has_name(kGpt4oNames, pre);
+    const bool llama3 = gpt4o || qwen2 || has_name(kLlama3Names, pre);
+    // The gpt-2 names and refact have no `\s*[\r\n]+`. Every other name
+    // keeps it, as nearly every newer regex has it.
+    const bool nl_run = !refact && !has_name(kGpt2Names, pre);
     const std::size_t digit_cap = qwen2 || refact ? 1 : 3;
     // \p{L} and \p{N} as Unicode defines them (i#1581: "a ²" splits
     // as "a", " ", "²"); gpt-4o keeps the loose ASCII-exact test.
@@ -533,6 +559,19 @@ BpeTokenizer BpeTokenizer::from_gguf(const gguf::GgufFile& g) {
     }
     if (auto pre = g.get_string("tokenizer.ggml.pre")) {
         cfg.pre = std::string(*pre);
+    }
+    // llama.cpp refuses a pre name it does not know; locus keeps the
+    // generic split with llama3's newline rule, and says so once a load.
+    if (cfg.pre != "deepseek-llm" && !has_name(kGpt2Names, cfg.pre) &&
+        !has_name(kLlama3Names, cfg.pre) &&
+        !has_name(kQwen2Names, cfg.pre) &&
+        !has_name(kRefactNames, cfg.pre) &&
+        !has_name(kGpt4oNames, cfg.pre)) {
+        std::fprintf(stderr,
+                     "locus: unknown tokenizer pre type \"%s\": it takes "
+                     "the generic split, which can differ from the "
+                     "model's\n",
+                     cfg.pre.c_str());
     }
     auto id_of = [&](std::string_view key, TokenId fallback) {
         auto v = g.get_uint(key);
