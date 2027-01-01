@@ -57,9 +57,11 @@ std::string byte_map(std::string_view raw) {
 /**
  * The pieces that `pre` splits `text` into: a vocab where each
  * expected piece is a token that merges build one char at a time, so a
- * piece comes out whole only when the split keeps it whole. A piece
- * must not repeat its first two bytes later on ("    ", two Katakana
- * chars): the first merge then applies twice, and the chain breaks.
+ * piece comes out whole only when the split keeps it whole. A last
+ * merge joins each two neighbour pieces, so two pieces that the split
+ * keeps in one come out as one token. A piece must not repeat its first
+ * two bytes later on ("    ", two Katakana chars): the first merge then
+ * applies twice, and the chain breaks.
  */
 std::vector<std::string> split_pieces(const char* pre, std::string_view text,
                                       const std::vector<std::string>& want) {
@@ -75,6 +77,12 @@ std::vector<std::string> split_pieces(const char* pre, std::string_view text,
             left += c;
             cfg.tokens.push_back(left);
         }
+    }
+    for (std::size_t k = 0; k + 1 < want.size(); ++k) {
+        const std::string a = byte_map(want[k]);
+        const std::string b = byte_map(want[k + 1]);
+        cfg.merges.push_back(a + " " + b);
+        cfg.tokens.push_back(a + b);
     }
     cfg.pre = pre;
     const BpeTokenizer tok(std::move(cfg));
@@ -536,6 +544,8 @@ TEST_CASE("bpe pretokenizers: deepseek3 and minicpm5 cut digits first",
         {"don'ts", {"don", "'ts"}},
         {"IT'S it's", {"IT", "'S", " it", "'s"}},
         {"a,b;c", {"a", ",b", ";c"}},
+        // Only an ASCII space joins a punctuation run.
+        {"a\t!", {"a", "\t", "!"}},
         // e, U+0301 (a combining mark), t: one word.
         {"e\xCC\x81t", {"e\xCC\x81t"}},
         // Katakana, then Han, then ASCII.
@@ -571,6 +581,11 @@ TEST_CASE("bpe pretokenizers: deepseek3 and minicpm5 cut digits first",
           S{"a", " ", " ", "1"});
     CHECK(split_pieces("llama3", "don'ts", {"don", "'t", "s"}) ==
           S{"don", "'t", "s"});
+    // llama3 keeps Katakana, Han and ASCII in one piece; the helper sees
+    // a split that is too coarse.
+    const S kana_han = {"\xE3\x82\xAB\xE6\xBC\xA2", "abc"};
+    CHECK(split_pieces("llama3", "\xE3\x82\xAB\xE6\xBC\xA2" "abc",
+                       kana_han) == S{"\xE3\x82\xAB\xE6\xBC\xA2" "abc"});
 }
 
 // i#1930: ids from llama-tokenize (--no-bos) on a vocab-only GGUF made
