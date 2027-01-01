@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <filesystem>
 #include <span>
 #include <string>
@@ -98,8 +99,13 @@ TEST_CASE("a request ends at a Config::stops id as at EOS",
     const auto full = reference_generate(model, tok, prompt, 24);
     REQUIRE(full.size() > 9);
     // The first place of either stop id in the greedy reply: the reply
-    // ends there, with it. The ids go in unsorted (i#1955: the EOG set).
-    const std::vector<locus::tok::TokenId> stops = {full[9], full[5]};
+    // ends there, with it. The ids go in descending, so the engine must
+    // sort them (i#1955: the EOG set).
+    std::size_t j = 6;
+    while (j < full.size() && full[j] == full[5]) ++j;
+    REQUIRE(j < full.size());
+    const std::vector<locus::tok::TokenId> stops = {
+        std::max(full[j], full[5]), std::min(full[j], full[5])};
     std::size_t first = 0;
     while (full[first] != stops[0] && full[first] != stops[1]) ++first;
     const std::vector<locus::tok::TokenId> want(full.begin(),

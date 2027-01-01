@@ -878,11 +878,10 @@ guarding the default path.
   complete reply at its last brace when nothing but whitespace could
   follow; a grammar or a regex may go on after whitespace. Each step's allowed tokens come
   from one walk of a trie of the vocabulary's bytes, cached by matcher
-  state (inside a string the state repeats). EOS is allowed only on a
-  complete match and is the only choice once nothing but whitespace
-  can follow, so a reply ends at its closing brace. With a 128k
-  vocabulary on
-  an M2 Pro (Llama 3.2 1B, CPU) a JSON Schema costs about 3.5 ms per
+  state (inside a string the state repeats). EOS (and every id of the
+  EOG set) is allowed only on a complete match and is the only choice
+  once nothing but whitespace can follow, so a reply ends at its
+  closing brace. With a 128k vocabulary on an M2 Pro (Llama 3.2 1B, CPU) a JSON Schema costs about 3.5 ms per
   token over free decoding.
 - Prompt caching: exact token-prefix keys, ref-counted block pins, LRU
   eviction; the longest shared prefix is adopted, leaving at least one

@@ -2,15 +2,18 @@
 
 #include <algorithm>
 #include <array>
-#include <map>
 #include <string_view>
+#include <unordered_map>
 
 namespace locus::tok {
 
 namespace {
 
-// llama-vocab.cpp 3514-3563 at 6ea86e8416: the first token of each list,
-// in token_to_id's (std::map) name order, is the FIM id.
+// llama-vocab.cpp 3514-3563 at 6ea86e8416: with no FIM id key, a token
+// of each list is the FIM id. llama.cpp takes the first one met in its
+// token_to_id (an unordered_map, so hash order); locus takes the first
+// name in list order. They differ only for a vocab with two names of one
+// list; no known GGUF has that.
 constexpr std::array<std::string_view, 5> kFimPad = {
     "<|fim_pad|>", "<fim-pad>", "<fim_pad>", "<PAD>", "[PAD]"};
 constexpr std::array<std::string_view, 5> kFimRep = {
@@ -56,8 +59,8 @@ bool in(const std::array<std::string_view, N>& a, std::string_view s) {
 std::vector<TokenId> eog_ids(const EogInput& in_) {
     const auto n = static_cast<TokenId>(in_.tokens.size());
     const auto ok = [n](TokenId id) { return id >= 0 && id < n; };
-    // token_to_id: a name maps to its last id; the map is name-ordered.
-    std::map<std::string_view, TokenId> by_name;
+    // token_to_id: a name maps to its last id.
+    std::unordered_map<std::string_view, TokenId> by_name;
     for (TokenId i = 0; i < n; ++i) {
         by_name[in_.tokens[static_cast<std::size_t>(i)]] = i;
     }
@@ -69,17 +72,23 @@ std::vector<TokenId> eog_ids(const EogInput& in_) {
     };
 
     std::vector<TokenId> out;
-    const auto first_of = [&](const auto& names) {
-        for (const auto& [name, id] : by_name) {
-            if (in(names, name)) {
-                out.push_back(id);
+    // The FIM id: its key when in range (3302-3305), else the list scan.
+    const auto fim = [&](const std::optional<TokenId>& key,
+                         const auto& names) {
+        if (key && ok(*key)) {
+            out.push_back(*key);
+            return;
+        }
+        for (const std::string_view name : names) {
+            if (const auto it = by_name.find(name); it != by_name.end()) {
+                out.push_back(it->second);
                 return;
             }
         }
     };
-    first_of(kFimPad);
-    first_of(kFimRep);
-    first_of(kFimSep);
+    fim(in_.fim_pad, kFimPad);
+    fim(in_.fim_rep, kFimRep);
+    fim(in_.fim_sep, kFimSep);
     const bool flint = in_.pre == "flint";
     for (const auto& [name, id] : by_name) {
         if (in(kEogNames, name) ||
@@ -151,6 +160,9 @@ std::vector<TokenId> eog_ids_from_gguf(const gguf::GgufFile& g,
     };
     in_.eot = key("tokenizer.ggml.eot_token_id");
     in_.eom = key("tokenizer.ggml.eom_token_id");
+    in_.fim_pad = key("tokenizer.ggml.fim_pad_token_id");
+    in_.fim_rep = key("tokenizer.ggml.fim_rep_token_id");
+    in_.fim_sep = key("tokenizer.ggml.fim_sep_token_id");
     return eog_ids(in_);
 }
 

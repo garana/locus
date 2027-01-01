@@ -1201,10 +1201,6 @@ std::string sse_text(const std::string& sse,
 
 }  // namespace
 
-// i#1744: a character the model emits as several byte tokens streams
-// whole on chat, Messages and Responses, as the non-streamed text has
-// it. stories260K has no token for the CJK character, so the grammar
-// makes it emit three byte tokens (an SPM byte fallback).
 TEST_CASE("a reply ends at any EOG id with no end text", "[server][e2e]") {
     // i#1955: with every id in the EOG set, the first token ends each
     // reply: finish_reason "stop", one token, and its text left out, in
@@ -1262,6 +1258,10 @@ TEST_CASE("a reply ends at any EOG id with no end text", "[server][e2e]") {
     CHECK(sse.find(R"("finish_reason":"stop")") != std::string::npos);
 }
 
+// i#1744: a character the model emits as several byte tokens streams
+// whole on chat, Messages and Responses, as the non-streamed text has
+// it. stories260K has no token for the CJK character, so the grammar
+// makes it emit three byte tokens (an SPM byte fallback).
 TEST_CASE("streamed text keeps a character split across tokens",
           "[server][e2e]") {
     if (!std::filesystem::exists(model_path())) {

@@ -450,6 +450,30 @@ TEST_CASE("grammar constraint allows the tokens that continue a match",
     CHECK(allowed() == std::vector<int>{0});  // only EOS is left
 }
 
+TEST_CASE("grammar constraint treats a stop id as EOS", "[gbnf]") {
+    // i#1955: 0 is EOS; 3 is a stop id (an EOG token) whose text "1"
+    // would match the grammar. It is never text: it is masked until the
+    // match is complete, then allowed as EOS is.
+    auto pieces = std::make_shared<std::vector<std::string>>(
+        std::vector<std::string>{"", "1", "2", "1"});
+    const auto trie = std::make_shared<const TokenTrie>(pieces);
+    GrammarConstraint c(Gbnf::parse(R"(root ::= "1" "2"?)"), trie, 0,
+                        /*stop_at_space=*/false, {3});
+    const auto allowed = [&] {
+        std::vector<int> out;
+        for (int t = 0; t < 4; ++t) {
+            if (c.allows(t)) out.push_back(t);
+        }
+        return out;
+    };
+    CHECK(allowed() == std::vector<int>{1});
+    c.commit(1);
+    CHECK(c.accepted());
+    CHECK(allowed() == std::vector<int>{0, 2, 3});
+    c.commit(3);  // a stop id moves no match state
+    CHECK(allowed() == std::vector<int>{0, 2, 3});
+}
+
 TEST_CASE("grammar constraint ends a match that only whitespace follows",
           "[gbnf]") {
     // 0 is EOS; 3, 4 and 5 are whitespace, 6 is a digit.

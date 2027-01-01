@@ -30,7 +30,7 @@ EogInput vocab(std::vector<std::string> tokens, TokenId eos = -1) {
 
 }  // namespace
 
-TEST_CASE("eog: the EOS, eot and eom ids", "[tok]") {
+TEST_CASE("eog: the EOS and the eot and eom ids", "[tok]") {
     auto in = vocab({"a", "b", "c", "d"}, 1);
     CHECK(eog_ids(in) == V{1});
     in.eot = 3;
@@ -63,13 +63,17 @@ TEST_CASE("eog: the flint names only for the flint pre", "[tok]") {
     CHECK(eog_ids(in) == V{0, 1, 2});
 }
 
-TEST_CASE("eog: the first FIM pad, repo and file_sep names", "[tok]") {
-    // The first name in name order (llama.cpp's std::map), one per kind.
-    const auto in = vocab({"<fim_pad>", "<|fim_pad|>", "<reponame>",
-                           "<|repo_name|>", "<|file_sep|>", "<PAD>"});
-    // Name order: "<PAD>" < "<fim_pad>" < "<|fim_pad|>"; "<reponame>" <
-    // "<|repo_name|>".
-    CHECK(eog_ids(in) == V{2, 4, 5});
+TEST_CASE("eog: one FIM id per kind from its key or its names", "[tok]") {
+    // With no key, the first name of each list (pad, repo, file_sep)
+    // that the vocab holds, in list order.
+    auto in = vocab({"<fim_pad>", "<|fim_pad|>", "<reponame>",
+                     "<|repo_name|>", "<|file_sep|>", "<PAD>", "x"});
+    CHECK(eog_ids(in) == V{1, 3, 4});
+    // A key in range wins over the names; one out of range is left out.
+    in.fim_pad = 6;
+    in.fim_rep = 99;
+    in.fim_sep = 5;
+    CHECK(eog_ids(in) == V{3, 5, 6});
 }
 
 TEST_CASE("eog: a name held by two ids maps to the last one", "[tok]") {

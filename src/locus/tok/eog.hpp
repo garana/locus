@@ -23,12 +23,17 @@ struct EogInput {
     /** The eot and eom id keys, when the GGUF has them. */
     std::optional<TokenId> eot;
     std::optional<TokenId> eom;
+    /** The FIM pad, repo and file_sep id keys, when the GGUF has them. */
+    std::optional<TokenId> fim_pad;
+    std::optional<TokenId> fim_rep;
+    std::optional<TokenId> fim_sep;
 };
 
 /**
  * The ids that end generation, as llama.cpp's EOG set (llama-vocab.cpp
- * 3592-3729 at 6ea86e8416): the first FIM pad, repo and file_sep token
- * by name; every token whose text is in llama.cpp's end list (`</s>`
+ * 3592-3729 at 6ea86e8416): the FIM pad, repo and file_sep ids (the
+ * key, else the first name of each list that the vocab holds); every
+ * token whose text is in llama.cpp's end list (`</s>`
  * only as a control token; `<|user|>` and `<|observation|>` for the
  * flint pre); the EOS, eot and eom ids; then `<|end|>`
  * taken out when the set also holds `<|return|>` and `<|call|>`
