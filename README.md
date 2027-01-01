@@ -30,16 +30,16 @@ small, vendored dependency set.
   K-quants, IQ quants, TQ1_0, TQ2_0 and MXFP4 (CPU only).
 - **Tokenizers:** SentencePiece, byte-level BPE (the gpt-2, llama3,
   qwen2, refact, gpt-4o, kimi-k2, deepseek-llm and deepseek3 splits,
-  and minicpm5's digit pass before llama3, each for the llama.cpp pre
-  names that give its pieces, and the small changes to llama3 and
-  qwen2 of bilge, ufakzeka, seed-coder, qwen35, qwen4 and k2-horizon;
-  another pre name takes the generic split with a warning; llama.cpp's
-  ignore_merges and add_bos
-  defaults per pre name), the T5 unigram model and BERT's WordPiece,
-  with chat templates (the GGUF's, or `--chat-template NAME` for a GGUF
-  that has none or one read as another family), llama.cpp's families
-  including the Mistral ones, and gpt-oss's harmony (text chats, no
-  tools yet).
+  minicpm5's digit pass before llama3, and the default and falcon
+  passes (default also for a GGUF with no pre key), each for the
+  llama.cpp pre names that give its pieces, and the small changes to
+  llama3 and qwen2 of bilge, ufakzeka, seed-coder, qwen35, qwen4 and
+  k2-horizon; another pre name takes the generic split with a warning;
+  llama.cpp's ignore_merges and add_bos defaults per pre name), the T5
+  unigram model and BERT's WordPiece, with chat templates (the GGUF's,
+  or `--chat-template NAME` for a GGUF that has none or one read as
+  another family), llama.cpp's families including the Mistral ones, and
+  gpt-oss's harmony (text chats, no tools yet).
 - **Backends:** neon, avx2, sse4 and scalar on the CPU; vulkan (the
   whole forward pass on the GPU); cuda (the whole forward pass on the
   GPU for dense models that fit, prefill through cuBLAS); metal
