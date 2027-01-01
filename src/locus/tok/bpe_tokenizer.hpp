@@ -73,6 +73,8 @@ class BpeTokenizer final : public Tokenizer {
     }
 
     Config cfg_;
+    /** Set from cfg_.pre: take a whole-token piece with no merges. */
+    bool ignore_merges_ = false;
     std::unordered_map<std::string_view, TokenId> token_to_id_;
     /** "left\x01right" -> rank. */
     std::unordered_map<std::string, std::uint32_t> merge_rank_;
