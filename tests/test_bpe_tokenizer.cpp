@@ -941,6 +941,61 @@ TEST_CASE("bpe pretokenizers: o200k words split on Unicode case",
     same("kimi-k2", "a" + han1 + "b", {"a", han1, "b"});
 }
 
+TEST_CASE("bpe pretokenizers: jais-2 zonos3 exaone-moe and raon", "[tok]") {
+    // i#1934: the single-regex splits of llama.cpp 6ea86e8416; raon and
+    // exaone-moe take NFC first.
+    using S = std::vector<std::string>;
+    using M = std::vector<std::pair<std::string, std::string>>;
+    const auto same = [](const char* pre, std::string_view text,
+                         const S& want, const M& extra = {}) {
+        INFO(pre << " " << text);
+        CHECK(split_pieces(pre, text, want, extra) == want);
+    };
+    const std::string sp8(8, ' ');
+    const M blocks = {{"  ", "  "}, {"    ", "    "}};
+    // jais-2: space runs in blocks of 512 ... 4, then 1 or 2, each
+    // followed by a space or the end; llama3 gives "a", 9 spaces, " b".
+    same("jais-2", "a" + sp8 + "  b", {"a", sp8, " ", " b"}, blocks);
+    same("jais-2", "a       b", {"a", "    ", "  ", " b"}, blocks);
+    same("jais-2", "a  ", {"a", "  "});
+    same("jais-2", "a\n  b", {"a", "\n", " ", " b"});
+    same("llama3", "a" + sp8 + "  b", {"a", sp8 + " ", " b"},
+         {{"  ", "  "}, {"    ", "    "}, {sp8, " "}});
+    // zonos3: letters and lone spaces join; a punct run needs two chars.
+    same("zonos3", "hello world", {"hello world"});
+    same("zonos3", "a, b", {"a, b"});
+    same("zonos3", "a... b", {"a", "...", " b"});
+    same("zonos3", "x  y", {"x", " ", " y"});
+    same("zonos3", "1234", {"123", "4"});
+    same("zonos3", "a ?!\nb", {"a", " ?!\n", "b"});
+    // exaone-moe: one space joins letter runs; NFC composes e + U+0301.
+    same("exaone-moe", "hello world foo", {"hello world foo"});
+    same("exaone-moe", "hello  world", {"hello", " ", " world"});
+    same("exaone-moe", "don't go", {"don", "'t", " go"});
+    same("exaone-moe", "a1b", {"a", "1", "b"});
+    same("exaone-moe", "a.\n\nb", {"a", ".\n", "\n", "b"});
+    same("exaone-moe", "e\xCC\x81", {"\xC3\xA9"});
+    // A bad byte is U+FFFD (i#1945) before NFC and the split.
+    const std::string rep = "\xEF\xBF\xBD";  // U+FFFD
+    const M rep2 = {{rep, rep}};
+    same("exaone-moe", "e\xCC\x81\xD9", {"\xC3\xA9", rep});
+    same("exaone-moe", "a\x80" "b", {"a", rep + "b"});
+    same("exaone-moe", "a\xE6\xBC", {"a", rep + rep}, rep2);
+    // raon: CJK runs apart from other letters, digits in threes from
+    // the right, NFC (Hangul jamo compose to a syllable).
+    const std::string han = "\xE6\xBC\xA2\xE5\xAD\x97";  // U+6F22 U+5B57
+    same("raon", han + "abc", {han, "abc"});
+    same("raon", "x " + han, {"x", " " + han});
+    same("raon", "hello world", {"hello world"});
+    same("raon", "1234567", {"1", "234", "567"});
+    same("raon", "a, b", {"a", ",", " b"});
+    same("raon", "e\xCC\x81x", {"\xC3\xA9x"});
+    same("raon", "\xE1\x84\x80\xE1\x85\xA1", {"\xEA\xB0\x80"});
+    same("raon", "e\xCC\x81\xD9", {"\xC3\xA9", rep});
+    same("raon", "a\x80" "b", {"a", rep, "b"});
+    same("raon", "a\xE6\xBC", {"a", rep + rep}, rep2);
+}
+
 TEST_CASE("bpe pretokenizers: afmoe and superbpe digit groups", "[tok]") {
     // i#1934: the two splits that read \p{Nd} (the decimal bit), as
     // llama.cpp 6ea86e8416. U+00B2 is \p{N} but not \p{Nd}.
