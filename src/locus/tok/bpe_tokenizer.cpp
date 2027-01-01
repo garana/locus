@@ -900,6 +900,14 @@ std::vector<Chunk> pretokenize_passes(std::string_view text,
 constexpr std::array<std::string_view, 4> kO200kPassNames = {
     "flint", "youtu", "tiny_aya", "cohere2moe"};
 
+// i#1923: the tekken regex (Mistral's Tekken, llama.cpp 6ea86e8416):
+// the o200k words with no contraction suffix, then \p{N} (tekken-num3:
+// \p{N}{1,3} in groups of 3 from the right), the gpt-4o punct run and
+// the spaces rules. nemotron-3.5-embed also deletes a ZWNJ after '['
+// and '<' first (encode_literal).
+constexpr std::array<std::string_view, 4> kTekkenNames = {
+    "tekken", "pixtral", "tekken-num3", "nemotron-3.5-embed"};
+
 /**
  * If c is in group g of youtu's first pass (llama.cpp 6ea86e8416): 1
  * Hangul, 2 CJK punctuation, 3 Bopomofo, 4 CJK and kana. U+302E and
@@ -1108,7 +1116,8 @@ std::vector<Chunk> pretokenize(std::string_view text,
 
 /**
  * The byte-level word split of the llama3 family (llama3, qwen2,
- * gpt-4o, kimi-k2, the gpt-2 names, refact and the generic split) on
+ * gpt-4o, kimi-k2, the kTekkenNames, the gpt-2 names, refact and the
+ * generic split) on
  * the codepoints [from, to); it appends its chunks to out. The
  * kO200kPassNames run it on each piece of their first passes: flint
  * (punct run [\p{P}\p{S}]+ with a [\r\n]* tail and no
@@ -1137,15 +1146,23 @@ void split_words(const std::string& pre,
     // C is a case-insensitive contraction suffix (there is no
     // standalone one), and punctuation runs also take trailing '/'.
     // The kO200kPassNames have the same words.
-    const bool gpt4o =
-        has_name(kGpt4oNames, pre) || has_name(kO200kPassNames, pre);
+    // The tekken names have them with no contraction suffix, and
+    // \p{N} (tekken-num3: \p{N}{1,3} in groups of 3 from the right).
+    const bool tekken = has_name(kTekkenNames, pre);
+    const bool tekken3 = pre == "tekken-num3";
+    const bool gpt4o = has_name(kGpt4oNames, pre) ||
+                       has_name(kO200kPassNames, pre) || tekken;
     const bool flint = pre == "flint";
     const bool youtu = pre == "youtu";
     const bool llama3 = gpt4o || qwen2 || has_name(kLlama3Names, pre);
     // The gpt-2 names and refact have no `\s*[\r\n]+`. Every other name
     // keeps it, as nearly every newer regex has it.
     const bool nl_run = !refact && !has_name(kGpt2Names, pre);
-    const std::size_t digit_cap = qwen2 || refact || youtu ? 1 : 3;
+    const std::size_t digit_cap =
+        qwen2 || refact || youtu || (tekken && !tekken3) ? 1 : 3;
+    // tekken-num3: the end of the last \p{N} run read, so each run is
+    // read once.
+    std::size_t num_run_e = from;
     // flint's punct run: [\p{P}\p{S}].
     const auto is_ps = [](std::uint32_t c) {
         return (cpt_flags(c) & (cpt::kPunctuation | cpt::kSymbol)) != 0;
@@ -1313,7 +1330,7 @@ void split_words(const std::string& pre,
         } else if (std::size_t end = case_words ? case_word(i) : kNoWord;
                    end != kNoWord) {
             i = end;
-            if (i < n) {
+            if (i < n && !tekken) {
                 i += is_contraction(i);
             }
         } else if (std::size_t len =
@@ -1339,6 +1356,20 @@ void split_words(const std::string& pre,
                     is_digit(cps[i + 1]))) {
             if (cps[i] == ' ') {
                 ++i;
+            }
+            if (tekken3) {
+                // \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})): len % 3 of the
+                // run, or 3.
+                if (i >= num_run_e) {
+                    num_run_e = i;
+                    while (num_run_e < n && is_digit(cps[num_run_e])) {
+                        ++num_run_e;
+                    }
+                }
+                const std::size_t len = num_run_e - i;
+                i += len % 3 != 0 ? len % 3 : 3;
+                out.push_back({offs[start], offs[i]});
+                continue;
             }
             std::size_t run = 0;
             while (i < n && is_digit(cps[i]) &&
@@ -1578,6 +1609,23 @@ int byte_token_value(std::string_view p) {
     return v;
 }
 
+/**
+ * s with each ZWNJ (U+200C) that follows c deleted, in one scan of s
+ * (llama.cpp's replace_all of c ZWNJ by c).
+ */
+std::string drop_after(std::string_view s, char c) {
+    constexpr std::string_view kZwnj = "\xE2\x80\x8C";
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        out += s[i];
+        if (s[i] == c && s.substr(i + 1, kZwnj.size()) == kZwnj) {
+            i += kZwnj.size();
+        }
+    }
+    return out;
+}
+
 }  // namespace
 
 BpeTokenizer::BpeTokenizer(Config config)
@@ -1704,7 +1752,8 @@ BpeTokenizer BpeTokenizer::from_gguf(const gguf::GgufFile& g) {
         !has_name(kDeepseek3Names, cfg.pre) &&
         !has_name(kPassNames, cfg.pre) &&
         !has_name(kO200kPassNames, cfg.pre) &&
-        !has_name(kRawNames, cfg.pre)) {
+        !has_name(kRawNames, cfg.pre) &&
+        !has_name(kTekkenNames, cfg.pre)) {
         std::fprintf(stderr,
                      "locus: unknown tokenizer pre type \"%s\": it takes "
                      "the generic split, which can differ from the "
@@ -1976,13 +2025,25 @@ std::vector<TokenId> BpeTokenizer::encode_literal(
     // raon and exaone-moe take NFC before the split, as llama.cpp does
     // from the pre name (i#1934).
     const bool nfc = cfg_.pre == "raon" || cfg_.pre == "exaone-moe";
+    const bool nemotron_zwnj = cfg_.pre == "nemotron-3.5-embed";
     split_specials(
         text, specials, literal,
         [&](std::string_view raw) {
+            // The segment at the start of the text takes the "first"
+            // prepend; read it before raw may point at a copy.
+            const bool first = raw.data() == text.data();
+            // nemotron-3.5-embed deletes a ZWNJ (U+200C) after '[' and
+            // after '<', in two passes on the raw bytes, as llama.cpp's
+            // replace_all: one scan of the old text each, so "[" ZWNJ
+            // ZWNJ keeps one ZWNJ.
+            std::string fixed;
+            if (nemotron_zwnj) {
+                fixed = drop_after(drop_after(raw, '['), '<');
+                raw = fixed;
+            }
             // As llama.cpp, each invalid UTF-8 byte becomes U+FFFD
             // before the split (i#1945), in every mode, and NFC runs on
-            // that text. The segment at the start of the text takes the
-            // "first" prepend.
+            // that text.
             const std::string text_ok = utf8_or_fffd(raw);
             std::string norm;
             std::string_view seg = text_ok;
@@ -1996,7 +2057,7 @@ std::vector<TokenId> BpeTokenizer::encode_literal(
                 }
                 seg = norm;
             }
-            encode_segment(seg, raw.data() == text.data(), out);
+            encode_segment(seg, first, out);
         },
         [&](TokenId id) { out.push_back(id); });
     return out;
