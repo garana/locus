@@ -44,12 +44,30 @@ const ByteAlphabet& alphabet() {
     return a;
 }
 
+// \s, \p{L} and \p{N} of the byte-level splits: llama.cpp's own table
+// (cpt_flags), not Unicode 17. They differ only on codepoints added in
+// Unicode 16 and 17, which the table calls undefined, and on U+1680,
+// which the table counts as a space (i#1938). ASCII skips the table
+// lookup; the table gives the same answer there.
 bool is_ws(std::uint32_t cp) {
-    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' ||
-           cp == '\f' || cp == 0x0b || cp == 0x85 || cp == 0xa0 ||
-           (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 ||
-           cp == 0x2029 || cp == 0x202f || cp == 0x205f ||
-           cp == 0x3000;
+    if (cp < 0x80) {
+        return cp == ' ' || (cp >= '\t' && cp <= '\r');
+    }
+    return (cpt_flags(cp) & cpt::kWhitespace) != 0;
+}
+
+bool is_letter_cpt(std::uint32_t cp) {
+    if (cp < 0x80) {
+        return (cp | 0x20) >= 'a' && (cp | 0x20) <= 'z';
+    }
+    return (cpt_flags(cp) & cpt::kLetter) != 0;
+}
+
+bool is_number_cpt(std::uint32_t cp) {
+    if (cp < 0x80) {
+        return cp >= '0' && cp <= '9';
+    }
+    return (cpt_flags(cp) & cpt::kNumber) != 0;
 }
 
 bool is_digit_ascii(std::uint32_t cp) {
@@ -208,7 +226,7 @@ std::vector<Chunk> pretokenize_deepseek_llm(
         return k;
     });
     stage([&](std::size_t, std::size_t, std::size_t i) {  // digits
-        return is_numeric(cps[i]) ? i + 1 : i;
+        return is_number_cpt(cps[i]) ? i + 1 : i;
     });
     std::vector<Chunk> out;
     out.reserve(pieces.size());
@@ -455,9 +473,7 @@ std::vector<Chunk> pretokenize(std::string_view text,
         // space run before a digit stays whole ("a  1": "a", "  ", "1").
         std::vector<CpPiece> pieces;
         if (!cps.empty()) pieces.push_back({0, cps.size()});
-        split_stage(pieces, num3_match(cps, [](std::uint32_t c) {
-                        return is_numeric(c);
-                    }));
+        split_stage(pieces, num3_match(cps, is_number_cpt));
         std::vector<Chunk> out;
         for (const CpPiece& p : pieces) {
             const std::size_t b = offs[p.b];
@@ -548,13 +564,13 @@ std::vector<Chunk> pretokenize(std::string_view text,
     // keeps it, as nearly every newer regex has it.
     const bool nl_run = !refact && !has_name(kGpt2Names, pre);
     const std::size_t digit_cap = qwen2 || refact ? 1 : 3;
-    // \p{L} and \p{N} as Unicode defines them (i#1581: "a ²" splits
-    // as "a", " ", "²"); gpt-4o keeps the loose ASCII-exact test.
+    // \p{L} and \p{N} from llama.cpp's table (i#1581: "a ²" splits as
+    // "a", " ", "²"); gpt-4o keeps the loose ASCII-exact test.
     const auto is_letter = [gpt4o](std::uint32_t c) {
-        return gpt4o ? is_letter_loose(c) : is_alpha(c);
+        return gpt4o ? is_letter_loose(c) : is_letter_cpt(c);
     };
     const auto is_digit = [gpt4o](std::uint32_t c) {
-        return gpt4o ? is_digit_ascii(c) : is_numeric(c);
+        return gpt4o ? is_digit_ascii(c) : is_number_cpt(c);
     };
     // kimi-k2 (Moonlight) is the llama3 split with three changes, as
     // llama.cpp's unicode_regex_split_custom_kimi_k2 does it (its regex
