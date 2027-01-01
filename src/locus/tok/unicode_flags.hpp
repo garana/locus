@@ -19,12 +19,18 @@ constexpr std::uint16_t kPunctuation = 0x0020;  ///< \p{P}
 constexpr std::uint16_t kSymbol = 0x0040;       ///< \p{S}
 constexpr std::uint16_t kControl = 0x0080;      ///< \p{C}
 constexpr std::uint16_t kWhitespace = 0x0100;   ///< White_Space
+constexpr std::uint16_t kLowercase = 0x0200;    ///< \p{Ll}
+constexpr std::uint16_t kUppercase = 0x0400;    ///< \p{Lu}
+constexpr std::uint16_t kTitlecase = 0x1000;    ///< \p{Lt}
+constexpr std::uint16_t kDecimal = 0x2000;      ///< \p{Nd}
 }  // namespace cpt
 
 /**
  * @returns The category bits of cp (one of kNumber to kControl, or
  *     kUndefined), plus kWhitespace when cp is a White_Space codepoint.
- *     A cp past U+10FFFF is kUndefined.
+ *     A letter also has at most one of kLowercase, kUppercase and
+ *     kTitlecase; a decimal digit also has kDecimal. A cp past U+10FFFF
+ *     is kUndefined.
  */
 std::uint16_t cpt_flags(std::uint32_t cp);
 

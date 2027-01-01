@@ -74,18 +74,6 @@ bool is_digit_ascii(std::uint32_t cp) {
     return cp >= '0' && cp <= '9';
 }
 
-/**
- * Loose letter test (gpt-4o only): exact for ASCII; non-ASCII is a
- * "letter" unless it is a known space.
- */
-bool is_letter_loose(std::uint32_t cp) {
-    if (cp < 0x80) {
-        return (cp >= 'a' && cp <= 'z') ||
-               (cp >= 'A' && cp <= 'Z');
-    }
-    return !is_ws(cp);
-}
-
 /** One pretokenized chunk: [begin, end) byte range. */
 struct Chunk {
     std::size_t begin, end;
@@ -749,9 +737,9 @@ std::vector<Chunk> pretokenize(std::string_view text,
     // then the gpt-2 split on the text between digits, so no space
     // joins a digit and a space run before a digit stays whole.
     const bool refact = has_name(kRefactNames, pre);
-    // gpt-4o (o200k; Muse Spark) also splits case runs, as llama.cpp
-    // does, with letters that are not a-z as "upper" and letters that
-    // are not A-Z as "lower" (so non-ASCII is both):
+    // gpt-4o (o200k; Muse Spark) also splits words on case, as
+    // llama.cpp's o200k words at 6ea86e8416 (upper U and lower L are
+    // the case classes below):
     //   [^\r\n\p{L}\p{N}]?U*L+C? | [^\r\n\p{L}\p{N}]?U+L*C?
     // C is a case-insensitive contraction suffix (there is no
     // standalone one), and punctuation runs also take trailing '/'.
@@ -762,19 +750,13 @@ std::vector<Chunk> pretokenize(std::string_view text,
     const bool nl_run = !refact && !has_name(kGpt2Names, pre);
     const std::size_t digit_cap = qwen2 || refact ? 1 : 3;
     // \p{L} and \p{N} from llama.cpp's table (i#1581: "a ²" splits as
-    // "a", " ", "²"); gpt-4o keeps the loose ASCII-exact test.
-    const auto is_letter = [gpt4o](std::uint32_t c) {
-        return gpt4o ? is_letter_loose(c) : is_letter_cpt(c);
-    };
-    const auto is_digit = [gpt4o](std::uint32_t c) {
-        return gpt4o ? is_digit_ascii(c) : is_number_cpt(c);
-    };
-    // kimi-k2 (Moonlight) is the llama3 split with three changes, as
-    // llama.cpp's unicode_regex_split_custom_kimi_k2 does it (its regex
-    // comment has case runs, but the code does not split by case):
-    // a Han run is its own piece and ends a word, a contraction joins
-    // the word before it ("don't" is one piece), and there is no
-    // contraction piece of its own.
+    // "a", " ", "²").
+    const auto is_letter = is_letter_cpt;
+    const auto is_digit = is_number_cpt;
+    // kimi-k2 (Moonlight) is the gpt-4o split with three changes, as
+    // llama.cpp's unicode_split_kimi_k2 (6ea86e8416): a Han run is its
+    // own piece and ends a word, Han is in neither case class, and the
+    // punct run takes no trailing '/'.
     const bool kimi = pre == "kimi-k2";
     const auto is_han = [](std::uint32_t c) {
         return c >= 0x3400 && in_class(kKimiHan, c);
@@ -804,11 +786,87 @@ std::vector<Chunk> pretokenize(std::string_view text,
     const auto punct_stop = [&](std::uint32_t c) {
         return is_letter(c) || (qwen35 && is_mark(c));
     };
+    // The case classes of the o200k words, from the table's case bits:
+    // upper [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] is a mark or a letter that is
+    // not Ll; lower [\p{Ll}\p{Lm}\p{Lo}\p{M}] is a mark or a letter that
+    // is not Lu and not Lt. An Lm or Lo letter and a mark are in both.
+    const bool case_words = gpt4o || kimi;
+    const auto case_flags = [&](std::size_t k) -> std::uint16_t {
+        const std::uint32_t c = cps[k];
+        if (c < 0x80) {
+            if (c >= 'a' && c <= 'z') return cpt::kLetter | cpt::kLowercase;
+            if (c >= 'A' && c <= 'Z') return cpt::kLetter | cpt::kUppercase;
+            return 0;
+        }
+        if (kimi && is_han(c)) {
+            return 0;
+        }
+        return cpt_flags(c);
+    };
     auto is_upper = [&](std::size_t k) {
-        return is_letter(cps[k]) && !(cps[k] >= 'a' && cps[k] <= 'z');
+        const std::uint16_t f = case_flags(k);
+        return (f & cpt::kAccentMark) != 0 ||
+               ((f & cpt::kLetter) != 0 && (f & cpt::kLowercase) == 0);
     };
     auto is_lower = [&](std::size_t k) {
-        return is_letter(cps[k]) && !(cps[k] >= 'A' && cps[k] <= 'Z');
+        const std::uint16_t f = case_flags(k);
+        return (f & cpt::kAccentMark) != 0 ||
+               ((f & cpt::kLetter) != 0 &&
+                (f & (cpt::kUppercase | cpt::kTitlecase)) == 0);
+    };
+    // [^\r\n\p{L}\p{N}], the optional first char of a word.
+    auto is_prefix = [&](std::size_t k) {
+        const std::uint32_t c = cps[k];
+        return c != '\r' && c != '\n' && !is_letter(c) && !is_digit(c);
+    };
+    constexpr std::size_t kNoWord = static_cast<std::size_t>(-1);
+    // upper* lower+ from `at`: the upper run gives back chars until a
+    // lower char can follow.
+    auto upper_lower = [&](std::size_t at) -> std::size_t {
+        std::size_t end = at;
+        while (end < n && is_upper(end)) {
+            ++end;
+        }
+        for (std::size_t k = end + 1; k-- > at;) {
+            if (k < n && is_lower(k)) {
+                while (k < n && is_lower(k)) {
+                    ++k;
+                }
+                return k;
+            }
+        }
+        return kNoWord;
+    };
+    // upper+ lower* from `at`.
+    auto upper_plus = [&](std::size_t at) -> std::size_t {
+        std::size_t end = at;
+        while (end < n && is_upper(end)) {
+            ++end;
+        }
+        if (end == at) {
+            return kNoWord;
+        }
+        while (end < n && is_lower(end)) {
+            ++end;
+        }
+        return end;
+    };
+    // The end of the o200k word at `at`, or kNoWord. The tries run in
+    // the regex's order: the prefix is tried with and without inside
+    // each of the two alternatives.
+    auto case_word = [&](std::size_t at) -> std::size_t {
+        const bool prefix = at + 1 < n && is_prefix(at);
+        std::size_t end = prefix ? upper_lower(at + 1) : kNoWord;
+        if (end == kNoWord) {
+            end = upper_lower(at);
+        }
+        if (end == kNoWord && prefix) {
+            end = upper_plus(at + 1);
+        }
+        if (end == kNoWord) {
+            end = upper_plus(at);
+        }
+        return end;
     };
 
     std::vector<Chunk> out;
@@ -849,31 +907,9 @@ std::vector<Chunk> pretokenize(std::string_view text,
             while (i < n && is_han(cps[i])) {
                 ++i;
             }
-        } else if (gpt4o && (is_letter(cps[i]) ||
-                      (cps[i] != '\r' && cps[i] != '\n' &&
-                       !is_digit(cps[i]) && i + 1 < n &&
-                       is_letter(cps[i + 1])))) {
-            if (!is_letter(cps[i])) {
-                ++i;  // the optional prefix char
-            }
-            // U*L+: the longest upper run, backed off to the last
-            // position that can start the lower run; else U+L*.
-            std::size_t j = i;
-            while (j < n && is_upper(j)) {
-                ++j;
-            }
-            std::size_t k = j;
-            while (k > i && !(k < n && is_lower(k))) {
-                --k;
-            }
-            if (k < n && is_lower(k)) {
-                while (k < n && is_lower(k)) {
-                    ++k;
-                }
-                i = k;
-            } else {
-                i = j;  // U+ with no lower letter after it
-            }
+        } else if (std::size_t end = case_words ? case_word(i) : kNoWord;
+                   end != kNoWord) {
+            i = end;
             if (i < n) {
                 i += is_contraction(i);
             }
@@ -894,9 +930,6 @@ std::vector<Chunk> pretokenize(std::string_view text,
             ++i;  // the optional prefix char
             while (i < n && word_letter(cps[i])) {
                 ++i;
-            }
-            if (kimi && i < n) {
-                i += is_contraction(i);
             }
         } else if (is_digit(cps[i]) ||
                    (!llama3 && !refact && cps[i] == ' ' && i + 1 < n &&

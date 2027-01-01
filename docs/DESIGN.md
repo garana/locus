@@ -396,7 +396,7 @@ The areas built after the MVP:
   nlohmann/json v3.11.3 (MIT), ggml's
   IQ lookup tables (`third_party/ggml/iq_grids.h`, MIT) and llama.cpp's
   Unicode tables (`third_party/llama/unicode-data.{h,cpp}`, MIT, commit
-  cd959bae9). Ported, not vendored: ggml's x86 AVX Q4_K / Q6_K dots
+  6ea86e8416). Ported, not vendored: ggml's x86 AVX Q4_K / Q6_K dots
   (`backend/matvec_sse4.cpp`, the AVX one-token rows, from llama.cpp
   e8e6c7a) and its ARM Q4_0 4x4 gemm, inline asm unchanged
   (`backend/matvec_neon_dotprod_fast.cpp`, from

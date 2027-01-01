@@ -97,8 +97,12 @@ TEST_CASE("wpm tokenizer rejects a bad config", "[tok][wpm]") {
 
 TEST_CASE("unicode flags follow llama.cpp's tables", "[tok][wpm]") {
     using namespace locus::tok;
-    REQUIRE(cpt_flags('a') == cpt::kLetter);
-    REQUIRE(cpt_flags('7') == cpt::kNumber);
+    REQUIRE(cpt_flags('a') == (cpt::kLetter | cpt::kLowercase));
+    REQUIRE(cpt_flags('A') == (cpt::kLetter | cpt::kUppercase));
+    REQUIRE(cpt_flags(0x01C5) == (cpt::kLetter | cpt::kTitlecase));
+    REQUIRE(cpt_flags(0x00AA) == cpt::kLetter);  // Lo: no case
+    REQUIRE(cpt_flags('7') == (cpt::kNumber | cpt::kDecimal));
+    REQUIRE(cpt_flags(0x00B2) == cpt::kNumber);  // No: not decimal
     REQUIRE(cpt_flags(',') == cpt::kPunctuation);
     REQUIRE(cpt_flags('$') == cpt::kSymbol);
     REQUIRE(cpt_flags(0x0301) == cpt::kAccentMark);

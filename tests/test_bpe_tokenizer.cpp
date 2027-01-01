@@ -514,10 +514,11 @@ TEST_CASE("bpe pretokenizers: refact splits each digit and keeps spaces "
     REQUIRE(tok_for("olmo").encode("a\n\nb", false) == V{13, 11, 11, 14});
 }
 
-// i#1921: kimi-k2 (Moonlight) is llama3's split, but a Han run is its
-// own piece, a contraction joins the word before it, and there is no
-// contraction piece of its own. Merges "中 a", "n '" and "s x" show the
-// pieces. In the byte alphabet "中" (E4 B8 AD) is "ä", "¸", "Ń".
+// i#1921: on kimi-k2 (Moonlight) a Han run is its own piece, a
+// contraction joins the word before it, and there is no contraction
+// piece of its own (its case split is in the o200k test, i#1944).
+// Merges "中 a", "n '" and "s x" show the pieces. In the byte alphabet
+// "中" (E4 B8 AD) is "ä", "¸", "Ń".
 TEST_CASE("bpe pretokenizers: kimi-k2 splits Han runs and joins "
           "contractions",
           "[tok]") {
@@ -867,6 +868,77 @@ TEST_CASE("bpe pretokenizers: the regex pass lists", "[tok]") {
     same("chameleon", "a   b", {"a", "  ", " b"});
     same("chameleon", "a,b", {"a", ",", "b"});
     same("chameleon", "x1y", {"x", "1", "y"});
+}
+
+TEST_CASE("bpe pretokenizers: o200k words split on Unicode case",
+          "[tok]") {
+    // i#1944: gpt-4o and kimi-k2 split words as llama.cpp 6ea86e8416:
+    // upper is a mark or a letter that is not Ll, lower is a mark or a
+    // letter that is not Lu and not Lt. So an Lm or Lo letter and a
+    // mark are in both, and a titlecase letter (Lt) is only upper.
+    using S = std::vector<std::string>;
+    const auto same = [](const char* pre, std::string_view text,
+                         const S& want) {
+        INFO(pre << " " << text);
+        CHECK(split_pieces(pre, text, want) == want);
+    };
+    const std::string e_ac = "\xC3\xA9";     // U+00E9, Ll
+    const std::string a_gr = "\xC3\x80";     // U+00C0, Lu
+    const std::string e_up = "\xC3\x89";     // U+00C9, Lu
+    const std::string dz = "\xC7\x85";       // U+01C5, Lt
+    const std::string acute = "\xCC\x81";    // U+0301, a mark
+    const std::string h_mod = "\xCA\xB0";    // U+02B0, Lm
+    const std::string ord_a = "\xC2\xAA";    // U+00AA, Lo
+    const std::string dash = "\xE2\x80\x94";  // U+2014, Pd
+    const std::string ar1 = "\xD9\xA1";      // U+0661, Nd
+    const std::string ar2 = "\xD9\xA2";
+    const std::string ar3 = "\xD9\xA3";
+    const std::string ar4 = "\xD9\xA4";
+    const std::string alpha = "\xCE\x91";    // U+0391, Lu
+    const std::string beta = "\xCE\x92";     // U+0392, Lu
+    const std::string gamma = "\xCE\xB3";    // U+03B3, Ll
+    const std::string delta = "\xCE\xB4";    // U+03B4, Ll
+    const std::string han1 = "\xE6\xBC\xA2";  // U+6F22
+    const std::string han2 = "\xE5\xAD\x97";  // U+5B57
+    for (const char* pre : {"gpt-4o", "kimi-k2"}) {
+        // Lower then upper is two words; upper then lower is one.
+        same(pre, e_ac + a_gr, {e_ac, a_gr});
+        same(pre, a_gr + e_up + "a", {a_gr + e_up + "a"});
+        same(pre, alpha + beta + gamma + delta,
+             {alpha + beta + gamma + delta});
+        same(pre, "Stra\xC3\x9F" "e", {"Stra\xC3\x9F" "e"});
+        same(pre, e_up + "COLE" + e_ac + "cole",
+             {e_up + "COLE" + e_ac + "cole"});
+        same(pre, "HelloWorld", {"Hello", "World"});
+        same(pre, " iPhone", {" i", "Phone"});
+        // A titlecase letter is upper only.
+        same(pre, dz + "a", {dz + "a"});
+        same(pre, "a" + dz, {"a", dz});
+        same(pre, "a" + dz + "b", {"a", dz + "b"});
+        same(pre, "A" + dz + "b", {"A" + dz + "b"});
+        // A mark is in both classes, and it is a prefix char too.
+        same(pre, acute + "a", {acute + "a"});
+        same(pre, " " + acute + "a", {" " + acute + "a"});
+        same(pre, "a" + acute + "b", {"a" + acute + "b"});
+        same(pre, "a" + acute + "B", {"a" + acute, "B"});
+        // Lm and Lo letters are in both classes.
+        same(pre, h_mod + "a", {h_mod + "a"});
+        same(pre, "A" + h_mod, {"A" + h_mod});
+        same(pre, ord_a + "a", {ord_a + "a"});
+        // The contraction suffix takes any case.
+        same(pre, "DON'T", {"DON'T"});
+        same(pre, "don'T", {"don'T"});
+        // \p{L}, \p{N} and the punct run come from the table.
+        same(pre, "a" + dash + "b", {"a", dash + "b"});
+        same(pre, "a" + ar3, {"a", ar3});
+        same(pre, "a" + ar1 + ar2 + ar3 + ar4,
+             {"a", ar1 + ar2 + ar3, ar4});
+    }
+    // A Han letter is Lo on gpt-4o; kimi-k2 keeps a Han run apart.
+    same("gpt-4o", han1 + han2 + "Abc", {han1 + han2 + "Abc"});
+    same("kimi-k2", han1 + han2 + "Abc", {han1 + han2, "Abc"});
+    same("gpt-4o", "a" + han1 + "b", {"a" + han1 + "b"});
+    same("kimi-k2", "a" + han1 + "b", {"a", han1, "b"});
 }
 
 // i#1930: ids from llama-tokenize (--no-bos) on a vocab-only GGUF made
