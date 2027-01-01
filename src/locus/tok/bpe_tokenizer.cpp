@@ -1628,8 +1628,13 @@ BpeTokenizer::BpeTokenizer(Config config)
     merge_rank_.reserve(cfg_.merges.size());
     for (std::size_t r = 0; r < cfg_.merges.size(); ++r) {
         const std::string& m = cfg_.merges[r];
-        const std::size_t sp = m.find(' ');
+        // As llama.cpp (strchr(word + 1, ' ')): the first space after
+        // the first byte, so a raw vocab's merge "  a" is " " + "a".
+        // A rule whose only space is its first byte never fires (in
+        // llama.cpp too), so it is skipped; one with no space throws.
+        const std::size_t sp = m.find(' ', 1);
         if (sp == std::string::npos) {
+            if (!m.empty() && m[0] == ' ') continue;
             throw std::invalid_argument("malformed merge rule");
         }
         std::string key = m.substr(0, sp) + '\x01' +
@@ -2000,6 +2005,9 @@ std::vector<TokenId> BpeTokenizer::encode_literal(
 void BpeTokenizer::encode_segment(std::string_view seg, bool first,
                                   std::vector<TokenId>& out) const {
     const auto words = [&](std::string_view t) {
+        // Byte level: no metaspace word cut. llama.cpp applies a
+        // prepend_scheme key "always" here too, and puts raw U+2581
+        // bytes before byte-mapped words; no such GGUF is known.
         if (cfg_.byte_level) {
             for (const auto& [b, e] : pretokenize(t, cfg_.pre)) {
                 bpe_word(t.substr(b, e - b), out);
@@ -2060,12 +2068,18 @@ void BpeTokenizer::encode_segment(std::string_view seg, bool first,
 std::string BpeTokenizer::decode(
     std::span<const TokenId> ids) const {
     std::string out;
+    // Prepend "first": the first rendered piece loses its leading
+    // space, as llama.cpp's detokenize (a skipped control or unknown
+    // token does not take it).
+    bool drop_space = cfg_.prepend == Prepend::kFirst;
     for (TokenId id : ids) {
         const std::string_view p = piece(id);
+        const std::size_t at = out.size();
         switch (type_of(id)) {
             case TokenType::kControl:
             case TokenType::kUnused:
-                break;
+            case TokenType::kUnknown:  // llama.cpp: empty unless special
+                continue;
             default: {
                 if (!cfg_.byte_level) {
                     // Raw mode: a "<0xXX>" byte token gives its byte; a
@@ -2104,6 +2118,10 @@ std::string BpeTokenizer::decode(
                 break;
             }
         }
+        if (drop_space && out.size() > at && out[at] == ' ') {
+            out.erase(at, 1);
+        }
+        drop_space = false;
     }
     return out;
 }

@@ -1458,12 +1458,48 @@ TEST_CASE("bpe raw mode: codepoint merges and escape and byte fallback",
     CHECK(gemma.encode("\xC3\xBC", false) == V{10, 11});
     CHECK(gemma.decode(V{12, 2, 3, 8, 10, 11}) ==
           " ab a\n\n\xC3\xBC");
+    // An invalid byte is U+FFFD before the split, as llama.cpp (i#1945).
+    {
+        auto bad = cfg;
+        bad.tokens.push_back("\xEF\xBF\xBD");
+        bad.types.push_back(1);
+        CHECK(BpeTokenizer(bad).encode("a\xFF", false) == V{3, 14});
+    }
     // sarvam-moe has no newline token rule: two "\n" tokens.
     cfg.pre = "sarvam-moe";
     CHECK(BpeTokenizer(cfg).encode("a\n\nb", false) == V{3, 7, 7, 4});
     // A control token named like a byte token is never a fallback.
     cfg.types[11] = 3;
     CHECK(BpeTokenizer(cfg).encode("\xC3\xBC", false) == V{10});
+    // With no escape a token can hold ' '; a merge cuts at the first
+    // space after its first byte, as llama.cpp: "  a" is " " + "a".
+    cfg = raw_vocab("sarvam-moe");
+    cfg.tokens.push_back(" a");
+    cfg.types.push_back(1);
+    cfg.merges.push_back("  a");
+    CHECK(BpeTokenizer(cfg).encode(" a", false) == V{14});
+    // A rule whose only space is the first byte loads and never fires;
+    // a rule with no space fails the load.
+    cfg.merges.back() = " a";
+    CHECK(BpeTokenizer(cfg).encode(" a", false) == V{13, 3});
+    cfg.merges.back() = "ab";
+    CHECK_THROWS_AS(BpeTokenizer(cfg), std::invalid_argument);
+    // The gemma4 group cuts only at newlines, so one word can be a whole
+    // line of a request: 1M chars with spaces encode in well under the
+    // bound (the merges run from a heap, as i#625).
+    {
+        auto big = raw_vocab("gemma4");
+        big.escape_ws = true;
+        std::string line;
+        for (int k = 0; k < 250000; ++k) line += "ab a";
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto ids = BpeTokenizer(big).encode(line, false);
+        const double s = std::chrono::duration<double>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+        CHECK(ids.size() == 500000);  // "ab", U+2581 "a", ...
+        CHECK(s < 10.0);
+    }
     // With no escape (the whitespace pre name), ' ' stays ' ', and the
     // decode copies the text.
     const BpeTokenizer ws(raw_vocab("whitespace"));
@@ -1488,6 +1524,13 @@ TEST_CASE("bpe raw mode: metaspace prepend first and always", "[tok]") {
     CHECK(first.encode("ab", false) == V{12});
     CHECK(first.encode(" ab", false) == V{12});
     CHECK(first.encode("<s>ab", false) == V{0, 6});
+    // Decode drops the leading space of the first rendered piece; a
+    // control token before it does not take it.
+    CHECK(first.decode(V{12, 12}) == "ab ab");
+    CHECK(first.decode(V{0, 12}) == "ab");
+    // An unknown-type token decodes to nothing, as llama.cpp.
+    cfg.types[6] = 2;
+    CHECK(BpeTokenizer(cfg).decode(V{6, 3}) == "a");
 }
 
 TEST_CASE("bpe raw mode: soprano normalizes and takes unk", "[tok]") {
@@ -1507,6 +1550,10 @@ TEST_CASE("bpe raw mode: soprano normalizes and takes unk", "[tok]") {
           V{8, 9, 0, 4, 0, 3, 0, 9, 10, 11});
     // U+0130 lowercases to "i" U+0307: two unk symbols.
     CHECK(tok.encode("\xC4\xB0", false) == V{0, 0});
+    // A cut lead byte is U+FFFD (unk), not U+00C3 lowercased to U+00E3.
+    auto with_a = cfg;
+    with_a.tokens.push_back("\xC3\xA3");
+    CHECK(BpeTokenizer(with_a).encode("o\xC3", false) == V{4, 0});
     CHECK(tok.decode(V{8, 9, 10}) == "hello 1");
 }
 
