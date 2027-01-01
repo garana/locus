@@ -31,6 +31,61 @@ BpeTokenizer::Config tiny_vocab() {
     return cfg;
 }
 
+/** GPT-2's byte to alphabet map, as UTF-8. */
+std::string byte_map(std::string_view raw) {
+    std::string out;
+    for (char ch : raw) {
+        const auto b = static_cast<unsigned char>(ch);
+        std::uint32_t cp = b;
+        if (!((b >= 33 && b <= 126) || (b >= 161 && b <= 172) ||
+              b >= 174)) {
+            // The other bytes take 256, 257, ... in byte order.
+            std::uint32_t k = 0;
+            for (unsigned x = 0; x < b; ++x) {
+                if (!((x >= 33 && x <= 126) || (x >= 161 && x <= 172) ||
+                      x >= 174)) {
+                    ++k;
+                }
+            }
+            cp = 256 + k;
+        }
+        locus::tok::append_utf8(out, cp);
+    }
+    return out;
+}
+
+/**
+ * The pieces that `pre` splits `text` into: a vocab where each
+ * expected piece is a token that merges build one char at a time, so a
+ * piece comes out whole only when the split keeps it whole. A piece
+ * must not repeat its first two bytes later on ("    ", two Katakana
+ * chars): the first merge then applies twice, and the chain breaks.
+ */
+std::vector<std::string> split_pieces(const char* pre, std::string_view text,
+                                      const std::vector<std::string>& want) {
+    BpeTokenizer::Config cfg;
+    for (unsigned b = 0; b < 256; ++b) {
+        cfg.tokens.push_back(byte_map(std::string(1, static_cast<char>(b))));
+    }
+    for (const std::string& p : want) {
+        std::string left = byte_map(p.substr(0, 1));
+        for (std::size_t i = 1; i < p.size(); ++i) {
+            const std::string c = byte_map(p.substr(i, 1));
+            cfg.merges.push_back(left + " " + c);
+            left += c;
+            cfg.tokens.push_back(left);
+        }
+    }
+    cfg.pre = pre;
+    const BpeTokenizer tok(std::move(cfg));
+    std::vector<std::string> out;
+    for (TokenId id : tok.encode(text, false)) {
+        const TokenId one[] = {id};
+        out.push_back(tok.decode(one));
+    }
+    return out;
+}
+
 std::string model_path() {
     return std::string(LOCUS_SOURCE_DIR) +
            "/tests/models/llama-3.2-1b-q8_0.gguf";
@@ -459,6 +514,84 @@ TEST_CASE("kimi-k2 pre-tokenizer matches llama.cpp on Moonlight",
         {"x \xE4\xB8\xAD", {87, 220, 435}},
         {"\xC3\x9Cn\xC3\xAF" "c\xC3\xB6" "d\xC3\xA9",
          {89743, 77, 44187, 66, 5954, 67, 1941}},
+    };
+    for (const auto& [text, ids] : cases) {
+        INFO(text);
+        CHECK(tok->encode(text, false) == ids);
+    }
+}
+
+// i#1930: llama.cpp's DEEPSEEK3_LLM split (deepseek-v3, joyai-llm,
+// hunyuan-dense, hy_v4): digits in threes first, then CJK runs, then a
+// regex with no contraction rule and marks as letters. MINICPM5 is the
+// digit pass, then llama3.
+TEST_CASE("bpe pretokenizers: deepseek3 and minicpm5 cut digits first",
+          "[tok]") {
+    using S = std::vector<std::string>;
+    const std::vector<std::pair<std::string, S>> ds3 = {
+        {"a  1", {"a", "  ", "1"}},
+        {"a\t 1", {"a", "\t ", "1"}},
+        {"x   2024", {"x", "   ", "202", "4"}},
+        {"foo   7 bar", {"foo", "   ", "7", " bar"}},
+        {"don'ts", {"don", "'ts"}},
+        {"IT'S it's", {"IT", "'S", " it", "'s"}},
+        {"a,b;c", {"a", ",b", ";c"}},
+        // e, U+0301 (a combining mark), t: one word.
+        {"e\xCC\x81t", {"e\xCC\x81t"}},
+        // Katakana, then Han, then ASCII.
+        {"\xE3\x82\xAB\xE6\xBC\xA2" "abc",
+         {"\xE3\x82\xAB\xE6\xBC\xA2", "abc"}},
+        {"1\r2", {"1", "\r", "2"}},
+        // ²³⁴ are \p{N}: the digit pass takes them.
+        {"x \xC2\xB2\xC2\xB3\xE2\x81\xB4" "5",
+         {"x", " ", "\xC2\xB2\xC2\xB3\xE2\x81\xB4", "5"}},
+        // U+3000 (whitespace) and U+200D (no letter, P or S class) can
+        // prefix a word.
+        {"a\xE3\x80\x80" "b", {"a", "\xE3\x80\x80" "b"}},
+        {"a\xE2\x80\x8D" "b", {"a", "\xE2\x80\x8D" "b"}},
+        {"  hello\n\n  world", {" ", " hello", "\n\n", " ", " world"}},
+    };
+    for (const char* pre :
+         {"deepseek-v3", "joyai-llm", "hunyuan-dense", "hy_v4"}) {
+        for (const auto& [text, want] : ds3) {
+            INFO(pre << ": " << text);
+            CHECK(split_pieces(pre, text, want) == want);
+        }
+    }
+    // minicpm5: the llama3 split on each piece of the digit pass.
+    CHECK(split_pieces("minicpm5", "a  1", {"a", "  ", "1"}) ==
+          S{"a", "  ", "1"});
+    CHECK(split_pieces("minicpm5", "a\t 1", {"a", "\t ", "1"}) ==
+          S{"a", "\t ", "1"});
+    CHECK(split_pieces("minicpm5", "x   2024", {"x", "   ", "202", "4"}) ==
+          S{"x", "   ", "202", "4"});
+    CHECK(split_pieces("minicpm5", "IT'S", {"IT", "'S"}) == S{"IT", "'S"});
+    // llama3 keeps one space for the digit.
+    CHECK(split_pieces("llama3", "a  1", {"a", " ", " ", "1"}) ==
+          S{"a", " ", " ", "1"});
+    CHECK(split_pieces("llama3", "don'ts", {"don", "'t", "s"}) ==
+          S{"don", "'t", "s"});
+}
+
+// i#1930: ids from llama-tokenize (--no-bos) on a vocab-only GGUF made
+// from DeepSeek-V4.1-Flash's tokenizer keys (pre joyai-llm).
+TEST_CASE("deepseek3 pre-tokenizer matches llama.cpp on JoyAI",
+          "[tok][e2e]") {
+    const std::string model =
+        std::string(LOCUS_SOURCE_DIR) + "/tests/models/joyai-vocab.gguf";
+    if (!std::filesystem::exists(model)) {
+        SKIP("joyai-vocab.gguf absent");
+    }
+    const auto g = locus::gguf::GgufFile::open(model);
+    const auto tok = locus::tok::tokenizer_from_gguf(g);
+    using V = std::vector<TokenId>;
+    const std::vector<std::pair<std::string, V>> cases = {
+        {"a  1", {67, 262, 19}},
+        {"x   2024", {90, 361, 939, 22}},
+        {"a  12345", {67, 262, 6895, 1883}},
+        {"foo    7 bar", {40897, 290, 25, 4758}},
+        {"a\t 1", {67, 35749, 19}},
+        {"v  2.0", {88, 262, 20, 16, 18}},
     };
     for (const auto& [text, ids] : cases) {
         INFO(text);

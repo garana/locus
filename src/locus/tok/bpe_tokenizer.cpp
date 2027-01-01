@@ -2,6 +2,7 @@
 
 #include "locus/tok/special_split.hpp"
 #include "locus/tok/unicode.hpp"
+#include "locus/tok/unicode_flags.hpp"
 
 #include <algorithm>
 #include <array>
@@ -233,16 +234,18 @@ constexpr std::array<std::string_view, 8> kRefactNames = {
 // gpt-4o (GPT4O, MINIMAX_M2).
 constexpr std::array<std::string_view, 5> kGpt4oNames = {
     "gpt-4o", "llama4", "kanana2", "talkie", "minimax-m2"};
-// llama3 (LLAMA3, CHATGLM4, DBRX, SMAUG; MINICPM5's digit pass and its
-// llama3 regex give llama3's pieces). deepseek-v3 and joyai-llm are
-// DEEPSEEK3_LLM in llama.cpp; their ids equal llama3's on every input
-// tried (i#1923). kimi-k2 adds its own rules (i#1921).
-constexpr std::array<std::string_view, 17> kLlama3Names = {
-    "llama-bpe",   "llama3",       "llama-v3",  "lfm2",
-    "deepseek-v3", "joyai-llm",    "falcon3",   "falcon-h1",
-    "midm-2.0",    "jina-v5-nano", "glm4",      "glm5",
-    "chatglm-bpe", "dbrx",         "smaug-bpe", "kimi-k2",
-    "minicpm5"};
+// llama3 (LLAMA3, CHATGLM4, DBRX, SMAUG). kimi-k2 adds its own rules
+// (i#1921); minicpm5 (MINICPM5) cuts digit runs in threes first, then
+// takes the llama3 split on each piece (i#1930).
+constexpr std::array<std::string_view, 15> kLlama3Names = {
+    "llama-bpe", "llama3",       "llama-v3",    "lfm2",
+    "falcon3",   "falcon-h1",    "midm-2.0",    "jina-v5-nano",
+    "glm4",      "glm5",         "chatglm-bpe", "dbrx",
+    "smaug-bpe", "kimi-k2",      "minicpm5"};
+// deepseek3 (DEEPSEEK3_LLM, JOYAI_LLM, HUNYUAN_DENSE, HY_V4): its own
+// split, pretokenize_deepseek3 (i#1930).
+constexpr std::array<std::string_view, 4> kDeepseek3Names = {
+    "deepseek-v3", "joyai-llm", "hunyuan-dense", "hy_v4"};
 // gpt-2 (DEFAULT, GPT2, MPT, OLMO, JAIS, TRILLION, GRANITE_DOCLING;
 // "gpt-2" is also a GGUF with no pre key).
 constexpr std::array<std::string_view, 21> kGpt2Names = {
@@ -276,6 +279,145 @@ bool has_name(const std::array<std::string_view, N>& names,
     return std::find(names.begin(), names.end(), pre) != names.end();
 }
 
+/** A piece of a split: [b, e) codepoint indices. */
+struct CpPiece {
+    std::size_t b, e;
+};
+
+/**
+ * One regex split stage over `pieces`, as llama.cpp's
+ * unicode_regex_split runs it: inside each piece, a match becomes its
+ * own piece and the text between two matches stays as a piece.
+ * @param match (b, e, i) -> the end of a match that starts at i inside
+ *     the piece [b, e), or i for no match there.
+ */
+template <typename Match>
+void split_stage(std::vector<CpPiece>& pieces, Match match) {
+    std::vector<CpPiece> next;
+    next.reserve(pieces.size());
+    for (const CpPiece& p : pieces) {
+        std::size_t gap = p.b;
+        for (std::size_t i = p.b; i < p.e;) {
+            const std::size_t j = match(p.b, p.e, i);
+            if (j > i) {
+                if (gap < i) next.push_back({gap, i});
+                next.push_back({i, j});
+                gap = i = j;
+            } else {
+                ++i;
+            }
+        }
+        if (gap < p.e) next.push_back({gap, p.e});
+    }
+    pieces.swap(next);
+}
+
+/** `\p{N}{1,3}`: a match of up to 3 codepoints for which num is true. */
+template <typename IsNum>
+auto num3_match(const std::vector<std::uint32_t>& cps, IsNum num) {
+    return [&cps, num](std::size_t, std::size_t e, std::size_t i) {
+        std::size_t k = i;
+        while (k < e && k - i < 3 && num(cps[k])) ++k;
+        return k;
+    };
+}
+
+/**
+ * The deepseek3 pre-tokenizer (llama.cpp's DEEPSEEK3_LLM, JOYAI_LLM,
+ * HUNYUAN_DENSE and HY_V4): three regex splits, each on the pieces of
+ * the one before:
+ *   \p{N}{1,3}
+ *   [一-龥぀-ゟ゠-ヿ]+
+ *   [!-/:-@[-`{-~][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+ *     | <space>?[\p{P}\p{S}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+ * There is no contraction rule, and a mark (\p{M}) joins a word. The
+ * classes are llama.cpp's own (cpt_flags), as its regex uses them.
+ */
+std::vector<Chunk> pretokenize_deepseek3(
+    const std::vector<std::uint32_t>& cps,
+    const std::vector<std::size_t>& offs) {
+    const auto flags = [](std::uint32_t c) { return cpt_flags(c); };
+    const auto is_num = [&](std::uint32_t c) {
+        return (flags(c) & cpt::kNumber) != 0;
+    };
+    const auto is_lm = [&](std::uint32_t c) {
+        return (flags(c) & (cpt::kLetter | cpt::kAccentMark)) != 0;
+    };
+    const auto is_ps = [&](std::uint32_t c) {
+        return (flags(c) & (cpt::kPunctuation | cpt::kSymbol)) != 0;
+    };
+    const auto is_space = [&](std::uint32_t c) {
+        return (flags(c) & cpt::kWhitespace) != 0;
+    };
+    const auto is_crlf = [](std::uint32_t c) {
+        return c == '\r' || c == '\n';
+    };
+    const auto ascii_alpha = [](std::uint32_t c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    };
+    const auto ascii_punct = [](std::uint32_t c) {
+        return (c >= '!' && c <= '/') || (c >= ':' && c <= '@') ||
+               (c >= '[' && c <= '`') || (c >= '{' && c <= '~');
+    };
+    std::vector<CpPiece> pieces;
+    if (!cps.empty()) pieces.push_back({0, cps.size()});
+    split_stage(pieces, num3_match(cps, is_num));
+    split_stage(pieces, [&](std::size_t, std::size_t e, std::size_t i) {
+        const auto cjk = [](std::uint32_t c) {
+            return (c >= 0x4E00 && c <= 0x9FA5) ||
+                   (c >= 0x3040 && c <= 0x309F) ||
+                   (c >= 0x30A0 && c <= 0x30FF);
+        };
+        std::size_t k = i;
+        while (k < e && cjk(cps[k])) ++k;
+        return k;
+    });
+    split_stage(pieces, [&](std::size_t, std::size_t e, std::size_t i) {
+        const std::uint32_t c = cps[i];
+        // [!-/:-@[-`{-~][A-Za-z]+
+        if (ascii_punct(c) && i + 1 < e && ascii_alpha(cps[i + 1])) {
+            std::size_t k = i + 1;
+            while (k < e && ascii_alpha(cps[k])) ++k;
+            return k;
+        }
+        // [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+        const bool prefix = !is_crlf(c) && !(flags(c) & cpt::kLetter) &&
+                            !is_ps(c);
+        std::size_t k = i;
+        if (prefix && i + 1 < e && is_lm(cps[i + 1])) {
+            k = i + 1;
+        }
+        if (is_lm(cps[k])) {
+            while (k < e && is_lm(cps[k])) ++k;
+            return k;
+        }
+        // <space>?[\p{P}\p{S}]+[\r\n]*
+        k = i;
+        if (c == ' ' && i + 1 < e && is_ps(cps[i + 1])) k = i + 1;
+        if (is_ps(cps[k])) {
+            while (k < e && is_ps(cps[k])) ++k;
+            while (k < e && is_crlf(cps[k])) ++k;
+            return k;
+        }
+        if (!is_space(c)) {
+            return i;
+        }
+        std::size_t w = i;
+        while (w < e && is_space(cps[w])) ++w;
+        // \s*[\r\n]+: up to the last CR or LF of the whitespace run.
+        for (std::size_t j = w; j > i; --j) {
+            if (is_crlf(cps[j - 1])) return j;
+        }
+        // \s+(?!\S), else \s+ (one char).
+        if (w == e || w - i < 2) return w;
+        return w - 1;
+    });
+    std::vector<Chunk> out;
+    out.reserve(pieces.size());
+    for (const CpPiece& p : pieces) out.push_back({offs[p.b], offs[p.e]});
+    return out;
+}
+
 /**
  * Hand-rolled equivalent of the llama3/gpt2 split regexes over
  * decoded codepoints. `cps`/`offs` hold the codepoints of the
@@ -292,6 +434,27 @@ std::vector<Chunk> pretokenize(std::string_view text,
     offs.push_back(text.size());
     if (pre == "deepseek-llm") {
         return pretokenize_deepseek_llm(cps, offs);
+    }
+    if (has_name(kDeepseek3Names, pre)) {
+        return pretokenize_deepseek3(cps, offs);
+    }
+    if (pre == "minicpm5") {
+        // \p{N}{1,3} first, then the llama3 split on each piece, so a
+        // space run before a digit stays whole ("a  1": "a", "  ", "1").
+        std::vector<CpPiece> pieces;
+        if (!cps.empty()) pieces.push_back({0, cps.size()});
+        split_stage(pieces, num3_match(cps, [](std::uint32_t c) {
+                        return is_numeric(c);
+                    }));
+        std::vector<Chunk> out;
+        for (const CpPiece& p : pieces) {
+            const std::size_t b = offs[p.b];
+            for (const Chunk& c :
+                 pretokenize(text.substr(b, offs[p.e] - b), "llama3")) {
+                out.push_back({b + c.begin, b + c.end});
+            }
+        }
+        return out;
     }
     const std::size_t n = cps.size();
     // llama3 caps digit runs at 3 and allows one leading
@@ -585,7 +748,8 @@ BpeTokenizer BpeTokenizer::from_gguf(const gguf::GgufFile& g) {
         !has_name(kLlama3Names, cfg.pre) &&
         !has_name(kQwen2Names, cfg.pre) &&
         !has_name(kRefactNames, cfg.pre) &&
-        !has_name(kGpt4oNames, cfg.pre)) {
+        !has_name(kGpt4oNames, cfg.pre) &&
+        !has_name(kDeepseek3Names, cfg.pre)) {
         std::fprintf(stderr,
                      "locus: unknown tokenizer pre type \"%s\": it takes "
                      "the generic split, which can differ from the "
