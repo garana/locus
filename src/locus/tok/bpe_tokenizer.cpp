@@ -2068,13 +2068,11 @@ void BpeTokenizer::encode_segment(std::string_view seg, bool first,
 std::string BpeTokenizer::decode(
     std::span<const TokenId> ids) const {
     std::string out;
-    // Prepend "first": the first rendered piece loses its leading
-    // space, as llama.cpp's detokenize (a skipped control or unknown
-    // token does not take it).
-    bool drop_space = cfg_.prepend == Prepend::kFirst;
+    // The pieces joined, as llama.cpp's token_to_piece with lstrip 0
+    // (its server's render): the server decodes one token at a time
+    // while it streams, so no piece may depend on the ones before it.
     for (TokenId id : ids) {
         const std::string_view p = piece(id);
-        const std::size_t at = out.size();
         switch (type_of(id)) {
             case TokenType::kControl:
             case TokenType::kUnused:
@@ -2118,10 +2116,6 @@ std::string BpeTokenizer::decode(
                 break;
             }
         }
-        if (drop_space && out.size() > at && out[at] == ' ') {
-            out.erase(at, 1);
-        }
-        drop_space = false;
     }
     return out;
 }

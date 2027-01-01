@@ -1524,10 +1524,12 @@ TEST_CASE("bpe raw mode: metaspace prepend first and always", "[tok]") {
     CHECK(first.encode("ab", false) == V{12});
     CHECK(first.encode(" ab", false) == V{12});
     CHECK(first.encode("<s>ab", false) == V{0, 6});
-    // Decode drops the leading space of the first rendered piece; a
-    // control token before it does not take it.
-    CHECK(first.decode(V{12, 12}) == "ab ab");
-    CHECK(first.decode(V{0, 12}) == "ab");
+    // Decode joins the pieces and keeps every space (llama.cpp's
+    // token_to_piece, lstrip 0), so a stream that decodes one token at
+    // a time gives the same text as one call.
+    CHECK(first.decode(V{12, 12}) == " ab ab");
+    CHECK(first.decode(V{12}) + first.decode(V{12}) ==
+          first.decode(V{12, 12}));
     // An unknown-type token decodes to nothing, as llama.cpp.
     cfg.types[6] = 2;
     CHECK(BpeTokenizer(cfg).decode(V{6, 3}) == "a");
