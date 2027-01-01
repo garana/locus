@@ -666,6 +666,65 @@ TEST_CASE("bpe pretokenizers: gpt-2 contractions are case-sensitive",
         CHECK(split_pieces(pre, "we'rE", any_case2) == any_case2);
         CHECK(split_pieces(pre, "IT'SX I'LLX", any_case3) == any_case3);
     }
+    // llama.cpp folds U+017F (long s) to 's' in a case-blind
+    // contraction; the gpt-2 one is case-sensitive.
+    const S long_s = {"it", "'\xC5\xBF", "x"};
+    for (const char* pre : {"llama3", "qwen2", "minicpm5"}) {
+        INFO(pre);
+        CHECK(split_pieces(pre, "it'\xC5\xBFx", long_s) == long_s);
+    }
+    const S long_s_4o = {"it'\xC5\xBF", "x"};
+    CHECK(split_pieces("gpt-4o", "it'\xC5\xBFx", long_s_4o) == long_s_4o);
+    const S long_s_2 = {"it", "'", "\xC5\xBFx"};
+    CHECK(split_pieces("gpt-2", "it'\xC5\xBFx", long_s_2) == long_s_2);
+}
+
+// i#1933: the names that change the llama3 or qwen2 split a little, as
+// llama.cpp's regexes and custom splitters do. Each row differs from the
+// llama3 or qwen2 split or from the generic split, except the rows
+// marked "guard".
+TEST_CASE("bpe pretokenizers: llama3 and qwen2 with small changes",
+          "[tok]") {
+    using S = std::vector<std::string>;
+    const auto same = [](const char* pre, std::string_view text,
+                         const S& want) {
+        INFO(pre << " " << text);
+        CHECK(split_pieces(pre, text, want) == want);
+    };
+    // No contraction piece (bilge, ufakzeka).
+    same("llama3", "don'tx", {"don", "'t", "x"});
+    same("qwen2", "don'tx", {"don", "'t", "x"});
+    same("bilge", "don'tx", {"don", "'tx"});
+    same("ufakzeka", "don'tx", {"don", "'tx"});
+    // No newline tail on a punct run (seed-coder).
+    same("qwen2", "!\n\nx", {"!\n\n", "x"});
+    same("seed-coder", "!\n\nx", {"!", "\n\n", "x"});
+    // A mark (U+0301) joins a letter run (qwen35, qwen4, k2-horizon).
+    same("qwen2", "e\xCC\x81", {"e", "\xCC\x81"});
+    same("llama3", "e\xCC\x81", {"e", "\xCC\x81"});
+    for (const char* pre : {"qwen35", "qwen4", "k2-horizon"}) {
+        same(pre, "e\xCC\x81", {"e\xCC\x81"});
+    }
+    // qwen35's punct run stops at a mark; k2-horizon's does not (guard).
+    same("qwen2", "!!\xCC\x81", {"!!\xCC\x81"});
+    same("qwen35", "!!\xCC\x81", {"!!", "\xCC\x81"});
+    same("k2-horizon", "!!\xCC\x81", {"!!\xCC\x81"});
+    // One punct char before a mark is the letter run's prefix (guard).
+    same("qwen2", "!\xCC\x81", {"!\xCC\x81"});
+    same("qwen35", "!\xCC\x81", {"!\xCC\x81"});
+    // The digit rule of each path: single digits on qwen2, runs of
+    // three on llama3 (the generic split keeps "12345" whole).
+    for (const char* pre : {"ufakzeka", "seed-coder", "qwen35", "qwen4"}) {
+        same(pre, "a12", {"a", "1", "2"});
+    }
+    same("bilge", "a12345", {"a", "123", "45"});
+    // k2-horizon: ZWJ (U+200D) is a letter in the letter run.
+    same("llama3", "a\xE2\x80\x8D" "b", {"a", "\xE2\x80\x8D" "b"});
+    same("k2-horizon", "a\xE2\x80\x8D" "b", {"a\xE2\x80\x8D" "b"});
+    same("llama3", "!\xE2\x80\x8Dx", {"!\xE2\x80\x8D", "x"});
+    same("k2-horizon", "!\xE2\x80\x8Dx", {"!\xE2\x80\x8Dx"});
+    // k2-horizon keeps llama3's digit runs of three.
+    same("k2-horizon", "12345", {"123", "45"});
 }
 
 // i#1930: ids from llama-tokenize (--no-bos) on a vocab-only GGUF made
