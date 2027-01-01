@@ -221,12 +221,14 @@ std::vector<Chunk> pretokenize_deepseek_llm(
 // llama.cpp regex gives the same pieces as the locus rule.
 //
 // qwen2 (QWEN2, STABLELM2, HUNYUAN, SOLAR_OPEN, GROK_2, BAILINGMOE):
-// llama3's split with single digits.
-constexpr std::array<std::string_view, 13> kQwen2Names = {
+// llama3's split with single digits. ufakzeka, seed-coder, qwen35 and
+// qwen4 change it a little (i#1933; flags in pretokenize).
+constexpr std::array<std::string_view, 17> kQwen2Names = {
     "qwen2",     "deepseek-r1-qwen", "kormo",      "f2llmv2",
     "megrez",    "stablelm2",        "hunyuan",    "solar-open",
     "grok-2",    "bailingmoe",       "bailingmoe2", "llada-moe",
-    "domyn-edge"};
+    "domyn-edge", "ufakzeka",        "seed-coder", "qwen35",
+    "qwen4"};
 // refact (REFACT, STARCODER, COMMAND_R, SMOLLM, CODESHELL, EXAONE,
 // MINERVA, MELLUM2): each digit first, then the gpt-2 split.
 constexpr std::array<std::string_view, 8> kRefactNames = {
@@ -239,12 +241,14 @@ constexpr std::array<std::string_view, 7> kGpt4oNames = {
     "granite-embed-multi-97m"};
 // llama3 (LLAMA3, CHATGLM4, DBRX, SMAUG). kimi-k2 adds its own rules
 // (i#1921); minicpm5 (MINICPM5) cuts digit runs in threes first, then
-// takes the llama3 split on each piece (i#1930).
-constexpr std::array<std::string_view, 15> kLlama3Names = {
+// takes the llama3 split on each piece (i#1930). bilge and k2-horizon
+// change it a little (i#1933; flags in pretokenize).
+constexpr std::array<std::string_view, 17> kLlama3Names = {
     "llama-bpe", "llama3",       "llama-v3",    "lfm2",
     "falcon3",   "falcon-h1",    "midm-2.0",    "jina-v5-nano",
     "glm4",      "glm5",         "chatglm-bpe", "dbrx",
-    "smaug-bpe", "kimi-k2",      "minicpm5"};
+    "smaug-bpe", "kimi-k2",      "minicpm5",    "bilge",
+    "k2-horizon"};
 // deepseek3 (DEEPSEEK3_LLM, JOYAI_LLM, HUNYUAN_DENSE, HY_V4): its own
 // split, pretokenize_deepseek3 (i#1930).
 constexpr std::array<std::string_view, 4> kDeepseek3Names = {
@@ -503,8 +507,30 @@ std::vector<Chunk> pretokenize(std::string_view text,
     const auto is_han = [](std::uint32_t c) {
         return c >= 0x3400 && in_class(kKimiHan, c);
     };
+    // i#1933, as llama.cpp's custom splitters: bilge and ufakzeka have
+    // no contraction piece; seed-coder's punct run takes no newline
+    // tail; qwen35 and qwen4 take a mark (\p{M}) as a letter, also in
+    // the punct run's class; k2-horizon takes a mark, ZWNJ and ZWJ as
+    // a letter in the letter run only.
+    const bool no_contraction = pre == "bilge" || pre == "ufakzeka";
+    const bool no_punct_nl = pre == "seed-coder";
+    const bool qwen35 = pre == "qwen35" || pre == "qwen4";
+    const bool k2h = pre == "k2-horizon";
+    const auto is_mark = [](std::uint32_t c) {
+        return (cpt_flags(c) & cpt::kAccentMark) != 0;
+    };
     const auto word_letter = [&](std::uint32_t c) {
+        if ((qwen35 || k2h) && is_mark(c)) {
+            return true;
+        }
+        if (k2h && (c == 0x200C || c == 0x200D)) {
+            return true;
+        }
         return is_letter(c) && !(kimi && is_han(c));
+    };
+    // The letters that end a punct run.
+    const auto punct_stop = [&](std::uint32_t c) {
+        return is_letter(c) || (qwen35 && is_mark(c));
     };
     auto is_upper = [&](std::size_t k) {
         return is_letter(cps[k]) && !(cps[k] >= 'a' && cps[k] <= 'z');
@@ -522,8 +548,12 @@ std::vector<Chunk> pretokenize(std::string_view text,
         // The llama3 path (qwen2, gpt-4o and kimi-k2 too) matches
         // `(?i:'s|...)`; the gpt-2 regex (and refact, and the generic
         // split) has the plain `'s|...`, so "IT'S" is "IT", "'", "S".
+        // llama.cpp folds U+017F (long s) to 's' there too.
         auto low = [&](std::size_t k) {
             std::uint32_t c = cps[k];
+            if (llama3 && c == 0x017F) {
+                return std::uint32_t{'s'};
+            }
             return llama3 && c >= 'A' && c <= 'Z' ? c + 32 : c;
         };
         const std::uint32_t c1 = low(at + 1);
@@ -576,7 +606,9 @@ std::vector<Chunk> pretokenize(std::string_view text,
                 i += is_contraction(i);
             }
         } else if (std::size_t len =
-                       gpt4o || kimi ? 0 : is_contraction(i)) {
+                       gpt4o || kimi || no_contraction
+                           ? 0
+                           : is_contraction(i)) {
             i += len;
         } else if (word_letter(cps[i]) ||
                    // llama3: `[^\r\n\p{L}\p{N}]?\p{L}+` -- any
@@ -609,17 +641,17 @@ std::vector<Chunk> pretokenize(std::string_view text,
         } else if (!is_ws(cps[i]) ||
                    (cps[i] == ' ' && i + 1 < n &&
                     !is_ws(cps[i + 1]) &&
-                    !is_letter(cps[i + 1]) &&
+                    !punct_stop(cps[i + 1]) &&
                     !is_digit(cps[i + 1]))) {
             // ` ?[punct]+` then (llama3) trailing newlines.
             if (cps[i] == ' ') {
                 ++i;
             }
             while (i < n && !is_ws(cps[i]) &&
-                   !is_letter(cps[i]) && !is_digit(cps[i])) {
+                   !punct_stop(cps[i]) && !is_digit(cps[i])) {
                 ++i;
             }
-            if (llama3) {
+            if (llama3 && !no_punct_nl) {
                 while (i < n &&
                        (cps[i] == '\r' || cps[i] == '\n' ||
                         (gpt4o && cps[i] == '/'))) {
