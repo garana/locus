@@ -593,35 +593,51 @@ std::vector<Chunk> pretokenize_passes(std::string_view text,
         split_by(pieces, "qwen2");
     } else if (pre == "afmoe" || pre == "superbpe") {
         split_stage(pieces, run_match(cps, is_number_cpt));  // \p{N}+
-        // The length of the decimal run at i, inside its piece.
-        const auto dec_run = [&cps](std::size_t e, std::size_t i) {
-            std::size_t k = i;
-            while (k < e && is_decimal(cps[k])) ++k;
-            return k - i;
-        };
         if (pre == "superbpe") {
             // An empty match cuts only before its place: at each p whose
-            // decimal run has 3k codepoints (k >= 1) up to its end.
+            // decimal run has 3k codepoints (k >= 1) up to its end. Each
+            // run is read once, so a long run costs linear time.
             std::vector<CpPiece> next;
             next.reserve(pieces.size());
             for (const CpPiece& p : pieces) {
                 std::size_t from = p.b;
-                for (std::size_t k = p.b + 1; k < p.e; ++k) {
-                    const std::size_t len = dec_run(p.e, k);
-                    if (len >= 3 && len % 3 == 0) {
+                std::size_t s = p.b;
+                while (s < p.e) {
+                    if (!is_decimal(cps[s])) {
+                        ++s;
+                        continue;
+                    }
+                    std::size_t t = s;
+                    while (t < p.e && is_decimal(cps[t])) ++t;
+                    // The first cut at or after s, with (t - k) % 3 == 0.
+                    std::size_t k = s + (t - s) % 3;
+                    if (k == p.b) k += 3;
+                    for (; k + 3 <= t; k += 3) {
                         next.push_back({from, k});
                         from = k;
                     }
+                    s = t;
                 }
                 next.push_back({from, p.e});
             }
             pieces.swap(next);
         } else {
-            // \p{Nd}{1,3} with a multiple of 3 digits after it.
+            // \p{Nd}{1,3} with a multiple of 3 digits after it. The end
+            // of the last decimal run read is kept, so the group starts
+            // of one run cost linear time, not quadratic.
+            std::size_t run_b = 0;
+            std::size_t run_e = 0;
             split_stage(pieces,
                         [&](std::size_t, std::size_t e, std::size_t i) {
-                            const std::size_t len = dec_run(e, i);
-                            if (len == 0) return i;
+                            if (!is_decimal(cps[i])) return i;
+                            if (i < run_b || i >= run_e) {
+                                run_b = i;
+                                run_e = i;
+                                while (run_e < e && is_decimal(cps[run_e])) {
+                                    ++run_e;
+                                }
+                            }
+                            const std::size_t len = run_e - i;
                             return i + (len % 3 != 0 ? len % 3 : 3);
                         });
             split_stage(pieces,

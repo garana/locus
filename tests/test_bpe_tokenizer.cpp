@@ -958,10 +958,15 @@ TEST_CASE("bpe pretokenizers: afmoe and superbpe digit groups", "[tok]") {
          {"hello world ", "1", "234", "567"});
     same("superbpe", "ab12" + sq + "345c", {"ab", "12" + sq, "345", "c"});
     same("superbpe", "1234" + sq, {"1", "234" + sq});
+    same("superbpe", "123456", {"123", "456"});  // no cut at the start
+    same("superbpe", "a1234567b", {"a", "1", "234", "567", "b"});
     // afmoe: digit groups from the right, script runs, then the
     // deepseek3 words.
     same("afmoe", "hello 1234567", {"hello", " ", "1", "234", "567"});
     same("afmoe", "x" + sq + "1234", {"x", sq, "1", "234"});
+    // U+0661 to U+0664 (Arabic-Indic digits) are \p{Nd} too.
+    same("afmoe", "\xD9\xA1\xD9\xA2\xD9\xA3\xD9\xA4",
+         {"\xD9\xA1", "\xD9\xA2\xD9\xA3\xD9\xA4"});
     // U+0E2A U+0E27 U+0E31: each starts with E0 B8, which BPE merges
     // first, so the rebuild needs the extra merges.
     const std::string thai = "\xE0\xB8\xAA\xE0\xB8\xA7\xE0\xB8\xB1";
