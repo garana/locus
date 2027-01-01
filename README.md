@@ -30,7 +30,8 @@ small, vendored dependency set.
   K-quants, IQ quants, TQ1_0, TQ2_0 and MXFP4 (CPU only).
 - **Tokenizers:** SentencePiece, byte-level BPE (the gpt-2, llama3,
   qwen2, refact, gpt-4o, kimi-k2, deepseek-llm and deepseek3 splits,
-  minicpm5's digit pass before llama3, the default and falcon passes
+  minicpm5's digit pass before llama3, the first passes of flint,
+  youtu and tiny_aya before the o200k words, the default and falcon passes
   (default also for a GGUF with no pre key), the pass lists of
   deepseek-coder, spark2_5, laguna, chameleon, afmoe, superbpe and the
   poro, bloom, gpt3-finnish and viking split, the zonos3, exaone-moe
