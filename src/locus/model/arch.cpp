@@ -844,15 +844,27 @@ void qwen2moe_attention(const TransformerModel& m,
         }
     };
 
-    matvec_mt(op, lay.wq, ws.xb, ws.q);
+    // q, k and v in one pool dispatch, as llama_attention (i#1956:
+    // Qwen2.5 0.5B Q8_0 decode +3% on an M4 Max); then the biases.
+    std::vector<float> kbuf, vbuf;
+    std::span<float> k, v;
+    if (cache.quantized()) {
+        kbuf.resize(kv_dim);
+        vbuf.resize(kv_dim);
+        k = kbuf;
+        v = vbuf;
+    } else {
+        k = {cache.k(seq, l, pos), kv_dim};
+        v = {cache.v(seq, l, pos), kv_dim};
+    }
+    const MatvecJob qkv[] = {
+        {lay.wq, ws.xb, ws.q}, {lay.wk, ws.xb, k}, {lay.wv, ws.xb, v}};
+    matvec_mt_group(op, qkv);
     add_bias({ws.q.data(), static_cast<std::size_t>(hp.n_embd)},
              lay.wq_bias);
     rope(ws.q, hp.n_heads);
 
     if (cache.quantized()) {
-        std::vector<float> kbuf(kv_dim), vbuf(kv_dim);
-        matvec_mt(op, lay.wk, ws.xb, kbuf);
-        matvec_mt(op, lay.wv, ws.xb, vbuf);
         add_bias(kbuf, lay.wk_bias);
         add_bias(vbuf, lay.wv_bias);
         rope(kbuf, hp.n_kv_heads);
@@ -864,13 +876,9 @@ void qwen2moe_attention(const TransformerModel& m,
                          hp, attend_isa(op));
         return;
     }
-    float* krow = cache.k(seq, l, pos);
-    float* vrow = cache.v(seq, l, pos);
-    matvec_mt(op, lay.wk, ws.xb, {krow, kv_dim});
-    matvec_mt(op, lay.wv, ws.xb, {vrow, kv_dim});
-    add_bias({krow, kv_dim}, lay.wk_bias);
-    add_bias({vrow, kv_dim}, lay.wv_bias);
-    rope({krow, kv_dim}, hp.n_kv_heads);
+    add_bias(k, lay.wk_bias);
+    add_bias(v, lay.wv_bias);
+    rope(k, hp.n_kv_heads);
     // The device KV mirror (CUDA, i#1196) follows the host rows: a later
     // GPU step reads it.
     cache.sync_rows(seq, l, pos, 1);

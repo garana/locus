@@ -534,17 +534,27 @@ void matvec_mt_group(const backend::Ops& op,
         }
         return;
     }
-    // (job, first row, row count) per slice, at least one per job.
+    // (job, first row, row count) per slice, at least one per job. A
+    // job's share of the t slices follows its bytes, not its rows (the
+    // dot's cost): Q4_K_M stores attn_v as Q6_K in some layers, with
+    // rows 1.46x as big as attn_q's Q4_K, and the pool waits for the
+    // biggest slice (i#1956: Llama 3.2 1B Q4_K_M decode +5%).
     struct Slice {
         std::size_t job;
         std::uint32_t r0, n;
     };
     thread_local std::vector<Slice> slices;
     slices.clear();
+    std::uint64_t total_bytes = 0;
+    for (const MatvecJob& j : jobs) {
+        total_bytes += std::uint64_t{j.w.rows} * backend::mat_row_bytes(j.w);
+    }
     for (std::size_t k = 0; k < jobs.size(); ++k) {
         const std::uint32_t rows = jobs[k].w.rows;
-        const std::uint64_t s =
-            std::max<std::uint64_t>(1, (rows * t + total / 2) / total);
+        const std::uint64_t bytes =
+            std::uint64_t{rows} * backend::mat_row_bytes(jobs[k].w);
+        const std::uint64_t s = std::max<std::uint64_t>(
+            1, (bytes * t + total_bytes / 2) / total_bytes);
         for (std::uint64_t i = 0; i < s; ++i) {
             const std::uint32_t r0 = slice_row(rows, i, s);
             const std::uint32_t r1 = slice_row(rows, i + 1, s);
