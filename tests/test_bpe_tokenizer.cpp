@@ -981,6 +981,35 @@ TEST_CASE("bpe pretokenizers: afmoe and superbpe digit groups", "[tok]") {
     same("afmoe", "a.b", {"a", ".b"});
 }
 
+// The afmoe and superbpe digit passes read each decimal run once, not
+// from every cut: 1M digits took about 5e11 steps with the scan from
+// each place. Now they encode in well under the bound.
+TEST_CASE("bpe pretokenizers: afmoe and superbpe digit runs are linear",
+          "[tok]") {
+    BpeTokenizer::Config cfg;
+    cfg.tokens = {"1", "11", "111"};
+    cfg.types = std::vector<std::int32_t>(cfg.tokens.size(), 1);
+    cfg.merges = {"1 1", "11 1"};
+    const std::string text(1000000, '1');
+    for (const char* pre : {"superbpe", "afmoe"}) {
+        INFO(pre);
+        cfg.pre = pre;
+        const BpeTokenizer tok(cfg);
+        using V = std::vector<TokenId>;
+        REQUIRE(tok.encode("1111", false) == V{0, 2});
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto ids = tok.encode(text, false);
+        const double s = std::chrono::duration<double>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+        // 1M = 1 + 3 * 333333: "1", then 333333 pieces of "111".
+        REQUIRE(ids.size() == 333334);
+        CHECK(ids.front() == 0);
+        CHECK(ids.back() == 2);
+        CHECK(s < 10.0);
+    }
+}
+
 // i#1930: ids from llama-tokenize (--no-bos) on a vocab-only GGUF made
 // from DeepSeek-V4.1-Flash's tokenizer keys (pre joyai-llm).
 TEST_CASE("deepseek3 pre-tokenizer matches llama.cpp on JoyAI",
