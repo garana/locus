@@ -32,8 +32,8 @@ small, vendored dependency set.
   qwen2, refact, gpt-4o, kimi-k2, deepseek-llm and deepseek3 splits,
   minicpm5's digit pass before llama3, the default and falcon passes
   (default also for a GGUF with no pre key), and the pass lists of
-  deepseek-coder, spark2_5, laguna, chameleon and the poro, bloom,
-  gpt3-finnish and viking split, each for the
+  deepseek-coder, spark2_5, laguna, chameleon, afmoe, superbpe and the
+  poro, bloom, gpt3-finnish and viking split, each for the
   llama.cpp pre names that give its pieces, and the small changes to
   llama3 and qwen2 of bilge, ufakzeka, seed-coder, qwen35, qwen4 and
   k2-horizon; another pre name takes the generic split with a warning;
