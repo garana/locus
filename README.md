@@ -29,8 +29,9 @@ small, vendored dependency set.
 - **Weight formats:** GGUF with F32, F16, BF16, the legacy quants,
   K-quants, IQ quants, TQ1_0, TQ2_0 and MXFP4 (CPU only).
 - **Tokenizers:** SentencePiece, byte-level BPE (the gpt-2, llama3,
-  qwen2, refact, gpt-4o, kimi-k2 and deepseek-llm splits, each for the
-  llama.cpp pre names that give its pieces; another pre name takes the
+  qwen2, refact, gpt-4o, kimi-k2, deepseek-llm and deepseek3 splits,
+  and minicpm5's digit pass before llama3, each for the llama.cpp pre
+  names that give its pieces; another pre name takes the
   generic split with a warning; llama.cpp's ignore_merges and add_bos
   defaults per pre name), the T5 unigram model and BERT's WordPiece,
   with chat templates (the GGUF's, or `--chat-template NAME` for a GGUF
