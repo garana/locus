@@ -248,13 +248,14 @@ constexpr std::array<std::string_view, 7> kGpt4oNames = {
 // llama3 (LLAMA3, CHATGLM4, DBRX, SMAUG). kimi-k2 adds its own rules
 // (i#1921); minicpm5 (MINICPM5) cuts digit runs in threes first, then
 // takes the llama3 split on each piece (i#1930). bilge and k2-horizon
-// change it a little (i#1933; flags in pretokenize).
-constexpr std::array<std::string_view, 17> kLlama3Names = {
+// change it a little (i#1933; flags in pretokenize). jais-2 (JAIS2)
+// cuts space runs in blocks (i#1934).
+constexpr std::array<std::string_view, 18> kLlama3Names = {
     "llama-bpe", "llama3",       "llama-v3",    "lfm2",
     "falcon3",   "falcon-h1",    "midm-2.0",    "jina-v5-nano",
     "glm4",      "glm5",         "chatglm-bpe", "dbrx",
     "smaug-bpe", "kimi-k2",      "minicpm5",    "bilge",
-    "k2-horizon"};
+    "k2-horizon", "jais-2"};
 // deepseek3 (DEEPSEEK3_LLM, JOYAI_LLM, HUNYUAN_DENSE, HY_V4): its own
 // split, pretokenize_deepseek3 (i#1930).
 constexpr std::array<std::string_view, 4> kDeepseek3Names = {
@@ -456,13 +457,90 @@ std::vector<Chunk> pretokenize_deepseek3(
     return out;
 }
 
+/** `[^\s\p{L}\p{N}]`, with llama.cpp's classes. */
+bool is_other(std::uint32_t c) {
+    return !is_ws(c) && !is_letter_cpt(c) && !is_number_cpt(c);
+}
+
+/** `[\r\n/]`. */
+bool is_crlf_slash(std::uint32_t c) {
+    return c == '\r' || c == '\n' || c == '/';
+}
+
+/**
+ * `(?i:'s|'t|'re|'ve|'m|'ll|'d)` at i, with llama.cpp's case folding
+ * (ASCII, and U+017F as 's').
+ * @returns The match length, or 0.
+ */
+std::size_t contraction_i(const std::vector<std::uint32_t>& cps,
+                          std::size_t i, std::size_t e) {
+    if (cps[i] != '\'' || i + 1 >= e) return 0;
+    const auto low = [&](std::size_t k) {
+        const std::uint32_t c = cps[k];
+        if (c == 0x017F) return std::uint32_t{'s'};
+        return c >= 'A' && c <= 'Z' ? c + 32 : c;
+    };
+    const std::uint32_t c1 = low(i + 1);
+    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
+    if (i + 2 < e) {
+        const std::uint32_t c2 = low(i + 2);
+        if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') ||
+            (c1 == 'l' && c2 == 'l')) {
+            return 3;
+        }
+    }
+    return 0;
+}
+
+/**
+ * `(?:L\p{M}*)+(?: (?:L\p{M}*)+)*` from k, where k holds an L: letters
+ * with their marks, and one space joins two such runs.
+ * @returns The end of the match.
+ */
+template <typename Letter>
+std::size_t letters_end(const std::vector<std::uint32_t>& cps, std::size_t k,
+                        std::size_t e, Letter letter) {
+    const auto mark = [](std::uint32_t c) {
+        return (cpt_flags(c) & cpt::kAccentMark) != 0;
+    };
+    while (true) {
+        ++k;
+        while (k < e && mark(cps[k])) ++k;
+        if (k < e && letter(cps[k])) continue;
+        if (k + 1 < e && cps[k] == ' ' && letter(cps[k + 1])) {
+            ++k;
+            continue;
+        }
+        return k;
+    }
+}
+
+/**
+ * `\s*[\r\n]+ | \s+(?!\S) | \s+` at i.
+ * @returns The end of the match, or i when cps[i] is not a space.
+ */
+std::size_t space_end(const std::vector<std::uint32_t>& cps, std::size_t i,
+                      std::size_t e) {
+    std::size_t w = i;
+    std::size_t last_nl = i;
+    while (w < e && is_ws(cps[w])) {
+        if (cps[w] == '\r' || cps[w] == '\n') last_nl = w + 1;
+        ++w;
+    }
+    if (last_nl > i) return last_nl;
+    if (w == e || w - i < 2) return w;
+    return w - 1;
+}
+
 std::vector<Chunk> pretokenize(std::string_view text, const std::string& pre);
 
 // i#1934: pre names that llama.cpp splits with a list of regex passes,
 // each on the pieces of the one before (pretokenize_passes).
-constexpr std::array<std::string_view, 10> kPassNames = {
-    "deepseek-coder", "spark2_5",     "laguna", "poro-chat", "bloom",
-    "gpt3-finnish",   "viking",       "chameleon", "afmoe", "superbpe"};
+constexpr std::array<std::string_view, 13> kPassNames = {
+    "deepseek-coder", "spark2_5",     "laguna",    "poro-chat",
+    "bloom",          "gpt3-finnish", "viking",    "chameleon",
+    "afmoe",          "superbpe",     "zonos3",    "exaone-moe",
+    "raon"};
 
 /** `\p{Nd}`: a decimal digit (llama.cpp's decimal bit). */
 bool is_decimal(std::uint32_t c) {
@@ -510,7 +588,18 @@ int afmoe_script(std::uint32_t c) {
  *   one script (afmoe_script), then the deepseek3 word alternation;
  * - superbpe: \p{N}+, then the empty match (?=(\d{3})+(?!\d)): a cut
  *   before each group of three decimal digits that ends a digit run,
- *   so other text stays whole and a piece can span words.
+ *   so other text stays whole and a piece can span words;
+ * - zonos3: \p{N}{1,3} | <space>?[^\s\p{L}\p{N}]{2,}[\r\n/]* |
+ *   <space>+(?!\S), so letters and lone spaces join (words span
+ *   spaces);
+ * - exaone-moe: (?i:'s|'t|'re|'ve|'m|'ll|'d) |
+ *   [^\r\n\p{L}\p{N}]?(?:\p{L}\p{M}*(?: \p{L}\p{M}*)*)+ | \p{N} |
+ *   <space>?[^\s\p{L}\p{N}]+[\r\n/]? | \s*[\r\n] | \s+(?!\S) | \s+;
+ * - raon: llama.cpp's unicode_split_raon: <space>?[CJK]+ |
+ *   <space>?letters(<space>letters)* (letters: non-CJK \p{L} with
+ *   \p{M}*) | \p{N} in groups of three from the right |
+ *   <space>?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+.
+ * raon and exaone-moe take NFC first (encode_literal).
  * Classes are llama.cpp's own (cpt_flags).
  */
 std::vector<Chunk> pretokenize_passes(std::string_view text,
@@ -697,6 +786,82 @@ std::vector<Chunk> pretokenize_passes(std::string_view text,
                                (c >= '{' && c <= '~');
                     }));
         split_by(pieces, "gpt-2");
+    } else if (pre == "zonos3") {
+        split_stage(pieces, [&](std::size_t, std::size_t e, std::size_t i) {
+            const std::uint32_t c = cps[i];
+            if (is_number_cpt(c)) {  // \p{N}{1,3}
+                std::size_t k = i;
+                while (k < e && k - i < 3 && is_number_cpt(cps[k])) ++k;
+                return k;
+            }
+            // <space>?[^\s\p{L}\p{N}]{2,}[\r\n/]*
+            const std::size_t s = i + (c == ' ' ? 1 : 0);
+            std::size_t k = s;
+            while (k < e && is_other(cps[k])) ++k;
+            if (k - s >= 2) {
+                while (k < e && is_crlf_slash(cps[k])) ++k;
+                return k;
+            }
+            // <space>+(?!\S)
+            k = i;
+            while (k < e && cps[k] == ' ') ++k;
+            if (k == i) return i;
+            if (k == e || is_ws(cps[k])) return k;
+            return k - i >= 2 ? k - 1 : i;
+        });
+    } else if (pre == "exaone-moe") {
+        split_stage(pieces, [&](std::size_t, std::size_t e, std::size_t i) {
+            const std::uint32_t c = cps[i];
+            if (std::size_t len = contraction_i(cps, i, e)) return i + len;
+            // [^\r\n\p{L}\p{N}]?(?:\p{L}\p{M}*(?: \p{L}\p{M}*)*)+
+            std::size_t k = i;
+            if (!is_letter_cpt(c) && !is_crlf(c) && !is_number_cpt(c) &&
+                i + 1 < e && is_letter_cpt(cps[i + 1])) {
+                k = i + 1;
+            }
+            if (is_letter_cpt(cps[k])) {
+                return letters_end(cps, k, e, is_letter_cpt);
+            }
+            if (is_number_cpt(c)) return i + 1;  // \p{N}
+            // <space>?[^\s\p{L}\p{N}]+[\r\n/]?
+            k = c == ' ' && i + 1 < e && is_other(cps[i + 1]) ? i + 1 : i;
+            if (is_other(cps[k])) {
+                while (k < e && is_other(cps[k])) ++k;
+                if (k < e && is_crlf_slash(cps[k])) ++k;
+                return k;
+            }
+            return space_end(cps, i, e);
+        });
+    } else if (pre == "raon") {
+        split_stage(pieces, [&](std::size_t, std::size_t e, std::size_t i) {
+            const auto letter = [](std::uint32_t c) {
+                return is_letter_cpt(c) && !is_cjk_kana(c);
+            };
+            const std::uint32_t c = cps[i];
+            // The CJK, letter and punct alternatives take one leading
+            // space.
+            std::size_t p = i + (c == ' ' ? 1 : 0);
+            if (p < e && is_cjk_kana(cps[p])) {
+                while (p < e && is_cjk_kana(cps[p])) ++p;
+                return p;
+            }
+            if (p < e && letter(cps[p])) {
+                return letters_end(cps, p, e, letter);
+            }
+            if (is_number_cpt(c)) {
+                // \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
+                std::size_t k = i;
+                while (k < e && is_number_cpt(cps[k])) ++k;
+                const std::size_t r = (k - i) % 3;
+                return i + (r != 0 ? r : 3);
+            }
+            if (p < e && is_other(cps[p])) {
+                while (p < e && is_other(cps[p])) ++p;
+                while (p < e && is_crlf_slash(cps[p])) ++p;
+                return p;
+            }
+            return space_end(cps, i, e);
+        });
     } else {
         // poro-chat, bloom, gpt3-finnish, viking: <space>?[^\s<stop>]+
         const auto word = [](std::uint32_t c) {
@@ -864,6 +1029,9 @@ std::vector<Chunk> pretokenize(std::string_view text,
     const bool no_punct_nl = pre == "seed-coder";
     const bool qwen35 = pre == "qwen35" || pre == "qwen4";
     const bool k2h = pre == "k2-horizon";
+    // jais-2: \s*[\r\n]+, then \s{N}(?!\S) for N = 512, 256, ... 4, then
+    // \s{1,2}(?!\S), then \s, in place of \s+(?!\S)|\s+.
+    const bool jais2 = pre == "jais-2";
     const auto is_mark = [](std::uint32_t c) {
         return (cpt_flags(c) & cpt::kAccentMark) != 0;
     };
@@ -1077,7 +1245,18 @@ std::vector<Chunk> pretokenize(std::string_view text,
             // Without it (the gpt-2 names), `\s+(?!\S)|\s+` gives a
             // newline run's last char to the next piece before a
             // non-space ("a\n\nb": "\n", "\n").
-            if (has_nl && nl_run) {
+            if (jais2 && !has_nl) {
+                // The largest block that a space or the end follows.
+                const std::size_t r = j - i;
+                std::size_t take = 1;
+                for (std::size_t s = 512; s >= 1; s /= 2) {
+                    if (s < r || (s == r && j == n)) {
+                        take = s;
+                        break;
+                    }
+                }
+                i += take;
+            } else if (has_nl && nl_run) {
                 i = last_nl + 1;
             } else if (j < n && j - i > 1 && !(refact && is_digit(cps[j]))) {
                 i = j - 1;  // keep one space for the next word
@@ -1375,13 +1554,27 @@ std::vector<TokenId> BpeTokenizer::encode_literal(
              t == TokenType::kControl ||
                  (user_defined && t == TokenType::kUserDefined)});
     }
+    // raon and exaone-moe take NFC before the split, as llama.cpp does
+    // from the pre name (i#1934).
+    const bool nfc = cfg_.pre == "raon" || cfg_.pre == "exaone-moe";
     split_specials(
         text, specials, literal,
         [&](std::string_view raw) {
             // As llama.cpp, each invalid UTF-8 byte becomes U+FFFD
-            // before the split (i#1945).
+            // before the split (i#1945), and NFC runs on that text.
             const std::string text_ok = utf8_or_fffd(raw);
-            const std::string_view seg = text_ok;
+            std::string norm;
+            std::string_view seg = text_ok;
+            if (nfc) {
+                std::vector<std::uint32_t> cps;
+                for (std::size_t i = 0; i < text_ok.size();) {
+                    cps.push_back(next_cp(text_ok, i));
+                }
+                for (const std::uint32_t cp : cpts_nfc(cps)) {
+                    append_utf8(norm, cp);
+                }
+                seg = norm;
+            }
             for (const auto& [b, e] : pretokenize(seg, cfg_.pre)) {
                 bpe_word(seg.substr(b, e - b), out);
             }

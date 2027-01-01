@@ -31,10 +31,12 @@ small, vendored dependency set.
 - **Tokenizers:** SentencePiece, byte-level BPE (the gpt-2, llama3,
   qwen2, refact, gpt-4o, kimi-k2, deepseek-llm and deepseek3 splits,
   minicpm5's digit pass before llama3, the default and falcon passes
-  (default also for a GGUF with no pre key), and the pass lists of
+  (default also for a GGUF with no pre key), the pass lists of
   deepseek-coder, spark2_5, laguna, chameleon, afmoe, superbpe and the
-  poro, bloom, gpt3-finnish and viking split, each for the
-  llama.cpp pre names that give its pieces, and the small changes to
+  poro, bloom, gpt3-finnish and viking split, the zonos3, exaone-moe
+  and raon splits (the last two after NFC) and jais-2's space blocks,
+  each for the llama.cpp pre names that give its pieces, and the small
+  changes to
   llama3 and qwen2 of bilge, ufakzeka, seed-coder, qwen35, qwen4 and
   k2-horizon; another pre name takes the generic split with a warning;
   llama.cpp's ignore_merges and add_bos defaults per pre name), the T5

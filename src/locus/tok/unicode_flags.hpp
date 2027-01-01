@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 namespace locus::tok {
 
@@ -44,5 +45,14 @@ std::uint32_t cpt_nfd(std::uint32_t cp);
 
 /** @returns The simple lowercase mapping of cp, or cp. */
 std::uint32_t cpt_lower(std::uint32_t cp);
+
+/**
+ * Unicode NFC of cps, as llama.cpp's `unicode_cpts_normalize_nfc`: full
+ * canonical decomposition (Hangul by formula), combining marks sorted
+ * by class, then canonical composition.
+ * @param cps the codepoints.
+ * @returns The NFC codepoints.
+ */
+std::vector<std::uint32_t> cpts_nfc(const std::vector<std::uint32_t>& cps);
 
 }  // namespace locus::tok

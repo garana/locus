@@ -117,6 +117,22 @@ TEST_CASE("unicode flags follow llama.cpp's tables", "[tok][wpm]") {
     REQUIRE(cpt_lower('a') == 'a');
 }
 
+TEST_CASE("unicode NFC composes as llama.cpp", "[tok]") {
+    // i#1934: cpts_nfc, as llama.cpp's unicode_cpts_normalize_nfc.
+    using V = std::vector<std::uint32_t>;
+    using locus::tok::cpts_nfc;
+    CHECK(cpts_nfc(V{'e', 0x0301}) == V{0xE9});
+    CHECK(cpts_nfc(V{0xE9}) == V{0xE9});
+    CHECK(cpts_nfc(V{0x212B}) == V{0xC5});  // Angstrom sign
+    // Hangul by formula: L V T jamo, and LV + T.
+    CHECK(cpts_nfc(V{0x1100, 0x1161, 0x11A8}) == V{0xAC01});
+    CHECK(cpts_nfc(V{0xAC00, 0x11A8}) == V{0xAC01});
+    // Marks sort by class (dot below 220 before acute 230); a + dot
+    // below composes, and the acute stays.
+    CHECK(cpts_nfc(V{'a', 0x0301, 0x0323}) == V{0x1EA1, 0x0301});
+    CHECK(cpts_nfc(V{}).empty());
+}
+
 TEST_CASE("wpm tokenizer matches llama.cpp's WPM tokenizer",
           "[tok][wpm]") {
     // bert-vocab.gguf and the ids: scripts/text/make-bert-tok-golden.py on
