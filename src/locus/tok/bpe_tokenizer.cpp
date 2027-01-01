@@ -222,18 +222,21 @@ std::vector<Chunk> pretokenize_deepseek_llm(
 //
 // qwen2 (QWEN2, STABLELM2, HUNYUAN, SOLAR_OPEN, GROK_2, BAILINGMOE):
 // llama3's split with single digits.
-constexpr std::array<std::string_view, 12> kQwen2Names = {
+constexpr std::array<std::string_view, 13> kQwen2Names = {
     "qwen2",     "deepseek-r1-qwen", "kormo",      "f2llmv2",
     "megrez",    "stablelm2",        "hunyuan",    "solar-open",
-    "grok-2",    "bailingmoe",       "bailingmoe2", "llada-moe"};
+    "grok-2",    "bailingmoe",       "bailingmoe2", "llada-moe",
+    "domyn-edge"};
 // refact (REFACT, STARCODER, COMMAND_R, SMOLLM, CODESHELL, EXAONE,
 // MINERVA, MELLUM2): each digit first, then the gpt-2 split.
 constexpr std::array<std::string_view, 8> kRefactNames = {
     "refact",    "starcoder", "command-r", "smollm",
     "codeshell", "exaone",    "minerva-7b", "mellum2"};
-// gpt-4o (GPT4O, MINIMAX_M2).
-constexpr std::array<std::string_view, 5> kGpt4oNames = {
-    "gpt-4o", "llama4", "kanana2", "talkie", "minimax-m2"};
+// gpt-4o (GPT4O, MINIMAX_M2, GRANITE_EMB_MULTI).
+constexpr std::array<std::string_view, 7> kGpt4oNames = {
+    "gpt-4o",     "llama4",   "kanana2",
+    "talkie",     "minimax-m2", "inkling2",
+    "granite-embed-multi-97m"};
 // llama3 (LLAMA3, CHATGLM4, DBRX, SMAUG). kimi-k2 adds its own rules
 // (i#1921); minicpm5 (MINICPM5) cuts digit runs in threes first, then
 // takes the llama3 split on each piece (i#1930).
