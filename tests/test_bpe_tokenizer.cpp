@@ -598,15 +598,22 @@ TEST_CASE("bpe pretokenizers: gpt-2 contractions are case-sensitive",
     // "'rE": the second letter of a two-letter suffix counts too.
     const S plain2 = {"we", "'", "rE"};
     const S any_case2 = {"we", "'rE"};
+    // A letter after the suffix: llama3's `[^\r\n\p{L}\p{N}]?\p{L}+`
+    // would also give "'S" at a word end, so only this row shows that
+    // the llama3 path matches the contraction in any case.
+    const S plain3 = {"IT", "'", "SX", " I", "'", "LLX"};
+    const S any_case3 = {"IT", "'S", "X", " I", "'LL", "X"};
     for (const char* pre : {"gpt-2", "olmo", "starcoder", "no-such-pre"}) {
         INFO(pre);
         CHECK(split_pieces(pre, "IT'S it's I'LL", plain) == plain);
         CHECK(split_pieces(pre, "we'rE", plain2) == plain2);
+        CHECK(split_pieces(pre, "IT'SX I'LLX", plain3) == plain3);
     }
     for (const char* pre : {"llama3", "qwen2", "minicpm5"}) {
         INFO(pre);
         CHECK(split_pieces(pre, "IT'S it's I'LL", any_case) == any_case);
         CHECK(split_pieces(pre, "we'rE", any_case2) == any_case2);
+        CHECK(split_pieces(pre, "IT'SX I'LLX", any_case3) == any_case3);
     }
 }
 
