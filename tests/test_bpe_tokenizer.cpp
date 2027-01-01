@@ -1040,3 +1040,24 @@ TEST_CASE("FLUX.2 dev's Mistral tokenizer matches the HF tokenizer",
     REQUIRE(cases >= 25);
     REQUIRE(tok->encode("hi", true).front() == 1);  // <s>
 }
+
+TEST_CASE("bpe pretokenizers: a whitespace run up to its last newline",
+          "[tok]") {
+    // i#1948: \s*[\r\n]+ takes a run up to its last CR or LF, also when
+    // spaces follow it; the rest is \s+(?!\S) or \s+, as llama.cpp's
+    // unicode_split_llama3. The gpt-2 names have no such rule.
+    using S = std::vector<std::string>;
+    const auto same = [](const char* pre, std::string_view text,
+                         const S& want) {
+        INFO(pre << " " << text);
+        CHECK(split_pieces(pre, text, want) == want);
+    };
+    same("llama3", "\n  x", {"\n", " ", " x"});
+    same("qwen2", "a\n \tb", {"a", "\n", " ", "\tb"});
+    same("gpt-4o", "\n\n  x", {"\n\n", " ", " x"});
+    same("llama3", "x \n y", {"x", " \n", " y"});
+    same("kimi-k2", "a\r\n  b", {"a", "\r\n", " ", " b"});
+    same("llama3", "f():\n    return",
+         {"f", "():\n", "   ", " return"});
+    same("gpt-2", "a\n  b", {"a", "\n ", " b"});
+}
