@@ -501,8 +501,8 @@ TEST_CASE("bpe pretokenizers: refact splits each digit and keeps spaces "
     }
     REQUIRE(gpt2.encode("x1212", false) == V{0, 4, 4});
     // A name locus does not know keeps the newline rule, which nearly
-    // every newer regex has; a gpt-2 name (and "gpt-2", which a GGUF
-    // with no pre key gets) does not.
+    // every newer regex has; a gpt-2 name, or "default" (which a GGUF
+    // with no pre key gets), does not.
     REQUIRE(tok_for("tekken").encode("a\n\nb", false) == V{13, 12, 14});
     REQUIRE(tok_for("gpt-2").encode("a\n\nb", false) == V{13, 11, 11, 14});
     REQUIRE(tok_for("olmo").encode("a\n\nb", false) == V{13, 11, 11, 14});
@@ -725,6 +725,65 @@ TEST_CASE("bpe pretokenizers: llama3 and qwen2 with small changes",
     same("k2-horizon", "!\xE2\x80\x8Dx", {"!\xE2\x80\x8Dx"});
     // k2-horizon keeps llama3's digit runs of three.
     same("k2-horizon", "12345", {"123", "45"});
+}
+
+// i#1932: llama.cpp's DEFAULT ("default", and a GGUF with no pre key)
+// and FALCON: a punct pass, the gpt-2 split, \p{N}+ (DEFAULT only) and
+// [0-9]{3}, each on the pieces of the one before.
+TEST_CASE("bpe pretokenizers: the default and falcon passes", "[tok]") {
+    using S = std::vector<std::string>;
+    const auto same = [](const char* pre, std::string_view text,
+                         const S& want) {
+        INFO(pre << " " << text);
+        CHECK(split_pieces(pre, text, want) == want);
+    };
+    // "'" is \p{P}, so the punct pass cuts the contraction.
+    same("gpt-2", "don't", {"don", "'t"});
+    same("default", "don't", {"don", "'", "t"});
+    // \p{N}+ cuts the space off a digit run; [0-9]{3} cuts it in threes.
+    same("gpt-2", "a 12345", {"a", " 12345"});
+    same("default", "a 12345", {"a", " ", "123", "45"});
+    same("falcon", "a 12345", {"a", " ", "123", "45"});
+    same("default", "x12345678", {"x", "123", "456", "78"});
+    // '+' is in the listed chars, so the space stays apart.
+    same("gpt-2", "a +b", {"a", " +", "b"});
+    same("default", "a +b", {"a", " ", "+", "b"});
+    // '`' is in FALCON's list only.
+    same("default", "a `b", {"a", " `", "b"});
+    same("falcon", "a `b", {"a", " ", "`", "b"});
+    // U+0663 (Arabic-Indic 3): FALCON has no \p{N}+ pass.
+    same("default", "a \xD9\xA3", {"a", " ", "\xD9\xA3"});
+    same("falcon", "a \xD9\xA3", {"a", " \xD9\xA3"});
+    // U+00B2 (superscript 2) is \p{N}: ids from llama-tokenize on a
+    // vocab from dbrx's GGUF give " ", U+00B2, "a" for DEFAULT.
+    same("default", " \xC2\xB2" "a", {" ", "\xC2\xB2", "a"});
+    same("falcon", " \xC2\xB2" "a", {" \xC2\xB2", "a"});
+    // U+00BF is \p{P}; U+00A9 is \p{S}, in no pass (guard).
+    same("gpt-2", " \xC2\xBF" "a", {" \xC2\xBF", "a"});
+    same("default", " \xC2\xBF" "a", {" ", "\xC2\xBF", "a"});
+    same("default", " \xC2\xA9" "a", {" \xC2\xA9", "a"});
+
+    // A GGUF with no pre key, or an empty one, takes the default passes.
+    const auto load = [](const char* pre) {
+        const std::vector<std::string_view> toks = {"d", "o", "n", "'",
+                                                    "t", "'t"};
+        const std::vector<std::string_view> merges = {"' t"};
+        GgufBuilder b;
+        b.header(0, pre == nullptr ? 3 : 4)
+            .kv_string("tokenizer.ggml.model", "gpt2")
+            .kv_str_array("tokenizer.ggml.tokens", toks)
+            .kv_str_array("tokenizer.ggml.merges", merges);
+        if (pre != nullptr) {
+            b.kv_string("tokenizer.ggml.pre", pre);
+        }
+        auto g = locus::gguf::GgufFile::parse(b.bytes());
+        return BpeTokenizer::from_gguf(g).encode("don't", false);
+    };
+    using V = std::vector<TokenId>;
+    CHECK(load("gpt-2") == V{0, 1, 2, 5});
+    CHECK(load(nullptr) == V{0, 1, 2, 3, 4});
+    CHECK(load("") == V{0, 1, 2, 3, 4});
+    CHECK(load("default") == V{0, 1, 2, 3, 4});
 }
 
 // i#1930: ids from llama-tokenize (--no-bos) on a vocab-only GGUF made

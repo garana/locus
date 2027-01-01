@@ -253,10 +253,11 @@ constexpr std::array<std::string_view, 17> kLlama3Names = {
 // split, pretokenize_deepseek3 (i#1930).
 constexpr std::array<std::string_view, 4> kDeepseek3Names = {
     "deepseek-v3", "joyai-llm", "hunyuan-dense", "hy_v4"};
-// gpt-2 (DEFAULT, GPT2, MPT, OLMO, JAIS, TRILLION, GRANITE_DOCLING;
-// "gpt-2" is also a GGUF with no pre key).
-constexpr std::array<std::string_view, 21> kGpt2Names = {
-    "gpt-2",       "gpt2",     "default",    "phi-2",
+// gpt-2 (GPT2, MPT, OLMO, JAIS, TRILLION, GRANITE_DOCLING). "default"
+// (also a GGUF with no pre key) and "falcon" have their own passes in
+// pretokenize (i#1932).
+constexpr std::array<std::string_view, 20> kGpt2Names = {
+    "gpt-2",       "gpt2",     "phi-2",
     "jina-es",     "jina-de",  "gigachat",   "jina-v2-es",
     "jina-v2-de",  "a.x-4.0",  "mellum",     "modern-bert",
     "exaone4",     "mpt",      "olmo",       "jais",
@@ -464,6 +465,64 @@ std::vector<Chunk> pretokenize(std::string_view text,
                  pretokenize(text.substr(b, offs[p.e] - b), "llama3")) {
                 out.push_back({b + c.begin, b + c.end});
             }
+        }
+        return out;
+    }
+    if (pre == "default" || pre == "falcon") {
+        // llama.cpp's DEFAULT (also a GGUF with no pre key) and FALCON:
+        // regex passes, each on the pieces of the one before:
+        // [\p{P}$+<=>^~|]+ (FALCON adds '`'), the gpt-2 split, \p{N}+
+        // (DEFAULT only), then [0-9]{3}.
+        const bool falcon = pre == "falcon";
+        const auto punct = [falcon](std::uint32_t c) {
+            if ((cpt_flags(c) & cpt::kPunctuation) != 0) {
+                return true;
+            }
+            const std::string_view extra = falcon ? "$+<=>^~|`" : "$+<=>^~|";
+            return c < 0x80 &&
+                   extra.find(static_cast<char>(c)) != std::string_view::npos;
+        };
+        const auto run_of = [&](auto in) {
+            return [&cps, in](std::size_t, std::size_t e, std::size_t i) {
+                std::size_t k = i;
+                while (k < e && in(cps[k])) ++k;
+                return k;
+            };
+        };
+        std::vector<CpPiece> pieces;
+        if (!cps.empty()) pieces.push_back({0, cps.size()});
+        split_stage(pieces, run_of(punct));
+        // The gpt-2 split on each piece; its byte chunks map back to
+        // codepoint indices through offs.
+        const auto cp_at = [&](std::size_t byte) {
+            return static_cast<std::size_t>(
+                std::lower_bound(offs.begin(), offs.end(), byte) -
+                offs.begin());
+        };
+        std::vector<CpPiece> words;
+        for (const CpPiece& p : pieces) {
+            const std::size_t b = offs[p.b];
+            for (const Chunk& c :
+                 pretokenize(text.substr(b, offs[p.e] - b), "gpt-2")) {
+                words.push_back({cp_at(b + c.begin), cp_at(b + c.end)});
+            }
+        }
+        if (!falcon) {
+            split_stage(words, run_of([](std::uint32_t c) {
+                            return (cpt_flags(c) & cpt::kNumber) != 0;
+                        }));
+        }
+        split_stage(words, [&](std::size_t, std::size_t e, std::size_t i) {
+            if (i + 3 > e) return i;
+            for (std::size_t k = i; k < i + 3; ++k) {
+                if (!is_digit_ascii(cps[k])) return i;
+            }
+            return i + 3;
+        });
+        std::vector<Chunk> out;
+        out.reserve(words.size());
+        for (const CpPiece& p : words) {
+            out.push_back({offs[p.b], offs[p.e]});
         }
         return out;
     }
@@ -781,12 +840,19 @@ BpeTokenizer BpeTokenizer::from_gguf(const gguf::GgufFile& g) {
         }
         cfg.merges.push_back(v.s);
     }
-    if (auto pre = g.get_string("tokenizer.ggml.pre")) {
-        cfg.pre = std::string(*pre);
+    // No pre key, or an empty one: llama.cpp's DEFAULT passes, with a
+    // warning, as llama.cpp gives.
+    const auto pre = g.get_string("tokenizer.ggml.pre");
+    cfg.pre = pre && !pre->empty() ? std::string(*pre) : "default";
+    if (!pre || pre->empty()) {
+        std::fprintf(stderr,
+                     "locus: no tokenizer.ggml.pre key: the default split, "
+                     "which can differ from the model's\n");
     }
     // llama.cpp refuses a pre name it does not know; locus keeps the
     // generic split with llama3's newline rule, and says so once a load.
-    if (cfg.pre != "deepseek-llm" && !has_name(kGpt2Names, cfg.pre) &&
+    if (cfg.pre != "deepseek-llm" && cfg.pre != "default" &&
+        cfg.pre != "falcon" && !has_name(kGpt2Names, cfg.pre) &&
         !has_name(kLlama3Names, cfg.pre) &&
         !has_name(kQwen2Names, cfg.pre) &&
         !has_name(kRefactNames, cfg.pre) &&
