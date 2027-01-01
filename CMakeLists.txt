@@ -225,6 +225,7 @@ add_library(locus
     src/locus/sys/histogram.cpp
     src/locus/tok/bpe_tokenizer.cpp
     src/locus/tok/clip_tokenizer.cpp
+    src/locus/tok/eog.cpp
     src/locus/tok/tokenizer.cpp
     src/locus/tok/ugm_tokenizer.cpp
     src/locus/tok/unicode.cpp

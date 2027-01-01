@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "locus/tok/bpe_tokenizer.hpp"
+#include "locus/tok/eog.hpp"
 #include "locus/tok/special_split.hpp"
 #include "locus/tok/ugm_tokenizer.hpp"
 #include "locus/tok/wpm_tokenizer.hpp"
@@ -16,23 +17,22 @@ namespace locus::tok {
 std::unique_ptr<Tokenizer> tokenizer_from_gguf(
     const gguf::GgufFile& g) {
     const auto model = g.get_string("tokenizer.ggml.model");
+    std::unique_ptr<Tokenizer> t;
     if (model == "llama") {
-        return std::make_unique<SpmTokenizer>(
-            SpmTokenizer::from_gguf(g));
+        t = std::make_unique<SpmTokenizer>(SpmTokenizer::from_gguf(g));
+    } else if (model == "gpt2") {
+        t = std::make_unique<BpeTokenizer>(BpeTokenizer::from_gguf(g));
+    } else if (model == "t5") {
+        t = std::make_unique<UgmTokenizer>(UgmTokenizer::from_gguf(g));
+    } else if (model == "bert") {
+        // WordPiece has no EOS, so no EOG set.
+        return std::make_unique<WpmTokenizer>(WpmTokenizer::from_gguf(g));
+    } else {
+        throw gguf::Error("unsupported tokenizer.ggml.model");
     }
-    if (model == "gpt2") {
-        return std::make_unique<BpeTokenizer>(
-            BpeTokenizer::from_gguf(g));
-    }
-    if (model == "t5") {
-        return std::make_unique<UgmTokenizer>(
-            UgmTokenizer::from_gguf(g));
-    }
-    if (model == "bert") {
-        return std::make_unique<WpmTokenizer>(
-            WpmTokenizer::from_gguf(g));
-    }
-    throw gguf::Error("unsupported tokenizer.ggml.model");
+    // i#1955: generation ends on llama.cpp's EOG set, not only the EOS.
+    t->set_eog_ids(eog_ids_from_gguf(g, t->eos_id()));
+    return t;
 }
 
 namespace {

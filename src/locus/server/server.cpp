@@ -965,6 +965,19 @@ engine::Engine::Config OpenAiServer::resolve_engine_cfg(
     return cfg;
 }
 
+namespace {
+
+/** @returns cfg with the tokenizer's EOG set as its stop ids (i#1955). */
+engine::Engine::Config with_eog(engine::Engine::Config cfg,
+                                const tok::Tokenizer& tok) {
+    for (const tok::TokenId t : tok.eog_ids()) {
+        cfg.stops.push_back(t);
+    }
+    return cfg;
+}
+
+}  // namespace
+
 std::vector<EngineGroup::Slot> OpenAiServer::engine_slots(
     const Options& o) {
     // One disk prefix store serves one engine: several would share its
@@ -982,7 +995,8 @@ OpenAiServer::OpenAiServer(const model::TransformerModel& m,
     : model_(m),
       tok_(tok),
       opt_(std::move(opt)),
-      loop_(m, tok.eos_id(), resolve_engine_cfg(opt_), engine_slots(opt_)),
+      loop_(m, tok.eos_id(), with_eog(resolve_engine_cfg(opt_), tok),
+            engine_slots(opt_)),
       n_vocab_(m.hparams().n_vocab) {
     if (harmony_chat() && !harmony_) {
         std::fprintf(stderr,
@@ -1901,8 +1915,7 @@ void OpenAiServer::qwen_vision_chat(bool anthropic, const VisionChat& chat,
             }
             const tok::TokenId t =
                 model::sample(logits, chat.sampling, history, rng);
-            if (t == tok_.eos_id() ||
-                (im_end.size() == 1 && t == im_end[0])) {
+            if (tok_.is_eog(t) || (im_end.size() == 1 && t == im_end[0])) {
                 hit_eos = true;
                 break;
             }
@@ -2068,7 +2081,7 @@ void OpenAiServer::vision_chat(bool anthropic, const VisionChat& chat,
             }
             const tok::TokenId t =
                 model::sample(logits, chat.sampling, history, rng);
-            if (t == tok_.eos_id()) {
+            if (tok_.is_eog(t)) {
                 hit_eos = true;
                 break;
             }
@@ -2113,7 +2126,7 @@ std::unique_ptr<model::TokenConstraint> OpenAiServer::output_constraint(
         return nullptr;
     }
     return std::make_unique<model::GrammarConstraint>(
-        std::move(g.g), token_trie(), tok_.eos_id(), g.json);
+        std::move(g.g), token_trie(), tok_.eos_id(), g.json, tok_.eog_ids());
 }
 
 OpenAiServer::~OpenAiServer() { stop(); }

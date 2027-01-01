@@ -1205,6 +1205,63 @@ std::string sse_text(const std::string& sse,
 // whole on chat, Messages and Responses, as the non-streamed text has
 // it. stories260K has no token for the CJK character, so the grammar
 // makes it emit three byte tokens (an SPM byte fallback).
+TEST_CASE("a reply ends at any EOG id with no end text", "[server][e2e]") {
+    // i#1955: with every id in the EOG set, the first token ends each
+    // reply: finish_reason "stop", one token, and its text left out, in
+    // the non-streamed and the streamed shapes.
+    if (!std::filesystem::exists(model_path())) {
+        SKIP("model not present");
+    }
+    auto g = locus::gguf::GgufFile::open(model_path());
+    auto model = locus::model::TransformerModel::load(g);
+    auto tok = locus::tok::SpmTokenizer::from_gguf(g);
+    std::vector<locus::tok::TokenId> all(tok.vocab_size());
+    for (std::size_t i = 0; i < all.size(); ++i) {
+        all[i] = static_cast<locus::tok::TokenId>(i);
+    }
+    tok.set_eog_ids(all);
+    TestServer ts(model, tok);
+    httplib::Client client("127.0.0.1", ts.port);
+
+    const json done = json::parse(
+        client.Post("/v1/completions",
+                    json{{"prompt", "Once upon a time"}, {"max_tokens", 8}}
+                        .dump(),
+                    "application/json")
+            ->body);
+    CHECK(done["choices"][0]["finish_reason"] == "stop");
+    CHECK(done["choices"][0]["text"] == "");
+    CHECK(done["usage"]["completion_tokens"] == 1);
+
+    const json msgs =
+        json::array({{{"role", "user"}, {"content", "Once upon a time"}}});
+    const json chat = json::parse(
+        client.Post("/v1/chat/completions",
+                    json{{"messages", msgs}, {"max_tokens", 8}}.dump(),
+                    "application/json")
+            ->body);
+    CHECK(chat["choices"][0]["finish_reason"] == "stop");
+    CHECK(chat["choices"][0]["message"]["content"] == "");
+
+    const json anth = json::parse(
+        client.Post("/v1/messages",
+                    json{{"messages", msgs}, {"max_tokens", 8}}.dump(),
+                    "application/json")
+            ->body);
+    CHECK(anth["stop_reason"] == "end_turn");
+
+    std::vector<std::string> pieces;
+    const std::string sse =
+        client.Post("/v1/chat/completions",
+                    json{{"messages", msgs}, {"max_tokens", 8},
+                         {"stream", true}}
+                        .dump(),
+                    "application/json")
+            ->body;
+    CHECK(sse_text(sse, pieces).empty());
+    CHECK(sse.find(R"("finish_reason":"stop")") != std::string::npos);
+}
+
 TEST_CASE("streamed text keeps a character split across tokens",
           "[server][e2e]") {
     if (!std::filesystem::exists(model_path())) {

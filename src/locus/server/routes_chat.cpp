@@ -29,6 +29,22 @@ namespace locus::server {
 
 using nlohmann::json;
 
+namespace {
+
+/** @returns g without its last token when that one ended the reply (an
+ *  EOG id, i#1955), so no end token's text reaches the reply, as the
+ *  stream loops skip it. */
+std::span<const tok::TokenId> before_eog(const tok::Tokenizer& t,
+                                         const std::vector<tok::TokenId>& g) {
+    std::span<const tok::TokenId> s(g);
+    if (!s.empty() && t.is_eog(s.back())) {
+        s = s.first(s.size() - 1);
+    }
+    return s;
+}
+
+}  // namespace
+
 chat::RenderOptions OpenAiServer::harmony_render_options(
     const json& body) const {
     chat::RenderOptions o;
@@ -239,11 +255,12 @@ void OpenAiServer::handle_completions(const http::Request& req,
         // harmony (gpt-oss): the final channel is the answer, the
         // others are reasoning.
         std::string reasoning;
-        const std::string text = chat ? reply_text(v.generated, &reasoning)
-                                      : tok_.decode(v.generated);
+        const auto body_ids = before_eog(tok_, v.generated);
+        const std::string text = chat ? reply_text(body_ids, &reasoning)
+                                      : tok_.decode(body_ids);
         const bool hit_eos =
             !v.generated.empty() &&
-            v.generated.back() == tok_.eos_id();
+            tok_.is_eog(v.generated.back());
         json choice;
         if (auto tc = detect_tool_call(text, tools)) {
             json call{{"id", "call_" + std::to_string(id)},
@@ -381,7 +398,7 @@ void OpenAiServer::handle_completions(const http::Request& req,
                 for (std::size_t i = *state;
                      i < v.generated.size(); ++i) {
                     const tok::TokenId t = v.generated[i];
-                    if (t == tok_.eos_id()) {
+                    if (tok_.is_eog(t)) {
                         continue;
                     }
                     using Part = chat::HarmonyReply::Part;
@@ -428,9 +445,9 @@ void OpenAiServer::handle_completions(const http::Request& req,
                     // a call, else the buffered text as content.
                     const bool hit_eos =
                         !v.generated.empty() &&
-                        v.generated.back() == tok_.eos_id();
+                        tok_.is_eog(v.generated.back());
                     const std::string text =
-                        tok_.decode(v.generated);
+                        tok_.decode(before_eog(tok_, v.generated));
                     json delta;
                     std::string finish =
                         hit_eos ? "stop" : "length";
@@ -470,7 +487,7 @@ void OpenAiServer::handle_completions(const http::Request& req,
                     // non-streamed reply does.
                     const bool hit_eos =
                         !v.generated.empty() &&
-                        v.generated.back() == tok_.eos_id();
+                        tok_.is_eog(v.generated.back());
                     json last{{"index", 0},
                               {"finish_reason",
                                hit_eos ? "stop" : "length"}};
@@ -632,10 +649,10 @@ void OpenAiServer::handle_messages(const http::Request& req,
                 "application/json");
             return;
         }
-        const std::string text = reply_text(v.generated);
+        const std::string text = reply_text(before_eog(tok_, v.generated));
         const bool hit_eos =
             !v.generated.empty() &&
-            v.generated.back() == tok_.eos_id();
+            tok_.is_eog(v.generated.back());
         json content;
         std::string stop_reason;
         if (auto tc = detect_tool_call(text, tools)) {
@@ -745,7 +762,7 @@ void OpenAiServer::handle_messages(const http::Request& req,
                 for (std::size_t i = st->emitted;
                      i < v.generated.size(); ++i) {
                     const tok::TokenId t = v.generated[i];
-                    if (t == tok_.eos_id() ||
+                    if (tok_.is_eog(t) ||
                         (st->hr && st->hr->push(t) !=
                                        chat::HarmonyReply::Part::kContent)) {
                         continue;
@@ -780,7 +797,7 @@ void OpenAiServer::handle_messages(const http::Request& req,
             if (terminal) {
                 const bool hit_eos =
                     !v.generated.empty() &&
-                    v.generated.back() == tok_.eos_id();
+                    tok_.is_eog(v.generated.back());
                 std::string stop_reason =
                     hit_eos ? "end_turn" : "max_tokens";
                 if (buffer_tools) {
@@ -788,7 +805,7 @@ void OpenAiServer::handle_messages(const http::Request& req,
                     // is known: tool_use if the buffered text
                     // parsed as a call, else a text block.
                     const std::string text =
-                        tok_.decode(v.generated);
+                        tok_.decode(before_eog(tok_, v.generated));
                     if (auto tc =
                             detect_tool_call(text, *tools_sp)) {
                         payload +=
@@ -953,8 +970,8 @@ void OpenAiServer::handle_responses(const http::Request& req,
     // Fills r from a finished generation.
     auto settle = [this, r, rq_sp](const EngineLoop::View& v) {
         const bool hit_eos = !v.generated.empty() &&
-                             v.generated.back() == tok_.eos_id();
-        r->text = reply_text(v.generated);
+                             tok_.is_eog(v.generated.back());
+        r->text = reply_text(before_eog(tok_, v.generated));
         r->call = detect_tool_call(r->text, rq_sp->tools);
         if (r->call) r->text.clear();
         r->incomplete = !hit_eos && !r->call;
@@ -1020,7 +1037,7 @@ void OpenAiServer::handle_responses(const http::Request& req,
         if (live) {
             for (std::size_t i = st->seen; i < v.generated.size(); ++i) {
                 const tok::TokenId t = v.generated[i];
-                if (t == tok_.eos_id()) continue;
+                if (tok_.is_eog(t)) continue;
                 if (st->hr && st->hr->push(t) !=
                                   chat::HarmonyReply::Part::kContent) {
                     continue;
