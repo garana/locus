@@ -1418,3 +1418,346 @@ TEST_CASE("invalid UTF-8 matches llama.cpp on JoyAI", "[tok][e2e]") {
         CHECK(tok->encode(text, false) == ids);
     }
 }
+
+namespace {
+
+/** A raw-mode (no byte map) vocab with U+2581 spaces and byte tokens. */
+BpeTokenizer::Config raw_vocab(const char* pre) {
+    BpeTokenizer::Config cfg;
+    cfg.tokens = {"<s>", "</s>", "\xE2\x96\x81", "a",      "b",
+                  "\xE2\x96\x81" "a", "ab", "\n", "\n\n", "\xC3\xA9",
+                  "<0xC3>", "<0xBC>", "\xE2\x96\x81" "ab", " "};
+    cfg.types = {3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 6, 6, 1, 1};
+    cfg.merges = {"\xE2\x96\x81 a", "a b", "\xE2\x96\x81" "a b"};
+    cfg.pre = pre;
+    cfg.byte_level = false;
+    cfg.add_bos = false;
+    return cfg;
+}
+
+}  // namespace
+
+// i#1935: the pre names with no byte map, as llama.cpp's BPE tokenize
+// with byte_encode off. Ids of raw_vocab: 2 U+2581, 3 a, 4 b, 5 U+2581a,
+// 6 ab, 7 \n, 8 \n\n, 9 é, 10 <0xC3>, 11 <0xBC>, 12 U+2581ab, 13 ' '.
+TEST_CASE("bpe raw mode: codepoint merges and escape and byte fallback",
+          "[tok]") {
+    using V = std::vector<TokenId>;
+    auto cfg = raw_vocab("gemma4");
+    cfg.escape_ws = true;
+    const BpeTokenizer gemma(cfg);
+    // ' ' is U+2581, and the split cuts only at newlines, so a word can
+    // hold several spaces.
+    CHECK(gemma.encode(" ab", false) == V{12});
+    CHECK(gemma.encode("a b", false) == V{3, 2, 4});
+    // A newline-only piece that is a token is that token (gemma4).
+    CHECK(gemma.encode("a\n\nb", false) == V{3, 8, 4});
+    // A codepoint that is a token; one that is not gives byte tokens
+    // (U+00FC is C3 BC).
+    CHECK(gemma.encode("\xC3\xA9", false) == V{9});
+    CHECK(gemma.encode("\xC3\xBC", false) == V{10, 11});
+    CHECK(gemma.decode(V{12, 2, 3, 8, 10, 11}) ==
+          " ab a\n\n\xC3\xBC");
+    // sarvam-moe has no newline token rule: two "\n" tokens.
+    cfg.pre = "sarvam-moe";
+    CHECK(BpeTokenizer(cfg).encode("a\n\nb", false) == V{3, 7, 7, 4});
+    // A control token named like a byte token is never a fallback.
+    cfg.types[11] = 3;
+    CHECK(BpeTokenizer(cfg).encode("\xC3\xBC", false) == V{10});
+    // With no escape (the whitespace pre name), ' ' stays ' ', and the
+    // decode copies the text.
+    const BpeTokenizer ws(raw_vocab("whitespace"));
+    CHECK(ws.encode("ab  ab", false) == V{6, 13, 13, 6});
+    CHECK(ws.decode(V{6, 13, 2}) == "ab \xE2\x96\x81");
+}
+
+TEST_CASE("bpe raw mode: metaspace prepend first and always", "[tok]") {
+    using V = std::vector<TokenId>;
+    auto cfg = raw_vocab("mmbert");
+    cfg.escape_ws = true;
+    cfg.prepend = BpeTokenizer::Prepend::kAlways;
+    const BpeTokenizer mmbert(cfg);
+    // Each word starts with U+2581, and each U+2581 starts a word.
+    CHECK(mmbert.encode("ab ab", false) == V{12, 12});
+    CHECK(mmbert.encode("a\nb", false) == V{5, 7, 2, 4});
+    // "first": a U+2581 before the text only, not after a special.
+    cfg = raw_vocab("sarvam-moe");
+    cfg.escape_ws = true;
+    cfg.prepend = BpeTokenizer::Prepend::kFirst;
+    const BpeTokenizer first(cfg);
+    CHECK(first.encode("ab", false) == V{12});
+    CHECK(first.encode(" ab", false) == V{12});
+    CHECK(first.encode("<s>ab", false) == V{0, 6});
+}
+
+TEST_CASE("bpe raw mode: soprano normalizes and takes unk", "[tok]") {
+    using V = std::vector<TokenId>;
+    BpeTokenizer::Config cfg;
+    cfg.tokens = {"<unk>", "h", "e", "l", "o", "he", "hel", "hell",
+                  "hello", " ", "1", "2", "12"};
+    cfg.merges = {"h e", "he l", "hel l", "hell o", "1 2"};
+    cfg.pre = "soprano";
+    cfg.byte_level = false;
+    cfg.add_bos = false;
+    cfg.unk = 0;
+    const BpeTokenizer tok(cfg);
+    // A whitespace run is one ' ', letters are lowercased, each digit is
+    // a piece, and a symbol not in the vocab is unk (w, r, d).
+    CHECK(tok.encode("HELLO \t World 12", false) ==
+          V{8, 9, 0, 4, 0, 3, 0, 9, 10, 11});
+    // U+0130 lowercases to "i" U+0307: two unk symbols.
+    CHECK(tok.encode("\xC4\xB0", false) == V{0, 0});
+    CHECK(tok.decode(V{8, 9, 10}) == "hello 1");
+}
+
+namespace {
+
+/**
+ * A small GGUF tokenizer: ASCII letters map to themselves in the GPT-2
+ * byte map, so the same tokens serve the byte-level and raw modes.
+ * @param extra Optional string keys, as (key, value) pairs.
+ */
+locus::gguf::GgufFile small_gguf(
+    const char* model, const char* pre,
+    const std::vector<std::pair<std::string, std::string>>& extra = {},
+    int lowercase = -1) {
+    const std::vector<std::string_view> toks = {
+        "a", "b", "A", "B", "ab", "AB", "c", "d", "cd", "CD"};
+    const std::vector<std::string_view> merges = {"a b", "A B", "c d",
+                                                  "C D"};
+    GgufBuilder b;
+    const std::uint64_t n = 4 + extra.size() + (lowercase >= 0 ? 1 : 0);
+    b.header(0, n)
+        .kv_string("tokenizer.ggml.model", model)
+        .kv_string("tokenizer.ggml.pre", pre)
+        .kv_str_array("tokenizer.ggml.tokens", toks)
+        .kv_str_array("tokenizer.ggml.merges", merges);
+    for (const auto& [k, v] : extra) {
+        b.kv_string(k, v);
+    }
+    if (lowercase >= 0) {
+        b.kv_bool("tokenizer.ggml.normalizer.lowercase", lowercase == 1);
+    }
+    return locus::gguf::GgufFile::parse(b.bytes());
+}
+
+}  // namespace
+
+TEST_CASE("bpe raw mode: the whitespace model and its lowercase flag",
+          "[tok]") {
+    using V = std::vector<TokenId>;
+    const auto enc = [](const locus::gguf::GgufFile& g) {
+        return BpeTokenizer::from_gguf(g).encode("AB CD", false);
+    };
+    // The model drops whitespace and cuts there. Lowercase: the key
+    // wins; with no key it is on, except for the pre name "whitespace".
+    CHECK(enc(small_gguf("whitespace", "gpt-2")) == V{4, 8});
+    CHECK(enc(small_gguf("whitespace", "whitespace")) == V{5, 9});
+    CHECK(enc(small_gguf("whitespace", "whitespace", {}, 1)) == V{4, 8});
+    CHECK(enc(small_gguf("whitespace", "gpt-2", {}, 0)) == V{5, 9});
+    // The gpt2 model keeps the space: "AB", " ", "CD" (no " " token, so
+    // the space is dropped as a missing byte-level symbol).
+    CHECK(enc(small_gguf("gpt2", "gpt-2")) == V{5, 9});
+}
+
+// i#1935: ids from llama-tokenize 6ea86e8416 (--no-bos) on vocab-only
+// GGUFs (convert_hf_to_gguf.py --vocab-only) of four models with raw
+// BPE: granite-embedding-311m-multilingual-r2, mmBERT-base,
+// jina-embeddings-v2-base-zh and Soprano-80M.
+TEST_CASE("bpe raw mode matches llama.cpp on real vocabs",
+          "[tok][e2e]") {
+    using V = std::vector<TokenId>;
+    const std::vector<std::string> texts = {
+        "hello world",
+        " lead",
+        "trail ",
+        "a  b",
+        "a   b",
+        "\n\n",
+        "x\ny",
+        "x\n\n\ny z",
+        "tab\there",
+        "\xC3\x80\xC3\x89 ok",
+        "Hello World",
+        "HELLO",
+        "\xC4\xB0stanbul",
+        "\xE4\xBD\xA0\xE5\xA5\xBD\xEF\xBC\x8C\xE4\xB8\x96\xE7\x95\x8C",
+        "\xE4\xBD\xA0\xE5\xA5\xBD \xE4\xB8\x96\xE7\x95\x8C",
+        "\xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD",
+        "\xC3\xBC" "ber caf\xC3\xA9",
+        "12345 678",
+        "don't stop",
+        "a\xE3\x80\x80" "b",
+        "a\xC2\xA0" "b",
+        "x\xE2\x96\x81y",
+        "snake_case_name",
+        "\xE0\xB8\xAA\xE0\xB8\xA7\xE0\xB8\xB1\xE0\xB8\xAA\xE0\xB8\x94"
+        "\xE0\xB8\xB5",
+        "  ",
+        "end.\n",
+    };
+    const auto check = [&](const char* file, const std::vector<V>& want) {
+        const std::string model =
+            std::string(LOCUS_SOURCE_DIR) + "/tests/models/" + file;
+        if (!std::filesystem::exists(model)) {
+            WARN(file << " absent");
+            return;
+        }
+        REQUIRE(want.size() == texts.size());
+        const auto g = locus::gguf::GgufFile::open(model);
+        const auto tok = locus::tok::tokenizer_from_gguf(g);
+        for (std::size_t i = 0; i < texts.size(); ++i) {
+            INFO(file << " row " << i);
+            CHECK(tok->encode(texts[i], false) == want[i]);
+        }
+        if (std::string_view(file).starts_with("granite")) {
+            // The gemma4 type forces add_bos on.
+            CHECK(tok->encode("hello", true) == V{2, 23391});
+        }
+    };
+    check("granite-embed-311m-vocab.gguf",
+          {{23391, 1902},
+           {2080},
+           {144938, 236743},
+           {236746, 138, 236763},
+           {236746, 139, 236763},
+           {108},
+           {236781, 107, 236762},
+           {236781, 109, 236762, 904},
+           {4823, 255968, 8472},
+           {238974, 237642, 7546},
+           {9259, 4109},
+           {174886},
+           {229119},
+           {144626, 236900, 12811},
+           {144626, 84679},
+           {240493, 242713},
+           {28223, 33443},
+           {236770, 236778, 236800, 236812, 236810, 236743, 236825,
+            236832, 236828},
+           {13246, 236789, 236745, 4721},
+           {236746, 465, 366, 366, 236763},
+           {236746, 432, 398, 236763},
+           {236781, 570},
+           {37942, 236779, 4925, 236779, 1201},
+           {49366},
+           {138},
+           {643, 236761, 107}});
+    check("mmbert-base-vocab.gguf",
+          {{25612, 2134},
+           {2389},
+           {14604, 235248},
+           {476, 235248, 518},
+           {476, 235248, 235248, 518},
+           {109},
+           {1141, 108, 597},
+           {1141, 110, 597, 868},
+           {6684, 226, 1828},
+           {22956, 235718, 4634},
+           {25957, 3855},
+           {222360},
+           {127160},
+           {30485, 235607, 235365, 9979},
+           {30485, 235607, 40642},
+           {38104, 239518},
+           {5149, 18688},
+           {235248, 235274, 235284, 235304, 235310, 235308, 235248,
+            235318, 235324, 235321},
+           {1453, 235303, 235251, 4673},
+           {476, 235420, 235268},
+           {476, 236338, 235268},
+           {1141, 597},
+           {26775, 235298, 1533, 235298, 1067},
+           {12515, 151622, 28890},
+           {235248, 235248},
+           {1580, 235265, 108}});
+    check("jina-v2-base-zh-vocab.gguf",
+          {{28687, 21628},
+           {21760},
+           {24065},
+           {69, 70},
+           {69, 70},
+           {},
+           {92, 93},
+           {92, 93, 94},
+           {25726, 21573},
+           {164, 173, 21324},
+           {28687, 21628},
+           {28687},
+           {45296},
+           {49226, 20193, 22521},
+           {49226, 22521},
+           {20749, 20702},
+           {57477, 35061},
+           {32683, 22965, 52, 25106},
+           {21522, 37, 88, 22443},
+           {69, 70},
+           {69, 70},
+           {92, 2541, 93},
+           {39683, 67, 22111, 67, 22165},
+           {1343, 1340, 1350, 1343, 1322, 1354},
+           {},
+           {21278, 44}});
+    check("soprano-80m-vocab.gguf",
+          {{8077, 8070, 8045, 8004, 8053, 8076, 8139},
+           {8004, 8082, 8134},
+           {8050, 8178, 8039, 8042, 8004},
+           {8031, 8004, 8032},
+           {8031, 8004, 8032},
+           {8004},
+           {8054, 8004, 8055},
+           {8054, 8004, 8055, 8004, 8056},
+           {8050, 8148, 8004, 8160},
+           {0, 0, 8004, 8098},
+           {8077, 8070, 8045, 8004, 8053, 8076, 8139},
+           {8077, 8070, 8045},
+           {8039, 0, 8073, 8061, 8032, 8051, 8042},
+           {0, 0, 0, 0, 0},
+           {0, 0, 8004, 0, 0},
+           {0, 0},
+           {0, 8032, 8072, 8004, 8165, 8036, 0},
+           {8018, 8019, 8020, 8021, 8022, 8004, 8023, 8024, 8025},
+           {8130, 8010, 8050, 8004, 8049, 8071, 8046},
+           {8031, 8004, 8032},
+           {8031, 8004, 8032},
+           {8054, 0, 8055},
+           {8049, 8159, 8078, 8030, 8165, 8079, 8030, 8159, 8068},
+           {0, 0, 0, 0, 0, 0},
+           {8004},
+           {8102, 8034, 8015, 8004}});
+}
+
+TEST_CASE("bpe raw mode: load flags from the GGUF", "[tok]") {
+    using V = std::vector<TokenId>;
+    // A prepend scheme key that llama.cpp does not know fails the load.
+    CHECK_THROWS_AS(
+        BpeTokenizer::from_gguf(small_gguf(
+            "gpt2", "mmbert",
+            {{"tokenizer.ggml.metaspace.prepend_scheme", "sometimes"}})),
+        locus::gguf::Error);
+    // The key sets the scheme: "first" puts U+2581 before the text; with
+    // no U+2581 token the raw fallback finds no byte token and drops it.
+    const auto first = BpeTokenizer::from_gguf(small_gguf(
+        "gpt2", "whitespace",
+        {{"tokenizer.ggml.metaspace.prepend_scheme", "first"}}));
+    CHECK(first.encode("ab", false) == V{4});
+    // The "gemma4" model forces the pre name gemma4 (raw, escaped), and
+    // the gemma4 type forces add_bos on.
+    const std::vector<std::string_view> toks = {
+        "<bos>", "\xE2\x96\x81", "a", "\xE2\x96\x81" "a"};
+    const std::vector<std::int32_t> types = {3, 1, 1, 1};
+    const std::vector<std::string_view> merges = {"\xE2\x96\x81 a"};
+    GgufBuilder b;
+    b.header(0, 6)
+        .kv_string("tokenizer.ggml.model", "gemma4")
+        .kv_string("tokenizer.ggml.pre", "llama3")
+        .kv_str_array("tokenizer.ggml.tokens", toks)
+        .kv_i32_array("tokenizer.ggml.token_type", types)
+        .kv_str_array("tokenizer.ggml.merges", merges)
+        .kv_u32("tokenizer.ggml.bos_token_id", 0);
+    const auto g = locus::gguf::GgufFile::parse(b.bytes());
+    const auto tok = BpeTokenizer::from_gguf(g);
+    CHECK(tok.encode(" a", true) == V{0, 3});
+    CHECK(tok.encode(" a", false) == V{3});
+    CHECK(tok.decode(V{0, 3, 1}) == " a ");
+}

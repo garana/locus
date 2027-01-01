@@ -20,7 +20,8 @@ std::unique_ptr<Tokenizer> tokenizer_from_gguf(
     std::unique_ptr<Tokenizer> t;
     if (model == "llama") {
         t = std::make_unique<SpmTokenizer>(SpmTokenizer::from_gguf(g));
-    } else if (model == "gpt2") {
+    } else if (model == "gpt2" || model == "whitespace" ||
+               model == "gemma4") {
         t = std::make_unique<BpeTokenizer>(BpeTokenizer::from_gguf(g));
     } else if (model == "t5") {
         t = std::make_unique<UgmTokenizer>(UgmTokenizer::from_gguf(g));
