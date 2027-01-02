@@ -1433,14 +1433,164 @@ void split_words(const std::string& pre,
     }
 }
 
+// The pre names with no byte map (llama.cpp's byte_encode = false):
+// merges run on the raw UTF-8 codepoints (i#1935).
+constexpr std::array<std::string_view, 7> kRawNames = {
+    "gemma4", "granite-embed-multi-311m", "sarvam-moe", "domyn-small",
+    "mmbert", "soprano",                  "whitespace"};
+// The raw names that write a space as U+2581 (escape_whitespaces).
+constexpr std::array<std::string_view, 5> kEscapeNames = {
+    "gemma4", "granite-embed-multi-311m", "sarvam-moe", "domyn-small",
+    "mmbert"};
+// The raw names whose newline-only piece is one token when the vocab
+// has it (llama.cpp's GEMMA4 and MMBERT types).
+constexpr std::array<std::string_view, 3> kNewlineTokenNames = {
+    "gemma4", "granite-embed-multi-311m", "mmbert"};
+
+/** U+2581 LOWER ONE EIGHTH BLOCK, the SPM space. */
+constexpr std::string_view kMetaspace = "\xE2\x96\x81";
+
+bool is_ws_cpt(std::uint32_t c) {
+    return (cpt_flags(c) & cpt::kWhitespace) != 0;
+}
+
+/**
+ * The split of a raw pre name, as llama.cpp's regex list for it; the
+ * text between two matches stays a piece:
+ * - soprano: a whitespace run becomes one ' ' and the rest is
+ *   lowercased first; then \p{N} one by one, then
+ *   \s+ | [\p{L}\p{N}_]+ | [^\p{L}\p{N}_\s]+;
+ * - whitespace: \S+;
+ * - the others (gemma4, mmbert, ...): [^\n]+ | \n+.
+ */
+std::vector<std::string> split_raw(std::string_view text,
+                                   const std::string& pre) {
+    std::string norm;
+    if (pre == "soprano") {
+        bool space = false;
+        for (std::size_t i = 0; i < text.size();) {
+            const std::uint32_t c = next_cp(text, i);
+            if (is_ws_cpt(c)) {
+                if (!space) norm += ' ';
+                space = true;
+                continue;
+            }
+            // Full lowercase expands U+0130; the rest is simple.
+            if (c == 0x130) {
+                norm += "i\xCC\x87";
+            } else {
+                append_utf8(norm, cpt_lower(c));
+            }
+            space = false;
+        }
+        text = norm;
+    }
+    std::vector<std::uint32_t> cps;
+    std::vector<std::size_t> offs;
+    for (std::size_t i = 0; i < text.size();) {
+        offs.push_back(i);
+        cps.push_back(next_cp(text, i));
+    }
+    offs.push_back(text.size());
+    std::vector<CpPiece> pieces;
+    if (!cps.empty()) pieces.push_back({0, cps.size()});
+    // A run of codepoints with the same class.
+    const auto run_of = [&cps](auto cls) {
+        return [&cps, cls](std::size_t, std::size_t e, std::size_t i) {
+            const auto c0 = cls(cps[i]);
+            std::size_t k = i + 1;
+            while (k < e && cls(cps[k]) == c0) ++k;
+            return k;
+        };
+    };
+    if (pre == "soprano") {
+        split_stage(pieces, [&cps](std::size_t, std::size_t, std::size_t i) {
+            return (cpt_flags(cps[i]) & cpt::kNumber) != 0 ? i + 1 : i;
+        });
+        split_stage(pieces, run_of([](std::uint32_t c) {
+                        if (is_ws_cpt(c)) return 0;
+                        const auto f = cpt_flags(c);
+                        return (f & (cpt::kLetter | cpt::kNumber)) != 0 ||
+                                       c == '_'
+                                   ? 1
+                                   : 2;
+                    }));
+    } else if (pre == "whitespace") {
+        split_stage(pieces, [&cps](std::size_t, std::size_t e, std::size_t i) {
+            std::size_t k = i;
+            while (k < e && !is_ws_cpt(cps[k])) ++k;
+            return k;
+        });
+    } else {
+        split_stage(pieces,
+                    run_of([](std::uint32_t c) { return c == '\n'; }));
+    }
+    std::vector<std::string> out;
+    out.reserve(pieces.size());
+    for (const CpPiece& p : pieces) {
+        out.emplace_back(text.substr(offs[p.b], offs[p.e] - offs[p.b]));
+    }
+    return out;
+}
+
+/**
+ * Metaspace prepend "always" (mmbert): a piece that is not only
+ * newlines gets a leading U+2581 when it has none, and each U+2581
+ * starts a new word.
+ */
+void metaspace_words(std::vector<std::string>& words) {
+    std::vector<std::string> out;
+    out.reserve(words.size());
+    for (std::string& w : words) {
+        if (w.find_first_not_of('\n') == std::string::npos) {
+            out.push_back(std::move(w));
+            continue;
+        }
+        if (!w.starts_with(kMetaspace)) w.insert(0, kMetaspace);
+        std::size_t start = 0;
+        while (start < w.size()) {
+            std::size_t end = w.find(kMetaspace, start + kMetaspace.size());
+            if (end == std::string::npos) end = w.size();
+            out.push_back(w.substr(start, end - start));
+            start = end;
+        }
+    }
+    words.swap(out);
+}
+
+/** @returns The byte of a "<0xXX>" token text, or -1. */
+int byte_token_value(std::string_view p) {
+    if (p.size() != 6 || !p.starts_with("<0x") || p[5] != '>') return -1;
+    int v = 0;
+    for (std::size_t i = 3; i < 5; ++i) {
+        const char c = p[i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') {
+            v |= c - '0';
+        } else if (c >= 'A' && c <= 'F') {
+            v |= c - 'A' + 10;
+        } else if (c >= 'a' && c <= 'f') {
+            v |= c - 'a' + 10;
+        } else {
+            return -1;
+        }
+    }
+    return v;
+}
+
 }  // namespace
 
 BpeTokenizer::BpeTokenizer(Config config)
     : cfg_(std::move(config)),
-      ignore_merges_(has_name(kIgnoreMergesNames, cfg_.pre)) {
+      ignore_merges_(has_name(kIgnoreMergesNames, cfg_.pre)),
+      newline_token_(!cfg_.byte_level &&
+                     has_name(kNewlineTokenNames, cfg_.pre)) {
     const std::size_t n = cfg_.tokens.size();
     if (n == 0) {
         throw std::invalid_argument("empty vocabulary");
+    }
+    if (cfg_.unk >= 0 && static_cast<std::size_t>(cfg_.unk) >= n) {
+        throw std::invalid_argument("unk id out of range");
     }
     if (cfg_.types.empty()) {
         cfg_.types.resize(
@@ -1478,8 +1628,13 @@ BpeTokenizer::BpeTokenizer(Config config)
     merge_rank_.reserve(cfg_.merges.size());
     for (std::size_t r = 0; r < cfg_.merges.size(); ++r) {
         const std::string& m = cfg_.merges[r];
-        const std::size_t sp = m.find(' ');
+        // As llama.cpp (strchr(word + 1, ' ')): the first space after
+        // the first byte, so a raw vocab's merge "  a" is " " + "a".
+        // A rule whose only space is its first byte never fires (in
+        // llama.cpp too), so it is skipped; one with no space throws.
+        const std::size_t sp = m.find(' ', 1);
         if (sp == std::string::npos) {
+            if (!m.empty() && m[0] == ' ') continue;
             throw std::invalid_argument("malformed merge rule");
         }
         std::string key = m.substr(0, sp) + '\x01' +
@@ -1490,9 +1645,13 @@ BpeTokenizer::BpeTokenizer(Config config)
 }
 
 BpeTokenizer BpeTokenizer::from_gguf(const gguf::GgufFile& g) {
-    if (g.get_string("tokenizer.ggml.model") != "gpt2") {
+    // llama.cpp's BPE models: "gpt2"; "whitespace" (the whitespace
+    // session, i#1935); "gemma4" (the gemma4 pre name, no default ids).
+    const auto model = g.get_string("tokenizer.ggml.model");
+    if (model != "gpt2" && model != "whitespace" && model != "gemma4") {
         throw gguf::Error("tokenizer model is not BPE (\"gpt2\")");
     }
+    const bool gemma4_model = model == "gemma4";
     const auto* tokens = g.get_array("tokenizer.ggml.tokens");
     const auto* merges = g.get_array("tokenizer.ggml.merges");
     if (tokens == nullptr || tokens->empty()) {
@@ -1526,8 +1685,10 @@ BpeTokenizer BpeTokenizer::from_gguf(const gguf::GgufFile& g) {
     // No pre key, or an empty one: llama.cpp's DEFAULT passes, with a
     // warning, as llama.cpp gives.
     const auto pre = g.get_string("tokenizer.ggml.pre");
-    cfg.pre = pre && !pre->empty() ? std::string(*pre) : "default";
-    if (!pre || pre->empty()) {
+    cfg.pre = gemma4_model            ? "gemma4"
+              : pre && !pre->empty() ? std::string(*pre)
+                                     : "default";
+    if (!gemma4_model && (!pre || pre->empty())) {
         std::fprintf(stderr,
                      "locus: no tokenizer.ggml.pre key: the default split, "
                      "which can differ from the model's\n");
@@ -1542,17 +1703,53 @@ BpeTokenizer BpeTokenizer::from_gguf(const gguf::GgufFile& g) {
         !has_name(kGpt4oNames, cfg.pre) &&
         !has_name(kDeepseek3Names, cfg.pre) &&
         !has_name(kPassNames, cfg.pre) &&
-        !has_name(kO200kPassNames, cfg.pre)) {
+        !has_name(kO200kPassNames, cfg.pre) &&
+        !has_name(kRawNames, cfg.pre)) {
         std::fprintf(stderr,
                      "locus: unknown tokenizer pre type \"%s\": it takes "
                      "the generic split, which can differ from the "
                      "model's\n",
                      cfg.pre.c_str());
     }
+    // The raw names (no byte map) and their load flags, as llama.cpp
+    // sets them (i#1935).
+    cfg.byte_level = !has_name(kRawNames, cfg.pre);
+    cfg.escape_ws = has_name(kEscapeNames, cfg.pre);
+    if (cfg.pre == "mmbert") {
+        cfg.prepend = Prepend::kAlways;
+    }
+    if (const auto scheme =
+            g.get_string("tokenizer.ggml.metaspace.prepend_scheme")) {
+        if (*scheme == "never") {
+            cfg.prepend = Prepend::kNever;
+        } else if (*scheme == "first") {
+            cfg.prepend = Prepend::kFirst;
+        } else if (*scheme == "always") {
+            cfg.prepend = Prepend::kAlways;
+        } else {
+            throw gguf::Error("unknown metaspace prepend_scheme");
+        }
+    }
+    // The whitespace model lowercases unless the pre name "whitespace"
+    // says not to; the normalizer key, when present, wins.
+    cfg.ws_model = model == "whitespace";
+    cfg.lowercase = g.get_bool("tokenizer.ggml.normalizer.lowercase")
+                        .value_or(cfg.pre != "whitespace");
+    if (cfg.pre == "soprano") {
+        const auto unk = g.get_uint("tokenizer.ggml.unknown_token_id");
+        if (unk && *unk < cfg.tokens.size()) {
+            cfg.unk = static_cast<TokenId>(*unk);
+        } else {
+            std::fprintf(stderr,
+                         "locus: soprano with no unknown token: a missing "
+                         "symbol becomes byte tokens\n");
+        }
+    }
     // With no id key, llama.cpp takes 11 for bos and eos (when the vocab
-    // holds it), and no BOS for kNoBosNames. Where llama.cpp has no
-    // BOS, locus keeps id 0 and never adds it.
-    const bool has11 = cfg.tokens.size() > 11;
+    // holds it; the "gemma4" model has no default), and no BOS for
+    // kNoBosNames. Where llama.cpp has no BOS, locus keeps id 0 and
+    // never adds it.
+    const bool has11 = !gemma4_model && cfg.tokens.size() > 11;
     const auto bos_key = g.get_uint("tokenizer.ggml.bos_token_id");
     const auto eos_key = g.get_uint("tokenizer.ggml.eos_token_id");
     const bool no_bos =
@@ -1570,6 +1767,15 @@ BpeTokenizer BpeTokenizer::from_gguf(const gguf::GgufFile& g) {
     const bool want_bos = g.get_bool("tokenizer.ggml.add_bos_token")
                               .value_or(has_name(kAddBosNames, cfg.pre));
     cfg.add_bos = want_bos && !no_bos;
+    // The gemma4 type (gemma4, granite-embed-multi-311m) always adds
+    // BOS in llama.cpp.
+    if ((cfg.pre == "gemma4" || cfg.pre == "granite-embed-multi-311m") &&
+        !want_bos && !no_bos) {
+        cfg.add_bos = true;
+        std::fprintf(stderr,
+                     "locus: add_bos forced on for the gemma4 pre type, "
+                     "as in llama.cpp\n");
+    }
     if (want_bos && !bos_key) {
         if (no_bos) {
             std::fprintf(stderr,
@@ -1599,12 +1805,30 @@ void BpeTokenizer::bpe_word(std::string_view word,
     std::string text;
     std::vector<Sym> syms;
     syms.reserve(word.size());
-    for (char c : word) {
-        const std::size_t off = text.size();
-        append_utf8(text, alphabet().to_cp[static_cast<std::size_t>(
-                              static_cast<unsigned char>(c))]);
-        const auto k = static_cast<std::ptrdiff_t>(syms.size());
-        syms.push_back({off, text.size() - off, k - 1, k + 1});
+    if (cfg_.byte_level) {
+        for (char c : word) {
+            const std::size_t off = text.size();
+            append_utf8(text, alphabet().to_cp[static_cast<std::size_t>(
+                                  static_cast<unsigned char>(c))]);
+            const auto k = static_cast<std::ptrdiff_t>(syms.size());
+            syms.push_back({off, text.size() - off, k - 1, k + 1});
+        }
+    } else {
+        // Raw mode: one symbol per UTF-8 sequence, its length from the
+        // lead byte and cut at the end of the word (llama.cpp's
+        // unicode_len_utf8).
+        text.assign(word);
+        for (std::size_t i = 0; i < word.size();) {
+            const auto lead = static_cast<unsigned char>(word[i]);
+            std::size_t len = lead >= 0xF0   ? 4
+                              : lead >= 0xE0 ? 3
+                              : lead >= 0xC0 ? 2
+                                             : 1;
+            len = std::min(len, word.size() - i);
+            const auto k = static_cast<std::ptrdiff_t>(syms.size());
+            syms.push_back({i, len, k - 1, k + 1});
+            i += len;
+        }
     }
     if (syms.empty()) {
         return;
@@ -1613,6 +1837,18 @@ void BpeTokenizer::bpe_word(std::string_view word,
     // that token. A control or user-defined token is never taken here,
     // so literal text cannot become a special token.
     if (ignore_merges_) {
+        const auto it = token_to_id_.find(text);
+        if (it != token_to_id_.end() &&
+            type_of(it->second) != TokenType::kControl &&
+            type_of(it->second) != TokenType::kUserDefined) {
+            out.push_back(it->second);
+            return;
+        }
+    }
+    // Raw gemma4 and mmbert: a newline-only word that is a token is that
+    // token, with no merges (not a control or user-defined one).
+    if (newline_token_ &&
+        text.find_first_not_of('\n') == std::string::npos) {
         const auto it = token_to_id_.find(text);
         if (it != token_to_id_.end() &&
             type_of(it->second) != TokenType::kControl &&
@@ -1685,6 +1921,27 @@ void BpeTokenizer::bpe_word(std::string_view word,
         auto it = token_to_id_.find(s);
         if (it != token_to_id_.end()) {
             out.push_back(it->second);
+        } else if (!cfg_.byte_level) {
+            // Raw mode: soprano takes its unk; the others take one
+            // "<0xXX>" token per byte, and drop a byte with no token
+            // (or with a control or user-defined one of that name).
+            if (cfg_.unk >= 0) {
+                out.push_back(cfg_.unk);
+                continue;
+            }
+            static constexpr char kHex[] = "0123456789ABCDEF";
+            for (char c : s) {
+                const auto b = static_cast<unsigned char>(c);
+                const char buf[] = {'<', '0', 'x', kHex[b >> 4],
+                                    kHex[b & 15], '>'};
+                const auto bt =
+                    token_to_id_.find(std::string_view(buf, sizeof buf));
+                if (bt != token_to_id_.end() &&
+                    type_of(bt->second) != TokenType::kControl &&
+                    type_of(bt->second) != TokenType::kUserDefined) {
+                    out.push_back(bt->second);
+                }
+            }
         }
         // Single alphabet chars are always in a well-formed
         // byte-level vocab; silently skip pathological misses.
@@ -1723,7 +1980,9 @@ std::vector<TokenId> BpeTokenizer::encode_literal(
         text, specials, literal,
         [&](std::string_view raw) {
             // As llama.cpp, each invalid UTF-8 byte becomes U+FFFD
-            // before the split (i#1945), and NFC runs on that text.
+            // before the split (i#1945), in every mode, and NFC runs on
+            // that text. The segment at the start of the text takes the
+            // "first" prepend.
             const std::string text_ok = utf8_or_fffd(raw);
             std::string norm;
             std::string_view seg = text_ok;
@@ -1737,24 +1996,116 @@ std::vector<TokenId> BpeTokenizer::encode_literal(
                 }
                 seg = norm;
             }
-            for (const auto& [b, e] : pretokenize(seg, cfg_.pre)) {
-                bpe_word(seg.substr(b, e - b), out);
-            }
+            encode_segment(seg, raw.data() == text.data(), out);
         },
         [&](TokenId id) { out.push_back(id); });
     return out;
 }
 
+void BpeTokenizer::encode_segment(std::string_view seg, bool first,
+                                  std::vector<TokenId>& out) const {
+    const auto words = [&](std::string_view t) {
+        // Byte level: no metaspace word cut. llama.cpp applies a
+        // prepend_scheme key "always" here too, and puts raw U+2581
+        // bytes before byte-mapped words; no such GGUF is known.
+        if (cfg_.byte_level) {
+            for (const auto& [b, e] : pretokenize(t, cfg_.pre)) {
+                bpe_word(t.substr(b, e - b), out);
+            }
+            return;
+        }
+        std::vector<std::string> ws = split_raw(t, cfg_.pre);
+        if (cfg_.prepend == Prepend::kAlways) {
+            metaspace_words(ws);
+        }
+        for (const std::string& w : ws) {
+            bpe_word(w, out);
+        }
+    };
+    if (!cfg_.escape_ws && cfg_.prepend != Prepend::kFirst &&
+        !cfg_.ws_model) {
+        words(seg);
+        return;
+    }
+    // As llama.cpp's BPE tokenize, per text fragment: ' ' to U+2581,
+    // then prepend "first" only on the fragment that starts the text.
+    std::string t;
+    t.reserve(seg.size());
+    for (char c : seg) {
+        if (cfg_.escape_ws && c == ' ') {
+            t += kMetaspace;
+        } else {
+            t += c;
+        }
+    }
+    if (cfg_.prepend == Prepend::kFirst && first &&
+        !t.starts_with(kMetaspace)) {
+        t.insert(0, kMetaspace);
+    }
+    if (!cfg_.ws_model) {
+        words(t);
+        return;
+    }
+    // The whitespace model: each whitespace codepoint is dropped and
+    // ends a segment; each segment is lowercased (when set) and split.
+    std::string part;
+    for (std::size_t i = 0; i < t.size();) {
+        const std::uint32_t c = next_cp(t, i);
+        if (is_ws_cpt(c)) {
+            if (!part.empty()) {
+                words(part);
+                part.clear();
+            }
+        } else {
+            append_utf8(part, cfg_.lowercase ? cpt_lower(c) : c);
+        }
+    }
+    if (!part.empty()) {
+        words(part);
+    }
+}
+
 std::string BpeTokenizer::decode(
     std::span<const TokenId> ids) const {
     std::string out;
+    // The pieces joined, as llama.cpp's token_to_piece with lstrip 0
+    // (its server's render): the server decodes one token at a time
+    // while it streams, so no piece may depend on the ones before it.
     for (TokenId id : ids) {
         const std::string_view p = piece(id);
         switch (type_of(id)) {
             case TokenType::kControl:
             case TokenType::kUnused:
-                break;
+            case TokenType::kUnknown:  // llama.cpp: empty unless special
+                continue;
             default: {
+                if (!cfg_.byte_level) {
+                    // Raw mode: a "<0xXX>" byte token gives its byte; a
+                    // normal token gives its text, with U+2581 as ' '
+                    // when spaces were escaped. (llama.cpp decodes a
+                    // "whitespace" token through the byte map, which
+                    // garbles CJK; locus copies the text.)
+                    const int b = type_of(id) == TokenType::kByte
+                                      ? byte_token_value(p)
+                                      : -1;
+                    if (b >= 0) {
+                        out += static_cast<char>(b);
+                    } else if (cfg_.escape_ws &&
+                               type_of(id) != TokenType::kUserDefined) {
+                        for (std::size_t i = 0; i < p.size();) {
+                            const std::size_t j = p.find(kMetaspace, i);
+                            out += p.substr(i, j == std::string_view::npos
+                                                   ? std::string_view::npos
+                                                   : j - i);
+                            if (j == std::string_view::npos) break;
+                            out += ' ';
+                            i = j + kMetaspace.size();
+                        }
+                    } else {
+                        out += p;
+                    }
+                    break;
+                }
                 for (std::size_t i = 0; i < p.size();) {
                     const std::uint32_t cp = next_cp(p, i);
                     auto it = alphabet().to_byte.find(cp);
