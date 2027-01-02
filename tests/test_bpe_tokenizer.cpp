@@ -1810,3 +1810,29 @@ TEST_CASE("bpe raw mode: load flags from the GGUF", "[tok]") {
     CHECK(tok.encode(" a", false) == V{3});
     CHECK(tok.decode(V{0, 3, 1}) == " a ");
 }
+
+TEST_CASE("bpe raw mode: the gemma4 model key gets the EOG set", "[tok]") {
+    using V = std::vector<TokenId>;
+    // tokenizer_from_gguf builds the EOG set for the "gemma4" and
+    // "whitespace" model keys too: gemma4 ends a turn at <turn|> and
+    // <|tool_response>, as well as at its EOS <eos> (i#1955).
+    const std::vector<std::string_view> toks = {
+        "<bos>", "<eos>", "<turn|>", "<|tool_response>", "a"};
+    const std::vector<std::int32_t> types = {3, 3, 3, 3, 1};
+    const std::vector<std::string_view> merges = {};
+    for (const std::string_view model : {"gemma4", "whitespace"}) {
+        GgufBuilder b;
+        b.header(0, 6)
+            .kv_string("tokenizer.ggml.model", model)
+            .kv_string("tokenizer.ggml.pre", "gemma4")
+            .kv_str_array("tokenizer.ggml.tokens", toks)
+            .kv_i32_array("tokenizer.ggml.token_type", types)
+            .kv_str_array("tokenizer.ggml.merges", merges)
+            .kv_u32("tokenizer.ggml.eos_token_id", 1);
+        const auto g = locus::gguf::GgufFile::parse(b.bytes());
+        const auto tok = locus::tok::tokenizer_from_gguf(g);
+        CHECK(tok->eog_ids() == V{1, 2, 3});
+        CHECK(tok->is_eog(2));
+        CHECK_FALSE(tok->is_eog(4));
+    }
+}
