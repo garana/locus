@@ -53,10 +53,13 @@ class GrammarConstraint : public TokenConstraint {
      *     value ends with optional space, so a reply ends at its
      *     closing brace instead of padding. Off for other grammars,
      *     where whitespace may lead to more content.
+     * @param stops More ids that end the output as EOS does (the EOG
+     *     set, i#1955): allowed only on a complete string.
      */
     GrammarConstraint(std::shared_ptr<const Gbnf> g,
                       std::shared_ptr<const TokenTrie> trie, tok::TokenId eos,
-                      bool stop_at_space = false);
+                      bool stop_at_space = false,
+                      std::vector<tok::TokenId> stops = {});
 
     bool allows(tok::TokenId t) const override;
     void commit(tok::TokenId t) override;
@@ -73,8 +76,9 @@ class GrammarConstraint : public TokenConstraint {
 
     GbnfMatcher m_;
     std::shared_ptr<const TokenTrie> trie_;
-    tok::TokenId eos_;
     bool stop_at_space_;
+    /** EOS and the stops: the ids that end the output. */
+    std::vector<tok::TokenId> ends_;
     mutable std::vector<std::uint8_t> mask_;
     mutable bool fresh_ = false;
     /** One matcher per trie depth, reused by every walk. */

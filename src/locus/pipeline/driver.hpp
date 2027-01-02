@@ -15,6 +15,9 @@ struct DriverParams {
     std::uint32_t max_tokens = 64;   /**< Cap on generated tokens. */
     std::uint64_t request_id = 1;    /**< request_id stamped on frames. */
     std::uint64_t seed = 0;          /**< RNG seed for non-greedy. */
+    /** More ids that stop generation as eos_id does, sorted: the
+     *  tokenizer's EOG set (i#1955). */
+    std::vector<tok::TokenId> stops;
 };
 
 /** Outcome of drive_generation. */

@@ -271,6 +271,7 @@ int main(int argc, char** argv) {
             cfg.disk_prefix->set_mac_key(
                 locus::pipeline::read_key_file(args.prefix_cache_key_file));
         }
+        cfg.stops = tok.eog_ids();  // i#1955: llama.cpp's EOG set
         locus::engine::Engine engine(model, tok.eos_id(), cfg);
         // A prompt the engine can never hold ends with no tokens and no
         // word about it; say why and fail instead (i#1118).
@@ -303,7 +304,7 @@ int main(int argc, char** argv) {
                 if (n_out++ == 0) {
                     t_first = t_last;
                 }
-                if (t != tok.eos_id()) {
+                if (!tok.is_eog(t)) {
                     std::printf("%s", tok.decode({&t, 1}).c_str());
                     std::fflush(stdout);
                 }

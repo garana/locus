@@ -27,6 +27,7 @@ add_executable(locus_tests
     test_deepseek.cpp
     test_engine.cpp
     test_engine_metrics.cpp
+    test_eog.cpp
     test_stage_metrics.cpp
     test_expert_cache.cpp
     test_expert_metrics.cpp

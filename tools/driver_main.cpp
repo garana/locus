@@ -289,6 +289,7 @@ int main(int argc, char** argv) {
                 params.max_tokens = static_cast<std::uint32_t>(max_tokens);
                 params.seed = seed;
                 params.request_id = i + 1;
+                params.stops = tok.eog_ids();
                 // An exception must not escape the thread (that calls
                 // std::terminate): the session just ends incomplete.
                 try {
@@ -316,7 +317,7 @@ int main(int argc, char** argv) {
         std::size_t n_tokens = 0;
         for (auto& s : sessions) {
             auto gen = std::move(s.res.tokens);
-            if (!gen.empty() && gen.back() == tok.eos_id()) {
+            if (!gen.empty() && tok.is_eog(gen.back())) {
                 gen.pop_back();  // do not print or count the stop token
             }
             n_tokens += gen.size();

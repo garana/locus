@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <filesystem>
 #include <span>
 #include <string>
@@ -86,7 +87,8 @@ TEST_CASE("concurrent streams match single-sequence output",
     REQUIRE(engine.free_blocks() == engine.total_blocks());
 }
 
-TEST_CASE("a request ends at Config::stop as at EOS", "[engine][e2e]") {
+TEST_CASE("a request ends at a Config::stops id as at EOS",
+          "[engine][e2e]") {
     if (!std::filesystem::exists(model_path())) {
         SKIP("model not present; run scripts/tests/fetch-test-model.sh");
     }
@@ -95,19 +97,24 @@ TEST_CASE("a request ends at Config::stop as at EOS", "[engine][e2e]") {
     auto tok = locus::tok::SpmTokenizer::from_gguf(g);
     const auto prompt = tok.encode("Once upon a time", true);
     const auto full = reference_generate(model, tok, prompt, 24);
-    REQUIRE(full.size() > 6);
-    // The stop token's first place in the greedy reply: the reply ends
-    // there, with it.
-    const locus::tok::TokenId stop = full[5];
+    REQUIRE(full.size() > 9);
+    // The first place of either stop id in the greedy reply: the reply
+    // ends there, with it. The ids go in descending, so the engine must
+    // sort them (i#1955: the EOG set).
+    std::size_t j = 6;
+    while (j < full.size() && full[j] == full[5]) ++j;
+    REQUIRE(j < full.size());
+    const std::vector<locus::tok::TokenId> stops = {
+        std::max(full[j], full[5]), std::min(full[j], full[5])};
     std::size_t first = 0;
-    while (full[first] != stop) ++first;
+    while (full[first] != stops[0] && full[first] != stops[1]) ++first;
     const std::vector<locus::tok::TokenId> want(full.begin(),
                                                 full.begin() + first + 1);
     // The plain step and the speculative verify both stop there.
     for (const bool spec : {false, true}) {
         INFO("speculative: " << spec);
         Engine::Config cfg;
-        cfg.stop = stop;
+        cfg.stops = stops;
         cfg.speculative = spec;
         Engine engine(model, tok.eos_id(), cfg);
         const auto id = engine.submit(prompt, 24);

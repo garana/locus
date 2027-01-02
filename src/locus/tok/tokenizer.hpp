@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -72,6 +73,38 @@ class Tokenizer {
     virtual std::size_t vocab_size() const = 0;
     virtual TokenId bos_id() const = 0;
     virtual TokenId eos_id() const = 0;
+
+    /**
+     * @returns true when id ends generation: an id of the EOG set
+     *     (set_eog_ids), or eos_id() when no set was given.
+     */
+    bool is_eog(TokenId id) const {
+        if (eog_.empty()) {
+            return id >= 0 && id == eos_id();
+        }
+        return std::binary_search(eog_.begin(), eog_.end(), id);
+    }
+
+    /** @returns The EOG set, sorted; {eos_id()} when none was given
+     *  (empty when there is no EOS). */
+    std::vector<TokenId> eog_ids() const {
+        if (!eog_.empty()) {
+            return eog_;
+        }
+        return eos_id() >= 0 ? std::vector<TokenId>{eos_id()}
+                             : std::vector<TokenId>{};
+    }
+
+    /** @param ids The ids that end generation (eog_ids_from_gguf);
+     *  sorted and deduplicated here. */
+    void set_eog_ids(std::vector<TokenId> ids) {
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        eog_ = std::move(ids);
+    }
+
+  private:
+    std::vector<TokenId> eog_;
 };
 
 /**

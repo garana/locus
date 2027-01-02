@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -211,9 +212,9 @@ class Engine {
          * crash). Raise it to retain unconsumed results longer at the
          * cost of memory. */
         std::uint32_t max_retained_terminal = 1024;
-        /** A second token that ends a request, as EOS does; -1: none
-         *  (a gpt-oss guard stops at <|call|> as at <|return|>). */
-        tok::TokenId stop = -1;
+        /** More tokens that end a request, as EOS does, sorted: the
+         *  tokenizer's EOG set (i#1955), or a guard's end of turn. */
+        std::vector<tok::TokenId> stops;
     };
 
     /**
@@ -464,6 +465,12 @@ class Engine {
      *  output so far. */
     std::vector<tok::TokenId> context_of(const Request& r,
                                          std::uint32_t n) const;
+
+    /** @returns true when t ends a request: EOS or one of cfg_.stops. */
+    bool ends(tok::TokenId t) const {
+        return t == eos_ ||
+               std::binary_search(cfg_.stops.begin(), cfg_.stops.end(), t);
+    }
 
     const model::TransformerModel& model_;
     tok::TokenId eos_;

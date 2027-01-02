@@ -745,7 +745,7 @@ struct LlamaGuard::Loaded {
                                          tok::TokenId stop) {
         engine::Engine::Config c;
         c.n_blocks = n_blocks;
-        c.stop = stop;
+        c.stops = {stop};
         // Turn N's guard prompt starts with turn N-1's up to the end
         // of its last turn, so a chat's later checks prefill only the
         // new turn and the closing lines.

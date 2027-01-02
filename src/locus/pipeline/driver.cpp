@@ -1,5 +1,6 @@
 #include "locus/pipeline/driver.hpp"
 
+#include <algorithm>
 #include <random>
 
 #include "locus/pipeline/message.hpp"
@@ -75,8 +76,10 @@ DriverResult drive_generation_continue(int head_fd, int logits_fd,
         const tok::TokenId next =
             model::sample(logits, params.sampling, history, rng);
         out.tokens.push_back(next);
-        if (next == eos_id) {
-            out.complete = true;  // stopped on the eos token
+        if (next == eos_id ||
+            std::binary_search(params.stops.begin(), params.stops.end(),
+                               next)) {
+            out.complete = true;  // stopped on an end token
             return out;
         }
         history.push_back(next);

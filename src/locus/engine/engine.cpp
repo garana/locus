@@ -68,6 +68,7 @@ Engine::Engine(const model::TransformerModel& m, tok::TokenId eos,
       ws_(m.make_workspace()),
       logits_(m.hparams().n_vocab),
       spec_cost_(m.active_backend().name == "vulkan") {
+    std::sort(cfg_.stops.begin(), cfg_.stops.end());
     if (cfg_.prefill_budget == 0) {
         cfg_.prefill_budget = m.prefill_chunk();
     }
@@ -1100,8 +1101,7 @@ bool Engine::spec_decode_step(Request& r) {
             ++acc;
             ++spec_accepted_;
         }
-        if (t == eos_ || t == cfg_.stop ||
-            r.generated.size() >= r.max_new_tokens) {
+        if (ends(t) || r.generated.size() >= r.max_new_tokens) {
             terminal = true;
             break;
         }
@@ -1177,8 +1177,7 @@ void Engine::sample_from(Request& r, std::span<float> logits) {
     if (on_token) {
         on_token(r, next);
     }
-    if (next == eos_ || next == cfg_.stop ||
-        r.generated.size() >= r.max_new_tokens) {
+    if (ends(next) || r.generated.size() >= r.max_new_tokens) {
         finish(r, Status::kDone);
     }
 }

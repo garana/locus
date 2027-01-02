@@ -39,11 +39,16 @@ TokenTrie::TokenTrie(std::shared_ptr<const std::vector<std::string>> pieces)
 
 GrammarConstraint::GrammarConstraint(std::shared_ptr<const Gbnf> g,
                                      std::shared_ptr<const TokenTrie> trie,
-                                     tok::TokenId eos, bool stop_at_space)
+                                     tok::TokenId eos, bool stop_at_space,
+                                     std::vector<tok::TokenId> stops)
     : m_(std::move(g)),
       trie_(std::move(trie)),
-      eos_(eos),
-      stop_at_space_(stop_at_space) {}
+      stop_at_space_(stop_at_space),
+      ends_(std::move(stops)) {
+    ends_.push_back(eos);
+    std::sort(ends_.begin(), ends_.end());
+    ends_.erase(std::unique(ends_.begin(), ends_.end()), ends_.end());
+}
 
 void GrammarConstraint::walk(std::uint32_t node, const GbnfMatcher& m,
                              std::size_t depth) const {
@@ -89,8 +94,10 @@ bool GrammarConstraint::allows(tok::TokenId t) const {
                 // here instead of letting the model pad the reply.
                 std::fill(mask_.begin(), mask_.end(), 0);
             }
-            if (static_cast<std::size_t>(eos_) < mask_.size()) {
-                mask_[eos_] = m_.accepted() ? 1 : 0;
+            for (const tok::TokenId e : ends_) {
+                if (e >= 0 && static_cast<std::size_t>(e) < mask_.size()) {
+                    mask_[e] = m_.accepted() ? 1 : 0;
+                }
             }
             if (cache_.size() >= kCacheMasks) cache_.clear();
             cache_.emplace(std::move(k), mask_);
@@ -102,7 +109,8 @@ bool GrammarConstraint::allows(tok::TokenId t) const {
 
 void GrammarConstraint::commit(tok::TokenId t) {
     fresh_ = false;
-    if (t == eos_ || static_cast<std::size_t>(t) >= trie_->pieces().size()) {
+    if (std::binary_search(ends_.begin(), ends_.end(), t) ||
+        static_cast<std::size_t>(t) >= trie_->pieces().size()) {
         return;
     }
     for (const char ch : trie_->pieces()[t]) {

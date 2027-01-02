@@ -40,7 +40,8 @@ small, vendored dependency set.
   changes to
   llama3 and qwen2 of bilge, ufakzeka, seed-coder, qwen35, qwen4 and
   k2-horizon; another pre name takes the generic split with a warning;
-  llama.cpp's ignore_merges and add_bos defaults per pre name), the T5
+  llama.cpp's ignore_merges and add_bos defaults per pre name; a reply
+  ends at any id of llama.cpp's EOG set, not only at EOS), the T5
   unigram model and BERT's WordPiece, with chat templates (the GGUF's,
   or `--chat-template NAME` for a GGUF that has none or one read as
   another family), llama.cpp's families including the Mistral ones, and
