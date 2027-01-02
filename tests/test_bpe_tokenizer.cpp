@@ -1152,6 +1152,64 @@ TEST_CASE("bpe pretokenizers: tiny_aya digit runs are linear", "[tok]") {
     CHECK(s < 10.0);
 }
 
+TEST_CASE("bpe pretokenizers: the tekken splits", "[tok]") {
+    // i#1923: llama.cpp 6ea86e8416's tekken regex: the o200k words with
+    // no contraction suffix, \p{N} (tekken-num3: groups of 3 from the
+    // right), the gpt-4o punct run and the spaces rules.
+    using S = std::vector<std::string>;
+    const auto same = [](const char* pre, std::string_view text,
+                         const S& want) {
+        INFO(pre << " " << text);
+        CHECK(split_pieces(pre, text, want) == want);
+    };
+    for (const char* pre :
+         {"tekken", "pixtral", "tekken-num3", "nemotron-3.5-embed"}) {
+        same(pre, "don't", {"don", "'t"});
+        same(pre, "HelloWorld", {"Hello", "World"});
+        same(pre, "a!\n/b", {"a", "!\n/", "b"});
+    }
+    same("gpt-4o", "don't", {"don't"});
+    for (const char* pre : {"tekken", "pixtral", "nemotron-3.5-embed"}) {
+        same(pre, "12345", {"1", "2", "3", "4", "5"});
+    }
+    same("tekken-num3", "12345", {"12", "345"});
+    same("tekken-num3", "1234567", {"1", "234", "567"});
+    same("tekken-num3", "a1234b", {"a", "1", "234", "b"});
+    same("tekken-num3", "12\xC2\xB2" "3", {"1", "2\xC2\xB2" "3"});
+
+    // nemotron-3.5-embed deletes a ZWNJ after '[' and '<' (one scan),
+    // on the raw bytes before the split.
+    const std::string zwnj = "\xE2\x80\x8C";
+    const std::string rep = "\xEF\xBF\xBD";  // U+FFFD
+    same("nemotron-3.5-embed", "[" + zwnj + "x", {"[x"});
+    same("tekken", "[" + zwnj + "x", {"[" + zwnj, "x"});
+    same("nemotron-3.5-embed", "<" + zwnj + "x", {"<x"});
+    same("nemotron-3.5-embed", "[" + zwnj + zwnj + "x", {"[" + zwnj, "x"});
+    same("nemotron-3.5-embed", "a" + zwnj + "b", {"a", zwnj + "b"});
+    same("nemotron-3.5-embed", "\xE2[" + zwnj + "x", {rep + "[", "x"});
+}
+
+TEST_CASE("bpe pretokenizers: tekken-num3 digit runs are linear",
+          "[tok]") {
+    BpeTokenizer::Config cfg;
+    cfg.tokens = {"1", "11", "111"};
+    cfg.types = std::vector<std::int32_t>(cfg.tokens.size(), 1);
+    cfg.merges = {"1 1", "11 1"};
+    cfg.pre = "tekken-num3";
+    const BpeTokenizer tok(cfg);
+    const std::string text(1000000, '1');
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto ids = tok.encode(text, false);
+    const double s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+            .count();
+    // 1M = 1 + 3 * 333333: "1", then 333333 pieces of "111".
+    REQUIRE(ids.size() == 333334);
+    CHECK(ids.front() == 0);
+    CHECK(ids.back() == 2);
+    CHECK(s < 10.0);
+}
+
 // i#1930: ids from llama-tokenize (--no-bos) on a vocab-only GGUF made
 // from DeepSeek-V4.1-Flash's tokenizer keys (pre joyai-llm).
 TEST_CASE("deepseek3 pre-tokenizer matches llama.cpp on JoyAI",
