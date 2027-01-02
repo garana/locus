@@ -173,6 +173,10 @@ More parts, or a later split, made a short prompt's first token up to
   prefills 1.7k tokens through Accelerate: Qwen2.5-0.5B Q8_0 1231
   against 875 by default, Llama 1B Q8_0 701 against 401 (#1027). The
   results are close to the default's but not bit-identical.
+- CPU decode runs q, k and v in one pool dispatch, its slices split by
+  bytes (i#1956): Llama 1B Q4_K_M 221.7 -> 232.7 tok/s, Qwen2.5-0.5B
+  Q8_0 328.5 -> 337.7, Llama 1B Q8_0 159.2 either way (llama.cpp
+  `-ngl 0`: 200.9, 332.8 and 163.1).
 - FLUX.1 Kontext Q8_0, one DiT step: 512 x 512 Vulkan 4.88 s, Metal
   4.30 s; 1024 x 1024 Vulkan 17.6 s, Metal 16.4 s (#1044). The server
   runs the FLUX DiT on Metal, CLIP, T5 and the VAE on Vulkan (#1057):
